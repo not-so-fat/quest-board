@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+dist/
+build/
+*.egg-info/
+src/quest_board/_version.py
+.venv/
+venv/
+.agent-dealer-visual-qa/

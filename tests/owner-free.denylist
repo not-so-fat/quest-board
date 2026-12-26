@@ -1,0 +1,5 @@
+# Invented-owner fixture names. These belong only to tests/fixtures/;
+# the scan fails any other file that gains one of these strings.
+Ada Example
+ada-example
+fixture-host-zzq9
