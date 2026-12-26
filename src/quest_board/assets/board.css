@@ -1,0 +1,30 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+body { margin: 0; }
+.board { max-width: 72rem; margin: 0 auto; padding: 1rem; }
+.goal { margin: 1.5rem 0; }
+.goal h2 { margin-bottom: 0.25rem; }
+.group { margin-top: 1rem; }
+.quests { display: grid; gap: 0.75rem; }
+@media (min-width: 48rem) { .quests { grid-template-columns: 1fr 1fr; } }
+.quest {
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: 0.5rem;
+  padding: 0.75rem 1rem;
+}
+.quest h3 { margin: 0 0 0.25rem; font-size: 1rem; }
+.quest p { margin: 0.35rem 0; }
+.meta { opacity: 0.75; font-size: 0.85rem; }
+.bang {
+  background: #b3261e; color: #fff; border-radius: 0.25rem;
+  padding: 0.05rem 0.4rem; font-size: 0.7rem; vertical-align: middle;
+}
+.action {
+  border: 1px solid color-mix(in srgb, currentColor 40%, transparent);
+  border-radius: 0.35rem; background: transparent; color: inherit;
+  padding: 0.2rem 0.7rem; margin-right: 0.4rem; cursor: pointer;
+}
+.action-result { font-size: 0.85rem; }
+.done-list { opacity: 0.8; }

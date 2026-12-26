@@ -1,0 +1,83 @@
+{
+  "schema": "quest-board-snapshot/1",
+  "generated_at": "2026-01-15T12:00:00Z",
+  "title": "Ada Example — Quest Board",
+  "owner": {"name": "Ada Example"},
+  "goals": [
+    {
+      "id": "G1",
+      "title": "Ship the demo robot",
+      "state": "active",
+      "priority": 1,
+      "why": "Prove the invented fixture workflow end to end",
+      "done_when": "The demo robot completes the fixture course",
+      "objectives": [
+        {"id": "G1/O1", "title": "Calibrate the fixture arm", "detail": "Bench calibration only"},
+        {"id": "G1/O2", "title": "Run the fixture course", "detail": "Timed dry run"}
+      ],
+      "quests": [
+        {
+          "id": "G1/Q1",
+          "title": "Assemble the fixture chassis",
+          "status": "active",
+          "group": "left-to-do",
+          "waiting_on": "none",
+          "next": "Fit the remaining bracket",
+          "updated": "2026-01-14",
+          "check_by": "2026-01-20",
+          "evidence": ["commit 0000000 fixture"]
+        },
+        {
+          "id": "G1/Q2",
+          "title": "Choose the fixture paint colour",
+          "status": "waiting",
+          "group": "needs-you",
+          "waiting_on": "human",
+          "ask": "Which fixture colour should the demo use?",
+          "latest_answer": "Use the matte fixture finish",
+          "next": "Apply the saved answer",
+          "updated": "2026-01-14",
+          "check_by": "2026-01-18",
+          "evidence": []
+        },
+        {
+          "id": "G1/Q3",
+          "title": "Measure the fixture course",
+          "status": "active",
+          "group": "in-flight",
+          "waiting_on": "run",
+          "next": "Wait for the measurement run",
+          "updated": "2026-01-15",
+          "evidence": ["run-fixture-1"]
+        }
+      ],
+      "done": [
+        {"id": "G1/Q0", "title": "Order fixture parts", "date": "2026-01-10"}
+      ]
+    },
+    {
+      "id": "G2",
+      "title": "Keep a tidy fixture notebook",
+      "state": "active",
+      "priority": 2,
+      "why": "Invented goal for renderer coverage",
+      "done_when": "Every fixture page is labelled",
+      "objectives": [
+        {"id": "G2/O1", "title": "Label every fixture page"}
+      ],
+      "quests": [
+        {
+          "id": "G2/Q1",
+          "title": "Label the first fixture page",
+          "status": "active",
+          "group": "waiting",
+          "waiting_on": "other",
+          "next": "Label when supplies arrive",
+          "updated": "2026-01-13",
+          "evidence": []
+        }
+      ],
+      "done": []
+    }
+  ]
+}

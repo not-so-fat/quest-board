@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61", "setuptools_scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quest-board"
+description = "Render any quest-board-snapshot/1 document as a quest board page"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "quest-board contributors" }]
+keywords = ["quest-board", "snapshot", "dashboard"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+]
+dynamic = ["version"]
+
+[project.scripts]
+quest-board = "quest_board.cli:main"
+
+[project.urls]
+Repository = "https://github.com/not-so-fat/quest-board"
+
+[tool.setuptools_scm]
+write_to = "src/quest_board/_version.py"
+fallback_version = "0.1.0"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+quest_board = ["assets/*.css", "assets/*.js"]
