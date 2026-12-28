@@ -1,0 +1,288 @@
+// HTTP boundary: routing generated from the OpenAPI document plus
+// the cross-cutting rules, in the same order as http_api.py —
+// bearer auth + scopes, leader/run token binding, request/routine
+// form restriction, write-session requirement, body session
+// immutability, Idempotency-Key, per-entity If-Match, then the
+// operation handler from the registry. Error rendering and the
+// 503 store_unavailable fallback match the Python wire shape.
+
+import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
+import { ApiError } from './errors.mjs';
+
+export const OBJECTIVE_OPS = new Set([
+  'createObjective', 'updateObjective', 'addEvidence', 'askObjective',
+  'answerObjective', 'reportObjective', 'holdObjective', 'resumeObjective',
+  'handoverObjective', 'acceptObjective', 'claimObjective', 'createAttempt',
+  'acceptAttempt', 'uncertainAttempt', 'failAttempt', 'completeAttempt',
+  'reconcileAttempt', 'runEnd', 'recordObjective',
+]);
+
+const IF_MATCH_REQUIRED_OPS = new Set([
+  ...OBJECTIVE_OPS,
+  'updateQuest', 'closeQuest', 'changeGoal',
+  'updateImport', 'activateImport', 'abortImport',
+  'pauseRoutine', 'resumeRoutine',
+]);
+
+function buildRoutes(doc) {
+  const routes = [];
+  for (const [template, methods] of Object.entries(doc.paths ?? {})) {
+    for (const [method, operation] of Object.entries(methods)) {
+      // Entity ids contain slashes, so params match greedily;
+      // longest templates first so /{id}/context wins over /{id}.
+      const pat = template.replace(/\{(\w+)\}/g, '(?<$1>.+)');
+      routes.push({
+        template,
+        method: method.toUpperCase(),
+        operation,
+        opid: operation.operationId,
+        regex: new RegExp(`^${pat}$`),
+      });
+    }
+  }
+  routes.sort((a, b) =>
+    b.template.length - a.template.length ||
+    a.template.localeCompare(b.template) ||
+    a.method.localeCompare(b.method));
+  return routes;
+}
+
+function expandScope(scope, params, token) {
+  const leader = params.l ?? token.leader ?? '';
+  const run = params.run ?? token.run ?? '';
+  return scope.replaceAll('<leader>', leader).replaceAll('<run>', run);
+}
+
+function scopeSatisfied(needed, token, params) {
+  const scopes = token.scopes ?? [];
+  if (scopes.includes('admin')) return true;
+  for (const template of needed) {
+    if (scopes.includes(expandScope(template, params, token))) return true;
+    if (template.includes('<leader>') && token.leader) {
+      if (scopes.includes(template.replaceAll('<leader>', token.leader))) return true;
+    }
+  }
+  return false;
+}
+
+// Python repr of a list of strings, for the frozen 403 message.
+function pyListRepr(items) {
+  return `[${items.map((s) => `'${s}'`).join(', ')}]`;
+}
+
+function parseIfMatch(value) {
+  if (value == null) return null;
+  const v = String(value).trim().replace(/^(W\/)?"?/, '').replace(/"$/, '');
+  const n = Number(v);
+  return Number.isInteger(n) && String(n) === v.replace(/^0+(?=\d)/, '') ? n : (v === '' ? -1 : (Number.isInteger(Number(v)) ? Number(v) : -1));
+}
+
+function resolveEntityVersion(repo, opid, params) {
+  if (['acceptAttempt', 'uncertainAttempt', 'failAttempt', 'completeAttempt', 'reconcileAttempt'].includes(opid)) {
+    const att = repo.getAttempt(params.aid ?? '');
+    return att ? att.version : null;
+  }
+  if (OBJECTIVE_OPS.has(opid) && params.id) {
+    const obj = repo.getObjective(params.id);
+    return obj ? obj.version : null;
+  }
+  if (['updateQuest', 'closeQuest'].includes(opid)) {
+    const q = repo.getQuest(params.id ?? '');
+    return q ? q.version : null;
+  }
+  if (opid === 'changeGoal') {
+    const g = repo.getGoal(params.id ?? '');
+    return g ? g.version : null;
+  }
+  if (['updateImport', 'activateImport', 'abortImport'].includes(opid)) {
+    const imp = repo.getImport(params.id ?? '');
+    return imp ? imp.version : null;
+  }
+  if (['pauseRoutine', 'resumeRoutine'].includes(opid)) {
+    let rid = params.id ?? '';
+    const leader = params.l ?? '';
+    if (leader && rid.startsWith(`${leader}/`)) rid = rid.slice(leader.length + 1);
+    const rec = repo.getRoutine(leader, rid);
+    return rec ? rec.version : null;
+  }
+  return null;
+}
+
+function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+}
+
+export function createServiceServer({ repo, clock, registry, doc }) {
+  const routes = buildRoutes(doc);
+
+  function serveRoute(route, params, query, headers, body, method, pathname) {
+    const auth = headers.authorization ?? '';
+    const secret = /^bearer\s+/i.test(auth) ? auth.replace(/^bearer\s+/i, '').trim() : null;
+    const token = secret ? repo.getTokenBySecret(secret) : null;
+    if (!token) {
+      throw new ApiError(401, 'unauthorized', 'missing or revoked token', 'Authorization');
+    }
+    const needed = route.operation['x-scopes'] ?? [];
+    if (!scopeSatisfied(needed, token, params)) {
+      throw new ApiError(403, 'forbidden', `token lacks required scope ${pyListRepr(needed)}`, 'Authorization');
+    }
+    const leader = params.l;
+    if (leader && token.leader && token.leader !== leader && !(token.scopes ?? []).includes('admin')) {
+      throw new ApiError(403, 'forbidden', 'token is bound to a different leader', 'leader');
+    }
+    const run = params.run;
+    if (route.opid === 'submitResult' && token.run && !(token.scopes ?? []).includes('signals')
+        && !(token.scopes ?? []).includes('admin') && token.run !== run) {
+      throw new ApiError(403, 'forbidden', 'token is bound to a different run', 'run');
+    }
+    if (route.opid === 'createObjective') {
+      const scopes = token.scopes ?? [];
+      if (!scopes.includes('admin') && !scopes.includes(`write:${leader}`)) {
+        const form = body?.form;
+        if (scopes.includes(`request:${leader}`) && form !== 'request') {
+          throw new ApiError(403, 'forbidden', 'request tokens may only create form=request', 'form');
+        }
+        if (scopes.includes(`routine:${leader}`) && form !== 'routine') {
+          throw new ApiError(403, 'forbidden', 'routine tokens may only create form=routine', 'form');
+        }
+      }
+    }
+    if (OBJECTIVE_OPS.has(route.opid)) {
+      const scopes = token.scopes ?? [];
+      const viaWrite = scopes.includes(`write:${leader}`);
+      const viaOtherScope = route.opid === 'runEnd'
+        && (scopes.includes('signals') || scopes.includes(`result:${run}`));
+      if (viaWrite && !token.session && !viaOtherScope && !scopes.includes('admin')) {
+        throw new ApiError(422, 'session_required',
+          'a write token bound to no session cannot drive objective transitions', 'session');
+      }
+      for (const bad of ['session', 'raised_in']) {
+        if (body && typeof body === 'object' && bad in body && route.opid !== 'createToken') {
+          throw new ApiError(422, 'immutable_field',
+            `${bad} is stamped by the service from the caller's token`, bad);
+        }
+      }
+    }
+
+    const handler = registry.handler(route.opid);
+    if (!handler) {
+      throw new ApiError(501, 'not_implemented', `${route.opid} is not implemented yet`, null);
+    }
+
+    const isWrite = method !== 'GET';
+    const idemKey = headers['idempotency-key'];
+    const bodyHash = createHash('sha256').update(stableStringify(body ?? {})).digest('hex');
+    let idemScope = null;
+    if (isWrite) {
+      if (!idemKey) {
+        throw new ApiError(422, 'idempotency_required', 'every write needs an Idempotency-Key', 'Idempotency-Key');
+      }
+      idemScope = `${token.id}|${method}|${pathname}|${idemKey}`;
+      const existing = repo.getIdempotency(idemScope);
+      if (existing) {
+        if (existing.hash === bodyHash) return [existing.status, existing.body, {}];
+        throw new ApiError(409, 'payload_conflict',
+          'Idempotency-Key was already used with a different body', 'Idempotency-Key');
+      }
+    }
+
+    if (isWrite && IF_MATCH_REQUIRED_OPS.has(route.opid)) {
+      const current = resolveEntityVersion(repo, route.opid, params);
+      if (current != null) {
+        const given = parseIfMatch(headers['if-match']);
+        if (given == null || given !== current) {
+          throw new ApiError(412, 'version_conflict', `expected If-Match ${current}`, 'If-Match');
+        }
+      }
+    }
+
+    const ctx = { params, query, body, token, headers };
+    let result;
+    try {
+      result = handler(ctx);
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      if (err && err.apiStatus) throw new ApiError(err.apiStatus, err.apiCode, err.message, err.apiField ?? null);
+      throw err;
+    }
+    const [status, respBody, outHeaders] = result;
+    if (status < 400 && idemScope) {
+      repo.putIdempotency(idemScope, {
+        hash: bodyHash, status, body: structuredClone(respBody),
+      });
+    }
+    return [status, respBody, outHeaders ?? {}];
+  }
+
+  const server = createServer((req, res) => {
+    const send = (status, body, outHeaders = {}) => {
+      const raw = body == null ? '' : JSON.stringify(body);
+      res.writeHead(status, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(raw),
+        ...outHeaders,
+      });
+      res.end(raw);
+    };
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      try {
+        const url = new URL(req.url, 'http://127.0.0.1');
+        const pathname = url.pathname;
+        const query = Object.fromEntries(
+          [...url.searchParams.entries()].map(([k, v]) => [k, [v]]),
+        );
+        const headers = {};
+        for (const [k, v] of Object.entries(req.headers)) headers[k.toLowerCase()] = v;
+        const method = req.method.toUpperCase();
+
+        let body = {};
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        const hasBody = rawBody.length > 0;
+        if (method !== 'GET' || hasBody) {
+          if (hasBody) {
+            try {
+              const parsed = JSON.parse(rawBody);
+              body = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
+            } catch {
+              throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
+            }
+          }
+        }
+
+        let route = null;
+        let params = null;
+        for (const candidate of routes) {
+          if (candidate.method !== method) continue;
+          const m = candidate.regex.exec(pathname);
+          if (m) { route = candidate; params = m.groups; break; }
+        }
+        if (!route) {
+          throw new ApiError(404, 'not_found', `no route ${method} ${pathname}`, 'path');
+        }
+        for (const k of Object.keys(params)) {
+          try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
+        }
+        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname);
+        send(status, status === 304 ? null : respBody, outHeaders);
+      } catch (err) {
+        if (err instanceof ApiError) {
+          send(err.status, err.body());
+        } else {
+          send(503, { code: 'store_unavailable', message: String(err?.message ?? err), field: null });
+        }
+      }
+    });
+  });
+
+  server.repo = repo;
+  server.clock = clock;
+  server.registry = registry;
+  server.serveHandler = (opid) => registry.handler(opid);
+  return server;
+}
