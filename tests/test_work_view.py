@@ -134,6 +134,23 @@ class ServeCase(unittest.TestCase):
             "id": f"{oid}/E1", "objective_id": oid, "leader": "mara",
             "kind": "evidence", "body": "proof", "at": NOW})
 
+    def answer(self, oid, date, text="fixture answer"):
+        self.repo.put_objective_event({
+            "id": f"{oid}/A1", "objective_id": oid, "leader": "mara",
+            "kind": "answer", "body": text, "at": f"{date}T09:00:00-08:00",
+            "extra": {"date": date}})
+
+    def asks(self, token=MAIN_READ):
+        st, body = req(self.port, "GET", "/v1/leaders/mara/asks", token=token)
+        self.assertEqual(200, st, body)
+        return body["asks"]
+
+    def context(self, oid, token=MAIN_READ):
+        st, body = req(self.port, "GET",
+                       f"/v1/leaders/mara/objectives/{oid}/context", token=token)
+        self.assertEqual(200, st, body)
+        return body
+
     # -- HTTP helpers
     def work(self, leader="mara", token=MAIN_WRITE):
         st, body = req(self.port, "GET", f"/v1/leaders/{leader}/work", token=token)
@@ -415,9 +432,9 @@ class TestWorkView(ServeCase):
     def test_handovers_misc_and_asks(self):
         self.add_obj("mara/O1", handed_over=True, title="Handed to me")
         self.add_obj("mara/O2", quest="misc", title="Misc work")
-        self.add_obj("mara/O3", ask="Which colour?", label="colour",
+        self.add_obj("mara/O3", waiting_on="owner", ask="Which colour?", label="colour",
                      reported=False, asked_at="2026-01-19T00:00:00-08:00")
-        self.add_obj("mara/O4", ask="Already told?", label="done-ask",
+        self.add_obj("mara/O4", waiting_on="owner", ask="Already told?", label="done-ask",
                      reported=True, asked_at="2026-01-18T00:00:00-08:00")
         self.add_obj("mara/O5", ask="Closed ask", status="done", reported=False)
         w = self.work()
@@ -431,6 +448,62 @@ class TestWorkView(ServeCase):
         self.assertTrue(by_id["mara/O3"]["not_yet_reported"])
         self.assertFalse(by_id["mara/O4"]["not_yet_reported"])
         self.assertNotIn("mara/O5", by_id)
+
+    def test_asks_only_owner_wait_identical_text_context_keeps_history(self):
+        # identical fabricated question on none / other / owner waits:
+        # only the outstanding owner wait is an open ask, verbatim;
+        # the other rows keep their historical ask text in context.
+        text = "Approve the fixture plan? I recommend yes."
+        self.add_obj("mara/O-none", waiting_on="none", ask=text, label="none wait",
+                     asked_at="2026-01-19T00:00:00-08:00")
+        self.add_obj("mara/O-other", waiting_on="other", check_by="2026-01-25",
+                     ask=text, label="other wait",
+                     asked_at="2026-01-19T00:00:00-08:00")
+        self.add_obj("mara/O-owner", waiting_on="owner", check_by="2026-01-25",
+                     ask=text, label="owner wait", reported=False,
+                     asked_at="2026-01-19T00:00:00-08:00")
+        by_id = {a["objective_id"]: a for a in self.asks()}
+        self.assertEqual(["mara/O-owner"], sorted(by_id))
+        self.assertEqual(text, by_id["mara/O-owner"]["ask"])
+        self.assertEqual("owner wait", by_id["mara/O-owner"]["label"])
+        for oid in ("mara/O-none", "mara/O-other"):
+            self.assertEqual(text, self.context(oid)["objective"]["ask"],
+                             f"{oid} historical ask text preserved in context")
+
+    def test_asks_answered_fresh_closed_and_cross_session(self):
+        # an answer newer than the ask settles it even if the text and
+        # the owner wait are still stored; a fresh question asked after
+        # that answer is open again.
+        self.add_obj("mara/O-answered", waiting_on="owner", check_by="2026-01-25",
+                     ask="Old fixture question?", label="answered",
+                     asked_at="2026-01-18T00:00:00-08:00")
+        self.answer("mara/O-answered", "2026-01-19")
+        self.add_obj("mara/O-fresh", waiting_on="owner", check_by="2026-01-25",
+                     ask="Fresh fixture question?", label="fresh",
+                     asked_at="2026-01-20T00:00:00-08:00")
+        self.answer("mara/O-fresh", "2026-01-19")
+        self.add_obj("mara/O-done", waiting_on="owner", status="done",
+                     ask="Closed fixture question?", check_by="2026-01-25",
+                     asked_at="2026-01-19T00:00:00-08:00")
+        self.add_obj("mara/O-canceled", waiting_on="owner", status="canceled",
+                     ask="Canceled fixture question?", check_by="2026-01-25",
+                     asked_at="2026-01-19T00:00:00-08:00")
+        # another session's outstanding owner wait: visible to its own
+        # session only, never disclosed across sessions
+        self.add_obj("mara/O-side", waiting_on="owner", session=SIDE,
+                     raised_in=SIDE, check_by="2026-01-25",
+                     ask="Side-only fixture question?",
+                     asked_at="2026-01-19T00:00:00-08:00")
+        main_ids = [a["objective_id"] for a in self.asks()]
+        self.assertEqual(["mara/O-fresh"], main_ids)
+        self.assertEqual("Fresh fixture question?", self.asks()[0]["ask"])
+        # historical text survives on the answered row's context
+        self.assertEqual("Old fixture question?",
+                         self.context("mara/O-answered")["objective"]["ask"])
+        side_ids = [a["objective_id"] for a in self.asks(token=SIDE_WRITE)]
+        self.assertIn("mara/O-side", side_ids)
+        self.assertNotIn("mara/O-fresh", side_ids)
+        self.assertEqual([], self.asks(token=NOSESSION_READ))
 
     def test_auto_start_state_in_work(self):
         self.add_obj("mara/O1")

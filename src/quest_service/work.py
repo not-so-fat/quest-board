@@ -891,6 +891,35 @@ class ServeHandlers:
         return 200, body, {}
 
     # ----- GET asks
+    def _answered_after_ask(self, obj):
+        """True when an answer is dated after the stored ask (the same
+        date-level staleness check objective validation uses).  The ask
+        text itself is left untouched: it stays on the record and in
+        objective context as history, it just no longer prompts."""
+        asked = _parse_date(obj.get("asked_at")
+                            or (obj.get("extra") or {}).get("ask_updated"))
+        if asked is None:
+            return False
+        answer_dates = []
+        try:
+            events = self.repo.list_objective_events(obj["id"], "answer")
+        except Exception:
+            events = []
+        for ev in events or []:
+            extra = ev.get("extra") or {}
+            d = _parse_date(extra.get("date") or ev.get("at")
+                            or ev.get("created_at"))
+            if d is not None:
+                answer_dates.append(d)
+        for source in ((obj.get("extra") or {}).get("answers"),
+                       obj.get("answers")):
+            for ans in source or []:
+                if isinstance(ans, dict):
+                    d = _parse_date(ans.get("date") or ans.get("at"))
+                    if d is not None:
+                        answer_dates.append(d)
+        return any(d > asked for d in answer_dates)
+
     def getAsks(self, ctx):
         leader = ctx["params"]["l"]
         ectx = self._ctx()
@@ -901,7 +930,14 @@ class ServeHandlers:
                 continue
             if o.get("status") in ("done", "canceled"):
                 continue
-            if not o.get("ask"):
+            # an open ask is an outstanding owner wait with a concrete,
+            # still-unanswered question; stored ask text on none/other
+            # waits (or under a newer answer) is history, not a prompt
+            if o.get("waiting_on") != "owner":
+                continue
+            if not (isinstance(o.get("ask"), str) and o.get("ask").strip()):
+                continue
+            if self._answered_after_ask(o):
                 continue
             if not self._visible(ectx, o, caller):
                 continue
