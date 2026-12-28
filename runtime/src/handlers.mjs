@@ -5,24 +5,16 @@
 // writes, ported from FakeHandlers in http_api.py — these carry no
 // lifecycle rules. Fake-mode objective create/update are the
 // FakeHandlers ports (they stamp the token session and emit the
-<<<<<<< HEAD
 // created/updated event); the remaining fake-mode lifecycle
 // operations stay enumerated stubs. In serve mode the objective
 // lifecycle (create/update/evidence/ask/answer/reported/hold/
-// resume/handover/accept) is ported in lifecycle.mjs (NOT-1653);
-// attempts, settlement (submitResult/runEnd/record/closeQuest) and
-// routines remain explicit 501 stubs (STUB_OPERATIONS), never
-// silently missing.
-=======
-// created/updated event); in serve mode they stay explicit
-// notImplementedHandler stubs until the serve lifecycle port lands,
-// as do the remaining objective transitions, settlement
-// (submitResult/runEnd/record/closeQuest) and routines — enumerated
-// stubs (the frozen 501 shape), never silently missing. Admission
-// and attempt transitions (NOT-1656) are implemented in serve mode
-// from attempt.mjs (work.py ServeHandlers); fake mode keeps them
-// stubbed, matching the frozen boundary's mode split.
->>>>>>> origin/main
+// resume/handover/accept) is ported in lifecycle.mjs (NOT-1653),
+// and admission and attempt transitions (NOT-1656) are implemented
+// from attempt.mjs (work.py ServeHandlers); fake mode keeps the
+// attempt operations stubbed, matching the frozen boundary's mode
+// split. Settlement (submitResult/runEnd/record/closeQuest) and
+// routines remain explicit 501 stubs (STUB_OPERATIONS) in serve
+// mode, never silently missing.
 // Serve mode additionally enforces the ServiceHandlers scoped rules
 // for goals, quests and focus (leader ownership of the named goal /
 // quest / focus entries, quest-update mutability, and the owner
@@ -47,19 +39,8 @@ import {
   serveGetAsks, serveGetBoard, serveGetObjectiveContext, serveGetWork, serveListClaims,
 } from './work.mjs';
 
-<<<<<<< HEAD
 export { insertRoutineObjective, baseObjective } from './lifecycle.mjs';
 
-// Serve stubs after NOT-1653: the objective lifecycle port (see
-// SERVE_LIFECYCLE_OPERATIONS in lifecycle.mjs) replaces ten former
-// stubs; attempts, settlement, closeQuest and routines stay 501.
-export const STUB_OPERATIONS = Object.freeze([
-  'acceptAttempt', 'claimObjective', 'closeQuest', 'completeAttempt',
-  'createAttempt', 'createRoutine', 'failAttempt', 'fireRoutine',
-  'listRoutines', 'pauseRoutine', 'recordObjective', 'reconcileAttempt',
-  'resumeRoutine', 'runEnd', 'submitResult',
-  'tickRoutines', 'uncertainAttempt',
-=======
 // Admission + attempt transitions implemented in serve mode
 // (NOT-1656, attempt.mjs); fake mode stubs them.
 export const ATTEMPT_OPERATIONS = Object.freeze([
@@ -67,17 +48,12 @@ export const ATTEMPT_OPERATIONS = Object.freeze([
   'failAttempt', 'reconcileAttempt', 'uncertainAttempt',
 ]);
 
-// Remaining serve-mode stubs (settlement, routines, objective
-// lifecycle writes/transitions).
+// Remaining serve-mode stubs after NOT-1653 (objective lifecycle)
+// and NOT-1656 (attempts): settlement and routines stay 501.
 export const STUB_OPERATIONS = Object.freeze([
-  'acceptObjective', 'addEvidence', 'answerObjective',
-  'askObjective', 'closeQuest',
-  'createObjective', 'createRoutine',
-  'fireRoutine', 'handoverObjective', 'holdObjective', 'listRoutines',
-  'pauseRoutine', 'recordObjective', 'reportObjective',
-  'resumeObjective', 'resumeRoutine', 'runEnd', 'submitResult',
-  'tickRoutines', 'updateObjective',
->>>>>>> origin/main
+  'closeQuest', 'createRoutine', 'fireRoutine', 'listRoutines',
+  'pauseRoutine', 'recordObjective', 'resumeRoutine', 'runEnd',
+  'submitResult', 'tickRoutines',
 ]);
 
 // In fake mode createObjective/updateObjective are implemented
@@ -160,22 +136,15 @@ function applyPatch(rec, body, fields) {
 const GOAL_FIELDS = new Set(['id', 'leader', 'title', 'why', 'priority', 'review_date', 'state', 'banner', 'color', 'version', 'revision', 'extra']);
 const QUEST_FIELDS = new Set(['id', 'leader', 'goal_id', 'title', 'summary', 'state', 'done_when', 'by', 'done', 'version', 'revision', 'extra']);
 
-<<<<<<< HEAD
 // Operations stubbed in fake mode: the serve stubs plus the eight
 // serve-lifecycle operations fake mode does not implement (fake
-// create/updateObjective above are the FakeHandlers ports).
+// create/updateObjective above are the FakeHandlers ports) plus
+// the serve-only attempt ops.
 export const FAKE_STUB_OPERATIONS = Object.freeze([
   ...STUB_OPERATIONS,
   ...SERVE_LIFECYCLE_OPERATIONS.filter((op) => !FAKE_IMPLEMENTED_OBJECTIVE_OPS.includes(op)),
-].sort());
-=======
-// Operations stubbed in fake mode: the serve stubs (minus the two
-// fake-implemented objective writes) plus the serve-only attempt ops.
-export const FAKE_STUB_OPERATIONS = Object.freeze([
-  ...STUB_OPERATIONS.filter((op) => !FAKE_IMPLEMENTED_OBJECTIVE_OPS.includes(op)),
   ...ATTEMPT_OPERATIONS,
-]);
->>>>>>> origin/main
+].sort());
 
 // readable (the Python _readable rule) is shared with lifecycle.mjs.
 
@@ -674,18 +643,11 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
 
   for (const opid of FAKE_STUB_OPERATIONS) handlers[opid] = notImplementedHandler(opid);
   if (serve) {
-<<<<<<< HEAD
     // NOT-1653: serve lifecycle handlers replace the fake create/
     // update ports and the eight fake-stubbed lifecycle operations.
     Object.assign(handlers, createServeLifecycleHandlers(repo, clock));
-=======
-    // Serve-mode objective lifecycle remains the stubbed port surface.
-    for (const opid of FAKE_IMPLEMENTED_OBJECTIVE_OPS) {
-      handlers[opid] = notImplementedHandler(opid);
-    }
     // Admission + attempt transitions are serve-implemented (NOT-1656).
     Object.assign(handlers, createAttemptHandlers(repo, clock));
->>>>>>> origin/main
   }
   return handlers;
 }

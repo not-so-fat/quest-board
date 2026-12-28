@@ -1,5 +1,4 @@
-<<<<<<< HEAD
-# Quest service Node runtime — frozen boundary (NOT-1650) + objective lifecycle (NOT-1653)
+# Quest service Node runtime — frozen boundary (NOT-1650) + objective lifecycle (NOT-1653) + board (NOT-1660)
 
 Node 22, `node:` builtins only, no Python runtime and no Tack
 dependency. This directory froze the *boundary* of the planned
@@ -8,26 +7,12 @@ repository and transaction interfaces, the memory adapter, the HTTP
 boundary rules, a test harness, and the local bin layout. NOT-1653
 ports the serve-mode goal/quest/focus/objective transitions from
 `service.py` (`lifecycle.mjs`, plus the goal/quest/focus handlers
-from NOT-1650). Attempts, settlement, routines and work ranking
-are **not** ported here; their operations are registered explicitly
-as `501 not_implemented` stubs (`STUB_OPERATIONS`) so the boundary
-stays complete and enumerable and each later port ticket removes
-exactly its stubs. Goal → Quest → Objective → run remains
-=======
-# Quest service Node runtime — frozen boundary (NOT-1650) + board (NOT-1660)
-
-Node 22, `node:` builtins only, no Python runtime and no Tack
-dependency. This directory freezes the *boundary* of the planned
-Node port of the quest service: the operation registry, repository
-and transaction interfaces, the memory adapter, the HTTP boundary
-rules, a test harness, and the local bin layout. Domain lifecycle
-rules are ported ticket by ticket (attempts landed in NOT-1656);
-the not-yet-ported operations (objective transitions, settlement,
-routines, work ranking) are registered explicitly as
-`501 not_implemented` stubs so the boundary is complete and
-enumerable today and each later port ticket replaces exactly one
-stub. Goal → Quest → Objective → run remains
->>>>>>> origin/main
+from NOT-1650), and NOT-1656 ports admission/attempt transitions
+(`attempt.mjs`). Settlement and routines are **not** ported here;
+their operations are registered explicitly as `501
+not_implemented` stubs (`STUB_OPERATIONS`) so the boundary stays
+complete and enumerable and each later port ticket removes exactly
+its stubs. Goal → Quest → Objective → run remains
 service-owned (see `openapi/quest-service.openapi.json`).
 
 Independent of the root npm wrapper (NOT-1645): nothing here reads
@@ -180,7 +165,6 @@ runtime/
   quest-update mutability, readable titles, focus diagnostics and
   history). Fake mode also implements the `FakeHandlers`
   `createObjective`/`updateObjective` ports (token-stamped session,
-<<<<<<< HEAD
   created/updated events, merged-tier check). Serve mode implements
   the `ServiceHandlers` objective lifecycle in `lifecycle.mjs`
   (NOT-1653): `createObjective` in all forms (`new`, `child`,
@@ -193,15 +177,7 @@ runtime/
   `holdObjective`/`resumeObjective` (owner words + source required
   to resume) and `handoverObjective`/`acceptObjective`, all
   leader-scoped (`404 not_found` cross-leader) inside one
-  transaction so a refusal commits no writes. The remaining
-  attempt operations, `submitResult`, `runEnd`,
-  `recordObjective`, `closeQuest`, and all six routine operations are
-  stubbed with the frozen 501 shape
-  (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
-  and listed in `STUB_OPERATIONS`; fake mode stubs those plus all
-  lifecycle operations except its two objective writes above.
-=======
-  created/updated events, merged-tier check). Serve mode also
+  transaction so a refusal commits no writes. Serve mode also
   implements admission and attempt transitions from `attempt.mjs`
   (NOT-1656, work.py `ServeHandlers`): `claimObjective`,
   `createAttempt`, `acceptAttempt`, `uncertainAttempt`,
@@ -209,12 +185,12 @@ runtime/
   shared `preflightCommon` and claim-release primitives
   (`releaseRunClaims`, `releaseClaimsForAttempt`, `purgeClaims`)
   exported for the settlement port. The remaining
-  lifecycle operations, `submitResult`, `runEnd`,
-  `recordObjective`, `closeQuest`, and all six routine operations are
-  stubbed with the frozen 501 shape
+  `submitResult`, `runEnd`, `recordObjective`, `closeQuest`, and
+  all six routine operations are stubbed with the frozen 501 shape
   (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
-  and listed in `STUB_OPERATIONS`. Fake mode implements the two objective writes above and stubs attempt operations.
->>>>>>> origin/main
+  and listed in `STUB_OPERATIONS`. Fake mode implements the two
+  objective writes above, stubs attempt operations, and stubs the
+  lifecycle operations except its two objective writes.
   Fake-mode `getWork` is the FakeHandlers projection plus
   `quest_close` rows. Serve-mode reads are the `work.py` /
   `service.py` projections in `work.mjs` (NOT-1655): `getWork`
@@ -302,13 +278,10 @@ node --test runtime/test/contract.test.mjs
 node --test runtime/test/work.test.mjs
 node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
-<<<<<<< HEAD
 node --test runtime/test/state.test.mjs
-=======
 node --test runtime/test/attempt.test.mjs
 node --test runtime/test/view.test.mjs
 node --test tests/live-board.test.mjs
->>>>>>> origin/main
 node --test runtime/test/store.test.mjs
 # or: cd runtime && npm test
 
