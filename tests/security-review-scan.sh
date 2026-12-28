@@ -14,7 +14,12 @@
 # commit reachable from HEAD (whose host-mail count must still match
 # the recorded metadata-host-commits; commits added after the
 # reviewed SHA must be re-reviewed and the scope re-recorded if that
-# count changes). Patterns are concrete structural patterns
+# count changes). It also pattern-scans the author/committer names
+# and emails of every commit after the reviewed SHA through HEAD,
+# so a sensitive value in a tip commit's author name or email
+# local-part -- not just its mail domain -- cannot leave the gate
+# green; pre-reviewed commits are covered by the recorded
+# domain-category count above. Patterns are concrete structural patterns
 # (tailnet-range IPv4 addresses, room ids, concrete tailnet
 # hostnames, personal home paths) and credential-shaped strings.
 # Commit metadata is checked separately by domain category only,
@@ -67,20 +72,51 @@ metadata_host_count() {
 }
 
 messages_dirty() {
-  # $1 = ref, $2 = repo dir (default "."); succeeds when any commit
+  # $1 = ref, $2 = repo dir (default "."); returns 0 when any commit
   # message reachable from $1 carries a structural or
-  # credential-shaped pattern. Messages go through a temp file
+  # credential-shaped pattern, 1 when none does, 2 when the scan
+  # itself failed (callers must treat 2 as a failure, never as
+  # clean). Messages go through a temp file
   # (not a `grep -q` pipe): with pipefail set, grep's early exit
   # would SIGPIPE a large `git log` stream and mask a match.
   local ref="$1" dir="${2:-.}" tmp rc
-  tmp="$(mktemp "${TMPDIR:-/tmp}/security-review-messages.XXXXXX")" || return 1
+  tmp="$(mktemp "${TMPDIR:-/tmp}/security-review-messages.XXXXXX")" || return 2
   git -C "$dir" log --format='%s%n%b' "$ref" > "$tmp" 2>/dev/null || {
     rm -f "$tmp"
-    return 1
+    return 2
   }
   grep -q -E "$STRUCT_RE|$CRED_RE" "$tmp"
   rc=$?
   rm -f "$tmp"
+  # grep exits 1 on no match (clean); anything else above 1 is an error.
+  if [ "$rc" -gt 1 ]; then
+    return 2
+  fi
+  return $rc
+}
+
+metadata_dirty() {
+  # $1 = revspec (a ref or range such as "<reviewed-sha>..HEAD"),
+  # $2 = repo dir (default "."); returns 0 when any author/committer
+  # name or email in the revspec carries a structural or
+  # credential-shaped pattern, 1 when none does, 2 on scan failure
+  # (callers must treat 2 as a failure). Scanning names and full
+  # emails -- not only mail domains -- matters: a sensitive value
+  # in a tip commit's author name or email local-part must not
+  # leave the gate green. Like messages_dirty, output goes through
+  # a temp file so pipefail cannot mask a match.
+  local spec="$1" dir="${2:-.}" tmp rc
+  tmp="$(mktemp "${TMPDIR:-/tmp}/security-review-metadata.XXXXXX")" || return 2
+  git -C "$dir" log --format='%an%n%ae%n%cn%n%ce' "$spec" > "$tmp" 2>/dev/null || {
+    rm -f "$tmp"
+    return 2
+  }
+  grep -q -E "$STRUCT_RE|$CRED_RE" "$tmp"
+  rc=$?
+  rm -f "$tmp"
+  if [ "$rc" -gt 1 ]; then
+    return 2
+  fi
   return $rc
 }
 
@@ -150,6 +186,32 @@ else
   fail "cannot check metadata through HEAD: recorded count or HEAD unavailable"
 fi
 
+# Metadata pattern scan through HEAD: author/committer names and
+# full emails (not only domains) of every commit after the
+# reviewed SHA through HEAD must carry no structural or
+# credential-shaped pattern. The domain-category count above
+# covers pre-reviewed commits (whose recorded host-mail domains
+# would otherwise match the tailnet pattern); post-reviewed
+# commits get the stricter full-name/email scan, so a sensitive
+# value in the tip commit's author name or email local-part
+# cannot leave the gate green. An empty range (reviewed SHA is
+# HEAD) is clean by vacuity.
+if printf '%s' "$SHA" | grep -q -E '^[0-9a-f]{40}$' &&
+  git cat-file -e "$SHA^{commit}" 2>/dev/null &&
+  git merge-base --is-ancestor "$SHA" HEAD 2>/dev/null; then
+  metadata_dirty "$SHA..HEAD"
+  meta_rc=$?
+  if [ "$meta_rc" -eq 0 ]; then
+    fail "structural or credential-shaped pattern in author/committer name or email after reviewed SHA through HEAD"
+  elif [ "$meta_rc" -eq 1 ]; then
+    ok "author/committer names and emails after reviewed SHA through HEAD: no structural or credential-shaped patterns"
+  else
+    fail "cannot scan author/committer metadata through HEAD (scan error)"
+  fi
+else
+  fail "cannot scan metadata after reviewed SHA through HEAD: reviewed SHA unavailable or not an ancestor of HEAD"
+fi
+
 # Self-test: a corrupted count in a copy of the record must be caught.
 cp "$DOC" "$WORK/corrupt.md"
 sed -i -E 's/^reviewed-commit-count: .*/reviewed-commit-count: 999999/' "$WORK/corrupt.md" 2>/dev/null || true
@@ -169,31 +231,55 @@ else
 fi
 
 # Self-test: message and metadata scans reach commits beyond an
-# older ref. A synthetic repository gets a clean commit, then a
-# commit whose message carries a structural pattern, then a commit
-# whose author mail domain is in the host category; scanning only
-# the clean ancestor must pass while scanning through the tip
-# must catch both the message pattern and the metadata change.
+# older ref. A synthetic repository gets two clean commits, then a
+# commit whose message carries a structural pattern, a commit
+# whose author mail domain is in the host category, a commit
+# whose author name carries a structural pattern, and a commit
+# whose author email local-part carries one; scanning only the
+# clean ancestors must pass while scanning through the tip
+# must catch the message pattern, the domain-category change,
+# and the full name/email metadata patterns.
 TIPREPO="$WORK/tiprepo"
 mkdir -p "$TIPREPO"
 git -C "$TIPREPO" init -q -b main 2>/dev/null || git -C "$TIPREPO" init -q
 git -C "$TIPREPO" config user.name probe
 git -C "$TIPREPO" config user.email probe@example.com
 git -C "$TIPREPO" commit -q --allow-empty -m "clean tip"
+tip_clean0="$(git -C "$TIPREPO" rev-parse HEAD)"
+git -C "$TIPREPO" commit -q --allow-empty -m "second clean tip"
+tip_clean1="$(git -C "$TIPREPO" rev-parse HEAD)"
 bad_ip="$(printf '100.%d.0.1' 64)"
 git -C "$TIPREPO" commit -q --allow-empty -m "bad tip $bad_ip"
 bad_mail="$(printf 'probe@host.%s.net' ts)"
 GIT_AUTHOR_EMAIL="$bad_mail" git -C "$TIPREPO" commit -q --allow-empty -m "clean message host mail"
-tip_meta_clean="$(metadata_host_count 'HEAD~2' "$TIPREPO")"
+tip_hostmail="$(git -C "$TIPREPO" rev-parse HEAD)"
+GIT_AUTHOR_NAME="probe $bad_ip" git -C "$TIPREPO" commit -q --allow-empty -m "clean message bad author name"
+tip_badname="$(git -C "$TIPREPO" rev-parse HEAD)"
+GIT_AUTHOR_EMAIL="$bad_ip@example.com" git -C "$TIPREPO" commit -q --allow-empty -m "clean message bad author email"
+tip_meta_clean="$(metadata_host_count "$tip_clean1" "$TIPREPO")"
 tip_meta_head="$(metadata_host_count HEAD "$TIPREPO")"
-if messages_dirty 'HEAD~2' "$TIPREPO"; then
-  fail "self-test: clean ancestor messages were flagged"
-elif ! messages_dirty HEAD "$TIPREPO"; then
-  fail "self-test: dirty tip commit message through HEAD was not caught"
+messages_dirty "$tip_clean1" "$TIPREPO"; tip_msg_clean_rc=$?
+messages_dirty HEAD "$TIPREPO"; tip_msg_head_rc=$?
+metadata_dirty "$tip_clean0..$tip_clean1" "$TIPREPO"; tip_meta_range_clean_rc=$?
+metadata_dirty "$tip_clean1..$tip_hostmail" "$TIPREPO"; tip_meta_host_rc=$?
+metadata_dirty "$tip_hostmail..$tip_badname" "$TIPREPO"; tip_meta_name_rc=$?
+metadata_dirty "$tip_badname..HEAD" "$TIPREPO"; tip_meta_email_rc=$?
+if [ "$tip_msg_clean_rc" -ne 1 ]; then
+  fail "self-test: clean ancestor messages were flagged or unscannable (rc=$tip_msg_clean_rc)"
+elif [ "$tip_msg_head_rc" -ne 0 ]; then
+  fail "self-test: dirty tip commit message through HEAD was not caught (rc=$tip_msg_head_rc)"
 elif [ "$tip_meta_head" -le "$tip_meta_clean" ]; then
   fail "self-test: host-mail tip commit through HEAD was not counted"
+elif [ "$tip_meta_range_clean_rc" -ne 1 ]; then
+  fail "self-test: clean metadata range was flagged or unscannable (rc=$tip_meta_range_clean_rc)"
+elif [ "$tip_meta_host_rc" -ne 0 ]; then
+  fail "self-test: host-mail metadata beyond older ref was not caught (rc=$tip_meta_host_rc)"
+elif [ "$tip_meta_name_rc" -ne 0 ]; then
+  fail "self-test: bad author-name metadata beyond older ref was not caught (rc=$tip_meta_name_rc)"
+elif [ "$tip_meta_email_rc" -ne 0 ]; then
+  fail "self-test: bad author-email metadata beyond older ref was not caught (rc=$tip_meta_email_rc)"
 else
-  ok "self-test: tip message and metadata beyond an older ref are caught"
+  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught"
 fi
 
 # Diff-content scan over the full history reachable from HEAD
@@ -221,10 +307,14 @@ fi
 # SHA): same patterns, so a sensitive value in the tip commit's
 # message cannot leave the release gate green.
 if git cat-file -e 'HEAD^{commit}' 2>/dev/null; then
-  if messages_dirty HEAD; then
+  messages_dirty HEAD
+  msg_rc=$?
+  if [ "$msg_rc" -eq 0 ]; then
     fail "structural or credential-shaped pattern found in commit messages through HEAD"
-  else
+  elif [ "$msg_rc" -eq 1 ]; then
     ok "commit messages through HEAD: no structural or credential-shaped patterns"
+  else
+    fail "cannot scan commit messages through HEAD (scan error)"
   fi
 else
   fail "cannot scan commit messages: HEAD unavailable"

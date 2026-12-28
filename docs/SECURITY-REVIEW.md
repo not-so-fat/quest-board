@@ -35,26 +35,33 @@ tree being published, stop: do not publish that tree.
 Reviewed at `package.json` version `0.1.1` against the full
 repository history reachable from the reviewed commit:
 
-reviewed-sha: 4bad12e138435770e2fa087d477cc62fa5286c5a
-reviewed-commit-count: 26
+reviewed-sha: afb8a889d9165d34c73ad1b5060cb1a8bbf1f87b
+reviewed-commit-count: 28
 metadata-host-commits: 9
 
 `reviewed-commit-count` is `git rev-list --count <reviewed-sha>`
-(re-verified in repair round 4; an earlier draft of this review
+(re-verified in repair round 5; an earlier draft of this review
 stated a smaller count, which was wrong). `metadata-host-commits`
-is the number of those 26 commits whose author or committer email
+is the number of those 28 commits whose author or committer email
 domain is a local-network or tailnet hostname (category only; no
 address values are recorded). Commits after the reviewed SHA are
 documentation-and-test-only corrections; more commits than the
-26 at the reviewed SHA are reachable from the final PR head, and
+28 at the reviewed SHA are reachable from the final PR head, and
 `tests/security-review-scan.sh` scans that head's full diff
 content, every commit message reachable from HEAD, and the
 author/committer mail-domain categories of every commit reachable
 from HEAD (requiring the host-mail count through HEAD to still
-match the recorded count), as well as re-deriving the count and
+match the recorded count), and additionally pattern-scans the
+author/committer names and full emails of every commit after the
+reviewed SHA through HEAD -- so a sensitive value in a tip
+commit's message, author name, or email local-part cannot leave
+the release gate green -- as well as re-deriving the count and
 metadata categories at the reviewed SHA, so the record cannot
 drift from the history -- including at the tip -- without a test
-failure.
+failure. The reviewed SHA above is the previous PR head; the
+repair commit carrying this re-recorded scope is itself beyond
+it and is covered by those through-HEAD scans when they run at
+that commit.
 
 - Working tree: `bash tests/owner-free.sh` (structural owner-data
   patterns plus the invented-owner denylist) — passed, including
@@ -63,9 +70,9 @@ failure.
   literals), personal home paths, vault-style paths, tailnet-range
   addresses, room identifiers and concrete tailnet hostnames.
 - Full Git history, diff content: the same greps over the
-  added/removed lines of `git log -p` for all 26 commits reachable
-  from the reviewed SHA, plus the correction commit's diff at the
-  final head. No concrete tailnet-range address, room identifier,
+  added/removed lines of `git log -p` for all 28 commits reachable
+  from the reviewed SHA, plus the correction commits' diffs
+  through the final head. No concrete tailnet-range address, room identifier,
   tailnet hostname, or personal home path appears in any file
   content in history. Credential-shaped pattern hits in diff
   content: none (see Findings for the invented fixture-token and
@@ -75,18 +82,23 @@ failure.
   credential, vault, or key-file path.
 - Full Git history, commit metadata: checked separately (below),
   because author/committer lines are not file content and never
-  reach the npm tarball. Nine of the 26 commits at the reviewed
+  reach the npm tarball. Nine of the 28 commits at the reviewed
   SHA carry a local-network or tailnet hostname as an email
   domain; the rest carry ordinary personal-mail or noreply
   addresses. No credentials or tokens appear in commit metadata.
+  Author/committer names and full emails of commits after the
+  reviewed SHA are additionally pattern-scanned through HEAD.
   Values are described by category only in this document.
 - Re-derivation: `bash tests/security-review-scan.sh` re-checks
   the reviewed-sha / reviewed-commit-count / metadata-host-commits
   record above against `git rev-list --count`, re-scans diff
-  content, commit messages through HEAD and metadata categories
-  through HEAD, and self-tests by corrupting the count and the
+  content, commit messages through HEAD, metadata domain
+  categories through HEAD, and author/committer names and emails
+  for commits after the reviewed SHA through HEAD, and self-tests
+  by corrupting the count and the
   metadata count in copies of the record and by proving tip
-  commits beyond an older ref are caught. It runs as part of
+  commits beyond an older ref are caught (message, mail domain,
+  author name, and email local-part). It runs as part of
   `tests/run.sh`.
 - Packed artifact: `npm pack --dry-run --json` from the repository
   root — 13 files: `LICENSE`, `README.md`, `package.json`,
@@ -125,8 +137,9 @@ failure.
 ### Commit metadata (history only, never in the tarball)
 
 - Commit author/committer email domains were scanned by category
-  for all 26 commits reachable from the reviewed SHA and through
-  HEAD. Nine
+  for all 28 commits reachable from the reviewed SHA and through
+  HEAD, and author/committer names and full emails of commits
+  after the reviewed SHA are pattern-scanned through HEAD. Nine
   commits carry a local-network or tailnet hostname as the mail
   domain; the remaining commits carry ordinary personal-mail or
   noreply addresses. These values appear only in `.git` commit
@@ -261,16 +274,19 @@ failure.
   validates and renders, default bind is loopback.
   CI additionally runs the same script on Ubuntu 24.04 and macOS.
 - Full-history diff-content and commit-message greps as described
-  under "Scope and method" (26 commits at the reviewed SHA, diff
+  under "Scope and method" (28 commits at the reviewed SHA, diff
   content, messages and metadata through HEAD), plus
-  the commit-metadata category scan (9 of 26 with a local-network
+  the commit-metadata category scan (9 of 28 with a local-network
   or tailnet mail domain).
 - `bash tests/security-review-scan.sh` — passed: re-derives the
-  reviewed-sha count (26) and metadata categories from history,
+  reviewed-sha count (28) and metadata categories from history,
   re-scans diff content and commit messages through HEAD and
-  metadata through HEAD, catches deliberately corrupted count and
+  metadata (domain categories, plus author/committer names and
+  emails after the reviewed SHA) through HEAD, catches
+  deliberately corrupted count and
   metadata values in its self-tests, and proves tip commits beyond
-  an older ref are caught.
+  an older ref are caught (message, mail domain, author name,
+  and email local-part).
 
 ## Operator handoff (before and at publication)
 
@@ -287,7 +303,7 @@ failure.
    through the existing release process, with fresh install and
    upgrade evidence on Ubuntu 24.04 and macOS.
 2. History hygiene: the file contents in this repository's history
-   are clean (scan above), but commit metadata on 9 of the 26
+   are clean (scan above), but commit metadata on 9 of the 28
    reviewed commits carries local-network or tailnet hostname
    mail domains. Do not publish or mirror this Git history
    publicly as-is. The cleared release is npm-only: publish the
