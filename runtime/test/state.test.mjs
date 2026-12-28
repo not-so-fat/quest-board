@@ -1032,6 +1032,22 @@ test('17 duplicate-key and unsafe-integer identity on routine, SQLite and direct
     { floatPaths: floatPathsFromJsonText(big93Raw) })),
     (e) => e.status === 409 && e.code === 'payload_conflict');
 
+  // The direct routine path must also persist the exact wire
+  // integer, not the neighbour JSON.parse collapsed it to:
+  // the hash distinguishes ...92/...93, and so must the stored
+  // value, at any depth.
+  const big93FreshRaw = '{"id":"mara/RD3","form":"routine","title":"Direct big fresh","quest":"misc","effort":9007199254740993,"meta":{"score":-9007199254740993,"list":[9007199254740993]}}';
+  const [bfStatus, bfRec, bfCreated] = directRepo.atomic(() => insertRoutineObjective(
+    directRepo, clock, 'mara', JSON.parse(big93FreshRaw), null,
+    { floatPaths: floatPathsFromJsonText(big93FreshRaw) }));
+  assert.equal(bfStatus, 201);
+  assert.equal(bfCreated, true);
+  assert.equal(bfRec.extra.effort, 9007199254740993n);
+  assert.equal(bfRec.extra.meta.score, -9007199254740993n);
+  assert.equal(bfRec.extra.meta.list[0], 9007199254740993n);
+  assert.equal(directRepo.getObjective('mara/RD3').extra.effort, 9007199254740993n);
+  assert.equal(directRepo.getObjective('mara/RD3').extra.meta.score, -9007199254740993n);
+
   // The serve lifecycle handler itself, fed a JSON.parse'd
   // duplicate-key body plus its floatPaths, conflicts the same way.
   const handlers = createServeLifecycleHandlers(directRepo, clock);
@@ -1043,6 +1059,13 @@ test('17 duplicate-key and unsafe-integer identity on routine, SQLite and direct
   assert.throws(() => handlers.createObjective(handlerCtx(dupRaw)),
     (e) => e.status === 409 && e.code === 'payload_conflict' && e.field === 'id');
   assert.equal(handlers.createObjective(handlerCtx(floatRaw))[0], 200);
+  // A fresh handler-routine creation from a JSON.parse'd body
+  // persists the exact wire integer too (via insertRoutineObjective).
+  const bigHandlerRaw = '{"id":"mara/RD4","form":"routine","title":"Handler big fresh","quest":"misc","effort":9007199254740993}';
+  const [hStatus, hRec] = handlers.createObjective(handlerCtx(bigHandlerRaw));
+  assert.equal(hStatus, 201);
+  assert.equal(hRec.extra.effort, 9007199254740993n);
+  assert.equal(directRepo.getObjective('mara/RD4').extra.effort, 9007199254740993n);
   // canonicalJson under JSON.parse: final duplicate occurrence wins.
   assert.equal(
     canonicalJson(JSON.parse('{"effort":1.0,"effort":1}'), floatPathsFromJsonText('{"effort":1.0,"effort":1}')),

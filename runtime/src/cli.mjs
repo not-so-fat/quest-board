@@ -52,10 +52,18 @@ function parseArgs(argv) {
         // Python argparse int is arbitrary precision; parse the
         // lexeme wire-faithfully so integers beyond
         // Number.MAX_SAFE_INTEGER keep their exact digits (BigInt)
-        // instead of collapsing to a neighbouring Number.
+        // instead of collapsing to a neighbouring Number. Python's
+        // int() also accepts a leading '+', leading zeros and
+        // single underscores between digits (+1, 01, 1_0), none of
+        // which JSON accepts, so normalize to the canonical JSON
+        // integer lexeme first, then parseJsonText preserves any
+        // unsafe magnitude exactly.
         const trimmed = value.trim();
-        if (!/^-?\d+$/.test(trimmed)) throw new Error(`argument --${name}: invalid int value: '${value}'`);
-        flags[name] = parseJsonText(trimmed);
+        const m = /^([+-]?)(\d(?:_?\d)*)$/.exec(trimmed);
+        if (!m) throw new Error(`argument --${name}: invalid int value: '${value}'`);
+        const digits = m[2].replace(/_/g, '').replace(/^0+(?=\d)/, '');
+        const canonical = m[1] === '-' && digits !== '0' ? `-${digits}` : digits;
+        flags[name] = parseJsonText(canonical);
       } else if (LIST_FLAGS.has(name)) (flags[name] ??= []).push(value);
       else flags[name] = value;
       continue;
@@ -84,7 +92,10 @@ function stringifyWireBody(body) {
   const parts = [];
   for (const key of Object.keys(body)) {
     const value = body[key];
-    if (segments[key] !== undefined) parts.push(`${JSON.stringify(key)}:${segments[key]}`);
+    // hasOwn, not a plain read: a key like "toString" must only
+    // splice a segment this CLI recorded for it, never an
+    // inherited Object.prototype property.
+    if (Object.hasOwn(segments, key)) parts.push(`${JSON.stringify(key)}:${segments[key]}`);
     else if (value !== undefined) parts.push(`${JSON.stringify(key)}:${stringifyJson(value)}`);
   }
   return `{${parts.join(',')}}`;
@@ -103,15 +114,22 @@ function collectBody(flags, group, action) {
   if (group === 'tokens' && action === 'create' && flags['token-run']) body.run = flags['token-run'];
   if (flags.focus?.length) body.focus = [...flags.focus];
   for (const scope of flags.scope ?? []) (body.scopes ??= []).push(scope);
-  const rawSegments = {};
+  // Null-prototype map plus defineProperty assignment: an arbitrary
+  // --set key (toString, constructor, __proto__) is an ordinary own
+  // key here, exactly as in Python's dict, never an inherited
+  // Object.prototype member read back during serialization.
+  const rawSegments = Object.create(null);
+  const setOwn = (key, val) => Object.defineProperty(body, key, {
+    value: val, enumerable: true, configurable: true, writable: true,
+  });
   for (const item of flags.set ?? []) {
     const eq = item.indexOf('=');
     const key = item.slice(0, eq);
     const raw = item.slice(eq + 1);
     try {
-      body[key] = parseJsonText(raw);
+      setOwn(key, parseJsonText(raw));
       rawSegments[key] = raw;
-    } catch { body[key] = raw; delete rawSegments[key]; }
+    } catch { setOwn(key, raw); delete rawSegments[key]; }
   }
   if (Object.keys(rawSegments).length) {
     Object.defineProperty(body, RAW_SET_SEGMENTS, { value: rawSegments });

@@ -271,6 +271,40 @@ function payloadHashFor(body, floatPaths) {
   return sha256Hex(canonicalJson(body, floatPaths ?? null));
 }
 
+// Replace the numbers a JSON.parse'd direct body collapsed beyond
+// Number.MAX_SAFE_INTEGER with the exact integers their recorded
+// wire lexemes name (BigInt outside the safe range, Number inside
+// it — the parseJsonText shape), so the persisted record carries
+// the wire value, not the rounded neighbour the hash correctly
+// distinguishes. Only plain objects/arrays are rebuilt; anything
+// else (and any path not recorded) passes through untouched.
+const MAX_SAFE_BIGINT = 9007199254740991n;
+function restoreIntLexemes(value, floatPaths, path = []) {
+  const lexemes = floatPaths?.intLexemes;
+  if (!lexemes?.size) return value;
+  const lexeme = lexemes.get(JSON.stringify(path));
+  if (lexeme !== undefined && (typeof value === 'number' || typeof value === 'bigint')) {
+    const bi = BigInt(lexeme);
+    return bi <= MAX_SAFE_BIGINT && bi >= -MAX_SAFE_BIGINT ? Number(bi) : bi;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item, idx) => restoreIntLexemes(item, floatPaths, [...path, idx]));
+  }
+  if (value !== null && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value;
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      Object.defineProperty(out, k, {
+        value: restoreIntLexemes(v, floatPaths, [...path, k]),
+        enumerable: true, configurable: true, writable: true,
+      });
+    }
+    return out;
+  }
+  return value;
+}
+
 // The single hash a replay must match: the wire-faithful rendering
 // when floatPaths is known (1 and 1.0 are different Python payloads
 // and conflict), otherwise the in-memory rendering canonicalJson
@@ -452,7 +486,11 @@ export function insertRoutineObjective(repo, clock, leader, body, session, { val
     if (createHashMatches(body, floatPaths, existing.extra?.create_hash)) return [200, existing, false];
     throw err(409, 'payload_conflict', 'id already exists with a different payload', 'id');
   }
-  const rec = baseObjective(leader, body, givenId, session);
+  // Persist the lexeme-restored body: with a JSON.parse'd direct
+  // body the hash above already names the exact wire integers, and
+  // the stored record must carry those values, not their rounded
+  // Number neighbours.
+  const rec = baseObjective(leader, restoreIntLexemes(body, floatPaths), givenId, session);
   rec.extra = { ...(rec.extra ?? {}), create_hash: payloadHash };
   if (validateMerged) validateMerged(rec);
   const saved = repo.upsertObjective(rec);

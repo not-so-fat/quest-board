@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runCli, seedTwoLeaders, startService, TWO_LEADERS_PATH } from '../src/harness.mjs';
+import { runQuest } from '../src/cli.mjs';
 
 const WRITE = 'qs-fixture-mara-write';
 const WRITE_NOSESSION = 'qs-fixture-mara-write-nosession';
@@ -749,4 +750,68 @@ test('14 CLI --set preserves wire float and unsafe integer identity on create re
     '--idempotency-key', 'rc2-next',
   ]), 'id');
   assert.equal(svc.repo.revision, revBig);
+});
+
+test('15 CLI --set inherited-property keys stay valid JSON and Python int spellings normalize', async (t) => {
+  // --set toString=hello alongside a raw float segment: the raw
+  // segment map must not read Object.prototype.toString back as a
+  // segment (that emitted the function's source as the value,
+  // which no JSON parser accepts). Python's CLI emits the string.
+  const svc = await startService({ mode: 'serve' });
+  t.after(() => svc.close());
+  seedTwoLeaders(svc.repo);
+  const created = await runCli('bin/quest.mjs', [
+    '--base-url', svc.baseUrl, '--token', REQUEST, 'objectives', 'create', '--leader', 'mara',
+    '--form', 'request', '--title', 'CLI inherited key request',
+    '--set', 'id="mara/RC3"', '--set', 'quest="misc"', '--set', 'effort=1.0',
+    '--set', 'toString=hello', '--set', 'constructor=world',
+    '--idempotency-key', 'rc3',
+  ]);
+  assert.equal(created.status, 0, `stdout: ${created.stdout} stderr: ${created.stderr}`);
+  assert.equal(svc.repo.getObjective('mara/RC3').extra.toString, 'hello');
+  assert.equal(svc.repo.getObjective('mara/RC3').extra.constructor, 'world');
+
+  // Python argparse int() accepts +1, 01 and 1_0 for --priority /
+  // --if-match / --after; the Node CLI must accept and normalize
+  // them (canonical digits, unsafe magnitudes exact) instead of
+  // exiting 2.
+  let captured = null;
+  const fetchImpl = async (url, opts) => {
+    captured = { url, ...opts };
+    return { status: 200, text: async () => '{}' };
+  };
+  const quiet = { fetchImpl, writeStdout: () => {}, writeStderr: () => {} };
+  const priorityBody = async (v) => {
+    captured = null;
+    const code = await runQuest([
+      '--base-url', 'http://127.0.0.1:1', '--token', 't', 'objectives', 'create', '--leader', 'mara',
+      '--form', 'request', '--title', 'T', '--priority', v, '--set', 'id="mara/RCX"',
+      '--idempotency-key', 'kx',
+    ], quiet);
+    assert.equal(code, 0, `priority ${v}`);
+    return captured.body;
+  };
+  assert.equal(JSON.parse(await priorityBody('+1')).priority, 1);
+  assert.equal(JSON.parse(await priorityBody('01')).priority, 1);
+  assert.equal(JSON.parse(await priorityBody('1_0')).priority, 10);
+  assert.ok((await priorityBody('+9007199254740993')).includes('"priority":9007199254740993'));
+  assert.ok((await priorityBody('09007199254740993')).includes('"priority":9007199254740993'));
+  assert.equal(await runQuest([
+    '--base-url', 'http://127.0.0.1:1', '--token', 't', 'objectives', 'create', '--leader', 'mara',
+    '--priority', '1__0',
+  ], quiet), 2);
+
+  for (const v of ['+1', '01']) {
+    captured = null;
+    assert.equal(await runQuest([
+      '--base-url', 'http://127.0.0.1:1', '--token', 't', 'events', 'list', '--after', v,
+    ], quiet), 0);
+    assert.ok(captured.url.endsWith('/v1/events?after=1'), captured.url);
+  }
+  captured = null;
+  assert.equal(await runQuest([
+    '--base-url', 'http://127.0.0.1:1', '--token', 't', 'objectives', 'create', '--leader', 'mara',
+    '--form', 'request', '--title', 'T', '--if-match', '+9007199254740993', '--idempotency-key', 'kx',
+  ], quiet), 0);
+  assert.equal(captured.headers['If-Match'], '9007199254740993');
 });
