@@ -811,6 +811,28 @@ function requestedKeyOrThrow(body) {
   return requested || null;
 }
 
+// Refuse admission when the objective already has an unresolved
+// (pending/uncertain-unexpired, or accepted) attempt. Used for the
+// early pre-check and — critically — re-run inside the admission
+// transaction on a fresh read: two service processes sharing one
+// SQLite database can both pass the outside check, after which the
+// loser's BEGIN IMMEDIATE transaction must see the winner's
+// committed attempt. The in-transaction foreign-key recheck cannot
+// catch this, because a same-objective claim is not a foreign
+// conflict and would simply be replaced, leaving two pending
+// attempts.
+function assertNoUnresolvedAttempts(repo, clock, oid) {
+  const fresh = buildContext(repo, clock);
+  const unresolved = unresolvedAttempts(fresh, oid);
+  if (unresolved.length) {
+    throw new ApiError(
+      409, 'attempt_unresolved',
+      `attempt ${unresolved[0].id} is unresolved for ${oid}`,
+      'attempt_id',
+    );
+  }
+}
+
 function attemptOr404(repo, ctx) {
   const oid = ctx.params.id;
   const aid = ctx.params.aid;
@@ -863,14 +885,7 @@ export function createAttemptHandlers(repo, clock) {
       );
     }
 
-    const unresolved = unresolvedAttempts(ectx, oid);
-    if (unresolved.length) {
-      throw new ApiError(
-        409, 'attempt_unresolved',
-        `attempt ${unresolved[0].id} is unresolved for ${oid}`,
-        'attempt_id',
-      );
-    }
+    assertNoUnresolvedAttempts(repo, clock, oid);
 
     const requested = requestedKeyOrThrow(body);
     const keys = requested ? [requested] : ((obj.keys ?? []).length ? [...obj.keys] : [`${oid}-claim`]);
@@ -894,6 +909,11 @@ export function createAttemptHandlers(repo, clock) {
     if (overrideReason) extra.override_reason = overrideReason;
     // One commit: attempt + every claim + event land together or not at all.
     return repo.atomic(() => {
+      // Re-check unresolved attempts inside the commit (no override
+      // exempts this, mirroring the pre-check) so a competing
+      // admission on another connection/process that committed after
+      // the pre-check is seen here under BEGIN IMMEDIATE.
+      assertNoUnresolvedAttempts(repo, clock, oid);
       // Re-check inside the commit (unless an explicit override
       // reason was given) so a claim landing between the pre-check
       // and this write cannot be replaced while its attempt stays
@@ -936,14 +956,7 @@ export function createAttemptHandlers(repo, clock) {
       );
     }
 
-    const unresolved = unresolvedAttempts(ectx, oid);
-    if (unresolved.length) {
-      throw new ApiError(
-        409, 'attempt_unresolved',
-        `attempt ${unresolved[0].id} is unresolved for ${oid}`,
-        'attempt_id',
-      );
-    }
+    assertNoUnresolvedAttempts(repo, clock, oid);
 
     const ev = evaluate(ectx, obj, focus);
     if (ev.blockers.length) {
@@ -963,6 +976,11 @@ export function createAttemptHandlers(repo, clock) {
     assertKeysFree(repo, clock, obj, keys);
     const attemptExtra = body.runtime ? { runtime: body.runtime } : null;
     return repo.atomic(() => {
+      // Re-check unresolved attempts inside the commit (see
+      // assertNoUnresolvedAttempts): a competing admission that
+      // committed on another connection after the pre-check must
+      // refuse here, not create a second pending attempt.
+      assertNoUnresolvedAttempts(repo, clock, oid);
       assertKeysFree(repo, clock, obj, keys);
       const attempt = createAttemptRecord(repo, clock, obj, 'automatic', body.run ?? null, attemptExtra);
       if (keys.length) takeClaims(repo, clock, obj, attempt, keys);

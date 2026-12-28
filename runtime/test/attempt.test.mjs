@@ -4,9 +4,12 @@
 //   node --test runtime/test/attempt.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { startService } from '../src/harness.mjs';
 import { FixedClock } from '../src/clock.mjs';
-import { releaseRunClaims } from '../src/attempt.mjs';
+import { createAttemptHandlers, releaseRunClaims } from '../src/attempt.mjs';
 
 const NOW = '2026-01-20T12:00:00-08:00';
 const OLD = '2026-01-20T09:00:00-08:00'; // 3h before NOW: past the 3600s TTL
@@ -657,5 +660,82 @@ test('13 automatic requested key cannot replace a live foreign claim (numeric ke
   } finally {
     await hs.svc.close();
     sqliteRepo.close();
+  }
+});
+
+test('14 shared-database retry: unresolved attempt landing after the pre-check refuses admission inside the transaction', async () => {
+  // Two service processes on one SQLite file can both pass the
+  // unresolved-attempt pre-check before either commits. The loser
+  // must re-check unresolved attempts inside its BEGIN IMMEDIATE
+  // transaction (after the winner's commit is visible) instead of
+  // only re-checking foreign keys: a same-objective claim is not a
+  // foreign conflict, so without the recheck the loser creates a
+  // second pending attempt and replaces the winner's claims.
+  // Deterministic interleaving: the victim repo's atomic wrapper
+  // runs the competitor's full admission (second connection, same
+  // file) exactly when the victim reaches its commit — i.e. after
+  // the victim's pre-checks, before its transaction begins.
+  const { SqliteRepository } = await import('../src/sqlite_repository.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'quest-attempt-race-'));
+  const dbPath = join(dir, 'shared.db');
+  const repoA = new SqliteRepository(dbPath);
+  const repoB = new SqliteRepository(dbPath);
+  try {
+    const clock = new FixedClock(NOW);
+    const handlersA = createAttemptHandlers(repoA, clock);
+    const handlersB = createAttemptHandlers(repoB, clock);
+    const ctxFor = (oid) => ({
+      params: { l: 'mara', id: oid }, body: {},
+      token: { session: MAIN, scopes: ['write:mara'], leader: 'mara' },
+      query: {}, headers: {},
+    });
+    const origAtomic = repoA.atomic.bind(repoA);
+    let armed = null;
+    repoA.atomic = (fn) => {
+      const stack = new Error().stack ?? '';
+      if (armed && /at (Object\.)?(createAttempt|claimObjective) \(/.test(stack)) {
+        const competitor = armed;
+        armed = null;
+        competitor();
+      }
+      return origAtomic(fn);
+    };
+    const expectUnresolvedRefusal = (fn) => {
+      try {
+        fn();
+      } catch (err) {
+        assert.equal(err.status, 409, err.message);
+        assert.equal(err.code, 'attempt_unresolved');
+        assert.match(err.message, /is unresolved for/);
+        return;
+      }
+      assert.fail('admission succeeded despite a committed unresolved attempt');
+    };
+
+    // Automatic admission retry across the shared database.
+    repoA.upsertObjective(objective('mara/O1', { keys: ['k1'] }));
+    let competitor;
+    armed = () => { competitor = handlersB.createAttempt(ctxFor('mara/O1')); };
+    expectUnresolvedRefusal(() => handlersA.createAttempt(ctxFor('mara/O1')));
+    assert.equal(competitor[0], 201, JSON.stringify(competitor));
+    const winnerAttempt = competitor[1].id;
+    assert.equal(repoA.listAttempts('mara/O1').length, 1, 'loser created no second attempt');
+    assert.equal(repoA.getAttempt(winnerAttempt)?.state, 'pending', 'winner attempt still pending');
+    assert.equal(repoA.getClaim('k1')?.attempt_id, winnerAttempt, 'winner claim not replaced');
+
+    // Manual claim retry across the shared database.
+    repoA.upsertObjective(objective('mara/O2', { keys: ['k2'] }));
+    let competitorClaim;
+    armed = () => { competitorClaim = handlersB.claimObjective(ctxFor('mara/O2')); };
+    expectUnresolvedRefusal(() => handlersA.claimObjective(ctxFor('mara/O2')));
+    assert.equal(competitorClaim[0], 200, JSON.stringify(competitorClaim));
+    const manualWinner = competitorClaim[1].attempt_id;
+    assert.equal(repoA.listAttempts('mara/O2').length, 1, 'loser created no second manual attempt');
+    assert.equal(repoA.getAttempt(manualWinner)?.state, 'pending', 'winner manual attempt still pending');
+    assert.equal(repoA.getClaim('k2')?.attempt_id, manualWinner, 'winner manual claim not replaced');
+  } finally {
+    repoA.close();
+    repoB.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
