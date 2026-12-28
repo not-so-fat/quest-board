@@ -360,7 +360,15 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
           try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
         }
         const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname);
-        fake.record({ method, path: pathname, query, headers, body, status, operationId: opid });
+        // Python _dispatch records the response body for a
+        // successful GET and the (original) request body otherwise
+        // (`body if command == "GET" else _last_body`); refusals
+        // below record the request body.
+        fake.record({
+          method, path: pathname, query, headers,
+          body: method === 'GET' ? respBody : body,
+          status, operationId: opid,
+        });
         send(status, status === 304 ? null : respBody, outHeaders);
       } catch (err) {
         if (err instanceof ApiError) {

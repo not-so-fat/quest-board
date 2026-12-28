@@ -238,9 +238,14 @@ test('4 request recording: redacted auth, query/headers/body/status/operation; c
   const listRec = requests.find((r) => r.operation_id === 'listObjectives');
   assert.deepEqual(listRec.query, { status: 'waiting' });
   assert.equal(listRec.status, 200);
+  // Python _dispatch records the response body for a successful GET
+  // (http_api.py: `body if command == "GET" else _last_body`), not
+  // the parsed request body ({} here).
+  assert.deepEqual(listRec.body, list.body);
   const unknownRec = requests.find((r) => r.path === '/v1/nope');
   assert.equal(unknownRec.operation_id, null);
   assert.equal(unknownRec.status, 404);
+  assert.deepEqual(unknownRec.body, {}, 'refused GETs still record the request body');
   assert.deepEqual(unknownRec.query, { x: '1' });
   assert.equal(unknownRec.headers.authorization, null);
   assert.ok(!JSON.stringify(requests).includes(WRITE), 'secrets are never recorded');
