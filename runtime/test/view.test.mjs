@@ -17,7 +17,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { BOARD_VERSION, createBoardServer } from '../src/board-server.mjs';
-import { adaptBoard, fetchBoardSnapshot, validateSnapshot } from '../src/board-snapshot.mjs';
+import { SnapshotError, adaptBoard, fetchBoardSnapshot, validateSnapshot } from '../src/board-snapshot.mjs';
 import { renderPage } from '../src/board-render.mjs';
 import { REPO_ROOT, runCli } from '../src/harness.mjs';
 
@@ -426,6 +426,15 @@ async function startStub() {
         sendJson(200, b);
       } else if (stub.mode === 'http503') {
         sendJson(503, { code: 'store_unavailable', message: 'down', field: null });
+      } else if (stub.mode === 'created') {
+        sendJson(201, stubBoard(stub.marker, stub.revision));
+      } else if (stub.mode === 'redirect') {
+        if (req.url.startsWith('/redirect-target')) {
+          sendJson(200, stubBoard(stub.marker, stub.revision));
+        } else {
+          res.writeHead(302, { Location: '/redirect-target', 'Content-Length': 0 });
+          res.end();
+        }
       } else if (stub.mode === 'unauthorized') {
         sendJson(401, { code: 'unauthorized', message: 'missing or revoked token', field: 'Authorization' });
       } else {
@@ -568,6 +577,74 @@ test('9 live stub failures: timeout/malformed/partial/HTTP errors give 502 and r
     assert.ok(r.text.includes('unavailable'));
   } finally {
     await close(dead);
+  }
+});
+
+// ----------------------------------------------------------------
+// 11. Only HTTP 200 is a board: a 201 (resp.ok === true) must give
+//     the explicit 502 unavailable and recover, and a redirect must
+//     not turn into a second scoped fetch that serves the board.
+// ----------------------------------------------------------------
+test('11 live stub: non-200 board responses are rejected, redirects not followed', async () => {
+  // Unit, no network: an injected 201 Response carrying a valid
+  // board is still a failure (resp.ok accepts 201; status must be
+  // exactly 200), and the fetch must opt out of redirect following.
+  let capturedOpts = null;
+  let injectedCalls = 0;
+  const fetch201 = async (_url, opts) => {
+    injectedCalls += 1;
+    capturedOpts = opts;
+    return new Response(JSON.stringify(stubBoard('Injected201Marker', 7)), {
+      status: 201, headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  await assert.rejects(
+    fetchBoardSnapshot('http://127.0.0.1:9', LEADER, { token: SECRET, timeout: 3, fetchImpl: fetch201 }),
+    (err) => err instanceof SnapshotError && err.message.includes('HTTP 201'),
+  );
+  assert.equal(injectedCalls, 1);
+  assert.equal(capturedOpts?.redirect, 'error', 'board fetch must not follow redirects');
+
+  const stub = await startStub();
+  const board = createBoardServer({
+    questUrl: stub.url, leader: LEADER, questToken: SECRET, questTimeout: 3,
+  });
+  const base = await listen(board);
+  try {
+    stub.mode = 'created';
+    let before = stub.requests.length;
+    let r = await getText(`${base}/`);
+    assert.equal(r.status, 502, 'a 201 board must not become a successful page');
+    assert.ok(r.text.startsWith('quest board unavailable:'));
+    assert.ok(r.text.includes('HTTP 201'));
+    assert.ok(!r.text.includes('StubHealthyMarker'), 'no board may be served from a 201');
+    assert.equal(stub.requests.length - before, 1, 'GET / must fetch the board exactly once');
+
+    before = stub.requests.length;
+    r = await getText(`${base}/snapshot.json`);
+    assert.equal(r.status, 502, 'a 201 board must not become a successful snapshot');
+    assert.ok(r.text.includes('HTTP 201'));
+    assert.equal(stub.requests.length - before, 1);
+
+    stub.mode = 'redirect';
+    before = stub.requests.length;
+    r = await getText(`${base}/`);
+    assert.equal(r.status, 502, 'a redirect must not be followed into a successful page');
+    assert.ok(r.text.includes('unavailable'));
+    assert.ok(!r.text.includes('StubHealthyMarker'), 'redirect target board must not be served');
+    assert.equal(
+      stub.requests.length - before, 1,
+      'a redirect must not turn into an additional scoped fetch',
+    );
+
+    // Recovery on retry once the upstream answers 200 again.
+    stub.mode = 'healthy';
+    r = await getText(`${base}/`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes('StubHealthyMarker'));
+  } finally {
+    await close(board);
+    await close(stub.server);
   }
 });
 

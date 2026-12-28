@@ -262,12 +262,18 @@ export async function fetchBoardSnapshot(questUrl, leader, { token = null, timeo
     resp = await fetchImpl(url, {
       method: 'GET',
       headers,
+      // A redirect must never turn this one scoped read into a
+      // second fetch (possibly to a different board or origin):
+      // fail closed as unavailable instead.
+      redirect: 'error',
       signal: AbortSignal.timeout(timeout * 1000),
     });
   } catch (exc) {
     throw new SnapshotError(`quest service board unavailable: ${exc?.message ?? exc}`);
   }
-  if (!resp.ok) {
+  // Exactly 200: resp.ok also accepts 201/204/etc., and a valid
+  // board must never be served from a non-200 answer.
+  if (resp.status !== 200) {
     let detail = '';
     try {
       const bodyText = await resp.text();
