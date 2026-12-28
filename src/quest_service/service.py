@@ -245,30 +245,27 @@ class ServiceHandlers(FakeHandlers):
         return raw if "/" in raw else f"{leader}/{raw}"
 
     def _create_request_routine(self, ctx, leader, body, token, form):
+        # Shared with the scheduled-routine firing path (routines.py):
+        # one creation route for form=routine objectives.
+        from .routines import insert_routine_objective
         given_id = body.get("id")
         if not _readable(given_id):
             raise _err(422, "validation_failed", "request/routine creation needs the given id", "id")
-        canonical = {k: v for k, v in body.items()}
-        payload_hash = hashlib.sha256(json.dumps(canonical, sort_keys=True, default=str).encode()).hexdigest()
+        quest = body.get("quest") or "misc"
+        canonical_body = dict(body, quest=quest, form=form)
         existing = self.repo.get_objective(given_id)
         if existing is not None:
-            stored = (existing.get("extra") or {}).get("create_hash")
-            if stored == payload_hash:
+            stored_hash = hashlib.sha256(
+                json.dumps(canonical_body, sort_keys=True, default=str).encode()).hexdigest()
+            if (existing.get("extra") or {}).get("create_hash") == stored_hash:
                 return 200, _clean_record(existing), {}
             raise _err(409, "payload_conflict",
                        "id already exists with a different payload", "id")
-        quest = body.get("quest") or "misc"
         if quest != "misc":
             self._validate_goal_quest(leader, body.get("goal_id"), quest, body.get("no_goal_reason"))
-        rec = self._base_objective(leader, body, given_id, token.get("session"))
-        rec["quest"] = quest
-        rec["session"] = token.get("session")
-        rec["raised_in"] = token.get("session")
-        rec["extra"] = dict(rec.get("extra") or {})
-        rec["extra"]["create_hash"] = payload_hash
-        self._validate_merged_objective(rec)
-        saved = self.repo.upsert_objective(rec)
-        _event(self.repo, self.clock, "objective.created", leader, given_id, {"form": form})
+        _status, saved, _created = insert_routine_objective(
+            self.repo, self.clock, leader, canonical_body,
+            token.get("session"), validate_merged=self._validate_merged_objective)
         return 201, _clean_record(saved), {}
 
     def _anchor(self, leader, body):

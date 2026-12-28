@@ -220,6 +220,52 @@ class Event:
     to_dict = _to_dict
 
 
+@dataclass
+class Routine:
+    id: str = ""
+    leader: str = ""
+    title: str = ""
+    label: object = None
+    schedule: str = ""
+    timezone: str = "America/Los_Angeles"
+    instructions: str = ""
+    enabled: bool = True
+    hosted_scheduler: bool = False
+    goal_id: object = None
+    quest: str = "misc"
+    no_goal_reason: object = None
+    action_class: object = None
+    done_tier: object = None
+    done_check: object = None
+    owner: str = ""
+    created_at: object = None
+    last_fired_at: object = None
+    last_objective_id: object = None
+    version: int = 1
+    revision: int = 0
+    extra: dict = field(default_factory=dict)
+    from_dict = classmethod(_from_dict)
+    to_dict = _to_dict
+
+
+@dataclass
+class RoutineFiring:
+    key: str = ""
+    leader: str = ""
+    routine_id: str = ""
+    due_at: object = None
+    firing_id: str = ""
+    objective_id: str = ""
+    kind: str = "scheduled"
+    fired_at: object = None
+    version: int = 1
+    revision: int = 0
+    extra: dict = field(default_factory=dict)
+    from_dict = classmethod(_from_dict)
+    to_dict = _to_dict
+
+
 OBJECTIVE_FIELDS = {f.name for f in fields(Objective)}
 GOAL_FIELDS = {f.name for f in fields(Goal)}
 QUEST_FIELDS = {f.name for f in fields(Quest)}
+ROUTINE_FIELDS = {f.name for f in fields(Routine)}
