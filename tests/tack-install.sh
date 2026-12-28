@@ -11,9 +11,10 @@
 #     pack listing containing a private module;
 #   - no dependencies, no install hooks, no network fetch in shim;
 #   - quest-board --help exits 0 and --version matches package.json
-#     (including with older Python metadata on PYTHONPATH), and the
-#     bundled renderer runs even from a directory containing a
-#     conflicting quest_board module;
+#     (including with older Python metadata on PYTHONPATH and in the
+#     interpreter's site-packages), and the bundled renderer runs
+#     even from a directory containing a conflicting quest_board
+#     module or with a caller PYTHONPATH carrying startup hooks;
 #   - a synthetic quest-board-snapshot/1 validates and renders over
 #     loopback with no owner state;
 #   - the default listener binds loopback only.
@@ -279,6 +280,26 @@ else
   fail "quest-board --version with older Python metadata on PYTHONPATH: '$GOT_VERSION_OLD' != '$EXPECTED_VERSION'"
 fi
 
+# Same defect via the interpreter's own site-packages (a real older
+# uv/pip install): plant the stale dist-info where importlib.metadata
+# finds installed distributions, with no PYTHONPATH involved. The
+# shim's -E flag cannot mask this -- site-packages metadata stays
+# visible -- so only the npm-manifest precedence in the bundled
+# __init__ makes --version report the pinned npm version.
+SITE_PACKAGES="$("$WORK/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+mkdir -p "$SITE_PACKAGES/quest_board-0.0.9.dist-info"
+cat > "$SITE_PACKAGES/quest_board-0.0.9.dist-info/METADATA" <<'EOF'
+Metadata-Version: 2.1
+Name: quest-board
+Version: 0.0.9
+EOF
+GOT_VERSION_SITE="$("$BIN" --version 2>/dev/null || true)"
+if [ -n "$EXPECTED_VERSION" ] && [ "$GOT_VERSION_SITE" = "$EXPECTED_VERSION" ]; then
+  ok "quest-board --version prints $EXPECTED_VERSION despite older Python metadata in site-packages"
+else
+  fail "quest-board --version with older Python metadata in site-packages: '$GOT_VERSION_SITE' != '$EXPECTED_VERSION'"
+fi
+
 echo "== bundled renderer runs independent of caller directory =="
 # Python -m puts the caller's cwd ahead of PYTHONPATH, so a
 # quest_board package in the invocation directory must not shadow
@@ -300,6 +321,33 @@ if [ "$CONFLICT_STATUS" -eq 0 ] \
 else
   fail "quest-board --help from conflicting-cwd directory (status $CONFLICT_STATUS)"
   printf '%s\n' "$CONFLICT_OUT" >&2
+fi
+
+echo "== bundled renderer runs independent of caller PYTHONPATH hooks =="
+# A caller PYTHONPATH directory is searched at interpreter startup,
+# before any shim bootstrap code runs: a sitecustomize.py there (and
+# a conflicting quest_board package beside it) must not execute or
+# shadow the pinned renderer. The shim launches Python with -E -s,
+# which ignores PYTHON* env vars and the user site at startup.
+mkdir -p "$WORK/pp-conflict/quest_board"
+cat > "$WORK/pp-conflict/sitecustomize.py" <<'PY'
+print("CONFLICTING-SITECUSTOMIZE-RAN")
+PY
+: > "$WORK/pp-conflict/quest_board/__init__.py"
+cat > "$WORK/pp-conflict/quest_board/__main__.py" <<'PY'
+print("CONFLICTING-PYTHONPATH-MODULE-RAN")
+raise SystemExit(99)
+PY
+PP_OUT="$(cd "$WORK/conflict" && PYTHONPATH="$WORK/pp-conflict" "$BIN" --help 2>&1)"
+PP_STATUS=$?
+if [ "$PP_STATUS" -eq 0 ] \
+    && printf '%s' "$PP_OUT" | grep -q 'serve' \
+    && ! printf '%s' "$PP_OUT" | grep -q 'CONFLICTING-SITECUSTOMIZE-RAN' \
+    && ! printf '%s' "$PP_OUT" | grep -q 'CONFLICTING-PYTHONPATH-MODULE-RAN'; then
+  ok "quest-board --help with a conflicting PYTHONPATH runs the bundled renderer"
+else
+  fail "quest-board --help with conflicting PYTHONPATH (status $PP_STATUS)"
+  printf '%s\n' "$PP_OUT" >&2
 fi
 
 echo "== synthetic snapshot: validate and render with no owner state =="

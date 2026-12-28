@@ -110,10 +110,15 @@ repository history reachable from the PR head (17 commits):
   under the MIT licence in `LICENSE`.
 - `bin/quest-board.js` makes no network calls and spawns no shell.
   It probes candidate interpreters for Python >= 3.10 (or honours
-  `QUEST_BOARD_PYTHON`), then runs a fixed `python -c` bootstrap
-  with the caller's arguments passed through untouched. The
-  bootstrap removes the caller's directory (`""`/cwd) from
-  `sys.path` and puts the bundled `src/` tree first before loading
+  `QUEST_BOARD_PYTHON`), then runs a fixed `python -E -s -c`
+  bootstrap with the caller's arguments passed through untouched.
+  The `-E -s` flags make the interpreter ignore `PYTHON*`
+  environment variables (including a caller `PYTHONPATH` carrying
+  a `sitecustomize` startup hook or a conflicting `quest_board`
+  package, which would otherwise run before any bootstrap code)
+  and the per-user site-packages. The bootstrap additionally
+  removes the caller's directory (`""`/cwd) from `sys.path` and
+  puts the bundled `src/` tree first before loading
   `quest_board`, so a `quest_board` package in the invocation
   directory cannot shadow the pinned bundled renderer (as
   `python -m` with `PYTHONPATH` would allow). If no suitable
@@ -148,9 +153,10 @@ repository history reachable from the PR head (17 commits):
   the page generator, so snapshot content cannot inject markup
   into the served page through the title/quest fields.
 - The shim reads no configuration files, writes nothing to disk,
-  and sets no `PYTHONPATH` of its own; the bootstrap puts the
-  bundled tree first on `sys.path` regardless of the caller's
-  environment. Nothing in the npm package reads cloud credentials,
+  and sets no `PYTHONPATH` of its own; it launches Python with
+  `-E -s` and the bootstrap puts the bundled tree first on
+  `sys.path` regardless of the caller's directory or environment.
+  Nothing in the npm package reads cloud credentials,
   SSH keys, browser profiles, or home-directory state.
 
 ### Private / concerning features kept out of the public package
@@ -178,9 +184,11 @@ repository history reachable from the PR head (17 commits):
   self-test), offline `--ignore-scripts` install from the packed
   tarball into an empty home/cache, `--help` exit 0, `--version`
   equals the package version (including with an older Python
-  `quest-board` dist-info on `PYTHONPATH`, and when invoked from a
-  directory containing a conflicting `quest_board` module, which
-  must not shadow the bundled renderer), synthetic snapshot
+  `quest-board` dist-info on `PYTHONPATH` and in the interpreter's
+  site-packages, and when invoked from a directory containing a
+  conflicting `quest_board` module or with a caller `PYTHONPATH`
+  carrying `sitecustomize`/conflicting-module hooks, neither of
+  which may shadow the bundled renderer), synthetic snapshot
   validates and renders, default bind is loopback.
   CI additionally runs the same script on Ubuntu 24.04 and macOS.
 - Full history greps as described under "Scope and method".
