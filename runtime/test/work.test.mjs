@@ -524,6 +524,64 @@ test('7 signals: missing/stale stays unknown and blocks dispatch; fresh signal c
   } finally { await c.svc.close(); }
 });
 
+test('7b signals: stale/missing dealer terminal stays unknown and cannot authorize dispatch; fresh clears', async () => {
+  const c = await makeCase();
+  try {
+    const staleAt = '2026-01-01T12:00:00-08:00';
+    // Missing dealer signal: linked field with no stored signal.
+    c.addObj('mara/OD-missing', { dealer_issue: 'dealer-missing', title: 'Missing dealer signal' });
+    // Stale terminal dealer signal: an old 'done' must not clear the link.
+    c.addObj('mara/OD-stale', { dealer_issue: 'dealer-stale', title: 'Stale dealer terminal' });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'dealer-stale', leader: 'mara',
+      body: { state: 'done' }, observed_at: staleAt, version: 1, extra: {},
+    });
+    // Terminal dealer signal with no observed_at is likewise unproven.
+    c.addObj('mara/OD-noobs', { dealer_issue: 'dealer-noobs', title: 'Unobserved dealer terminal' });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'dealer-noobs', leader: 'mara',
+      body: { state: 'done' }, version: 1, extra: {},
+    });
+    // A stale live dealer signal stays unknown too (not known-live).
+    c.addObj('mara/OD-stale-live', { dealer_issue: 'dealer-stale-live', title: 'Stale dealer live' });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'dealer-stale-live', leader: 'mara',
+      body: { state: 'live' }, observed_at: staleAt, version: 1, extra: {},
+    });
+
+    let w = await c.work();
+    for (const oid of ['mara/OD-missing', 'mara/OD-stale', 'mara/OD-noobs', 'mara/OD-stale-live']) {
+      assert.ok(!c.candIds(w).includes(oid), `${oid} cannot authorize dispatch on a missing/stale dealer signal`);
+      const blk = w.blocked.find((b) => b.objective_id === oid);
+      assert.ok(blk, `${oid} is blocked`);
+      assert.ok(blk.reasons.some((r) => r.includes('dealer')), `${oid} blocked for dealer link: ${blk.reasons}`);
+      assert.ok(blk.unknowns.includes('dealer-issue'), `${oid} dealer signal stays unknown`);
+    }
+    assert.equal(w.signal_status['dealer-issue'], 'unknown', 'missing/stale dealer signals report unknown');
+    assert.ok(w.unknown_inputs.includes('dealer-issue'));
+    for (const oid of ['mara/OD-stale', 'mara/OD-noobs']) {
+      const ctx = await c.context(oid);
+      assert.equal(ctx.dispatchable, false, `${oid} context cannot authorize dispatch on stale/unobserved dealer terminal`);
+      assert.ok(ctx.unknowns.includes('dealer-issue'), `${oid} context dealer signal stays unknown`);
+    }
+
+    // Fresh terminal dealer signals change the next read: the link
+    // clears, dispatch is authorized again, and the signal is known.
+    for (const key of ['dealer-missing', 'dealer-stale', 'dealer-noobs', 'dealer-stale-live']) {
+      await c.putSignalApi('dealer-issue', key, { state: 'done' });
+    }
+    w = await c.work();
+    for (const oid of ['mara/OD-missing', 'mara/OD-stale', 'mara/OD-noobs', 'mara/OD-stale-live']) {
+      assert.ok(c.candIds(w).includes(oid), `${oid} fresh terminal dealer signal clears the link`);
+      assert.equal(c.cand(w, oid).auto, true, `${oid} fresh terminal dealer signal clears auto block`);
+    }
+    assert.equal(w.signal_status['dealer-issue'], 'known');
+    const freshCtx = await c.context('mara/OD-stale');
+    assert.equal(freshCtx.dispatchable, true);
+    assert.ok(!freshCtx.unknowns.includes('dealer-issue'));
+  } finally { await c.svc.close(); }
+});
+
 test('8 asks: only outstanding owner waits, answered/fresh/closed/cross-session rules', async () => {
   const c = await makeCase();
   try {

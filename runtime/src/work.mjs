@@ -19,12 +19,13 @@
 import { ApiError } from './errors.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
-// A stored run signal only authorizes treating its run as ended
-// while it is fresh: observed within this window of the read clock
-// (the same 3600s horizon as the attempt TTL). A missing, stale or
-// unobserved (no observed_at) terminal run signal stays unknown and
-// cannot clear the in-flight blocker or authorize dispatch; a fresh
-// signal pushed afterwards changes the next read.
+// A stored run or dealer-issue signal only authorizes treating its
+// subject as ended/cleared while it is fresh: observed within this
+// window of the read clock (the same 3600s horizon as the attempt
+// TTL). A missing, stale or unobserved (no observed_at) terminal
+// signal stays unknown and cannot clear the in-flight/dealer
+// blocker or authorize dispatch; a fresh signal pushed afterwards
+// changes the next read.
 export const RUN_SIGNAL_TTL_SECONDS = 3600;
 const FALLBACK_CLIENTS = ['codex', 'cursor', 'muse', 'claude'];
 const ANY_CLIENT_ORDER = ['codex', 'claude'];
@@ -267,12 +268,16 @@ class WorkCtx {
     return out;
   }
 
-  runSignalFresh(sig) {
+  signalFresh(sig) {
     if (!sig || !this.nowDt) return false;
     const observed = parseDt(sig.observed_at);
     if (!observed) return false;
     const ageSeconds = (this.nowDt.getTime() - observed.getTime()) / 1000;
     return ageSeconds >= 0 && ageSeconds <= RUN_SIGNAL_TTL_SECONDS;
+  }
+
+  runSignalFresh(sig) {
+    return this.signalFresh(sig);
   }
 
   runEnded(run, objective = null) {
@@ -391,14 +396,21 @@ class WorkCtx {
         matched.push(s);
       }
     }
-    const states = matched.map((s) => signalStateOf(s));
+    // Only a fresh terminal dealer signal clears the link. A stale
+    // or unobserved (no observed_at) matched signal stays unknown
+    // and blocks a fresh start exactly like a missing one: an old
+    // stored 'done' must not authorize dispatch (mirrors runEnded).
+    const fresh = matched.filter((s) => this.signalFresh(s));
+    const stale = fresh.length !== matched.length;
+    const states = fresh.map((s) => signalStateOf(s));
     const dealerTerminal = new Set([...TERMINAL_RUN_STATES,
       'merged', 'closed', 'done', 'gone', 'confirmed_gone', 'confirmed-gone']);
-    const terminal = matched.length > 0 && states.every((s) => dealerTerminal.has(s));
+    const terminal = matched.length > 0 && !stale
+      && states.every((s) => dealerTerminal.has(s));
     const live = states.some((s) => s == null || LIVE_RUN_STATES.has(s));
     const linked = Boolean(field || matched.length > 0);
-    const blocks = linked && (live || matched.length === 0);
-    const unknown = Boolean(field && matched.length === 0);
+    const blocks = linked && (live || matched.length === 0 || stale);
+    const unknown = Boolean(stale || (field && matched.length === 0));
     return {
       linked, blocksFresh: Boolean(blocks && !terminal), live, unknown, terminal, signals: matched,
     };
@@ -836,7 +848,7 @@ export function serveGetWork(repo, clock, leader, token) {
     (run) => !ectx.runEnded(run, o) && !ectx.runSignalFresh(ectx.runSignals.get(run)),
   ));
   const dealerUnknown = openVisible.some(
-    (o) => o.dealer_issue && ectx.dealerInfo(o).signals.length === 0,
+    (o) => ectx.dealerInfo(o).unknown,
   );
   const sessionUnknown = Boolean(caller.session && !ectx.sessionSignal(caller.session));
   const clientcapUnknown = !(ectx.signalsByKind.get('client-cap') ?? []).length;
