@@ -8,7 +8,7 @@
 // messages as the Python validator, so the HTTP boundary can render
 // the frozen `invalid request at <path>: <message>` refusal.
 
-import { PythonFloat, pythonFloatRepr } from './python-json.mjs';
+import { objectEntries, PythonFloat, pythonFloatRepr } from './python-json.mjs';
 
 function pyTypeName(value) {
   if (value === null) return 'NoneType';
@@ -152,11 +152,13 @@ export class SchemaValidator {
       }
     }
     if (instance !== null && typeof instance === 'object' && !Array.isArray(instance) && !(instance instanceof PythonFloat)) {
+      const entries = objectEntries(instance);
+      const keys = new Set(entries.map(([key]) => key));
       for (const key of schema.required ?? []) {
-        if (!(key in instance)) err(`${path}/${key}`, 'required field missing');
+        if (!keys.has(key)) err(`${path}/${key}`, 'required field missing');
       }
       const props = schema.properties ?? {};
-      for (const [key, value] of Object.entries(instance)) {
+      for (const [key, value] of entries) {
         if (key in props) errors.push(...this.validate(value, props[key], `${path}/${key}`));
         else {
           const addl = schema.additionalProperties ?? true;
@@ -178,7 +180,7 @@ export function pyRepr(value) {
   if (typeof value === 'string') return `'${value.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`;
   if (Array.isArray(value)) return `[${value.map(pyRepr).join(', ')}]`;
   if (typeof value === 'object') {
-    return `{${Object.entries(value).map(([k, v]) => `${pyRepr(k)}: ${pyRepr(v)}`).join(', ')}}`;
+    return `{${objectEntries(value).map(([k, v]) => `${pyRepr(k)}: ${pyRepr(v)}`).join(', ')}}`;
   }
   return String(value);
 }

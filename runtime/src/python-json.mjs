@@ -5,7 +5,14 @@
 // exponent always signed and at least two digits). Integral numbers
 // print as integers, matching the int-typed CLI flags and the
 // integer-valued JSON fields the service returns. JS object key
-// order is insertion order for the non-numeric keys used here.
+// order is insertion order for the non-numeric keys used here —
+// except integer-like keys, which JS enumerates numerically first
+// ({"2":..,"1":..} becomes 1,2), losing Python's insertion order.
+// Parsed JSON objects are therefore PythonObject values carrying
+// their entries in wire order; dumps and merges below read entries
+// directly so that order survives from input through encoding.
+// Plain JS objects still dump in Object.entries order, and merges
+// of plain objects stay plain.
 //
 // Python's json.loads distinguishes int from float by spelling:
 // `1` is an int, `1.0`/`1e2` are floats, and dumps prints floats
@@ -21,6 +28,88 @@ export class PythonFloat {
   constructor(value) {
     this.value = value;
   }
+}
+
+// A JSON object as ordered entries ([key, value] pairs), mirroring
+// a Python dict's insertion order even for integer-like keys.
+// Duplicate keys keep their first position with the last value,
+// exactly as dict assignment in CPython does.
+export class PythonObject {
+  constructor(entries = []) {
+    this.entries = entries;
+  }
+}
+
+// Entries of a PythonObject or plain object, in wire/insertion
+// order. Non-objects yield no entries.
+export function objectEntries(value) {
+  if (value instanceof PythonObject) return value.entries;
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)
+    && !(value instanceof PythonFloat)) {
+    return Object.entries(value);
+  }
+  return [];
+}
+
+export function objectGet(value, key) {
+  if (value instanceof PythonObject) {
+    for (const [k, v] of value.entries) if (k === key) return v;
+    return undefined;
+  }
+  if (value !== null && typeof value === 'object') return value[key];
+  return undefined;
+}
+
+// dict-style assignment preserving first-insertion position.
+export function setObjectValue(target, key, value) {
+  if (target instanceof PythonObject) {
+    for (const entry of target.entries) {
+      if (entry[0] === key) { entry[1] = value; return target; }
+    }
+    target.entries.push([key, value]);
+    return target;
+  }
+  target[key] = value;
+  return target;
+}
+
+export function deleteObjectValue(target, key) {
+  if (target instanceof PythonObject) {
+    return new PythonObject(target.entries.filter(([k]) => k !== key));
+  }
+  const out = { ...target };
+  delete out[key];
+  return out;
+}
+
+// Python {**a, **b} merge: existing keys keep their position, new
+// keys append. Stays a PythonObject when any source is one (so
+// integer-like key order is not lost to JS enumeration); merges
+// of only plain objects stay plain, as before.
+export function mergeObjects(...sources) {
+  const ordered = sources.some((s) => s instanceof PythonObject);
+  const entries = [];
+  const indexByKey = new Map();
+  for (const source of sources) {
+    if (source == null) continue;
+    for (const [key, value] of objectEntries(source)) {
+      if (indexByKey.has(key)) entries[indexByKey.get(key)][1] = value;
+      else {
+        indexByKey.set(key, entries.length);
+        entries.push([key, value]);
+      }
+    }
+  }
+  if (!ordered) {
+    const out = {};
+    for (const [key, value] of entries) {
+      Object.defineProperty(out, key, {
+        value, enumerable: true, writable: true, configurable: true,
+      });
+    }
+    return out;
+  }
+  return new PythonObject(entries);
 }
 
 // Python repr(float) for a JS number such as 1e-07 or 100.0; also
@@ -108,7 +197,7 @@ export function parsePythonJson(text) {
     const ch = src[pos];
     if (ch === '{') {
       pos += 1;
-      const obj = {};
+      const obj = new PythonObject();
       skipWs();
       if (src[pos] === '}') { pos += 1; return obj; }
       for (;;) {
@@ -119,9 +208,7 @@ export function parsePythonJson(text) {
         if (src[pos] !== ':') fail(`Expected ':'`);
         pos += 1;
         const value = parseValue();
-        Object.defineProperty(obj, key, {
-          value, enumerable: true, writable: true, configurable: true,
-        });
+        setObjectValue(obj, key, value);
         skipWs();
         if (src[pos] === ',') { pos += 1; continue; }
         if (src[pos] === '}') { pos += 1; return obj; }
@@ -243,7 +330,7 @@ export function pythonJsonDumps(value) {
   }
   if (typeof value === 'object') {
     const parts = [];
-    for (const [key, item] of Object.entries(value)) {
+    for (const [key, item] of objectEntries(value)) {
       if (item === undefined || typeof item === 'function') continue;
       parts.push(`${escapeString(String(key))}: ${pythonJsonDumps(item)}`);
     }

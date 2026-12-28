@@ -16,7 +16,10 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { QuestApiError, QuestClient, QuestTransportError } from './client.mjs';
 import { SchemaValidator } from './validation.mjs';
-import { parsePythonJson, PythonFloat, pythonJsonDumps } from './python-json.mjs';
+import {
+  deleteObjectValue, mergeObjects, objectGet, parsePythonJson, PythonFloat,
+  PythonObject, pythonJsonDumps, setObjectValue,
+} from './python-json.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RESULT_SCHEMA_PATH = resolve(here, '../../schema/agent-result-1.schema.json');
@@ -361,7 +364,12 @@ function parsePythonInt(value) {
     prevUnderscore = false;
   }
   if (!prevDigit || prevUnderscore) return null;
-  return Number(sign + digits);
+  // Python ints are arbitrary precision: values beyond the JS safe
+  // range stay BigInt so --if-match headers and --priority bodies
+  // keep every digit (9007199254740993 must not round to ...992).
+  const big = BigInt(sign + digits);
+  return big >= BigInt(Number.MIN_SAFE_INTEGER) && big <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? Number(big) : big;
 }
 
 function resolveFlag(name, ctx) {
@@ -584,21 +592,27 @@ export function shouldReadStdin(argv) {
 }
 
 export function collectBody(flags, group, action) {
-  const body = {};
+  // Python dict: insertion order matters on the wire, including
+  // integer-like --set keys JS would enumerate numerically.
+  const body = new PythonObject();
   for (const [attr, key] of BODY_ATTRS) {
-    if (flags[attr] != null) body[key] = flags[attr];
+    if (flags[attr] != null) setObjectValue(body, key, flags[attr]);
   }
-  if (flags.enabled) body.enabled = true;
-  if (flags['hosted-scheduler']) body.hosted_scheduler = true;
-  if (group === 'routines' && action === 'create' && flags.id) body.id = flags.id;
-  if (flags.focus?.length) body.focus = [...flags.focus];
-  for (const scope of flags.scope ?? []) (body.scopes ??= []).push(scope);
+  if (flags.enabled) setObjectValue(body, 'enabled', true);
+  if (flags['hosted-scheduler']) setObjectValue(body, 'hosted_scheduler', true);
+  if (group === 'routines' && action === 'create' && flags.id) setObjectValue(body, 'id', flags.id);
+  if (flags.focus?.length) setObjectValue(body, 'focus', [...flags.focus]);
+  for (const scope of flags.scope ?? []) {
+    const scopes = objectGet(body, 'scopes') ?? [];
+    scopes.push(scope);
+    setObjectValue(body, 'scopes', scopes);
+  }
   for (const item of flags.set ?? []) {
     const eq = item.indexOf('=');
     const key = eq >= 0 ? item.slice(0, eq) : item;
     const raw = eq >= 0 ? item.slice(eq + 1) : '';
     // Python: json.loads(raw) — 1.0 stays a float, 1 stays an int.
-    try { body[key] = parsePythonJson(raw); } catch { body[key] = raw; }
+    try { setObjectValue(body, key, parsePythonJson(raw)); } catch { setObjectValue(body, key, raw); }
   }
   return body;
 }
@@ -648,11 +662,10 @@ async function dispatch(client, group, action, flags, body) {
       'attempt-fail': () => client.failAttempt(L, I, A, body, idem, exp),
       'attempt-complete': () => client.completeAttempt(L, I, A, body, idem, exp),
       'attempt-reconcile': () => client.reconcileAttempt(L, I, A, body, idem, exp),
-      'run-end': () => client.runEnd(L, I, {
-        ...body,
-        run: flags.run || body.run || null,
-        state: flags.state || body.state || null,
-      }, idem, exp),
+      'run-end': () => client.runEnd(L, I, mergeObjects(body, {
+        run: flags.run || objectGet(body, 'run') || null,
+        state: flags.state || objectGet(body, 'state') || null,
+      }), idem, exp),
       record: () => client.recordObjective(L, I, body, idem, exp),
     };
     return table[action]();
@@ -672,13 +685,12 @@ async function dispatch(client, group, action, flags, body) {
   if (group === 'events') return client.listEvents(flags.after ?? null);
   if (group === 'signals') return client.putSignal(flags['signal-kind'], flags.key, body, idem, exp);
   if (group === 'auto-start') {
-    const rest = { ...body };
-    delete rest.leader;
-    return client.putAutoStart({ leader: L, enabled: Boolean(flags.enabled), ...rest }, idem);
+    const rest = deleteObjectValue(body, 'leader');
+    return client.putAutoStart(mergeObjects({ leader: L, enabled: Boolean(flags.enabled) }, rest), idem);
   }
   if (group === 'tokens') {
     if (action === 'create') {
-      const tokenBody = flags['token-run'] ? { ...body, run: flags['token-run'] } : body;
+      const tokenBody = flags['token-run'] ? mergeObjects(body, { run: flags['token-run'] }) : body;
       return client.createToken(tokenBody, idem);
     }
     return client.deleteToken(I, idem);
@@ -805,7 +817,7 @@ export async function runQuest(argv, {
       if (typeof v === 'bigint') return v === 0n ? v : String(v);
       return v;
     };
-    const run = flags.run || (isObject ? runText(payload.run) : null);
+    const run = flags.run || (isObject ? runText(objectGet(payload, 'run')) : null);
     if (!run) {
       writeStderr('invalid agent-result/1 at /run: run required (--run or body.run)\n');
       return 2;

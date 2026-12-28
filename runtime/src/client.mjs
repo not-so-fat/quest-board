@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { parsePythonJson, pythonJsonDumps } from './python-json.mjs';
+import { mergeObjects, objectGet, parsePythonJson, pythonJsonDumps } from './python-json.mjs';
 
 export class QuestApiError extends Error {
   constructor(status, code, message, field = null) {
@@ -234,18 +234,19 @@ export class QuestClient {
     if (res.status >= 400) {
       throw new QuestApiError(
         res.status,
-        parsed?.code ?? 'unknown',
-        parsed?.message ?? (raw || `HTTP ${res.status}`),
-        parsed?.field ?? null,
+        objectGet(parsed, 'code') ?? 'unknown',
+        objectGet(parsed, 'message') ?? (raw || `HTTP ${res.status}`),
+        objectGet(parsed, 'field') ?? null,
       );
     }
     return parsed;
   }
 
   _body(body, kw) {
-    const out = { ...(body ?? {}) };
-    if (kw) Object.assign(out, kw);
-    return out;
+    // Python {**body, **kw}: ordered entries survive the merge, so
+    // integer-like keys keep their insertion order on the wire.
+    if (kw) return mergeObjects(body ?? {}, kw);
+    return body ?? {};
   }
 
   // -- reads
@@ -277,7 +278,9 @@ export class QuestClient {
   }
   getRunResult(run) { return this._request('GET', `/v1/runs/${run}/result`); }
   listEvents(after = null) {
-    const suffix = after != null ? `?after=${Math.trunc(Number(after))}` : '';
+    // Python f"?after={int(after)}": BigInt flags stay exact.
+    const suffix = after != null
+      ? `?after=${typeof after === 'bigint' ? String(after) : Math.trunc(Number(after))}` : '';
     return this._request('GET', `/v1/events${suffix}`);
   }
 

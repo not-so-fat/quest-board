@@ -338,6 +338,62 @@ test('5 body collection: flag mapping, --set parsing, special bodies', async () 
   assert.equal(floatResp.stdout, '{"ratio": 1.0, "nested": {"x": 1.0}, "items": [1.0, 1]}\n');
 });
 
+test('5b large Python int flags stay exact in header, body and query; +1/01 accepted', async () => {
+  const tok = ['--token', 'qs-write'];
+  const big = await runFixture(
+    [...tok, 'goals', 'create', '--leader', 'mara', '--title', 'T',
+      '--priority', '9007199254740993', '--if-match', '9007199254740993'],
+    { status: 200, body: { ok: true } });
+  assert.equal(big.code, 0, big.stderr);
+  assert.equal(big.requests[0].headers['If-Match'], '9007199254740993');
+  assert.equal(big.requests[0].body, '{"title": "T", "priority": 9007199254740993}');
+  // CPython int() spellings +1 / 01 normalize to 1 in header and body.
+  const spelled = await runFixture(
+    [...tok, 'goals', 'create', '--leader', 'mara', '--title', 'T',
+      '--priority', '+1', '--if-match', '01'],
+    { status: 200, body: { ok: true } });
+  assert.equal(spelled.code, 0, spelled.stderr);
+  assert.equal(spelled.requests[0].headers['If-Match'], '1');
+  assert.equal(spelled.requests[0].body, '{"title": "T", "priority": 1}');
+  const negBig = await runFixture(
+    [...tok, 'goals', 'create', '--leader', 'mara', '--priority', '-9007199254740993'],
+    { status: 200, body: { ok: true } });
+  assert.equal(negBig.code, 0, negBig.stderr);
+  assert.equal(negBig.requests[0].body, '{"priority": -9007199254740993}');
+  // events --after is int-typed too: exact digits reach the query.
+  const events = await runFixture(
+    [...tok, 'events', 'list', '--after', '9007199254740993'],
+    { status: 200, body: { ok: true } });
+  assert.equal(events.code, 0, events.stderr);
+  assert.equal(pathOf(events.requests[0]), '/v1/events?after=9007199254740993');
+});
+
+test('5c Python JSON object key order survives --set bodies, stdin results and stdout', async () => {
+  const tok = ['--token', 'qs-write'];
+  // JS enumerates integer-like keys numerically; Python keeps
+  // insertion order: {"2": ..., "1": ...}, duplicates keep first slot.
+  const req = await runFixture(
+    [...tok, 'goals', 'create', '--leader', 'mara',
+      '--set', '2="two"', '--set', '1="one"', '--set', '2="TWO"',
+      '--set', 'nested={"2":"two","1":"one"}'],
+    { status: 200, body: { ok: true } });
+  assert.equal(req.code, 0, req.stderr);
+  assert.equal(req.requests[0].body,
+    '{"2": "TWO", "1": "one", "nested": {"2": "two", "1": "one"}}');
+  // A recorded response with integer-like keys prints in wire order.
+  const resp = await runFixture([...tok, 'goals', 'list', '--leader', 'mara'],
+    { status: 200, text: '{"2": "two", "1": "one", "nested": {"10": "ten", "2": "two"}}' });
+  assert.equal(resp.code, 0, resp.stderr);
+  assert.equal(resp.stdout, '{"2": "two", "1": "one", "nested": {"10": "ten", "2": "two"}}\n');
+  // stdin result payloads keep their key order on the wire too.
+  const submitted = await runFixture(['result', 'submit'],
+    { status: 200, body: { ok: true } },
+    { stdinText: '{"2": "two", "schema": "agent-result/1", "run": "r1", "1": "one", "status": "complete", "summary": "ok"}' });
+  assert.equal(submitted.code, 0, submitted.stderr);
+  assert.equal(submitted.requests[0].body,
+    '{"2": "two", "schema": "agent-result/1", "run": "r1", "1": "one", "status": "complete", "summary": "ok"}');
+});
+
 test('6 retry keys and If-Match: passthrough, auto-generation, GET/token suppression', async () => {
   const ok = { status: 200, body: { ok: true } };
   const create = ['--token', 'qs-write', 'quests', 'create', '--leader', 'mara', '--goal', 'mara/G1', '--title', 'Q'];
