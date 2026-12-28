@@ -670,9 +670,12 @@ function evaluate(ectx, obj, focus) {
 function sortKeyOf(obj, ev, focus) {
   const tier = ev.tier;
   const focusIdx = tier === 2 && focus.includes(obj.quest) ? focus.indexOf(obj.quest) : 0;
-  let eff = obj.check_by;
-  if (!eff && ev.goal) eff = ev.goal.review_date;
-  eff = eff ? String(eff).slice(0, 10) : '9999-12-31';
+  // Earliest valid date among the objective check and its goal
+  // review: a later check_by must not hide an earlier goal review
+  // (NOT-1666). Missing/invalid dates do not count; undated last.
+  const effDates = [parseDateStr(obj.check_by), parseDateStr(ev.goal?.review_date)]
+    .filter((d) => d != null);
+  const eff = effDates.length ? effDates.reduce((a, b) => (a < b ? a : b)) : '9999-12-31';
   const idDt = idDate(obj.id) || '9999-12-31';
   let prio = ev.goal ? ev.goal.priority : null;
   if (!Number.isInteger(prio) || typeof prio === 'boolean') prio = 9999;
