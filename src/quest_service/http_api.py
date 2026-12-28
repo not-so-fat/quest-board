@@ -20,6 +20,7 @@ from .clock import PTClock
 from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
 from .errors import ApiError
 from .repository import InMemoryRepository, merge_objective_fields
+from .routines import RoutineHandlers
 from .settle import ServiceHandlers as SettleHandlers, quest_close_rows, validate_merged_check
 from .validation import Validator
 from .work import ServeHandlers
@@ -164,6 +165,8 @@ class FakeHandlers:
         # NOT-1602: settle/record/grading/quest-close rules are shared
         # with serve mode; the fake delegates for those operations.
         self.settle = SettleHandlers(repo, clock)
+        # NOT-1629: scheduled routines share one handler in both modes.
+        self.routine_handlers = RoutineHandlers(repo, clock)
 
     # reads
     def listGoals(self, ctx):
@@ -591,6 +594,14 @@ class FakeHandlers:
     def activateImport(self, ctx): return self._import_transition(ctx, "active")
     def abortImport(self, ctx): return self._import_transition(ctx, "aborted")
 
+    # scheduled routines (NOT-1629): shared with serve mode
+    def createRoutine(self, ctx): return self.routine_handlers.createRoutine(ctx)
+    def listRoutines(self, ctx): return self.routine_handlers.listRoutines(ctx)
+    def pauseRoutine(self, ctx): return self.routine_handlers.pauseRoutine(ctx)
+    def resumeRoutine(self, ctx): return self.routine_handlers.resumeRoutine(ctx)
+    def fireRoutine(self, ctx): return self.routine_handlers.fireRoutine(ctx)
+    def tickRoutines(self, ctx): return self.routine_handlers.tickRoutines(ctx)
+
 
 # ---------- state loading ----------
 
@@ -628,6 +639,10 @@ def load_state(repo, state, clock=None):
         repo.put_result(copy.deepcopy(r))
     for imp in state.get("imports") or []:
         repo.upsert_import(copy.deepcopy(imp))
+    for r in state.get("routines") or []:
+        repo.upsert_routine(copy.deepcopy(r))
+    for f in state.get("routine_firings") or []:
+        repo.put_routine_firing(copy.deepcopy(f))
     for e in state.get("events") or []:
         repo.append_event(copy.deepcopy(e))
     for leader, rec in (state.get("auto_start") or {}).items():
@@ -679,6 +694,13 @@ def _resolve_entity_version(repo, route, params):
     if opid in ("updateImport", "activateImport", "abortImport"):
         imp = repo.get_import(params.get("id", ""))
         return imp.get("version") if imp else None
+    if opid in ("pauseRoutine", "resumeRoutine"):
+        leader = params.get("l", "")
+        rid = params.get("id", "")
+        if leader and rid.startswith(leader + "/"):
+            rid = rid[len(leader) + 1:]
+        rec = repo.get_routine(leader, rid)
+        return rec.get("version") if rec else None
     return None
 
 
@@ -686,6 +708,7 @@ IF_MATCH_REQUIRED_OPS = OBJECTIVE_OPS | {
     "acceptAttempt", "uncertainAttempt", "failAttempt", "completeAttempt",
     "reconcileAttempt", "updateQuest", "closeQuest", "changeGoal",
     "updateImport", "activateImport", "abortImport",
+    "pauseRoutine", "resumeRoutine",
 }
 
 
@@ -708,6 +731,10 @@ class QuestServer(ThreadingHTTPServer):
         # Settle owns run-end, including the signal consumed by the work view.
         if opid in {"runEnd", "recordObjective", "submitResult", "getRunResult", "closeQuest"}:
             return getattr(self.handlers.settle, opid)
+        # NOT-1629: scheduled routines share one handler in both modes.
+        if opid in {"createRoutine", "listRoutines", "pauseRoutine",
+                    "resumeRoutine", "fireRoutine", "tickRoutines"}:
+            return getattr(self.handlers.routine_handlers, opid)
         if opid in ServeHandlers.__dict__:
             return getattr(self.serve_handlers, opid)
         # Lifecycle updates enforce field and merged-tier checks. Only these

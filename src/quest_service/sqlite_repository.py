@@ -52,11 +52,17 @@ CREATE INDEX idx_claims_leader ON claims (leader);
 CREATE INDEX idx_tokens_secret ON tokens (secret);
 CREATE INDEX idx_imports_leader ON imports (leader);
 """),
+    (3, """
+CREATE TABLE routines (leader TEXT NOT NULL, routine_id TEXT NOT NULL, version INTEGER NOT NULL, revision INTEGER NOT NULL, record TEXT NOT NULL, PRIMARY KEY (leader, routine_id));
+CREATE TABLE routine_firings (key TEXT PRIMARY KEY, leader TEXT, routine_id TEXT, version INTEGER NOT NULL, revision INTEGER NOT NULL, record TEXT NOT NULL);
+CREATE INDEX idx_routines_leader ON routines (leader);
+CREATE INDEX idx_routine_firings_leader ON routine_firings (leader, routine_id);
+"""),
 ]
 
 _TABLES = ["goals", "quests", "objectives", "focus", "events", "objective_events",
            "claims", "attempts", "signals", "results", "tokens", "idempotency",
-           "imports", "settings"]
+           "imports", "settings", "routines", "routine_firings"]
 
 
 class StoreUnavailable(RuntimeError):
@@ -416,6 +422,34 @@ class SQLiteRepository(Repository):
 
     def get_setting(self, name, key):
         return self._get("settings", ["name", "key"], [name, key])
+
+    # routines / routine firings (NOT-1629)
+    def upsert_routine(self, record):
+        return self._upsert("routines", ["leader", "routine_id"],
+                            [record["leader"], record["id"]], record)
+
+    def get_routine(self, leader, routine_id):
+        return self._get("routines", ["leader", "routine_id"], [leader, routine_id])
+
+    def list_routines(self, leader=None):
+        return self._list("routines", "leader=?" if leader else None, (leader,) if leader else ())
+
+    def put_routine_firing(self, record):
+        return self._upsert("routine_firings", ["key"], [record["key"]], record,
+                            {"leader": record.get("leader"),
+                             "routine_id": record.get("routine_id")})
+
+    def get_routine_firing(self, key):
+        return self._get("routine_firings", ["key"], [key])
+
+    def list_routine_firings(self, leader=None, routine_id=None):
+        clauses, params = [], []
+        if leader is not None:
+            clauses.append("leader=?"); params.append(leader)
+        if routine_id is not None:
+            clauses.append("routine_id=?"); params.append(routine_id)
+        return self._list("routine_firings",
+                          " AND ".join(clauses) if clauses else None, tuple(params))
 
     # ---------- backup ----------
     def backup(self, destination):

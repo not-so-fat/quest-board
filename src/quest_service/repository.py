@@ -112,6 +112,27 @@ class Repository(ABC):
     def list_results(self):
         raise NotImplementedError("list_results")
 
+    # Additive (NOT-1629): scheduled routines and their firing ledger.
+    # Concrete defaults keep other implementations instantiable until
+    # they override them (same pattern as delete_claim above).
+    def upsert_routine(self, record):
+        raise NotImplementedError("upsert_routine")
+
+    def get_routine(self, leader, routine_id):
+        raise NotImplementedError("get_routine")
+
+    def list_routines(self, leader=None):
+        raise NotImplementedError("list_routines")
+
+    def put_routine_firing(self, record):
+        raise NotImplementedError("put_routine_firing")
+
+    def get_routine_firing(self, key):
+        raise NotImplementedError("get_routine_firing")
+
+    def list_routine_firings(self, leader=None, routine_id=None):
+        raise NotImplementedError("list_routine_firings")
+
 
 RESERVED = {"id", "leader", "version", "revision", "session", "raised_in"}
 
@@ -156,6 +177,7 @@ class InMemoryRepository(Repository):
                 copy.deepcopy(self._signals), copy.deepcopy(self._results),
                 copy.deepcopy(self._tokens), copy.deepcopy(self._idempotency),
                 copy.deepcopy(self._imports), copy.deepcopy(self._settings),
+                copy.deepcopy(self._routines), copy.deepcopy(self._routine_firings),
             )
             self._txn_depth = 1
             try:
@@ -164,7 +186,8 @@ class InMemoryRepository(Repository):
                 (self.revision, self._goals, self._quests, self._objectives, self._focus,
                  self._events, self._objective_events, self._claims, self._attempts,
                  self._signals, self._results, self._tokens, self._idempotency,
-                 self._imports, self._settings) = snapshot
+                 self._imports, self._settings, self._routines,
+                 self._routine_firings) = snapshot
                 self._txn_depth = 0
                 raise
             self._txn_depth = 0
@@ -173,7 +196,8 @@ class InMemoryRepository(Repository):
                 (self.revision, self._goals, self._quests, self._objectives, self._focus,
                  self._events, self._objective_events, self._claims, self._attempts,
                  self._signals, self._results, self._tokens, self._idempotency,
-                 self._imports, self._settings) = snapshot
+                 self._imports, self._settings, self._routines,
+                 self._routine_firings) = snapshot
                 raise RuntimeError("injected commit failure")
 
     def clear(self):
@@ -193,6 +217,8 @@ class InMemoryRepository(Repository):
             self._idempotency = {}
             self._imports = {}
             self._settings = {}
+            self._routines = {}
+            self._routine_firings = {}
 
     def _commit(self):
         self.revision += 1
@@ -390,3 +416,28 @@ class InMemoryRepository(Repository):
 
     def list_results(self):
         return self._list(self._results)
+
+    # routines / routine firings (NOT-1629)
+    def upsert_routine(self, record):
+        return self._upsert(self._routines, (record["leader"], record["id"]), record)
+
+    def get_routine(self, leader, routine_id):
+        with self._lock:
+            v = self._routines.get((leader, routine_id))
+            return copy.deepcopy(v) if v else None
+
+    def list_routines(self, leader=None):
+        return self._list(self._routines, lambda r: leader is None or r.get("leader") == leader)
+
+    def put_routine_firing(self, record):
+        return self._upsert(self._routine_firings, record["key"], record)
+
+    def get_routine_firing(self, key):
+        with self._lock:
+            v = self._routine_firings.get(key)
+            return copy.deepcopy(v) if v else None
+
+    def list_routine_firings(self, leader=None, routine_id=None):
+        return self._list(self._routine_firings,
+                          lambda r: (leader is None or r.get("leader") == leader)
+                          and (routine_id is None or r.get("routine_id") == routine_id))

@@ -22,6 +22,8 @@ _BODY_ATTRS = {
     "review_date": "review_date", "banner": "banner", "color": "color",
     "session": "session", "run": "run", "key": "key", "kind": "kind",
     "quest": "quest", "check_by": "check_by", "status": "status",
+    "schedule": "schedule", "timezone": "timezone",
+    "instructions": "instructions",
 }
 
 
@@ -33,6 +35,8 @@ def _collect_body(args):
             body[key] = value
     if getattr(args, "enabled", None):
         body["enabled"] = True
+    if getattr(args, "hosted_scheduler", None):
+        body["hosted_scheduler"] = True
     if getattr(args, "focus", None):
         body["focus"] = list(args.focus)
     for scope in getattr(args, "scope", None) or []:
@@ -77,6 +81,11 @@ def _add_common(p):
     p.add_argument("--quest")
     p.add_argument("--check-by")
     p.add_argument("--status")
+    p.add_argument("--schedule")
+    p.add_argument("--timezone")
+    p.add_argument("--instructions")
+    p.add_argument("--hosted-scheduler", action="store_true",
+                   help="routine is owned by the hosted scheduler (local service never fires it)")
 
 
 def _build_quest_parser():
@@ -118,6 +127,10 @@ def _build_quest_parser():
     leaf(group("work"), "get")
     leaf(group("asks"), "get")
     leaf(group("board"), "get")
+
+    g = group("routines")
+    for name in ["create", "list", "pause", "resume", "fire", "tick"]:
+        leaf(g, name)
 
     def claims_args(p):
         pass
@@ -210,6 +223,13 @@ def _dispatch(client, args):
     if group == "work": return client.getWork(L)
     if group == "asks": return client.getAsks(L)
     if group == "board": return client.getBoard(L)
+    if group == "routines":
+        if action == "create": return client.createRoutine(L, **kw)
+        if action == "list": return client.listRoutines(L)
+        if action == "pause": return client.pauseRoutine(L, I, **kw)
+        if action == "resume": return client.resumeRoutine(L, I, **kw)
+        if action == "fire": return client.fireRoutine(L, I, **kw)
+        if action == "tick": return client.tickRoutines(L, **kw)
     if group == "claims": return client.listClaims(key=args.key)
     if group == "events": return client.listEvents(after=args.after)
     if group == "signals":
@@ -308,6 +328,9 @@ def main_service(argv=None):
         if name == "serve":
             p.add_argument("--db", default=os.environ.get("QUEST_SERVICE_DB", "quest-service.db"),
                            help="SQLite store path (serve only)")
+            p.add_argument("--routine-tick-interval", type=float, default=0,
+                           help="seconds between in-process routine ticks "
+                                "(0 = off; the routines/tick endpoint still works)")
     bp = sub.add_parser("backup", help="daily backup of the SQLite store to a copy file")
     bp.add_argument("--db", required=True, help="SQLite store path")
     bp.add_argument("--out", required=True, help="backup destination path")
@@ -334,6 +357,20 @@ def main_service(argv=None):
     if args.token_file:
         _seed_tokens_from_file(repo, args.token_file)
     server = make_server(args.host, args.port, repo, mode=args.command)
+    if args.command == "serve" and getattr(args, "routine_tick_interval", 0):
+        import threading
+
+        def _ticker():
+            while True:
+                try:
+                    server.handlers.routine_handlers.tick_all_leaders()
+                except Exception as exc:  # keep serving; next tick retries
+                    print(f"quest-service routine tick failed: {exc}",
+                          file=sys.stderr)
+                threading.Event().wait(args.routine_tick_interval)
+
+        threading.Thread(target=_ticker, daemon=True,
+                         name="routine-ticker").start()
     if args.command == "fake":
         fixtures = args.fixtures or str(DATA_DIR / "fake-fixtures" / "two-leaders.json")
         if Path(fixtures).exists():
