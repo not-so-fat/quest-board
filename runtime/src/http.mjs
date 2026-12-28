@@ -11,6 +11,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
+import { floatPathsFromJsonText } from './lifecycle.mjs';
 import { SchemaValidator } from './validation.mjs';
 
 export const OBJECTIVE_OPS = new Set([
@@ -125,7 +126,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   const routes = buildRoutes(doc);
   const validator = new SchemaValidator(doc);
 
-  function serveRoute(route, params, query, headers, body, method, pathname) {
+  function serveRoute(route, params, query, headers, body, method, pathname, floatPaths = null) {
     const auth = headers.authorization ?? '';
     const secret = /^bearer\s+/i.test(auth) ? auth.replace(/^bearer\s+/i, '').trim() : null;
     const token = secret ? repo.getTokenBySecret(secret) : null;
@@ -234,7 +235,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
-    const ctx = { params, query, body, token, headers, mode };
+    const ctx = { params, query, body, token, headers, mode, floatPaths };
     let result;
     try {
       result = handler(ctx);
@@ -292,6 +293,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         const method = req.method.toUpperCase();
 
         let body = {};
+        let floatPaths = null;
         const rawBody = Buffer.concat(chunks).toString('utf8');
         const hasBody = rawBody.length > 0;
         if (method !== 'GET' || hasBody) {
@@ -299,6 +301,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
             try {
               const parsed = JSON.parse(rawBody);
               body = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
+              floatPaths = floatPathsFromJsonText(rawBody);
             } catch {
               throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
             }
@@ -318,7 +321,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         for (const k of Object.keys(params)) {
           try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
         }
-        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname);
+        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname, floatPaths);
         send(status, status === 304 ? null : respBody, outHeaders);
       } catch (err) {
         if (err instanceof ApiError) {

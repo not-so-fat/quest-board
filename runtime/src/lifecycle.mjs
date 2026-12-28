@@ -20,9 +20,11 @@ const err = (status, code, message, field = null) =>
 export const PLACEHOLDERS = new Set(['', '?', '...', 'todo', 'tbd', 'wip', 'n/a', 'none', 'null']);
 
 export function readable(value) {
+  // Python _readable: any(c.isalnum() ...) — Unicode letters and
+  // numbers count (e.g. a CJK-only title), not just ASCII.
   return typeof value === 'string'
     && !PLACEHOLDERS.has(value.trim().toLowerCase())
-    && /[0-9A-Za-z]/.test(value.trim());
+    && /[\p{L}\p{N}]/u.test(value.trim());
 }
 
 function requireOwnerQuote(body) {
@@ -90,14 +92,157 @@ function pyJsonString(s) {
   return `${res}"`;
 }
 
-export function canonicalJson(value) {
+// Python float repr (json.dumps uses float.__repr__): shortest
+// round-trip digits, fixed notation for decimal exponents in
+// [-4, 16), scientific outside it, and ".0" on integral values.
+export function pyFloatRepr(v) {
+  if (Number.isNaN(v)) return 'NaN';
+  if (v === Infinity) return 'Infinity';
+  if (v === -Infinity) return '-Infinity';
+  if (v === 0) return Object.is(v, -0) ? '-0.0' : '0.0';
+  const sign = v < 0 ? '-' : '';
+  const s = String(Math.abs(v));
+  let digits;
+  let decpt;
+  if (s.includes('e')) {
+    const [mant, expStr] = s.split('e');
+    digits = mant.replace('.', '');
+    decpt = Number(expStr) + 1;
+  } else if (s.includes('.')) {
+    const [intPart, fracPart] = s.split('.');
+    if (intPart !== '0') {
+      digits = intPart + fracPart;
+      decpt = intPart.length;
+    } else {
+      let i = 0;
+      while (fracPart[i] === '0') i += 1;
+      digits = fracPart.slice(i);
+      decpt = -i;
+    }
+  } else {
+    digits = s;
+    decpt = s.length;
+  }
+  digits = digits.replace(/0+$/, '') || '0';
+  const exponent = decpt - 1;
+  if (exponent < -4 || exponent >= 16) {
+    const mant = digits.length > 1 ? `${digits[0]}.${digits.slice(1)}` : digits;
+    const expSign = exponent < 0 ? '-' : '+';
+    return `${sign}${mant}e${expSign}${String(Math.abs(exponent)).padStart(2, '0')}`;
+  }
+  if (decpt <= 0) return `${sign}0.${'0'.repeat(-decpt)}${digits}`;
+  if (decpt >= digits.length) return `${sign}${digits}${'0'.repeat(decpt - digits.length)}.0`;
+  return `${sign}${digits.slice(0, decpt)}.${digits.slice(decpt)}`;
+}
+
+// Locate the number values written as JSON floats (a '.' or an
+// exponent in the lexeme) in raw request text, by path. Python's
+// json keeps int and float apart (1 vs 1.0 hash differently);
+// a JS number cannot, so the HTTP boundary records which paths
+// arrived as floats and the create_hash stamp follows the wire.
+export function floatPathsFromJsonText(text) {
+  const paths = new Set();
+  let i = 0;
+  const skipWs = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i += 1; };
+  function parseString() {
+    let out = '';
+    i += 1; // opening quote
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '"') { i += 1; return out; }
+      if (ch === '\\') {
+        const esc = text[i + 1];
+        if (esc === 'u') {
+          out += String.fromCharCode(parseInt(text.slice(i + 2, i + 6), 16));
+          i += 6;
+        } else {
+          out += { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f' }[esc] ?? esc;
+          i += 2;
+        }
+      } else {
+        out += ch;
+        i += 1;
+      }
+    }
+    return out;
+  }
+  function parseValue(path) {
+    skipWs();
+    const ch = text[i];
+    if (ch === '{') {
+      i += 1;
+      skipWs();
+      if (text[i] === '}') { i += 1; return; }
+      for (;;) {
+        skipWs();
+        const key = parseString();
+        skipWs();
+        i += 1; // ':'
+        parseValue([...path, key]);
+        skipWs();
+        if (text[i] === ',') { i += 1; continue; }
+        i += 1; // '}'
+        return;
+      }
+    }
+    if (ch === '[') {
+      i += 1;
+      skipWs();
+      if (text[i] === ']') { i += 1; return; }
+      for (let idx = 0; ; idx += 1) {
+        parseValue([...path, idx]);
+        skipWs();
+        if (text[i] === ',') { i += 1; continue; }
+        i += 1; // ']'
+        return;
+      }
+    }
+    if (ch === '"') { parseString(); return; }
+    if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      const start = i;
+      while (i < text.length && /[-+0-9.eE]/.test(text[i])) i += 1;
+      if (/[.eE]/.test(text.slice(start, i))) paths.add(JSON.stringify(path));
+      return;
+    }
+    while (i < text.length && /[a-z]/.test(text[i])) i += 1;
+  }
+  try { parseValue([]); } catch { /* keep what was collected */ }
+  return paths;
+}
+
+// Canonical JSON for the create_hash stamp. `floatPaths` (from
+// floatPathsFromJsonText) marks wire-float numbers; without it
+// every number renders as a Python float, matching what a JS
+// caller means by a literal like 1.0.
+export function canonicalJson(value, floatPaths = null, path = []) {
   if (value === null || value === undefined) return 'null';
   if (typeof value === 'string') return pyJsonString(value);
-  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return pyFloatRepr(value);
+    const isFloat = floatPaths === null || floatPaths.has(JSON.stringify(path));
+    return isFloat ? pyFloatRepr(value) : JSON.stringify(value);
+  }
   if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(', ')}]`;
+  if (Array.isArray(value)) return `[${value.map((v, idx) => canonicalJson(v, floatPaths, [...path, idx])).join(', ')}]`;
   const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
-  return `{${keys.map((k) => `${pyJsonString(k)}: ${canonicalJson(value[k])}`).join(', ')}}`;
+  return `{${keys.map((k) => `${pyJsonString(k)}: ${canonicalJson(value[k], floatPaths, [...path, k])}`).join(', ')}}`;
+}
+
+function payloadHashFor(body, floatPaths) {
+  return sha256Hex(canonicalJson(body, floatPaths ?? null));
+}
+
+// Every hash a previously stamped create_hash may legitimately
+// carry for this body: the wire-faithful one (when known), the
+// JS-number float rendering, and the int rendering Python writes
+// for int lexemes (and earlier Node stamps). Replay accepts any;
+// a different payload still conflicts.
+function createHashVariants(body, floatPaths) {
+  const variants = new Set();
+  if (floatPaths) variants.add(sha256Hex(canonicalJson(body, floatPaths)));
+  variants.add(sha256Hex(canonicalJson(body, null)));
+  variants.add(sha256Hex(canonicalJson(body, new Set())));
+  return variants;
 }
 
 export function sha256Hex(text) {
@@ -261,12 +406,15 @@ export function baseObjective(leader, body, oid, session) {
 // repeated given id, stamps create_hash, validates, upserts and
 // emits objective.created. Callers hold repo.atomic() so a firing
 // commits together or not at all. Returns [status, record, created].
-export function insertRoutineObjective(repo, clock, leader, body, session, { validateMerged = null } = {}) {
+export function insertRoutineObjective(repo, clock, leader, body, session, { validateMerged = null, floatPaths = null } = {}) {
   const givenId = body?.id;
-  const payloadHash = sha256Hex(canonicalJson(body));
+  const payloadHash = payloadHashFor(body, floatPaths);
   const existing = repo.getObjective(givenId);
   if (existing) {
-    if (existing.extra?.create_hash === payloadHash) return [200, existing, false];
+    if (existing.leader !== leader) {
+      throw err(404, 'not_found', 'objective not found', 'id');
+    }
+    if (createHashVariants(body, floatPaths).has(existing.extra?.create_hash)) return [200, existing, false];
     throw err(409, 'payload_conflict', 'id already exists with a different payload', 'id');
   }
   const rec = baseObjective(leader, body, givenId, session);
@@ -364,10 +512,13 @@ export function createServeLifecycleHandlers(repo, clock) {
     }
     const quest = body.quest || 'misc';
     const canonicalBody = { ...structuredClone(body), quest, form };
+    const floatPaths = ctx.floatPaths ?? null;
     const existing = repo.getObjective(givenId);
     if (existing) {
-      const storedHash = sha256Hex(canonicalJson(canonicalBody));
-      if (existing.extra?.create_hash === storedHash) return [200, clean(existing), {}];
+      if (existing.leader !== leader) {
+        throw err(404, 'not_found', 'objective not found', 'id');
+      }
+      if (createHashVariants(canonicalBody, floatPaths).has(existing.extra?.create_hash)) return [200, clean(existing), {}];
       throw err(409, 'payload_conflict', 'id already exists with a different payload', 'id');
     }
     if (quest !== 'misc') {
@@ -375,6 +526,7 @@ export function createServeLifecycleHandlers(repo, clock) {
     }
     const [, saved] = insertRoutineObjective(repo, clock, leader, canonicalBody, token.session ?? null, {
       validateMerged: (rec) => validateMergedObjective(repo, rec),
+      floatPaths,
     });
     return [201, clean(saved), {}];
   }

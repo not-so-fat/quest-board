@@ -29,7 +29,7 @@ import { randomBytes } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 import { notImplementedHandler } from './registry.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
-import { SERVE_LIFECYCLE_OPERATIONS, createServeLifecycleHandlers } from './lifecycle.mjs';
+import { SERVE_LIFECYCLE_OPERATIONS, createServeLifecycleHandlers, readable } from './lifecycle.mjs';
 
 export { insertRoutineObjective, baseObjective } from './lifecycle.mjs';
 
@@ -144,13 +144,7 @@ export const FAKE_STUB_OPERATIONS = Object.freeze([
   ...SERVE_LIFECYCLE_OPERATIONS.filter((op) => !FAKE_IMPLEMENTED_OBJECTIVE_OPS.includes(op)),
 ].sort());
 
-const PLACEHOLDERS = new Set(['', '?', '...', 'todo', 'tbd', 'wip', 'n/a', 'none', 'null']);
-
-function readable(value) {
-  return typeof value === 'string'
-    && !PLACEHOLDERS.has(value.trim().toLowerCase())
-    && /[0-9A-Za-z]/.test(value.trim());
-}
+// readable (the Python _readable rule) is shared with lifecycle.mjs.
 
 function requireOwnerQuote(body) {
   const b = body ?? {};
