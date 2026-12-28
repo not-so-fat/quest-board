@@ -107,11 +107,57 @@ offline), and `quest-service serve|fake` sharing one HTTP layer
 (bearer scopes, `Idempotency-Key`, per-entity `If-Match`, injectable
 Pacific Time clock) over in-memory and SQLite repositories.
 `serve` handles the objective lifecycle, board, work view, claims,
-admission, run settlement, recording, grading, quest closure and result
-submission. The in-memory `fake` shares the settlement rules,
+admission, run settlement, recording, grading, quest closure, result
+submission and scheduled routines (below). The in-memory `fake` shares the settlement rules,
 validates every request and response against the OpenAPI document,
 and exposes a test control API: `PUT /__fake/state`,
 `POST /__fake/script`, `GET /__fake/requests`.
+
+### Scheduled routines fired by the local service
+
+Routines are persisted inside the quest service (leader, schedule,
+time zone, instructions, enabled state, and the scheduler that owns
+the routine) and fired by the service itself — no hosted scheduler
+needs to be reachable:
+
+```sh
+quest routines create --leader mara --id daily-brief \
+  --title "Daily brief" --schedule "daily 06:00" \
+  --timezone America/Los_Angeles \
+  --instructions "Write the daily brief and grade it." \
+  --goal mara/G1 --quest mara/G1/Q1 \
+  --done-tier verified --done-check "verified brief entries pass"
+quest routines list --leader mara
+quest routines pause --leader mara --id daily-brief --if-match <version>
+quest routines resume --leader mara --id daily-brief --if-match <version>
+quest routines tick --leader mara
+```
+
+- `schedule` is `daily HH:MM` (or bare `HH:MM`) or a five-field cron
+  expression, evaluated in the routine's `timezone` (default
+  `America/Los_Angeles`) against the service clock. `quest-service
+  serve` ticks in-process every `--tick-seconds` (default 30, `0`
+  disables); `POST /v1/leaders/<leader>/routines/tick` is the same
+  tick exposed for tests and operators.
+- Each due occurrence is keyed by (leader, routine, due instant):
+  the firing record, the objective's `routine_firing_id` and its
+  deterministic objective id all derive from that triple, so
+  retries and restarts yield exactly one Objective, one
+  `routine.fired` wake event and (once recorded) one graded result
+  per enabled occurrence. Paused occurrences are dropped, not
+  queued; resuming never back-fires them.
+- A routine objective is an ordinary `form=routine` objective with
+  `wake=true`, carrying the routine's instructions and done
+  tier/check, so recording and grading work exactly as for manual
+  work. Manual fires stay separate: `createObjective` with
+  `form=routine` and a caller-chosen firing id never consumes a
+  scheduled occurrence.
+- One routine has exactly one owning scheduler. `scheduler=local`
+  (the default) is fired by this service; `scheduler=hosted` is
+  never fired locally. Enabling a routine under a second scheduler
+  while it is enabled under the first is refused with
+  `409 scheduler_conflict` — pause it first, then re-create it
+  under the new scheduler to move it.
 
 Another repository installs this package at a pinned commit and
 starts the fake like this:
