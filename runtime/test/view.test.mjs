@@ -605,6 +605,35 @@ test('11 live stub: non-200 board responses are rejected, redirects not followed
   assert.equal(injectedCalls, 1);
   assert.equal(capturedOpts?.redirect, 'error', 'board fetch must not follow redirects');
 
+  // Other non-200 statuses carrying a valid board are equally not
+  // a board, and a response that arrived via a followed redirect
+  // (redirected === true on a 200) must never be served either:
+  // the one scoped fetch must not silently become a second fetch
+  // to some other board.
+  const boardJson = JSON.stringify(stubBoard('InjectedNon200Marker', 7));
+  const fakeBoardResponse = (extra) => ({
+    ok: true,
+    status: 200,
+    redirected: false,
+    text: async () => boardJson,
+    arrayBuffer: async () => new TextEncoder().encode(boardJson).buffer,
+    ...extra,
+  });
+  for (const [label, fake, needle] of [
+    ['204', fakeBoardResponse({ status: 204 }), 'HTTP 204'],
+    ['302', fakeBoardResponse({ status: 302 }), 'HTTP 302'],
+    ['redirected 200', fakeBoardResponse({ redirected: true }), 'redirect'],
+  ]) {
+    let calls = 0;
+    const fakeFetch = async () => { calls += 1; return fake; };
+    await assert.rejects(
+      fetchBoardSnapshot('http://127.0.0.1:9', LEADER, { token: SECRET, timeout: 3, fetchImpl: fakeFetch }),
+      (err) => err instanceof SnapshotError && err.message.includes(needle),
+      `${label} board response must be rejected`,
+    );
+    assert.equal(calls, 1, `${label}: exactly one scoped fetch`);
+  }
+
   const stub = await startStub();
   const board = createBoardServer({
     questUrl: stub.url, leader: LEADER, questToken: SECRET, questTimeout: 3,

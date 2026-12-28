@@ -272,14 +272,19 @@ export async function fetchBoardSnapshot(questUrl, leader, { token = null, timeo
     throw new SnapshotError(`quest service board unavailable: ${exc?.message ?? exc}`);
   }
   // Exactly 200: resp.ok also accepts 201/204/etc., and a valid
-  // board must never be served from a non-200 answer.
-  if (resp.status !== 200) {
-    let detail = '';
+  // board must never be served from a non-200 answer. A response
+  // that arrived via a followed redirect (resp.redirected) is not
+  // the one scoped board either, even when it ends in a 200: with
+  // a real fetch redirect:'error' already throws above, and this
+  // guards injected/alternate fetch implementations that report
+  // the followed redirect on the response instead.
+  if (resp.status !== 200 || resp.redirected === true) {
+    let detail = resp.redirected === true ? ': redirect followed' : '';
     try {
       const bodyText = await resp.text();
       const parsed = bodyText ? JSON.parse(bodyText) : {};
       if (parsed && typeof parsed === 'object' && parsed.message) {
-        detail = `: ${String(parsed.message).slice(0, 200)}`;
+        detail += `: ${String(parsed.message).slice(0, 200)}`;
       }
     } catch { /* keep the bare status */ }
     throw new SnapshotError(
