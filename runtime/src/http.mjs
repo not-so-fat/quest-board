@@ -2,7 +2,8 @@
 // the cross-cutting rules, in the same order as http_api.py —
 // bearer auth + scopes, leader/run token binding, request/routine
 // form restriction, write-session requirement, body session
-// immutability, Idempotency-Key, per-entity If-Match, then the
+// immutability, Idempotency-Key, per-entity If-Match, request
+// validation, fake-mode scripted responses (fake.mjs), then the
 // operation handler from the registry, then OpenAPI response
 // validation (an invalid success body becomes 503 store_unavailable
 // before any idempotency store, as in Python). Error rendering and the
@@ -11,6 +12,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
+import { createFakeControl } from './fake.mjs';
 import { SchemaValidator } from './validation.mjs';
 
 export const OBJECTIVE_OPS = new Set([
@@ -124,6 +126,9 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   }
   const routes = buildRoutes(doc);
   const validator = new SchemaValidator(doc);
+  // /__fake/* controls + request recording (fake mode only; serve
+  // mode rejects every control call and records nothing).
+  const fake = createFakeControl({ repo, mode, routes, validator, doc });
 
   function serveRoute(route, params, query, headers, body, method, pathname) {
     const auth = headers.authorization ?? '';
@@ -234,6 +239,23 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
+    // Fake-mode scripted responses: taken after idempotency,
+    // If-Match and request validation, before the handler, exactly
+    // as in Python. A scripted success is stored for idempotency
+    // replay; the body was schema-validated when queued.
+    if (mode === 'fake') {
+      const scripted = fake.takeScript(route, pathname);
+      if (scripted) {
+        const [scriptedStatus, scriptedBody] = scripted;
+        if (scriptedStatus < 400 && idemScope) {
+          repo.putIdempotency(idemScope, {
+            hash: bodyHash, status: scriptedStatus, body: structuredClone(scriptedBody),
+          });
+        }
+        return [scriptedStatus, scriptedBody, {}];
+      }
+    }
+
     const ctx = { params, query, body, token, headers, mode };
     let result;
     try {
@@ -281,28 +303,43 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const pathname = url.pathname;
+      const query = {};
+      for (const [k, v] of url.searchParams.entries()) {
+        (query[k] ??= []).push(v);
+      }
+      const headers = {};
+      for (const [k, v] of Object.entries(req.headers)) headers[k.toLowerCase()] = v;
+      const method = req.method.toUpperCase();
+      let body = {};
+      let opid = null;
       try {
-        const url = new URL(req.url, 'http://127.0.0.1');
-        const pathname = url.pathname;
-        const query = Object.fromEntries(
-          [...url.searchParams.entries()].map(([k, v]) => [k, [v]]),
-        );
-        const headers = {};
-        for (const [k, v] of Object.entries(req.headers)) headers[k.toLowerCase()] = v;
-        const method = req.method.toUpperCase();
-
-        let body = {};
         const rawBody = Buffer.concat(chunks).toString('utf8');
         const hasBody = rawBody.length > 0;
-        if (method !== 'GET' || hasBody) {
-          if (hasBody) {
-            try {
-              const parsed = JSON.parse(rawBody);
-              body = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
-            } catch {
-              throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
-            }
+        const parseBody = () => {
+          if (!hasBody) return {};
+          try {
+            const parsed = JSON.parse(rawBody);
+            return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
+          } catch {
+            throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
           }
+        };
+
+        // Fake controls: dispatched before routing/auth, and a
+        // successful control call is never request-recorded (an
+        // ApiError refusal is, with the dispatch body still {} —
+        // Python parity). Serve mode rejects every control call.
+        if (pathname.startsWith('/__fake/')) {
+          const fakeBody = ['PUT', 'POST', 'DELETE'].includes(method) ? parseBody() : {};
+          const [status, respBody] = fake.handle(method, pathname, fakeBody);
+          send(status, respBody);
+          return;
+        }
+
+        if (method !== 'GET' || hasBody) {
+          body = parseBody();
         }
 
         let route = null;
@@ -315,13 +352,16 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         if (!route) {
           throw new ApiError(404, 'not_found', `no route ${method} ${pathname}`, 'path');
         }
+        opid = route.opid;
         for (const k of Object.keys(params)) {
           try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
         }
         const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname);
+        fake.record({ method, path: pathname, query, headers, body, status, operationId: opid });
         send(status, status === 304 ? null : respBody, outHeaders);
       } catch (err) {
         if (err instanceof ApiError) {
+          fake.record({ method, path: pathname, query, headers, body, status: err.status, operationId: opid });
           send(err.status, err.body());
         } else {
           if (process.env.QUEST_SERVICE_DEBUG) console.error(err);
@@ -335,6 +375,9 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   server.clock = clock;
   server.mode = mode;
   server.registry = registry;
+  server.fakeControl = fake;
+  server.fakeRequests = fake.requests;
+  server.fakeScripts = fake.scripts;
   server.serveHandler = (opid) => registry.handler(opid);
   return server;
 }

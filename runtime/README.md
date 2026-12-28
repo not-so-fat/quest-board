@@ -29,6 +29,7 @@ runtime/
     registry.mjs        operationId registry over the OpenAPI document
     handlers.mjs        per-operation handlers + explicit stub list
     http.mjs            routing + cross-cutting boundary checks
+    fake.mjs            /__fake/* controls, scripted responses, request recording, state loading
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
@@ -36,7 +37,8 @@ runtime/
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
   test/
-    contract.test.mjs   10 focused scenarios (see below)
+    contract.test.mjs   focused boundary/contract scenarios (see below)
+    http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
     repository-conformance.test.mjs   ported conformance regression
     contract-cases.json portable HTTP/CLI cases captured from Python
     suite-map.json      Python suite -> Node entry-point map
@@ -61,7 +63,9 @@ runtime/
   `409 payload_conflict` on different body → entity If-Match
   `412 version_conflict` → serve-mode request aliases → OpenAPI
   request-schema validation `422 validation_failed` (path in the
-  message and `field`) → handler → OpenAPI response-schema
+  message and `field`) → fake-mode scripted response if one is
+  queued for the route (consumed once; a scripted success is
+  stored for idempotency replay) → handler → OpenAPI response-schema
   validation (`503 store_unavailable` with the schema path when a
   handler-returned body is invalid; `304` exempt) → store
   idempotency record on `<400`. Unknown route `404 not_found`;
@@ -69,6 +73,22 @@ runtime/
   `503 store_unavailable`. JSON responses always
   `Content-Type: application/json`; board ETag is the quoted
   global revision and honors `If-None-Match` with `304`.
+- **Fake controls** (`fake.mjs`, NOT-1652): `PUT /__fake/state`
+  schema-validates against `FakeStateRequest` (invalid state is
+  `400 validation_failed` and leaves the repo untouched), then
+  loads write-for-write; `DELETE /__fake/state` clears repo,
+  scripts and recordings; `POST /__fake/script` queues a scripted
+  response by route string, `{method,path}`, or `{match:{...}}`,
+  validating the documented status and response body at queue
+  time (`400` with `/match`, `/match/path` or `/respond/status`);
+  `GET /__fake/requests` returns the recording. In fake mode every
+  dispatched request is recorded (method, path, first-value query,
+  redacted authorization + idempotency/if-match headers, body,
+  status, operation_id); successful control calls are not
+  recorded. Serve mode rejects every `/__fake/*` call with
+  `404 not_found` "fake control API is disabled" and records
+  nothing. Fake state is a separate module so domain handler
+  modules stay independently registerable in the registry.
 - **Repository** (`repository.mjs`): the `REPOSITORY_METHODS`
   interface mirrors `src/quest_service/repository.py`, including
   the additive claim-delete and routine methods.
@@ -129,14 +149,17 @@ Bearer secrets are stored only as `_secret` and stripped from
 every response record (`clean()`), token lookup rejects revoked
 tokens, write tokens without a session cannot drive objective
 transitions, and body-supplied `session`/`raised_in` are refused
-before dispatch. Seeded fixture tokens are synthetic test
-credentials only. The server binds loopback by default in both
-bins and in the test harness.
+before dispatch. Fake request recording stores
+`Bearer <redacted>`, never a secret. Seeded fixture tokens are
+synthetic test credentials only. The server binds loopback by
+default in both bins and in the test harness; fake controls
+exist only in fake mode.
 
 ## Running
 
 ```sh
 node --test runtime/test/contract.test.mjs
+node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
 # or: cd runtime && npm test
 
@@ -170,8 +193,21 @@ Python serve handlers seeded the same way); HTTP cases compare
 status, headers, and exact JSON, CLI cases compare exit codes and
 exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
-from the Python baseline arrays. Current run:
-12 tests pass (11 contract scenarios + ported conformance).
+from the Python baseline arrays.
+
+`http.test.mjs` (NOT-1652) holds 12 focused loopback scenarios
+replaying `test_quest_service.py` transport cases: (1) fake
+state load + schema-invalid refusal, (2) scripted responses
+across template/concrete/result/sub-action routes, consumed
+once, scripted success replayed from the idempotency store,
+(3) script queue validation, (4) request recording, (5) unknown
+routes, (6) malformed bodies, (7) pagination/filtering + board
+ETag, (8) scopes and form limits, (9) revoked access,
+(10) session/immutable-field/stale-version refusals leaving
+state unchanged, (11) idempotency replay/conflict with
+independent-entity commits, (12) serve-mode rejection of fake
+controls. Current run: 26 tests pass (13 contract scenarios +
+12 HTTP transport scenarios + 1 ported conformance suite).
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is

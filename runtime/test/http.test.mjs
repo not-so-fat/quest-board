@@ -1,0 +1,565 @@
+// NOT-1652: HTTP dispatcher + fake service on Node.
+// Replays the transport cases of tests/test_quest_service.py
+// (TestFakeServer / TestHttpLayer) on loopback against the Node
+// dispatcher: fake scripts, pagination/filtering, unknown routes,
+// malformed bodies, scopes, revoked access, production (serve)
+// rejection of fake controls, and idempotency/If-Match semantics.
+// Status, headers and error fields are matched to the Python wire
+// shape. Run: node --test runtime/test/http.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { seedTwoLeaders, startService, TWO_LEADERS_PATH } from '../src/harness.mjs';
+
+const WRITE = 'qs-fixture-mara-write';
+const WRITE_NOSESSION = 'qs-fixture-mara-write-nosession';
+const READ = 'qs-fixture-mara-read';
+const REQUEST = 'qs-fixture-mara-request';
+const ROUTINE = 'qs-fixture-mara-routine';
+const ADMIN = 'qs-fixture-jin-admin';
+const RUNTOK = 'qs-fixture-run-1';
+
+async function fakeSeeded(t) {
+  const svc = await startService({ mode: 'fake' });
+  t.after(() => svc.close());
+  return svc;
+}
+
+test('1 fake state PUT loads two-leaders; invalid state is 400 with schema path and leaves repo unchanged', async (t) => {
+  const svc = await fakeSeeded(t);
+  const state = JSON.parse(readFileSync(TWO_LEADERS_PATH, 'utf8'));
+  const put = await svc.request('PUT', '/__fake/state', { body: state });
+  assert.equal(put.status, 200, JSON.stringify(put.body));
+  assert.deepEqual(put.body, { ok: true });
+  const goals = await svc.request('GET', '/v1/leaders/mara/goals', { token: READ });
+  assert.equal(goals.status, 200);
+  assert.deepEqual(goals.body.items.map((g) => g.id), ['mara/G1', 'mara/G2']);
+
+  const revision = svc.repo.revision;
+  const bad = await svc.request('PUT', '/__fake/state', { body: { goals: 'nope' } });
+  assert.equal(bad.status, 400, JSON.stringify(bad.body));
+  assert.equal(bad.body.code, 'validation_failed');
+  assert.equal(bad.body.field, '/goals');
+  assert.match(bad.body.message, /^invalid state at \/goals: /);
+  assert.equal(svc.repo.revision, revision, 'schema-invalid state must not clear or load anything');
+
+  const noSecret = await svc.request('PUT', '/__fake/state', { body: { tokens: [{ id: 'tok-x' }] } });
+  assert.equal(noSecret.status, 400, JSON.stringify(noSecret.body));
+  assert.equal(noSecret.body.code, 'validation_failed');
+  assert.equal(noSecret.body.field, '/tokens');
+  assert.match(noSecret.body.message, /token needs id and secret/);
+});
+
+test('2 fake scripts replay three route kinds (template, concrete GET, result POST) and are consumed once', async (t) => {
+  const svc = await fakeSeeded(t);
+  seedTwoLeaders(svc.repo);
+  const created = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'new', title: 'Scripted create' }, token: WRITE,
+    headers: { 'Idempotency-Key': 'script-create-1' },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.form, 'new');
+
+  let queued = await svc.request('POST', '/__fake/script', {
+    body: {
+      route: 'POST /v1/leaders/{l}/objectives',
+      respond: { status: 422, body: { code: 'title_required', message: 'title required', field: 'title' } },
+    },
+  });
+  assert.equal(queued.status, 200, JSON.stringify(queued.body));
+  assert.deepEqual(queued.body, { ok: true, queued: 1 });
+  const countBefore = svc.repo.listObjectives('mara').length;
+  const refused = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'new', title: 'Second' }, token: WRITE,
+    headers: { 'Idempotency-Key': 'script-create-2' },
+  });
+  assert.equal(refused.status, 422);
+  assert.equal(refused.body.code, 'title_required');
+  assert.equal(refused.body.field, 'title');
+  assert.equal(svc.repo.listObjectives('mara').length, countBefore, 'scripted refusal must not create');
+  // Consumed once: the same create now succeeds.
+  const afterScript = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'new', title: 'Second' }, token: WRITE,
+    headers: { 'Idempotency-Key': 'script-create-3' },
+  });
+  assert.equal(afterScript.status, 201, JSON.stringify(afterScript.body));
+
+  queued = await svc.request('POST', '/__fake/script', {
+    body: {
+      method: 'GET', path: '/v1/leaders/mara/board',
+      respond: { status: 503, body: { code: 'store_unavailable', message: 'down', field: null } },
+    },
+  });
+  assert.equal(queued.status, 200, JSON.stringify(queued.body));
+  const board = await svc.request('GET', '/v1/leaders/mara/board', { token: READ });
+  assert.equal(board.status, 503);
+  assert.equal(board.body.code, 'store_unavailable');
+  assert.equal(board.body.field, null);
+
+  queued = await svc.request('POST', '/__fake/script', {
+    body: {
+      route: 'POST /v1/runs/{run}/result',
+      respond: { status: 409, body: { code: 'result_locked', message: 'locked', field: 'run' } },
+    },
+  });
+  assert.equal(queued.status, 200, JSON.stringify(queued.body));
+  const result = { schema: 'agent-result/1', run: 'run-scripted', status: 'complete', summary: 'done' };
+  const scriptedResult = await svc.request('POST', '/v1/runs/run-scripted/result', {
+    body: result, token: RUNTOK, headers: { 'Idempotency-Key': 'script-result-1' },
+  });
+  assert.equal(scriptedResult.status, 409, JSON.stringify(scriptedResult.body));
+  assert.equal(scriptedResult.body.code, 'result_locked');
+  assert.equal(scriptedResult.body.field, 'run');
+  assert.equal(svc.server.fakeScripts.length, 0, 'all scripts consumed');
+
+  // Objective sub-action route kind (Python test_quest_command_against_fake):
+  // a scripted refusal bypasses the handler and leaves the entity unchanged.
+  queued = await svc.request('POST', '/__fake/script', {
+    body: {
+      route: 'POST /v1/leaders/{l}/objectives/{id}/accept',
+      respond: { status: 422, body: { code: 'not_handed_over', message: 'no', field: 'handed_over' } },
+    },
+  });
+  assert.equal(queued.status, 200, JSON.stringify(queued.body));
+  const acceptRefused = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/accept', {
+    body: {}, token: WRITE, headers: { 'Idempotency-Key': 'script-accept-1', 'If-Match': '1' },
+  });
+  assert.equal(acceptRefused.status, 422, JSON.stringify(acceptRefused.body));
+  assert.equal(acceptRefused.body.code, 'not_handed_over');
+  assert.equal(acceptRefused.body.field, 'handed_over');
+  assert.equal(svc.repo.getObjective('mara/O1').version, 1);
+
+  // A scripted success is stored for idempotency: the replay returns
+  // it without consuming a second script or creating anything.
+  const scriptedObjective = { ...created.body, id: 'mara/O99', title: 'Scripted success' };
+  queued = await svc.request('POST', '/__fake/script', {
+    body: {
+      route: 'POST /v1/leaders/{l}/objectives',
+      respond: { status: 201, body: scriptedObjective },
+    },
+  });
+  assert.equal(queued.status, 200, JSON.stringify(queued.body));
+  const scriptPayload = { form: 'new', title: 'Scripted success create' };
+  const scriptedCreate = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: scriptPayload, token: WRITE, headers: { 'Idempotency-Key': 'script-success-1' },
+  });
+  assert.equal(scriptedCreate.status, 201, JSON.stringify(scriptedCreate.body));
+  assert.deepEqual(scriptedCreate.body, scriptedObjective);
+  assert.equal(svc.repo.getObjective('mara/O99'), null, 'scripted success bypasses the handler');
+  const scriptReplay = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: scriptPayload, token: WRITE, headers: { 'Idempotency-Key': 'script-success-1' },
+  });
+  assert.equal(scriptReplay.status, 201, JSON.stringify(scriptReplay.body));
+  assert.deepEqual(scriptReplay.body, scriptedObjective);
+  assert.equal(svc.server.fakeScripts.length, 0);
+});
+
+test('3 script queue validation: bad response, missing match, unknown route, undocumented status', async (t) => {
+  const svc = await fakeSeeded(t);
+  seedTwoLeaders(svc.repo);
+  const badResponse = await svc.request('POST', '/__fake/script', {
+    body: { route: 'POST /v1/leaders/{l}/objectives', respond: { status: 201, body: { id: 42 } } },
+  });
+  assert.equal(badResponse.status, 400, JSON.stringify(badResponse.body));
+  assert.equal(badResponse.body.code, 'validation_failed');
+  assert.match(badResponse.body.message, /invalid scripted response at \//);
+  assert.ok(badResponse.body.field.startsWith('/'), badResponse.body.field);
+
+  const missing = await svc.request('POST', '/__fake/script', {
+    body: { respond: { status: 200, body: {} } },
+  });
+  assert.equal(missing.status, 400, JSON.stringify(missing.body));
+  assert.equal(missing.body.code, 'validation_failed');
+  assert.equal(missing.body.field, '/match');
+
+  const unknown = await svc.request('POST', '/__fake/script', {
+    body: { method: 'GET', path: '/v1/nope', respond: { status: 200, body: {} } },
+  });
+  assert.equal(unknown.status, 400, JSON.stringify(unknown.body));
+  assert.equal(unknown.body.field, '/match/path');
+  assert.match(unknown.body.message, /no such route GET \/v1\/nope/);
+
+  const undocumented = await svc.request('POST', '/__fake/script', {
+    body: {
+      route: 'POST /v1/leaders/{l}/objectives',
+      respond: { status: 418, body: { code: 'title_required', message: 'x', field: 'title' } },
+    },
+  });
+  assert.equal(undocumented.status, 400, JSON.stringify(undocumented.body));
+  assert.equal(undocumented.body.field, '/respond/status');
+  assert.match(undocumented.body.message, /undocumented status 418 for createObjective/);
+  assert.equal(svc.server.fakeScripts.length, 0, 'invalid scripts are never queued');
+
+  // The {match:{...}} alias form queues and fires.
+  const viaMatch = await svc.request('POST', '/__fake/script', {
+    body: {
+      match: { method: 'GET', path: '/v1/leaders/mara/board' },
+      respond: { status: 503, body: { code: 'store_unavailable', message: 'down', field: null } },
+    },
+  });
+  assert.equal(viaMatch.status, 200, JSON.stringify(viaMatch.body));
+  assert.deepEqual(viaMatch.body, { ok: true, queued: 1 });
+  const board = await svc.request('GET', '/v1/leaders/mara/board', { token: READ });
+  assert.equal(board.status, 503);
+});
+
+test('4 request recording: redacted auth, query/headers/body/status/operation; control calls unrecorded; DELETE clears', async (t) => {
+  const svc = await fakeSeeded(t);
+  const state = JSON.parse(readFileSync(TWO_LEADERS_PATH, 'utf8'));
+  await svc.request('PUT', '/__fake/state', { body: state });
+  const list = await svc.request('GET', '/v1/leaders/mara/objectives?status=waiting', { token: READ });
+  assert.equal(list.status, 200);
+  const payload = { form: 'new', title: 'Recorded create' };
+  const created = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: payload, token: WRITE, headers: { 'Idempotency-Key': 'rec-1' },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const unknown = await svc.request('GET', '/v1/nope?x=1');
+  assert.equal(unknown.status, 404);
+
+  const recorded = await svc.request('GET', '/__fake/requests');
+  assert.equal(recorded.status, 200);
+  const requests = recorded.body.requests;
+  assert.ok(requests.every((r) => !r.path.startsWith('/__fake/')), 'fake control calls are not recorded');
+  const createRec = requests.find((r) => r.operation_id === 'createObjective');
+  assert.ok(createRec, 'create recorded');
+  assert.equal(createRec.method, 'POST');
+  assert.equal(createRec.path, '/v1/leaders/mara/objectives');
+  assert.deepEqual(createRec.query, {});
+  assert.equal(createRec.headers.authorization, 'Bearer <redacted>');
+  assert.equal(createRec.headers['idempotency-key'], 'rec-1');
+  assert.equal(createRec.headers['if-match'], null);
+  assert.deepEqual(createRec.body, payload);
+  assert.equal(createRec.status, 201);
+  const listRec = requests.find((r) => r.operation_id === 'listObjectives');
+  assert.deepEqual(listRec.query, { status: 'waiting' });
+  assert.equal(listRec.status, 200);
+  const unknownRec = requests.find((r) => r.path === '/v1/nope');
+  assert.equal(unknownRec.operation_id, null);
+  assert.equal(unknownRec.status, 404);
+  assert.deepEqual(unknownRec.query, { x: '1' });
+  assert.equal(unknownRec.headers.authorization, null);
+  assert.ok(!JSON.stringify(requests).includes(WRITE), 'secrets are never recorded');
+
+  await svc.request('POST', '/__fake/script', {
+    body: {
+      method: 'GET', path: '/v1/leaders/mara/board',
+      respond: { status: 503, body: { code: 'store_unavailable', message: 'down', field: null } },
+    },
+  });
+  const cleared = await svc.request('DELETE', '/__fake/state');
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(cleared.body, { ok: true });
+  const after = await svc.request('GET', '/__fake/requests');
+  assert.deepEqual(after.body, { requests: [] });
+  assert.equal(svc.server.fakeScripts.length, 0, 'DELETE state clears queued scripts');
+});
+
+test('5 unknown routes: normal and fake-control 404 shapes with field path', async (t) => {
+  const svc = await fakeSeeded(t);
+  seedTwoLeaders(svc.repo);
+  const res = await svc.request('GET', '/v1/nope');
+  assert.equal(res.status, 404);
+  assert.deepEqual(res.body, { code: 'not_found', message: 'no route GET /v1/nope', field: 'path' });
+  assert.equal(res.headers['content-type'], 'application/json');
+
+  const post = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/nope', {
+    body: {}, token: WRITE, headers: { 'Idempotency-Key': 'unk-1' },
+  });
+  assert.equal(post.status, 404, JSON.stringify(post.body));
+  assert.deepEqual(post.body, {
+    code: 'not_found', message: 'no route POST /v1/leaders/mara/objectives/mara/O1/nope', field: 'path',
+  });
+
+  const fakeUnknown = await svc.request('GET', '/__fake/nope');
+  assert.equal(fakeUnknown.status, 404);
+  assert.deepEqual(fakeUnknown.body, { code: 'not_found', message: 'no fake control route /__fake/nope', field: 'path' });
+
+  const wrongMethod = await svc.request('POST', '/__fake/state', { body: {} });
+  assert.equal(wrongMethod.status, 404, JSON.stringify(wrongMethod.body));
+  assert.deepEqual(wrongMethod.body, { code: 'not_found', message: 'no fake control route /__fake/state', field: 'path' });
+});
+
+test('6 malformed bodies: invalid JSON 422 field /, non-object wraps as _value; state unchanged', async (t) => {
+  const svc = await fakeSeeded(t);
+  seedTwoLeaders(svc.repo);
+  const revision = svc.repo.revision;
+  const raw = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json', Authorization: `Bearer ${WRITE}`,
+      'Idempotency-Key': 'bad-json-1',
+    },
+    body: '{not json',
+  });
+  const rawBody = await raw.json();
+  assert.equal(raw.status, 422, JSON.stringify(rawBody));
+  assert.deepEqual(rawBody, { code: 'validation_failed', message: 'request body is not valid JSON', field: '/' });
+  assert.equal(svc.repo.revision, revision);
+  assert.equal(svc.repo.listObjectives('mara').length, 2);
+
+  const arrayBody = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json', Authorization: `Bearer ${WRITE}`,
+      'Idempotency-Key': 'bad-json-2',
+    },
+    body: '[1,2]',
+  });
+  const arrayParsed = await arrayBody.json();
+  assert.equal(arrayBody.status, 422, JSON.stringify(arrayParsed));
+  assert.equal(arrayParsed.code, 'validation_failed');
+  assert.equal(svc.repo.revision, revision, 'refusals leave state unchanged');
+
+  const recorded = await svc.request('GET', '/__fake/requests');
+  const badEntry = recorded.body.requests.find((r) => r.status === 422 && r.operation_id === null);
+  assert.ok(badEntry, 'malformed request recorded with null operation');
+  assert.deepEqual(badEntry.body, {});
+});
+
+test('7 pagination and filtering: objectives status/quest, events after cursor, board ETag/304', async (t) => {
+  const svc = await fakeSeeded(t);
+  seedTwoLeaders(svc.repo);
+  const waiting = await svc.request('GET', '/v1/leaders/mara/objectives?status=waiting', { token: READ });
+  assert.equal(waiting.status, 200);
+  assert.deepEqual(waiting.body.items.map((o) => o.id), ['mara/O2']);
+  const active = await svc.request('GET', '/v1/leaders/mara/objectives?status=active', { token: READ });
+  assert.deepEqual(active.body.items.map((o) => o.id), ['mara/O1']);
+  const misc = await svc.request('GET', '/v1/leaders/mara/objectives?quest=mara/G1/Q1', { token: READ });
+  assert.deepEqual(misc.body.items.map((o) => o.id), ['mara/O1']);
+
+  const seqs = [];
+  for (const type of ['objective.created', 'objective.updated', 'objective.asked']) {
+    seqs.push(svc.repo.appendEvent({ type, leader: 'mara', entity_id: 'mara/O1', at: '2026-01-15T12:00:00-08:00', body: {} }).seq);
+  }
+  const all = await svc.request('GET', '/v1/events?after=0', { token: READ });
+  assert.equal(all.status, 200, JSON.stringify(all.body));
+  assert.deepEqual(all.body.items.map((e) => e.seq), seqs);
+  const rest = await svc.request('GET', `/v1/events?after=${seqs[0]}`, { token: READ });
+  assert.deepEqual(rest.body.items.map((e) => e.seq), seqs.slice(1));
+  const none = await svc.request('GET', `/v1/events?after=${seqs.at(-1)}`, { token: READ });
+  assert.deepEqual(none.body.items, []);
+  const badAfter = await svc.request('GET', '/v1/events?after=abc', { token: READ });
+  assert.equal(badAfter.status, 422, JSON.stringify(badAfter.body));
+  assert.equal(badAfter.body.code, 'validation_failed');
+  assert.equal(badAfter.body.field, 'after');
+
+  const board = await svc.request('GET', '/v1/leaders/mara/board', { token: READ });
+  assert.equal(board.status, 200);
+  assert.equal(board.headers['content-type'], 'application/json');
+  const etag = board.headers.etag;
+  assert.equal(etag, `"${svc.repo.revision}"`);
+  const cached = await svc.request('GET', '/v1/leaders/mara/board', {
+    token: READ, headers: { 'If-None-Match': etag },
+  });
+  assert.equal(cached.status, 304);
+  assert.equal(cached.headers.etag, etag);
+  assert.equal(cached.text, '');
+});
+
+test('8 scopes: missing/wrong token, request/routine form limits, leader binding', async (t) => {
+  const svc = await fakeSeeded(t);
+  seedTwoLeaders(svc.repo);
+  const noToken = await svc.request('GET', '/v1/leaders/mara/goals');
+  assert.equal(noToken.status, 401);
+  assert.deepEqual(noToken.body, { code: 'unauthorized', message: 'missing or revoked token', field: 'Authorization' });
+  const bogus = await svc.request('GET', '/v1/leaders/mara/goals', { token: 'qs-nope' });
+  assert.equal(bogus.status, 401);
+
+  const wrongScope = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'new', title: 'x' }, token: READ, headers: { 'Idempotency-Key': 'ws-1' },
+  });
+  assert.equal(wrongScope.status, 403, JSON.stringify(wrongScope.body));
+  assert.deepEqual(wrongScope.body, {
+    code: 'forbidden',
+    message: "token lacks required scope ['write:<leader>', 'request:<leader>', 'routine:<leader>']",
+    field: 'Authorization',
+  });
+
+  const reqBad = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'new', title: 'x' }, token: REQUEST, headers: { 'Idempotency-Key': 'req-1' },
+  });
+  assert.equal(reqBad.status, 403, JSON.stringify(reqBad.body));
+  assert.equal(reqBad.body.code, 'forbidden');
+  assert.equal(reqBad.body.field, 'form');
+  const reqOk = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'request', title: 'Please do x' }, token: REQUEST, headers: { 'Idempotency-Key': 'req-2' },
+  });
+  assert.equal(reqOk.status, 201, JSON.stringify(reqOk.body));
+  const rouBad = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'request', title: 'x' }, token: ROUTINE, headers: { 'Idempotency-Key': 'rou-1' },
+  });
+  assert.equal(rouBad.status, 403);
+  assert.equal(rouBad.body.field, 'form');
+  const rouOk = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'routine', title: 'Nightly fixture' }, token: ROUTINE, headers: { 'Idempotency-Key': 'rou-2' },
+  });
+  assert.equal(rouOk.status, 201, JSON.stringify(rouOk.body));
+
+  // Scope satisfied for jin, but the token is bound to mara: leader binding.
+  svc.repo.putToken({
+    id: 'tok-bound-mara', leader: 'mara', label: 'bound', scopes: ['read:mara', 'read:jin'],
+    session: null, run: null, revoked: false, _secret: 'qs-probe-bound-mara', created_at: null, version: 1,
+  });
+  const cross = await svc.request('GET', '/v1/leaders/jin/goals', { token: 'qs-probe-bound-mara' });
+  assert.equal(cross.status, 403, JSON.stringify(cross.body));
+  assert.equal(cross.body.code, 'forbidden');
+  assert.equal(cross.body.field, 'leader');
+});
+
+test('9 revoked access: created token works, revocation is 401 thereafter; pre-revoked seed is 401', async (t) => {
+  const svc = await fakeSeeded(t);
+  seedTwoLeaders(svc.repo);
+  svc.repo.putToken({
+    id: 'tok-pre-revoked', leader: 'mara', label: 'old', scopes: ['read:mara'],
+    session: null, run: null, revoked: true, _secret: 'qs-probe-prerevoked', created_at: null, version: 1,
+  });
+  const pre = await svc.request('GET', '/v1/leaders/mara/goals', { token: 'qs-probe-prerevoked' });
+  assert.equal(pre.status, 401);
+  assert.equal(pre.body.code, 'unauthorized');
+
+  const created = await svc.request('POST', '/v1/tokens', {
+    body: { leader: 'mara', label: 'ephemeral', scopes: ['read:mara'] }, token: ADMIN,
+    headers: { 'Idempotency-Key': 'tok-create-1652' },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const secret = created.body.secret;
+  const tid = created.body.token.id;
+  const usable = await svc.request('GET', '/v1/leaders/mara/goals', { token: secret });
+  assert.equal(usable.status, 200);
+  const deleted = await svc.request('DELETE', `/v1/tokens/${tid}`, {
+    token: ADMIN, headers: { 'Idempotency-Key': 'tok-del-1652' },
+  });
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+  assert.deepEqual(deleted.body, { id: tid, revoked: true });
+  const refused = await svc.request('GET', '/v1/leaders/mara/goals', { token: secret });
+  assert.equal(refused.status, 401, JSON.stringify(refused.body));
+  assert.deepEqual(refused.body, { code: 'unauthorized', message: 'missing or revoked token', field: 'Authorization' });
+});
+
+test('10 session, immutable body fields and stale If-Match refusals leave state unchanged', async (t) => {
+  const svc = await fakeSeeded(t);
+  seedTwoLeaders(svc.repo);
+  const revision = svc.repo.revision;
+  const before = svc.repo.getObjective('mara/O1');
+
+  const noSession = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/accept', {
+    body: {}, token: WRITE_NOSESSION, headers: { 'Idempotency-Key': 'sess-1', 'If-Match': '1' },
+  });
+  assert.equal(noSession.status, 422, JSON.stringify(noSession.body));
+  assert.equal(noSession.body.code, 'session_required');
+  assert.equal(noSession.body.field, 'session');
+
+  for (const bad of ['session', 'raised_in']) {
+    const res = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+      body: { [bad]: 'claude:evil', title: 'Hijack' }, token: WRITE,
+      headers: { 'Idempotency-Key': `bodysess-${bad}`, 'If-Match': '1' },
+    });
+    assert.equal(res.status, 422, JSON.stringify(res.body));
+    assert.equal(res.body.code, 'immutable_field');
+    assert.equal(res.body.field, bad);
+  }
+
+  const stale = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+    body: { title: 'Stale' }, token: WRITE, headers: { 'Idempotency-Key': 'stale-1', 'If-Match': '99' },
+  });
+  assert.equal(stale.status, 412, JSON.stringify(stale.body));
+  assert.equal(stale.body.code, 'version_conflict');
+  assert.equal(stale.body.field, 'If-Match');
+  assert.equal(stale.body.message, 'expected If-Match 1');
+
+  const missing = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+    body: { title: 'No version' }, token: WRITE, headers: { 'Idempotency-Key': 'stale-2' },
+  });
+  assert.equal(missing.status, 412, JSON.stringify(missing.body));
+  assert.equal(missing.body.code, 'version_conflict');
+
+  assert.equal(svc.repo.revision, revision, 'every refusal leaves revision unchanged');
+  assert.deepEqual(svc.repo.getObjective('mara/O1'), before);
+});
+
+test('11 idempotency: same key+payload replays once, changed payload conflicts, independent entities commit', async (t) => {
+  const svc = await fakeSeeded(t);
+  seedTwoLeaders(svc.repo);
+  const payload = { form: 'new', title: 'Idempotent once' };
+  const first = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: payload, token: WRITE, headers: { 'Idempotency-Key': 'idem-1' },
+  });
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  const replay = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: payload, token: WRITE, headers: { 'Idempotency-Key': 'idem-1' },
+  });
+  assert.equal(replay.status, 201);
+  assert.equal(replay.body.id, first.body.id);
+  assert.equal(svc.repo.listObjectives('mara').length, 3, 'replay creates no second objective');
+
+  const conflict = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'new', title: 'Different' }, token: WRITE, headers: { 'Idempotency-Key': 'idem-1' },
+  });
+  assert.equal(conflict.status, 409, JSON.stringify(conflict.body));
+  assert.equal(conflict.body.code, 'payload_conflict');
+  assert.equal(conflict.body.field, 'Idempotency-Key');
+  assert.equal(svc.repo.listObjectives('mara').length, 3, 'conflict leaves state unchanged');
+
+  const noKey = await svc.request('POST', '/v1/leaders/mara/objectives', { body: payload, token: WRITE });
+  assert.equal(noKey.status, 422, JSON.stringify(noKey.body));
+  assert.equal(noKey.body.code, 'idempotency_required');
+  assert.equal(noKey.body.field, 'Idempotency-Key');
+
+  // Replay of a committed update returns the stored body instead of
+  // re-running against the bumped version (no 412, no version 3).
+  const upd = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+    body: { title: 'Writer one O1' }, token: WRITE,
+    headers: { 'Idempotency-Key': 'upd-1', 'If-Match': '1' },
+  });
+  assert.equal(upd.status, 200, JSON.stringify(upd.body));
+  assert.equal(upd.body.version, 2);
+  const updReplay = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+    body: { title: 'Writer one O1' }, token: WRITE,
+    headers: { 'Idempotency-Key': 'upd-1', 'If-Match': '1' },
+  });
+  assert.equal(updReplay.status, 200, JSON.stringify(updReplay.body));
+  assert.deepEqual(updReplay.body, upd.body);
+  assert.equal(svc.repo.getObjective('mara/O1').version, 2);
+
+  // An independent entity still commits at its own version.
+  const other = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O2/update', {
+    body: { title: 'Writer two O2' }, token: WRITE,
+    headers: { 'Idempotency-Key': 'upd-2', 'If-Match': '1' },
+  });
+  assert.equal(other.status, 200, JSON.stringify(other.body));
+  assert.equal(other.body.version, 2);
+
+  const staleAfter = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O2/update', {
+    body: { title: 'Too late' }, token: WRITE,
+    headers: { 'Idempotency-Key': 'upd-3', 'If-Match': '1' },
+  });
+  assert.equal(staleAfter.status, 412);
+  assert.equal(svc.repo.getObjective('mara/O2').title, 'Writer two O2');
+  assert.equal(svc.repo.getObjective('mara/O2').version, 2);
+});
+
+test('12 serve mode rejects every fake control and records nothing', async (t) => {
+  const svc = await startService({ mode: 'serve' });
+  t.after(() => svc.close());
+  seedTwoLeaders(svc.repo);
+
+  for (const [method, path, body] of [
+    ['PUT', '/__fake/state', {}],
+    ['DELETE', '/__fake/state', null],
+    ['POST', '/__fake/script', { method: 'GET', path: '/v1/leaders/mara/board', respond: { status: 503, body: { code: 'store_unavailable', message: 'down', field: null } } }],
+    ['GET', '/__fake/requests', null],
+  ]) {
+    const res = await svc.request(method, path, { body });
+    assert.equal(res.status, 404, `${method} ${path}: ${JSON.stringify(res.body)}`);
+    assert.deepEqual(res.body, { code: 'not_found', message: 'fake control API is disabled', field: 'path' });
+  }
+  assert.deepEqual(svc.server.fakeRequests, []);
+  assert.deepEqual(svc.server.fakeScripts, []);
+
+  // Normal serve traffic is unaffected and the repo was not cleared.
+  const goals = await svc.request('GET', '/v1/leaders/mara/goals', { token: READ });
+  assert.equal(goals.status, 200, JSON.stringify(goals.body));
+  assert.equal(goals.body.items.length, 2);
+  assert.deepEqual(svc.server.fakeRequests, [], 'serve mode never records');
+});
