@@ -38,8 +38,10 @@ runtime/
     validation.mjs      OpenAPI request-schema validator (port of validation.py)
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
+    work.mjs            serve-mode read projections (work.py + getBoard)
   test/
     contract.test.mjs   focused boundary/contract scenarios (see below)
+    work.test.mjs       ported work-view/board scenarios (NOT-1655)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
     import.test.mjs     9 token/import scenarios plus repair regressions (NOT-1654)
     repository-conformance.test.mjs   ported conformance regression
@@ -168,16 +170,28 @@ runtime/
   (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
   and listed in `STUB_OPERATIONS` (serve mode stubs the full list;
   fake mode stubs all but the two objective writes above).
-  `getWork` here is the fake-mode projection plus `quest_close`
-  rows (both modes, as the Python dispatcher stamps them); the
-  serve work-view ranking/tier rules land with their port ticket.
-  Serve-mode read projections follow `ServiceHandlers`:
-  `getObjectiveContext` is leader-scoped (cross-leader reads are
-  `404 not_found`) and carries `grades`, and `getBoard` carries
-  `focus`, `focus_diagnostics`, `signals`, `signal_state`, mapped
-  goal state, quest `status`/`group`/`signal_state`/`evidence`,
-  objective `signal_state`, `done` summaries and the unlinked
-  bucket for goal-less objectives.
+  Fake-mode `getWork` is the FakeHandlers projection plus
+  `quest_close` rows. Serve-mode reads are the `work.py` /
+  `service.py` projections in `work.mjs` (NOT-1655): `getWork`
+  ranking tiers, session visibility, groups/stale flags,
+  returned-vs-review, miscellaneous goal-none rows, signal
+  unknowns and auto-start state; `getAsks` outstanding owner
+  waits only; `getObjectiveContext` leader-scoped (cross-leader
+  reads are `404 not_found`) with `grades` and the dispatchable
+  verdict; `listClaims` active claims only; and `getBoard`
+  carrying `focus`, `focus_diagnostics`, `signals`,
+  `signal_state`, mapped goal state, quest
+  `status`/`group`/`signal_state`/`evidence`, objective
+  `signal_state`, `done` summaries and the unlinked bucket for
+  goal-less objectives. Board signal states are freshness-aware
+  like the work reads: a missing, stale or unobserved signal
+  reports `unknown` instead of its stored state. Each serve read runs over one atomic
+  snapshot (`captureReadSnapshot` inside `repo.atomic`): the
+  revision and every collection are captured first and all
+  computation runs over those records, so a concurrent write
+  cannot mix revisions into a response and a fresh signal
+  changes the next read. `quest_close` rows are computed from
+  the same snapshot in serve mode.
 - **CLI** (`cli.mjs`): exit `0` ok (JSON on stdout), `1` refused
   (service error JSON `{code,message,field}` on stdout), `2`
   transport/usage/input errors (diagnostics on stderr).
@@ -200,6 +214,7 @@ exist only in fake mode.
 
 ```sh
 node --test runtime/test/contract.test.mjs
+node --test runtime/test/work.test.mjs
 node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
 node --test runtime/test/import.test.mjs
@@ -269,6 +284,20 @@ memory and SQLite), the CLI's printed output, fake-mode import
 storage, and the Idempotency-Key body hash (a `1` → `1.0` twin
 under one key is a 409 `payload_conflict`, never a cached replay).
 
+`work.test.mjs` (NOT-1655) holds the scenarios ported from
+`tests/test_work_view.py` read cases and the `getBoard`
+projection: candidate/auto/client tiers, the blocked matrix,
+misc goal-none rows, review-vs-returned (incl. idempotency-
+and claim-linked results), due waits vs overdue tiers,
+session scope, unknown/stale/fresh signals and client caps,
+dealer links (incl. stale/missing dealer terminals staying
+unknown so they cannot authorize dispatch), outstanding asks,
+the context verdict, ranking
+with focus/ties/auto-start, groups and stale flags, live
+board ETag/signal/unlinked reads, and single-transaction
+consistency under a mid-read write. Admission-write cases in
+the Python suite stay with the stubbed lifecycle ticket.
+
 `http.test.mjs` (NOT-1652) holds 12 focused loopback scenarios
 replaying `test_quest_service.py` transport cases: (1) fake
 state load + schema-invalid refusal, (2) scripted responses
@@ -280,8 +309,7 @@ ETag, (8) scopes and form limits, (9) revoked access,
 (10) session/immutable-field/stale-version refusals leaving
 state unchanged, (11) idempotency replay/conflict with
 independent-entity commits, (12) serve-mode rejection of fake
-controls. Current run: 26 tests pass (13 contract scenarios +
-12 HTTP transport scenarios + 1 ported conformance suite).
+controls.
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is

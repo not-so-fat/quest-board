@@ -19,6 +19,53 @@ const cases = JSON.parse(readFileSync(resolve(RUNTIME_ROOT, 'test/contract-cases
 const suiteMap = JSON.parse(readFileSync(resolve(RUNTIME_ROOT, 'test/suite-map.json'), 'utf8'));
 const doc = loadOpenApi(OPENAPI_PATH);
 
+// Synthetic serve-work ranking seed (NOT-1666): the case JSON carries
+// the full input (clock, tokens, goals, quests, objectives, focus);
+// records are completed with the same defaults work.test.mjs uses and
+// written straight to the repo, because serve-mode objective writes
+// are still stubbed, so the scenario cannot be built over HTTP.
+function seedWorkRanking(repo, spec) {
+  for (const t of spec.tokens ?? []) {
+    repo.putToken({
+      id: t.id ?? `tok-${t.secret}`, leader: t.leader ?? 'mara',
+      label: t.label ?? t.secret, scopes: t.scopes ?? ['read:mara'],
+      session: t.session ?? null, run: null, revoked: false,
+      _secret: t.secret, version: 1,
+    });
+  }
+  for (const g of spec.goals ?? []) {
+    repo.upsertGoal({
+      id: g.id, leader: g.leader ?? g.id.split('/')[0], title: g.title ?? g.id,
+      why: null, priority: null, review_date: null, state: 'active',
+      banner: null, color: null, version: 1, extra: {}, ...g,
+    });
+  }
+  for (const q of spec.quests ?? []) {
+    repo.upsertQuest({
+      id: q.id, leader: q.leader ?? q.id.split('/')[0],
+      goal_id: q.goal_id ?? q.id.split('/').slice(0, 2).join('/'),
+      title: q.title ?? q.id, summary: null, state: 'active',
+      done_when: 'done line', by: null, done: null, version: 1, extra: {}, ...q,
+    });
+  }
+  for (const o of spec.objectives ?? []) {
+    const leader = o.leader ?? o.id.split('/')[0];
+    repo.upsertObjective({
+      id: o.id, leader, title: o.title ?? o.id, label: null,
+      owner: `leader:${leader}`, session: 'claude:main-1', raised_in: 'claude:main-1',
+      status: 'active', waiting_on: 'none', check_by: null,
+      goal_id: null, quest: 'misc', no_goal_reason: null, parent: null,
+      depends_on: [], keys: [], skip: false, action_class: 'internal',
+      done_tier: null, done_check: null, client: null, wake: false,
+      handed_over: false, reported: false, ask: null, asked_at: null,
+      proposal_ids: [], recommendations: null, dealer_issue: null,
+      routine_id: null, routine_firing_id: null, form: 'new',
+      version: 1, extra: {}, ...o,
+    });
+  }
+  if (spec.focus) repo.setFocus(spec.leader ?? 'mara', spec.focus);
+}
+
 test('1 registry enumerates every OpenAPI operation and rejects duplicates', () => {
   const registry = new HandlerRegistry(doc);
   const ids = registry.operationIds();
@@ -179,9 +226,11 @@ test('5 OpenAPI walk regression: scopes, error codes, success and 401/403 per op
 test('6 HTTP contract cases match the frozen Python baseline exactly', async () => {
   assert.ok(cases.http.length >= 10);
   const runCase = async (c) => {
-    const svc = await startService({ mode: c.mode ?? 'fake' });
+    const clock = c.seedWorkRanking?.clock ? new FixedClock(c.seedWorkRanking.clock) : undefined;
+    const svc = await startService({ mode: c.mode ?? 'fake', ...(clock ? { clock } : {}) });
     try {
       if (c.seed === 'two-leaders') seedTwoLeaders(svc.repo);
+      if (c.seedWorkRanking) seedWorkRanking(svc.repo, c.seedWorkRanking);
       if (c.seed === 'two-leaders-revoked') {
         seedTwoLeaders(svc.repo);
         const tok = svc.repo.getToken('tok-mara-read');

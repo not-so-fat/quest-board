@@ -18,12 +18,13 @@
 // for goals, quests and focus (leader ownership of the named goal /
 // quest / focus entries, quest-update mutability, and the owner
 // quote requirement); the leader-ownership checks are boundary
-// rules in both modes. Serve-mode reads use the ServiceHandlers
-// projections: getObjectiveContext is leader-scoped and carries
-// grades, and getBoard carries focus/focus_diagnostics/signals/
-// signal_state plus the derived quest/objective fields. getWork
-// carries quest_close rows in both modes (FakeHandlers parity; the
-// serve dispatcher stamps the same field). Cross-cutting checks
+// rules in both modes. Serve-mode reads are the work.py /
+// service.py projections in work.mjs (getWork ranking and groups,
+// outstanding-owner-ask projection, leader-scoped context with the
+// dispatchable verdict and grades, active-only claims, and the
+// transactional board with focus/signals/derived fields), each
+// over one atomic read snapshot. Fake mode keeps the
+// FakeHandlers projections. Cross-cutting checks
 // (auth, scopes, session, idempotency, If-Match, request/response
 // validation) live in http.mjs, before/after dispatch, as in Python.
 
@@ -54,6 +55,9 @@ function wirePayload(ctx, body) {
   }
   return body?.payload;
 }
+import {
+  serveGetAsks, serveGetBoard, serveGetObjectiveContext, serveGetWork, serveListClaims,
+} from './work.mjs';
 
 export const STUB_OPERATIONS = Object.freeze([
   'acceptAttempt', 'acceptObjective', 'addEvidence', 'answerObjective',
@@ -95,18 +99,6 @@ function nextNumbered(ids, prefix) {
 function objectiveOr404(repo, oid) {
   const obj = repo.getObjective(oid);
   if (!obj) throw new ApiError(404, 'not_found', `objective ${oid} not found`, 'id');
-  return obj;
-}
-
-// Serve-mode scoping (ServiceHandlers._objective_in_leader): an
-// objective owned by another leader is a 404 in this leader's
-// namespace, never its record.
-function objectiveInLeader(repo, ctx) {
-  const obj = objectiveOr404(repo, ctx.params.id);
-  const leader = ctx.params.l;
-  if (leader && obj.leader !== leader) {
-    throw new ApiError(404, 'not_found', 'objective not found', 'id');
-  }
   return obj;
 }
 
@@ -199,133 +191,6 @@ function validateMergedCheck(record) {
   }
 }
 
-// Serve-mode board projection, port of ServiceHandlers.getBoard in
-// service.py: one transaction over committed state plus stored
-// signals at one revision; goals carry only wire fields (mapped
-// state, no leader/version), quests gain status/group/signal_state/
-// evidence, objectives gain signal_state, done quests/objectives
-// are summarized, and objectives without a goal land in the
-// snapshot-only unlinked bucket instead of being hidden. The fake
-// projection stays in getBoard above for fake mode.
-function serveBoard(repo, clock, leader, etag) {
-  return repo.atomic(() => {
-    const revision = repo.revision;
-    const goals = repo.listGoals(leader);
-    const quests = repo.listQuests(leader);
-    const objectives = repo.listObjectives(leader);
-    const signals = repo.listSignals()
-      .filter((s) => s.leader === leader || s.leader == null);
-    const focusSetting = repo.getSetting('focus_history', leader) ?? {};
-    const focusRec = repo.getFocus(leader) ?? {};
-    const sigBy = new Map(signals.map((s) => [JSON.stringify([s.kind, s.key]), s]));
-
-    function signalState(kind, key) {
-      if (!key) return 'unknown';
-      const sig = sigBy.get(JSON.stringify([kind, key]));
-      if (sig == null) return 'unknown';
-      const b = sig.body ?? {};
-      return String(b.state || b.status || 'known');
-    }
-
-    function objectiveSignal(obj) {
-      const run = obj.run || obj.extra?.run;
-      if (run) return signalState('run', run);
-      if (obj.dealer_issue) return signalState('dealer-issue', obj.dealer_issue);
-      return 'unknown';
-    }
-
-    function objectiveEntry(obj) {
-      const oe = clean(obj);
-      if (oe.detail == null) delete oe.detail;
-      oe.signal_state = objectiveSignal(obj);
-      return oe;
-    }
-
-    function doneEntry(obj) {
-      const de = { id: obj.id, title: obj.title };
-      if (typeof obj.extra?.done_date === 'string') de.date = obj.extra.done_date;
-      return de;
-    }
-
-    const goalStates = { active: 'active', inactive: 'paused', done: 'done', paused: 'paused' };
-    const boardGoals = [];
-    for (const goal of goals) {
-      const entry = { id: goal.id, title: goal.title };
-      if (typeof goal.why === 'string') entry.why = goal.why;
-      if (Number.isInteger(goal.priority) || typeof goal.priority === 'bigint') entry.priority = goal.priority;
-      const mapped = goalStates[goal.state];
-      if (mapped) entry.state = mapped;
-      if (typeof goal.banner === 'string') entry.banner = goal.banner;
-      if (typeof goal.color === 'string') entry.color = goal.color;
-      const qentries = [];
-      for (const quest of quests) {
-        if (quest.goal_id !== goal.id) continue;
-        const qe = clean(quest);
-        delete qe.detail;
-        qe.status = quest.state === undefined ? 'active' : quest.state;
-        qe.group = quest.state === 'done' ? 'done' : 'left-to-do';
-        qe.signal_state = signalState('run', quest.id);
-        const evBodies = [];
-        for (const obj of objectives) {
-          if (obj.quest === quest.id) {
-            for (const ev of repo.listObjectiveEvents(obj.id, 'evidence')) {
-              if (typeof ev.body === 'string') evBodies.push(ev.body);
-            }
-          }
-        }
-        qe.evidence = evBodies.slice(0, 20);
-        qentries.push(qe);
-      }
-      entry.quests = qentries;
-      const oentries = [];
-      const doneEntries = [];
-      for (const obj of objectives) {
-        if (obj.goal_id !== goal.id) continue;
-        oentries.push(objectiveEntry(obj));
-        if (obj.status === 'done') doneEntries.push(doneEntry(obj));
-      }
-      entry.objectives = oentries;
-      entry.done = doneEntries;
-      boardGoals.push(entry);
-    }
-    // Objectives without a goal still belong on the board, in a
-    // snapshot-only bucket marked unlinked (no such goal exists in
-    // the store); appended only when unlinked rows exist, so every
-    // objective id appears exactly once.
-    const goalIds = new Set(goals.map((g) => g.id));
-    const unlinked = objectives.filter((o) => !goalIds.has(o.goal_id));
-    if (unlinked.length > 0) {
-      const bucketId = goalIds.has('none') ? `${leader}/none` : 'none';
-      boardGoals.push({
-        id: bucketId,
-        title: 'No goal',
-        unlinked: true,
-        quests: [],
-        objectives: unlinked.map(objectiveEntry),
-        done: unlinked.filter((o) => o.status === 'done').map(doneEntry),
-      });
-    }
-    const body = {
-      schema: 'quest-board-snapshot/1',
-      generated_at: clock.nowIso(),
-      leader, revision,
-      goals: boardGoals,
-      focus: focusRec.focus ?? [],
-      focus_diagnostics: focusSetting.diagnostics ?? [],
-      signals: [],
-      signal_state: signals.length === 0 ? 'unknown' : 'known',
-    };
-    for (const sig of signals) {
-      body.signals.push({
-        kind: sig.kind ?? null, key: sig.key ?? null,
-        state: signalState(sig.kind, sig.key),
-        observed_at: sig.observed_at ?? null,
-      });
-    }
-    return [200, body, { ETag: etag }];
-  });
-}
-
 export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) {
   if (!['fake', 'serve'].includes(mode)) {
     throw new Error(`createHandlers: unknown mode ${mode} (expected fake|serve)`);
@@ -361,13 +226,13 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       return [200, clean(objectiveOr404(repo, ctx.params.id)), {}];
     },
     getObjectiveContext(ctx) {
-      // Serve mode is the ServiceHandlers port: leader-scoped (a
-      // cross-leader read is a 404, never the other leader's record)
-      // and carries the grades list. Fake mode keeps the
-      // FakeHandlers shape (unscoped, no grades key).
-      const obj = serve
-        ? objectiveInLeader(repo, ctx)
-        : objectiveOr404(repo, ctx.params.id);
+      // Serve mode is the work.py/ServiceHandlers port in work.mjs:
+      // leader-scoped (a cross-leader read is a 404, never the other
+      // leader's record), carrying grades plus the dispatchable
+      // verdict. Fake mode keeps the FakeHandlers shape (unscoped,
+      // no grades key).
+      if (serve) return serveGetObjectiveContext(repo, clock, ctx.params.l, ctx.params.id);
+      const obj = objectiveOr404(repo, ctx.params.id);
       const goal = obj.goal_id ? repo.getGoal(obj.goal_id) : null;
       const quest = obj.quest ? repo.getQuest(obj.quest) : null;
       const deps = (obj.depends_on ?? []).map((d) => repo.getObjective(d)).filter(Boolean);
@@ -381,21 +246,14 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         claims: repo.listClaims().filter((c) => c.objective_id === obj.id).map(clean),
         depends_on: deps.map(clean),
       };
-      if (serve) {
-        body.grades = repo.listObjectiveEvents(obj.id, 'grade').map(clean);
-        // Keep the Python serve key order: grades after answers.
-        const ordered = {};
-        for (const k of ['objective', 'goal', 'quest', 'evidence', 'answers', 'grades', 'attempts', 'claims', 'depends_on']) {
-          ordered[k] = body[k];
-        }
-        return [200, ordered, {}];
-      }
       return [200, body, {}];
     },
     getWork(ctx) {
       const leader = ctx.params.l;
-      // quest_close rows ship in both modes (FakeHandlers parity;
-      // the Python serve dispatcher stamps the same field).
+      // Serve mode is the work.py ranking projection (work.mjs);
+      // fake mode keeps the FakeHandlers shape below.
+      if (serve) return serveGetWork(repo, clock, leader, ctx.token);
+      // quest_close rows ship in both modes (FakeHandlers parity).
       const questClose = questCloseRows(repo, leader, clock.todayIso());
       const override = repo.getSetting('work', leader);
       if (override) {
@@ -416,6 +274,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     },
     getAsks(ctx) {
       const leader = ctx.params.l;
+      if (serve) return serveGetAsks(repo, clock, leader, ctx.token);
       const asks = [];
       for (const o of repo.listObjectives(leader)) {
         if (o.ask && !['done', 'canceled'].includes(o.status)) {
@@ -429,9 +288,9 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     },
     getBoard(ctx) {
       const leader = ctx.params.l;
+      if (serve) return serveGetBoard(repo, clock, leader, ctx.headers['if-none-match']);
       const etag = `"${repo.revision}"`;
       if (ctx.headers['if-none-match'] === etag) return [304, {}, { ETag: etag }];
-      if (serve) return serveBoard(repo, clock, leader, etag);
       const override = repo.getSetting('board', leader);
       if (override) {
         const body = clean(override);
@@ -452,6 +311,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       }, { ETag: etag }];
     },
     listClaims(ctx) {
+      if (serve) return serveListClaims(repo, clock, ctx.token, ctx.query.key?.[0] ?? null);
       const leader = (ctx.token.scopes ?? []).includes('admin') ? null : (ctx.token.leader ?? null);
       const key = ctx.query.key?.[0] ?? null;
       return [200, { items: repo.listClaims(leader, key).map(clean), revision: repo.revision }, {}];
