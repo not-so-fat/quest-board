@@ -6,6 +6,157 @@
 // print as integers, matching the int-typed CLI flags and the
 // integer-valued JSON fields the service returns. JS object key
 // order is insertion order for the non-numeric keys used here.
+//
+// Python's json.loads distinguishes int from float by spelling:
+// `1` is an int, `1.0`/`1e2` are floats, and dumps prints floats
+// with a decimal point (`1.0`, `100.0`). JSON.parse erases that
+// distinction (1.0 -> JS 1), so parsePythonJson parses with a small
+// dedicated parser: float-spelled numbers become PythonFloat
+// wrappers, ints beyond the safe range become BigInt (Python ints
+// are arbitrary precision), everything else stays plain JS values.
+// PythonFloat values dump through the float formatter below.
+
+// A JSON number Python would type as float, kept distinct from int.
+export class PythonFloat {
+  constructor(value) {
+    this.value = value;
+  }
+}
+
+// Python repr(float) for a JS number such as 1e-07 or 100.0; also
+// used for PythonFloat values (which may be integral or non-finite).
+export function pythonFloatRepr(value) {
+  if (Number.isNaN(value)) return 'NaN';
+  if (value === Infinity) return 'Infinity';
+  if (value === -Infinity) return '-Infinity';
+  return formatPythonFloat(value);
+}
+
+// Minimal JSON parser mirroring Python json.loads number typing
+// (and its NaN/Infinity/-Infinity literals). Throws SyntaxError on
+// invalid input, like JSON.parse.
+export function parsePythonJson(text) {
+  const src = String(text);
+  let pos = 0;
+  const fail = (msg) => { throw new SyntaxError(`${msg} at position ${pos}`); };
+  const skipWs = () => {
+    while (pos < src.length && (src[pos] === ' ' || src[pos] === '\t' || src[pos] === '\n' || src[pos] === '\r')) pos += 1;
+  };
+  function parseString() {
+    pos += 1; // opening quote
+    let out = '';
+    while (pos < src.length) {
+      const ch = src[pos];
+      if (ch === '"') { pos += 1; return out; }
+      if (ch === '\\') {
+        pos += 1;
+        const esc = src[pos];
+        pos += 1;
+        if (esc === '"') out += '"';
+        else if (esc === '\\') out += '\\';
+        else if (esc === '/') out += '/';
+        else if (esc === 'b') out += '\b';
+        else if (esc === 'f') out += '\f';
+        else if (esc === 'n') out += '\n';
+        else if (esc === 'r') out += '\r';
+        else if (esc === 't') out += '\t';
+        else if (esc === 'u') {
+          const hex = src.slice(pos, pos + 4);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail('Invalid \\uXXXX escape');
+          pos += 4;
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+        } else fail(`Invalid escape '\\${esc ?? ''}'`);
+        continue;
+      }
+      if (ch.charCodeAt(0) < 0x20) fail('Invalid control character in string');
+      out += ch;
+      pos += 1;
+    }
+    fail('Unterminated string');
+    return out; // unreachable
+  }
+  function parseNumber() {
+    const start = pos;
+    if (src[pos] === '-') pos += 1;
+    if (src[pos] === '0') pos += 1;
+    else if (src[pos] >= '1' && src[pos] <= '9') {
+      while (src[pos] >= '0' && src[pos] <= '9') pos += 1;
+    } else fail('Invalid number');
+    let isFloat = false;
+    if (src[pos] === '.') {
+      isFloat = true;
+      pos += 1;
+      if (!(src[pos] >= '0' && src[pos] <= '9')) fail('Invalid number');
+      while (src[pos] >= '0' && src[pos] <= '9') pos += 1;
+    }
+    if (src[pos] === 'e' || src[pos] === 'E') {
+      isFloat = true;
+      pos += 1;
+      if (src[pos] === '+' || src[pos] === '-') pos += 1;
+      if (!(src[pos] >= '0' && src[pos] <= '9')) fail('Invalid number');
+      while (src[pos] >= '0' && src[pos] <= '9') pos += 1;
+    }
+    const raw = src.slice(start, pos);
+    if (isFloat) return new PythonFloat(Number(raw));
+    const num = Number(raw);
+    // Python ints are arbitrary precision: keep the exact digits
+    // when JS would round them away.
+    return Number.isSafeInteger(num) ? num : BigInt(raw);
+  }
+  function parseValue() {
+    skipWs();
+    const ch = src[pos];
+    if (ch === '{') {
+      pos += 1;
+      const obj = {};
+      skipWs();
+      if (src[pos] === '}') { pos += 1; return obj; }
+      for (;;) {
+        skipWs();
+        if (src[pos] !== '"') fail('Expected object key');
+        const key = parseString();
+        skipWs();
+        if (src[pos] !== ':') fail(`Expected ':'`);
+        pos += 1;
+        const value = parseValue();
+        Object.defineProperty(obj, key, {
+          value, enumerable: true, writable: true, configurable: true,
+        });
+        skipWs();
+        if (src[pos] === ',') { pos += 1; continue; }
+        if (src[pos] === '}') { pos += 1; return obj; }
+        fail(`Expected ',' or '}'`);
+      }
+    }
+    if (ch === '[') {
+      pos += 1;
+      const arr = [];
+      skipWs();
+      if (src[pos] === ']') { pos += 1; return arr; }
+      for (;;) {
+        arr.push(parseValue());
+        skipWs();
+        if (src[pos] === ',') { pos += 1; continue; }
+        if (src[pos] === ']') { pos += 1; return arr; }
+        fail(`Expected ',' or ']'`);
+      }
+    }
+    if (ch === '"') return parseString();
+    if (src.startsWith('true', pos)) { pos += 4; return true; }
+    if (src.startsWith('false', pos)) { pos += 5; return false; }
+    if (src.startsWith('null', pos)) { pos += 4; return null; }
+    if (src.startsWith('NaN', pos)) { pos += 3; return new PythonFloat(NaN); }
+    if (src.startsWith('Infinity', pos)) { pos += 8; return new PythonFloat(Infinity); }
+    if (src.startsWith('-Infinity', pos)) { pos += 9; return new PythonFloat(-Infinity); }
+    if (ch === '-' || (ch >= '0' && ch <= '9')) return parseNumber();
+    fail(`Unexpected token '${ch ?? ''}'`);
+    return null; // unreachable
+  }
+  const value = parseValue();
+  skipWs();
+  if (pos !== src.length) fail('Extra data');
+  return value;
+}
 
 function escapeString(value) {
   let out = '"';
@@ -69,6 +220,7 @@ function formatPythonFloat(value) {
 }
 
 export function pythonJsonDumps(value) {
+  if (value instanceof PythonFloat) return pythonFloatRepr(value.value);
   if (value === null || value === undefined) return 'null';
   if (value === true) return 'true';
   if (value === false) return 'false';

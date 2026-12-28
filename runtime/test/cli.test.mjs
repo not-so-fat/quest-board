@@ -107,6 +107,10 @@ test('2 result submission: stdin, --check fields, --input, --run override', asyn
   const nonObject = await check('123');
   assert.equal(nonObject.code, 1);
   assert.equal(nonObject.stderr, 'invalid agent-result/1 at /: expected type object, got int\n');
+  // Python json.loads keeps 1.0 a float (not int 1) for diagnostics.
+  const floatPayload = await check('1.0');
+  assert.equal(floatPayload.code, 1);
+  assert.equal(floatPayload.stderr, 'invalid agent-result/1 at /: expected type object, got float\n');
   const notJson = await check('not json');
   assert.equal(notJson.code, 2);
   assert.equal(notJson.stderr, 'invalid agent-result/1 at /: input is not valid JSON\n');
@@ -133,6 +137,14 @@ test('2 result submission: stdin, --check fields, --input, --run override', asyn
     Authorization: 'Bearer qs-run',
     'Idempotency-Key': 'res-1',
   });
+  // Stdin floats keep Python spelling on the wire: 1.0 stays 1.0, int 1 bare.
+  const floatSubmitted = await runFixture(
+    ['--token', 'qs-run', 'result', 'submit', '--idempotency-key', 'res-float'],
+    { status: 201, body: { run: 'r1' } },
+    { stdinText: '{"schema":"agent-result/1","run":"r1","status":"complete","summary":"ok","ratio":1.0,"count":1}' });
+  assert.equal(floatSubmitted.code, 0, floatSubmitted.stderr);
+  assert.equal(floatSubmitted.requests[0].body,
+    '{"schema": "agent-result/1", "run": "r1", "status": "complete", "summary": "ok", "ratio": 1.0, "count": 1}');
   // --run overrides body.run for the path only.
   const overridden = await runFixture(
     ['--token', 'qs-run', 'result', 'submit', '--run', 'r-other'],
@@ -311,6 +323,19 @@ test('5 body collection: flag mapping, --set parsing, special bodies', async () 
   assert.equal(req.body, '{"title": "h\\u00e9llo \\ud83d\\ude00", "note": "caf\\u00e9", '
     + '"ratio": 1.5, "tiny": 1e-07}');
   assert.deepEqual(bodyOf(req), { title: 'héllo 😀', note: 'café', ratio: 1.5, tiny: 1e-7 });
+  // Python distinguishes int 1 from float 1.0 through loads/dumps:
+  // integral floats keep their `.0` Python spelling in request bytes
+  // (1e2 -> 100.0), ints stay bare, nested and big values included.
+  req = await run([...tok, 'goals', 'create', '--leader', 'mara',
+    '--set', 'ratio=1.0', '--set', 'count=1', '--set', 'exp=1e2', '--set', 'zero=0.0',
+    '--set', 'nested={"x":1.0,"y":[1.0,2]}', '--set', 'big=12345678901234567890']);
+  assert.equal(req.body, '{"ratio": 1.0, "count": 1, "exp": 100.0, "zero": 0.0, '
+    + '"nested": {"x": 1.0, "y": [1.0, 2]}, "big": 12345678901234567890}');
+  // A recorded response containing 1.0 prints with Python spelling on stdout.
+  const floatResp = await runFixture([...tok, 'goals', 'list', '--leader', 'mara'],
+    { status: 200, text: '{"ratio": 1.0, "nested": {"x": 1.0}, "items": [1.0, 1]}' });
+  assert.equal(floatResp.code, 0, floatResp.stderr);
+  assert.equal(floatResp.stdout, '{"ratio": 1.0, "nested": {"x": 1.0}, "items": [1.0, 1]}\n');
 });
 
 test('6 retry keys and If-Match: passthrough, auto-generation, GET/token suppression', async () => {

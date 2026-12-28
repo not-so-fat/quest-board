@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { pythonJsonDumps } from './python-json.mjs';
+import { parsePythonJson, pythonJsonDumps } from './python-json.mjs';
 
 export class QuestApiError extends Error {
   constructor(status, code, message, field = null) {
@@ -227,7 +227,9 @@ export class QuestClient {
     else if (res.body != null) raw = typeof res.body === 'string' ? res.body : JSON.stringify(res.body);
     let parsed = {};
     if (raw) {
-      try { parsed = JSON.parse(raw); } catch { parsed = { raw }; }
+      // Python json.loads: 1.0 stays a float so CLI stdout spells it
+      // 1.0 (see parsePythonJson), while 1 stays an int.
+      try { parsed = parsePythonJson(raw); } catch { parsed = { raw }; }
     }
     if (res.status >= 400) {
       throw new QuestApiError(

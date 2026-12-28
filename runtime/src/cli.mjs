@@ -16,7 +16,7 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { QuestApiError, QuestClient, QuestTransportError } from './client.mjs';
 import { SchemaValidator } from './validation.mjs';
-import { pythonJsonDumps } from './python-json.mjs';
+import { parsePythonJson, PythonFloat, pythonJsonDumps } from './python-json.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RESULT_SCHEMA_PATH = resolve(here, '../../schema/agent-result-1.schema.json');
@@ -597,7 +597,8 @@ export function collectBody(flags, group, action) {
     const eq = item.indexOf('=');
     const key = eq >= 0 ? item.slice(0, eq) : item;
     const raw = eq >= 0 ? item.slice(eq + 1) : '';
-    try { body[key] = JSON.parse(raw); } catch { body[key] = raw; }
+    // Python: json.loads(raw) — 1.0 stays a float, 1 stays an int.
+    try { body[key] = parsePythonJson(raw); } catch { body[key] = raw; }
   }
   return body;
 }
@@ -782,7 +783,8 @@ export async function runQuest(argv, {
     }
     let payload;
     try {
-      payload = JSON.parse(raw);
+      // Python json.loads: float spellings (1.0, 1e2) stay floats.
+      payload = parsePythonJson(raw);
     } catch {
       writeStderr('invalid agent-result/1 at /: input is not valid JSON\n');
       return 2;
@@ -795,8 +797,15 @@ export async function runQuest(argv, {
       }
       return errors.length ? 1 : 0;
     }
-    const isObject = payload !== null && typeof payload === 'object' && !Array.isArray(payload);
-    const run = flags.run || (isObject ? payload.run : null);
+    const isObject = payload !== null && typeof payload === 'object' && !Array.isArray(payload) && !(payload instanceof PythonFloat);
+    // Python path interpolation of a numeric run spells it as dumps
+    // would (1.0 stays 1.0); falsy numbers count as no run.
+    const runText = (v) => {
+      if (v instanceof PythonFloat) return (v.value === 0 || Number.isNaN(v.value)) ? v : pythonJsonDumps(v);
+      if (typeof v === 'bigint') return v === 0n ? v : String(v);
+      return v;
+    };
+    const run = flags.run || (isObject ? runText(payload.run) : null);
     if (!run) {
       writeStderr('invalid agent-result/1 at /run: run required (--run or body.run)\n');
       return 2;
