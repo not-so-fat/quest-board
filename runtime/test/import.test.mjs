@@ -28,7 +28,9 @@
 // seeding keep staged-import big ints and integral floats exact), plus
 // a repair-round-6 regression (test 20: an imported big-int goal
 // priority keeps its Python work ordering instead of collapsing to
-// the invalid-priority fallback). Run:
+// the invalid-priority fallback), plus a repair-round-7 regression
+// (test 21: the same BigInt priority is accepted by board-snapshot
+// validation, as Python isinstance(int) accepts it). Run:
 //   node --test runtime/test/import.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -43,6 +45,7 @@ import {
 } from '../src/harness.mjs';
 import { pythonJsonDumpsSorted } from '../src/import-staging.mjs';
 import { parsePythonJson } from '../src/python-json.mjs';
+import { adaptBoard, validateSnapshot } from '../src/board-snapshot.mjs';
 import { loadOpenApi } from '../src/registry.mjs';
 
 const ADMIN = 'qs-fixture-jin-admin';
@@ -1229,4 +1232,31 @@ test('20 imported big-int goal priority keeps its work ordering (repair round 6)
   } finally {
     await svc.close();
   }
+});
+
+test('21 big-int goal priority passes board-snapshot validation (repair round 7)', () => {
+  // The same imported BigInt priority that sortKeyOf ranks (test 20)
+  // reaches the board snapshot validator in-memory (getBoard carries
+  // it as BigInt, work.mjs:1090). Python isinstance(prio, int) accepts
+  // it, so validation must accept it and preserve it exactly instead
+  // of throwing "priority must be an integer".
+  const goal = (priority) => ({
+    id: 'mara/GA', title: 'Big priority goal', state: 'active', priority,
+    objectives: [], quests: [], done: [],
+  });
+  const board = (priority) => adaptBoard({
+    schema: 'quest-board-snapshot/1',
+    generated_at: '2026-01-15T12:00:00-08:00',
+    leader: 'mara',
+    goals: [goal(priority)],
+  });
+  const ok = validateSnapshot(board(9007199254740993n));
+  assert.equal(ok.goals[0].priority, 9007199254740993n);
+  // Adjacent integer shapes keep their Python semantics: a plain
+  // integer and a boolean (isinstance(True, int) in Python) pass,
+  // while a fractional number or a string is still refused.
+  assert.equal(validateSnapshot(board(10000)).goals[0].priority, 10000);
+  assert.equal(validateSnapshot(board(true)).goals[0].priority, true);
+  assert.throws(() => validateSnapshot(board(1.5)), /priority must be an integer/);
+  assert.throws(() => validateSnapshot(board('9007199254740993')), /priority must be an integer/);
 });

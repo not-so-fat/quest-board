@@ -34,11 +34,8 @@ runtime/
     http.mjs            routing + cross-cutting boundary checks
     fake.mjs            /__fake/* controls, scripted responses, request recording, state loading
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
-<<<<<<< HEAD
     import-staging.mjs  staged import normalization/report + objective import rows (NOT-1654)
-=======
     attempt.mjs         admission + attempt transitions (NOT-1656, work.py port)
->>>>>>> origin/main
     sqlite_repository.mjs node:sqlite adapter over the Python store schema (NOT-1651)
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
@@ -276,13 +273,10 @@ node --test runtime/test/contract.test.mjs
 node --test runtime/test/work.test.mjs
 node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
-<<<<<<< HEAD
 node --test runtime/test/import.test.mjs
-=======
 node --test runtime/test/attempt.test.mjs
 node --test runtime/test/view.test.mjs
 node --test tests/live-board.test.mjs
->>>>>>> origin/main
 node --test runtime/test/store.test.mjs
 # or: cd runtime && npm test
 
@@ -343,7 +337,7 @@ invalid row blocking activation, (8) abort leaving every read
 (including seeded active attempt/claim) unchanged plus state
 guards, (9) a mixed legacy fixture with seeded active attempts
 and claims activating atomically and idempotently with focus
-diagnostics. Current run: 17 tests pass. The repair regressions
+diagnostics. Current run: 21 tests pass. The repair regressions
 cover a `__proto__` leader key, Python float formatting in
 `original_bytes`, and integral-valued float (`1.0`/`-0.0`/`1e2`)
 plus arbitrary-precision int preservation through the HTTP
@@ -351,7 +345,11 @@ parser, typed-object harness bodies and the CLI client — in the
 staged payload and activated records (unknown and known fields,
 memory and SQLite), the CLI's printed output, fake-mode import
 storage, and the Idempotency-Key body hash (a `1` → `1.0` twin
-under one key is a 409 `payload_conflict`, never a cached replay).
+under one key is a 409 `payload_conflict`, never a cached replay),
+and big-int goal priorities keeping their Python work ordering
+(test 20: `9007199254740993` ranks after a `10000` priority, not at
+the `9999` invalid fallback) and passing board-snapshot validation
+(test 21).
 
 `attempt.test.mjs` holds 13 focused NOT-1656 scenarios ported from
 `tests/test_work_view.py` admission/attempt cases: automatic and

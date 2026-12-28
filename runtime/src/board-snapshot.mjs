@@ -125,8 +125,12 @@ function validateGoal(goal, where) {
   }
   const priority = goal.priority;
   // Python isinstance(True, int) is True, so a JSON boolean priority
-  // passes the Python validator; keep that observable behavior.
+  // passes the Python validator; keep that observable behavior. A
+  // BigInt is the Node representation of an arbitrary-precision
+  // Python int (e.g. an imported goal priority beyond the JS safe
+  // range, carried in-memory by getBoard), so it passes too.
   const priorityOk = typeof priority === 'boolean'
+    || typeof priority === 'bigint'
     || (typeof priority === 'number' && Number.isInteger(priority));
   if (priority !== null && priority !== undefined && !priorityOk) {
     throw new SnapshotError(`${where}: priority must be an integer`);
