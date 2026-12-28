@@ -972,6 +972,46 @@ test('13 one read transaction: a write landing mid-read cannot mix revisions; cl
   } finally { await c.svc.close(); }
 });
 
+test('13b absent focus is captured as empty: a focus write landing after capture cannot re-tier the in-flight read', async () => {
+  const c = await makeCase();
+  try {
+    c.addGoal();
+    c.addQuest();
+    c.addObj('mara/O1', { goal_id: 'mara/G1', quest: 'mara/G1/Q1', title: 'Focus probe' });
+    // No focus record exists for mara at capture time. Hijack the
+    // first getSetting call inside the snapshot (which runs after
+    // getFocus has already captured the absence) to set focus
+    // concurrently: the in-flight response must keep the captured
+    // empty focus (tier 3), and only the next read may see tier 2.
+    assert.equal(c.repo.getFocus('mara'), null, 'precondition: focus is absent');
+    const repo = c.repo;
+    const original = repo.getSetting.bind(repo);
+    let fired = false;
+    repo.getSetting = (name, key) => {
+      if (!fired) {
+        fired = true;
+        repo.setFocus('mara', ['mara/G1/Q1']);
+      }
+      return original(name, key);
+    };
+    let w;
+    try {
+      w = await c.work();
+    } finally {
+      repo.getSetting = original;
+    }
+    assert.equal(fired, true, 'concurrent focus write landed during capture');
+    assert.deepEqual(repo.getFocus('mara').focus, ['mara/G1/Q1'], 'focus write really landed');
+    const inflight = c.cand(w, 'mara/O1');
+    assert.ok(inflight, 'objective is a candidate in the in-flight read');
+    assert.equal(inflight.tier, 3, 'captured absent focus stays empty for this read, not reread as tier 2');
+    assert.equal(w.revision < (repo.getFocus('mara').revision ?? Infinity), true,
+      'response revision predates the concurrent focus write');
+    const next = await c.work();
+    assert.equal(c.cand(next, 'mara/O1').tier, 2, 'fresh focus changes the next read');
+  } finally { await c.svc.close(); }
+});
+
 test('14 missing objective context keeps the prior wire message naming the id', async () => {
   const c = await makeCase();
   try {

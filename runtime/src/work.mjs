@@ -237,12 +237,16 @@ class WorkCtx {
   focusFor(leader) {
     // The snapshot captures focus for the request leader; the
     // context reader's leader is that same leader (objectives are
-    // leader-scoped before evaluation).
+    // leader-scoped before evaluation). A captured absence is an
+    // empty focus: never reread the repository here, or a focus
+    // written after the snapshot transaction ended could re-tier
+    // and reorder a response that still carries the earlier
+    // captured revision. No focus was captured for any other
+    // leader either, so it likewise reads as empty in this snapshot.
     if (leader === this.leader && this.focusRec) {
       return [...(this.focusRec.focus ?? [])];
     }
-    const rec = this.repo.getFocus(leader);
-    return rec ? [...(rec.focus ?? [])] : [];
+    return [];
   }
 
   autoStartRec(leader) {
