@@ -13,7 +13,7 @@ from datetime import datetime
 
 from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
 from .errors import ApiError
-from .http_api import FakeHandlers, _clean_record, _next_numbered, _objective_or_404, public_token
+from .http_api import OPENAPI, FakeHandlers, _clean_record, _next_numbered, _objective_or_404, public_token
 from .repository import merge_objective_fields
 
 _PLACEHOLDERS = {"", "?", "...", "todo", "tbd", "wip", "n/a", "none", "null"}
@@ -721,6 +721,19 @@ class ServiceHandlers(FakeHandlers):
                     return signal_state("dealer-issue", obj["dealer_issue"])
                 return "unknown"
 
+            def objective_entry(obj):
+                oe = _clean_record(obj)
+                if oe.get("detail") is None:
+                    oe.pop("detail", None)
+                oe["signal_state"] = objective_signal(obj)
+                return oe
+
+            def done_entry(obj):
+                de = {"id": obj["id"], "title": obj["title"]}
+                if isinstance((obj.get("extra") or {}).get("done_date"), str):
+                    de["date"] = obj["extra"]["done_date"]
+                return de
+
             goal_states = {"active": "active", "inactive": "paused", "done": "done", "paused": "paused"}
             board_goals = []
             for goal in goals:
@@ -759,21 +772,35 @@ class ServiceHandlers(FakeHandlers):
                 for obj in objectives:
                     if obj.get("goal_id") != goal["id"]:
                         continue
-                    oe = _clean_record(obj)
-                    if oe.get("detail") is None:
-                        oe.pop("detail", None)
-                    oe["signal_state"] = objective_signal(obj)
-                    oentries.append(oe)
+                    oentries.append(objective_entry(obj))
                     if obj.get("status") == "done":
-                        de = {"id": obj["id"], "title": obj["title"]}
-                        if isinstance((obj.get("extra") or {}).get("done_date"), str):
-                            de["date"] = obj["extra"]["done_date"]
-                        done_entries.append(de)
+                        done_entries.append(done_entry(obj))
                 entry["objectives"] = oentries
                 entry["done"] = done_entries
                 board_goals.append(entry)
-            # objectives without a goal still belong on the board, never hidden
-            orphan_goals = [g for g in board_goals]
+            # Objectives without a goal (goal_id null or literal "none",
+            # or naming no goal of this leader) still belong on the
+            # board, never hidden. They are exposed in a snapshot-only
+            # bucket marked `unlinked: true` (id "none", title "No
+            # goal"): no such goal exists in the store, and board
+            # readers enumerate it like any other entry's objectives.
+            # The bucket is appended only when unlinked rows exist, so
+            # real goals, their counts and their quests are unaltered,
+            # and every objective id appears exactly once.
+            goal_ids = {goal["id"] for goal in goals}
+            unlinked = [obj for obj in objectives
+                        if obj.get("goal_id") not in goal_ids]
+            if unlinked:
+                bucket_id = "none" if "none" not in goal_ids else f"{leader}/none"
+                board_goals.append({
+                    "id": bucket_id,
+                    "title": "No goal",
+                    "unlinked": True,
+                    "quests": [],
+                    "objectives": [objective_entry(obj) for obj in unlinked],
+                    "done": [done_entry(obj) for obj in unlinked
+                             if obj.get("status") == "done"],
+                })
             body = {
                 "schema": "quest-board-snapshot/1",
                 "generated_at": self.clock.now_iso(),
@@ -789,9 +816,6 @@ class ServiceHandlers(FakeHandlers):
                     "state": signal_state(sig.get("kind"), sig.get("key")),
                     "observed_at": sig.get("observed_at"),
                 })
-            if not any(o.get("goal_id") in (None, "none") for o in objectives):
-                pass
-            del orphan_goals
             return 200, body, {"ETag": etag}
 
     # ---------- tokens (persisted via repository) ----------
@@ -999,6 +1023,12 @@ _STATUS_SYNONYMS = {
 _GOAL_STATE_SYNONYMS = {"paused": "inactive", "archived": "inactive", "complete": "inactive"}
 _OBJECTIVE_STATUSES = {"active", "waiting", "review", "hold", "done", "canceled"}
 _WAITING = {"owner", "run", "other", "none"}
+# The OpenAPI enum for Objective.action_class (null/absent stay valid):
+# an unsupported class reaching storage fails response validation on
+# every leader read, so staging rejects it into the invalid-row report.
+_ACTION_CLASSES = tuple(
+    v for v in OPENAPI["components"]["schemas"]["Objective"]["properties"]["action_class"]["enum"]
+    if v is not None)
 
 
 def _normalize_row(kind, row, leader, report):
@@ -1090,6 +1120,10 @@ def _stage_import(repo, payload, default_leader):
             if o.get("status", "active") not in _OBJECTIVE_STATUSES:
                 bad = True
             if o.get("waiting_on", "none") not in _WAITING:
+                bad = True
+            # action_class (after legacy-alias normalization above) must
+            # stay inside the OpenAPI enum; absent/null are valid
+            if o.get("action_class") is not None and o.get("action_class") not in _ACTION_CLASSES:
                 bad = True
             # Referential rules (quest exists, quest under goal, goal
             # active, `none` reason) are record-validity rules enforced
