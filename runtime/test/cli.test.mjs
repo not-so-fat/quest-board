@@ -409,6 +409,22 @@ test('7 invalid flags and usage errors exit 2 with exact Python stderr and no re
     [['goals', 'create', '--leader', 'mara', '--after', '3'], unrecognized('--after 3')],
     [['result', 'submit', '--leader', 'mara', '--check'], unrecognized('--leader mara')],
     [['goals', 'list', '--leader', 'mara', 'extra-positional'], unrecognized('extra-positional')],
+    // CPython spells the help action `-h/--help` in error diagnostics
+    // (the options listing keeps `-h, --help`).
+    [['--help=1'], `${TOP_USAGE}\nquest: error: argument -h/--help: ignored explicit argument '1'\n`],
+    [['goals', '--help=1'], `usage: quest goals [-h] {list,create,change} ...\nquest goals: error: argument -h/--help: ignored explicit argument '1'\n`],
+    [['goals', 'list', '--help=1'], `${GOALS_LIST_USAGE}\nquest goals list: error: argument -h/--help: ignored explicit argument '1'\n`],
+    [['result', 'submit', '--chec=1'], 'usage: quest result submit [-h] [--check] [--run RUN] [--input INPUT]\n'
+      + '                           [--idempotency-key IDEMPOTENCY_KEY]\n'
+      + "quest result submit: error: argument --check: ignored explicit argument '1'\n"],
+    // Python int() accepts surrounding whitespace, single underscores
+    // between digits, and non-ASCII decimal digits.
+    [['goals', 'create', '--leader', 'mara', '--priority', ' 3 ', '--bogus'], unrecognized('--bogus')],
+    [['goals', 'create', '--leader', 'mara', '--priority', '1_0', '--bogus'], unrecognized('--bogus')],
+    [['goals', 'create', '--leader', 'mara', '--priority', '١٢', '--bogus'], unrecognized('--bogus')],
+    [['goals', 'create', '--leader', 'mara', '--priority', '1__0'], `${GOALS_CREATE_USAGE}\nquest goals create: error: argument --priority: invalid int value: '1__0'\n`],
+    [['goals', 'create', '--leader', 'mara', '--priority', '_10'], `${GOALS_CREATE_USAGE}\nquest goals create: error: argument --priority: invalid int value: '_10'\n`],
+    [['goals', 'create', '--leader', 'mara', '--priority', '10_'], `${GOALS_CREATE_USAGE}\nquest goals create: error: argument --priority: invalid int value: '10_'\n`],
   ];
   for (const [argv, expectedStderr] of cases) {
     const r = await runFixture(argv, { status: 200, body: { ok: true } });
@@ -419,6 +435,12 @@ test('7 invalid flags and usage errors exit 2 with exact Python stderr and no re
   }
   // The --token case above follows Python (the flag's value is echoed as
   // an unrecognized argument); it is a fixture-only synthetic value.
+  // Accepted Python int spellings normalize to the same wire value.
+  const spaced = await runFixture(
+    ['--token', 'qs-write', 'goals', 'create', '--leader', 'mara', '--priority', ' 1_0 '],
+    { status: 200, body: { ok: true } });
+  assert.equal(spaced.code, 0, spaced.stderr);
+  assert.deepEqual(bodyOf(spaced.requests[0]), { priority: 10 });
   // An unreadable token file is a runtime error, not usage: clean stderr.
   const noFile = await runFixture(
     ['--token-file', '/tmp/definitely-no-token-file-quest', 'goals', 'list', '--leader', 'mara'],
@@ -442,7 +464,9 @@ test('8 unavailable service exits 2 without credentials; refusal exits 1', async
     ['--base-url', 'http://127.0.0.1:1', '--token', 'qs-nope', 'goals', 'list', '--leader', 'mara']);
   assert.equal(proc.status, 2, proc.stdout + proc.stderr);
   assert.equal(proc.stdout, '');
-  assert.ok(proc.stderr.includes('quest:'));
+  // Python surfaces str(OSError) from the failed connect; match it exactly.
+  const refusedErrno = process.platform === 'darwin' ? 61 : 111;
+  assert.equal(proc.stderr, `quest: [Errno ${refusedErrno}] Connection refused\n`);
   assert.ok(!proc.stderr.includes('qs-nope'));
   assert.ok(!/ExperimentalWarning|sqlite/i.test(proc.stderr), proc.stderr);
 });
@@ -606,6 +630,9 @@ test('12 stdin is decided by parsing argv first: abbreviations, --input, --help'
   assert.equal(shouldReadStdin(['result', 'submit', '--inp', 'file.json']), false);
   assert.equal(shouldReadStdin(['result', 'submit', '--input=file.json']), false);
   assert.equal(shouldReadStdin(['result', 'submit', '--input']), false);
+  assert.equal(shouldReadStdin(['--base=http://127.0.0.1:8765', 'result', 'submit']), true);
+  // Empty --input is falsy in cli.py (`if args.input`), so stdin is read.
+  assert.equal(shouldReadStdin(['result', 'submit', '--input=']), true);
   // Help and usage errors never read stdin.
   assert.equal(shouldReadStdin(['result', 'submit', '--help']), false);
   assert.equal(shouldReadStdin(['result', '--help']), false);
@@ -635,4 +662,17 @@ test('12 stdin is decided by parsing argv first: abbreviations, --input, --help'
   assert.equal(fromFile.timedOut, false, 'result submit --inp waited on stdin');
   assert.equal(fromFile.status, 0, fromFile.stdout + fromFile.stderr);
   assert.equal(fromFile.stderr, '');
+
+  // Abbreviated global + abbreviated --input together still skip stdin,
+  // and a missing --input value is a usage error before any stdin read.
+  const prefixed = await runCliOpenStdin('bin/quest.mjs',
+    ['--base', 'http://127.0.0.1:1', 'result', 'submit', '--inp', inputPath, '--check']);
+  assert.equal(prefixed.timedOut, false, '--base result submit --inp waited on stdin');
+  assert.equal(prefixed.status, 0, prefixed.stdout + prefixed.stderr);
+  assert.equal(prefixed.stderr, '');
+  const missingValue = await runCliOpenStdin('bin/quest.mjs', ['result', 'submit', '--input']);
+  assert.equal(missingValue.timedOut, false, 'result submit --input waited on stdin');
+  assert.equal(missingValue.status, 2, missingValue.stdout + missingValue.stderr);
+  assert.equal(missingValue.stdout, '');
+  assert.ok(missingValue.stderr.endsWith('quest result submit: error: argument --input: expected one argument\n'), missingValue.stderr);
 });

@@ -257,6 +257,59 @@ class UsageError extends Error {
   }
 }
 
+// CPython int() syntax: surrounding whitespace, an optional sign,
+// single underscores between digits, and any Unicode decimal digit
+// (Nd ranges below are the code points whose digit value is 0; each
+// run of ten consecutive Nd code points counts 0-9).
+const ND_ZERO_STARTS = [
+  48, 1632, 1776, 1984, 2406, 2534, 2662, 2790, 2918, 3046, 3174, 3302,
+  3430, 3558, 3664, 3792, 3872, 4160, 4240, 6112, 6160, 6470, 6608, 6784,
+  6800, 6992, 7088, 7232, 7248, 42528, 43216, 43264, 43472, 43504,
+  43600, 44016, 65296, 66720, 68912, 69734, 69872, 69942, 70096, 70384,
+  70736, 70864, 71248, 71360, 71472, 71904, 72016, 72784, 73040, 73120,
+  73552, 92768, 92864, 93008, 120782, 120792, 120802, 120812, 120822,
+  123200, 123632, 124144, 125264, 130032,
+];
+
+function decimalDigitValue(char) {
+  const cp = char.codePointAt(0);
+  if (cp >= 48 && cp <= 57) return String(cp - 48);
+  for (const start of ND_ZERO_STARTS) {
+    if (cp >= start && cp < start + 10) return String(cp - start);
+    if (start > cp) break;
+  }
+  return null;
+}
+
+// Returns the numeric value, or null when CPython's int() would raise.
+function parsePythonInt(value) {
+  let rest = value.trim();
+  let sign = '';
+  if (rest.startsWith('+') || rest.startsWith('-')) {
+    sign = rest.startsWith('-') ? '-' : '';
+    rest = rest.slice(1);
+  }
+  if (!rest) return null;
+  let digits = '';
+  let prevDigit = false;
+  let prevUnderscore = false;
+  for (const char of rest) {
+    if (char === '_') {
+      if (!prevDigit || prevUnderscore) return null;
+      prevDigit = false;
+      prevUnderscore = true;
+      continue;
+    }
+    const digit = decimalDigitValue(char);
+    if (digit == null) return null;
+    digits += digit;
+    prevDigit = true;
+    prevUnderscore = false;
+  }
+  if (!prevDigit || prevUnderscore) return null;
+  return Number(sign + digits);
+}
+
 function resolveFlag(name, ctx) {
   if (!name) return null;
   if (ctx.names.includes(name)) return name;
@@ -325,7 +378,7 @@ function parseFlagSegment(argv, start, ctx, mode) {
     }
     if (canonical === 'help') {
       if (hasInline) {
-        throw new UsageError(ctx.usage, ctx.prog, `argument -h, --help: ignored explicit argument '${inline}'`);
+        throw new UsageError(ctx.usage, ctx.prog, `argument -h/--help: ignored explicit argument '${inline}'`);
       }
       throw new HelpRequested(ctx.helpText);
     }
@@ -349,10 +402,11 @@ function parseFlagSegment(argv, start, ctx, mode) {
       i += 1;
     }
     if (ctx.scope.int.includes(canonical)) {
-      if (!/^[+-]?\d+$/.test(value)) {
+      const parsedInt = parsePythonInt(value);
+      if (parsedInt == null) {
         throw new UsageError(ctx.usage, ctx.prog, `argument --${canonical}: invalid int value: '${value}'`);
       }
-      flags[canonical] = Number(value);
+      flags[canonical] = parsedInt;
     } else if (ctx.scope.append.includes(canonical)) {
       (flags[canonical] ??= []).push(value);
     } else {
@@ -413,7 +467,7 @@ export function parseQuestArgs(argv) {
         const canonical = resolveFlag(name, groupCtx);
         if (canonical === 'help') {
           if (hasInline) {
-            throw new UsageError(groupCtx.usage, groupCtx.prog, `argument -h, --help: ignored explicit argument '${inline}'`);
+            throw new UsageError(groupCtx.usage, groupCtx.prog, `argument -h/--help: ignored explicit argument '${inline}'`);
           }
           throw new HelpRequested(groupCtx.helpText);
         }

@@ -33,6 +33,45 @@ export class QuestTransportError extends Error {
   }
 }
 
+// Python's client wraps OSError as QuestTransportError(str(exc)), whose
+// text is `[Errno N] strerror` from the C library. Reproduce that shape
+// for the errno values Node surfaces by code, per platform, so the CLI's
+// unavailable-service stderr matches cli.py byte for byte.
+const OS_ERROR_BY_CODE = {
+  darwin: {
+    ECONNREFUSED: [61, 'Connection refused'],
+    ECONNRESET: [54, 'Connection reset by peer'],
+    ECONNABORTED: [53, 'Software caused connection abort'],
+    ETIMEDOUT: [60, 'Connection timed out'],
+    EHOSTUNREACH: [65, 'No route to host'],
+    ENETUNREACH: [51, 'Network is unreachable'],
+    EPIPE: [32, 'Broken pipe'],
+    EADDRNOTAVAIL: [49, 'Cannot assign requested address'],
+    ENOTFOUND: [8, 'nodename nor servname provided, or not known'],
+  },
+  linux: {
+    ECONNREFUSED: [111, 'Connection refused'],
+    ECONNRESET: [104, 'Connection reset by peer'],
+    ECONNABORTED: [103, 'Software caused connection abort'],
+    ETIMEDOUT: [110, 'Connection timed out'],
+    EHOSTUNREACH: [113, 'No route to host'],
+    ENETUNREACH: [101, 'Network is unreachable'],
+    EPIPE: [32, 'Broken pipe'],
+    EADDRNOTAVAIL: [99, 'Cannot assign requested address'],
+    ENOTFOUND: [-2, 'Name or service not known'],
+  },
+};
+
+function pythonTransportMessage(err) {
+  const code = err?.cause?.code ?? err?.code;
+  const table = OS_ERROR_BY_CODE[process.platform];
+  if (code && table && table[code]) {
+    const [errno, strerror] = table[code];
+    return `[Errno ${errno}] ${strerror}`;
+  }
+  return null;
+}
+
 // urllib.parse.quote_plus: space -> '+', '/' -> '%2F'.
 function quotePlus(value) {
   return encodeURIComponent(String(value))
@@ -172,7 +211,7 @@ export class QuestClient {
       if (controller) init.signal = controller.signal;
       res = await this.fetchImpl(url, init);
     } catch (err) {
-      const msg = err?.cause?.message ?? err?.message ?? String(err);
+      const msg = pythonTransportMessage(err) ?? err?.cause?.message ?? err?.message ?? String(err);
       throw new QuestTransportError(msg);
     } finally {
       if (timer) clearTimeout(timer);
