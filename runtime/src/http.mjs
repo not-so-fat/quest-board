@@ -3,7 +3,9 @@
 // bearer auth + scopes, leader/run token binding, request/routine
 // form restriction, write-session requirement, body session
 // immutability, Idempotency-Key, per-entity If-Match, then the
-// operation handler from the registry. Error rendering and the
+// operation handler from the registry, then OpenAPI response
+// validation (an invalid success body becomes 503 store_unavailable
+// before any idempotency store, as in Python). Error rendering and the
 // 503 store_unavailable fallback match the Python wire shape.
 
 import { createServer } from 'node:http';
@@ -242,6 +244,22 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       throw err;
     }
     const [status, respBody, outHeaders] = result;
+    // Response validation against the document (Python parity):
+    // a success — or any handler-returned — body that fails the
+    // operation's response schema for its status becomes 503
+    // store_unavailable carrying the schema path, before the body
+    // is stored for idempotency replay or sent. 304 carries no body
+    // schema and is exempt, exactly as in Python.
+    const respSchema = route.operation.responses?.[String(status)]
+      ?.content?.['application/json']?.schema;
+    if (respSchema !== undefined && status !== 304) {
+      const errors = validator.validate(respBody, respSchema);
+      if (errors.length) {
+        const e = errors[0];
+        throw new ApiError(503, 'store_unavailable',
+          `${mode} produced invalid response at ${e.path}: ${e.message}`, e.path);
+      }
+    }
     if (status < 400 && idemScope) {
       repo.putIdempotency(idemScope, {
         hash: bodyHash, status, body: structuredClone(respBody),

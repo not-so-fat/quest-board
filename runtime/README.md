@@ -61,8 +61,11 @@ runtime/
   `409 payload_conflict` on different body → entity If-Match
   `412 version_conflict` → serve-mode request aliases → OpenAPI
   request-schema validation `422 validation_failed` (path in the
-  message and `field`) → handler → store idempotency record on
-  `<400`. Unknown route `404 not_found`; unhandled errors
+  message and `field`) → handler → OpenAPI response-schema
+  validation (`503 store_unavailable` with the schema path when a
+  handler-returned body is invalid; `304` exempt) → store
+  idempotency record on `<400`. Unknown route `404 not_found`;
+  unhandled errors
   `503 store_unavailable`. JSON responses always
   `Content-Type: application/json`; board ETag is the quoted
   global revision and honors `If-None-Match` with `304`.
@@ -104,8 +107,16 @@ runtime/
   (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
   and listed in `STUB_OPERATIONS` (serve mode stubs the full list;
   fake mode stubs all but the two objective writes above).
-  `getWork` here is the fake-mode projection; the serve work-view
-  ranking/tier rules land with their port ticket.
+  `getWork` here is the fake-mode projection plus `quest_close`
+  rows (both modes, as the Python dispatcher stamps them); the
+  serve work-view ranking/tier rules land with their port ticket.
+  Serve-mode read projections follow `ServiceHandlers`:
+  `getObjectiveContext` is leader-scoped (cross-leader reads are
+  `404 not_found`) and carries `grades`, and `getBoard` carries
+  `focus`, `focus_diagnostics`, `signals`, `signal_state`, mapped
+  goal state, quest `status`/`group`/`signal_state`/`evidence`,
+  objective `signal_state`, `done` summaries and the unlinked
+  bucket for goal-less objectives.
 - **CLI** (`cli.mjs`): exit `0` ok (JSON on stdout), `1` refused
   (service error JSON `{code,message,field}` on stdout), `2`
   transport/usage/input errors (diagnostics on stderr).
