@@ -139,6 +139,16 @@ test('1 snapshot validation: fixture, schema file, and Python refusals', () => {
       new RegExp(`goals\\[0\\]: ${field} must be an array`),
       `explicit null ${field} must be refused`);
   }
+  // The reported case: all three collections explicitly null at
+  // once is likewise malformed, never an empty successful board.
+  const allNull = structuredClone(data);
+  allNull.goals[0].objectives = null;
+  allNull.goals[0].quests = null;
+  allNull.goals[0].done = null;
+  assert.throws(() => validateSnapshot(allNull),
+    /goals\[0\]: objectives must be an array/,
+    'all-null goal collections must be refused');
+
   const absent = structuredClone(data);
   delete absent.goals[0].objectives;
   delete absent.goals[0].quests;
@@ -416,6 +426,7 @@ async function startStub() {
   const stub = {
     mode: 'healthy',
     marker: 'StubHealthyMarker',
+    nullField: 'objectives',
     revision: 7,
     requests: [],
     server: null,
@@ -439,6 +450,10 @@ async function startStub() {
       } else if (stub.mode === 'partial') {
         const b = stubBoard(stub.marker, stub.revision);
         delete b.goals;
+        sendJson(200, b);
+      } else if (stub.mode === 'nullcollection') {
+        const b = stubBoard(stub.marker, stub.revision);
+        b.goals[0][stub.nullField] = null;
         sendJson(200, b);
       } else if (stub.mode === 'http503') {
         sendJson(503, { code: 'store_unavailable', message: 'down', field: null });
@@ -559,6 +574,36 @@ test('9 live stub failures: timeout/malformed/partial/HTTP errors give 502 and r
     r = await getText(`${base}/snapshot.json`);
     assert.equal(r.status, 502);
     assert.ok(r.text.includes('unavailable'));
+
+    // Malformed HTTP 200 board: an explicit null goal collection
+    // (objectives/quests/done) is not an absent field. Neither GET /
+    // nor GET /snapshot.json may serve it as a successful board;
+    // each answers the explicit 502 unavailable after exactly one
+    // scoped fetch, and the next healthy load recovers.
+    for (const field of ['objectives', 'quests', 'done']) {
+      stub.mode = 'nullcollection';
+      stub.nullField = field;
+
+      let before = stub.requests.length;
+      r = await getText(`${base}/`);
+      assert.equal(r.status, 502, `null ${field}: GET / must not serve a successful page`);
+      assert.ok(r.text.startsWith('quest board unavailable:'), r.text);
+      assert.ok(r.text.includes(`${field} must be an array`), r.text);
+      assert.ok(!r.text.includes('StubHealthyMarker'), 'no board may be served from null collections');
+      assert.equal(stub.requests.length - before, 1, 'GET / must fetch the board exactly once');
+
+      before = stub.requests.length;
+      r = await getText(`${base}/snapshot.json`);
+      assert.equal(r.status, 502, `null ${field}: GET /snapshot.json must not serve a successful snapshot`);
+      assert.ok(r.text.includes(`${field} must be an array`), r.text);
+      assert.ok(!r.text.includes('StubHealthyMarker'));
+      assert.equal(stub.requests.length - before, 1, 'GET /snapshot.json must fetch the board exactly once');
+    }
+
+    stub.mode = 'healthy';
+    r = await getText(`${base}/`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes('StubHealthyMarker'));
 
     stub.mode = 'http503';
     r = await getText(`${base}/`);
