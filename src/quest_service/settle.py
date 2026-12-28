@@ -614,7 +614,7 @@ class ServiceHandlers:
             new["extra"] = extra
             saved = repo.upsert_objective(new)
             node = body.get("node") or body.get("host") or body.get("worker")
-            line = f"{_pt_stamp(clock)} PT run-end {run}: {state}"
+            line = f"{_pt_stamp(clock)} run-end {run}: {state}"
             if state == "lost":
                 line += f" (lost on {node})" if node else " (lost)"
             _append_evidence(repo, clock, obj, line)
@@ -782,7 +782,7 @@ class ServiceHandlers:
             existing_lines = _evidence_lines(repo, obj["id"], "evidence")
             core = f"automated {source}: {summary}"
             if not any(core in line for line in existing_lines):
-                _append_evidence(repo, clock, obj, f"{_pt_stamp(clock)} PT {core}")
+                _append_evidence(repo, clock, obj, f"{_pt_stamp(clock)} {core}")
 
             if grade is not None:
                 existing_after = _evidence_lines(repo, obj["id"], "evidence")

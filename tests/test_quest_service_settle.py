@@ -200,6 +200,8 @@ class TestRunEnd(ServeCase):
         self.assertEqual("complete", att["state"])
         lines = [l for l in self.evidence() if "run-end run-1:" in l]
         self.assertEqual(1, len(lines), lines)
+        self.assertEqual("2026-01-15 13:00 PT run-end run-1: complete", lines[0])
+        self.assertNotIn("PT PT", lines[0])
         self.assertIsNone(self.repo.get_claim("key-1"))
         types = [e["type"] for e in self.repo.list_events()]
         self.assertIn("objective.run_end", types)
@@ -262,6 +264,9 @@ class TestRecordBasics(ServeCase):
         self.assertEqual(200, st, body)
         lines = [l for l in self.evidence() if "automated NOT-9999:" in l]
         self.assertEqual(1, len(lines))
+        self.assertEqual(
+            "2026-01-15 13:00 PT automated NOT-9999: recorded review", lines[0])
+        self.assertNotIn("PT PT", lines[0])
 
     def test_done_without_stored_result_refused_but_review_ok(self):
         st, body = self.post_obj("record", {"source": "run-1", "status": "done"})
