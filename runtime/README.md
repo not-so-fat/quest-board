@@ -30,11 +30,8 @@ runtime/
     handlers.mjs        per-operation handlers + explicit stub list
     http.mjs            routing + cross-cutting boundary checks
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
-<<<<<<< HEAD
     import-staging.mjs  staged import normalization/report + objective import rows (NOT-1654)
-=======
     sqlite_repository.mjs node:sqlite adapter over the Python store schema (NOT-1651)
->>>>>>> origin/main
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
     validation.mjs      OpenAPI request-schema validator (port of validation.py)
@@ -182,11 +179,8 @@ bins and in the test harness.
 ```sh
 node --test runtime/test/contract.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
-<<<<<<< HEAD
 node --test runtime/test/import.test.mjs
-=======
 node --test runtime/test/store.test.mjs
->>>>>>> origin/main
 # or: cd runtime && npm test
 
 node runtime/bin/quest-service.mjs fake --port 8765   # seeds two-leaders
