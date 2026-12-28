@@ -928,6 +928,7 @@ class ServeHandlers:
             "parent": parent,
             "evidence": [_clean(e) for e in self.repo.list_objective_events(obj, "evidence")],
             "answers": [_clean(e) for e in self.repo.list_objective_events(obj, "answer")],
+            "grades": [_clean(e) for e in self.repo.list_objective_events(obj, "grade")],
             "attempts": [_clean(a) for a in sorted(
                 ectx.attempts_by_obj.get(obj, []), key=lambda x: x["id"])],
             "claims": [_clean(c) for c in ectx.active_claims()

@@ -7,6 +7,7 @@ one commit per write. Unknown objective fields live in ``extra``.
 import copy
 import threading
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 
 from .domain import OBJECTIVE_FIELDS
 
@@ -93,6 +94,15 @@ class Repository(ABC):
     @abstractmethod
     def get_setting(self, name, key): ...
 
+    @contextmanager
+    def atomic(self):
+        """Group writes into one commit; roll back on any exception.
+
+        Default is a no-op for implementations without transactions;
+        the in-memory and SQLite implementations override it.
+        """
+        yield self
+
     # Additive (NOT-1601): claim lifecycle needs deletion, reconcile
     # needs to find a Runner row.  Concrete defaults keep other
     # implementations instantiable until they override them.
@@ -124,7 +134,47 @@ def merge_objective_fields(record, patch):
 class InMemoryRepository(Repository):
     def __init__(self):
         self._lock = threading.RLock()
+        self._txn_depth = 0
+        self.fail_next_commit = False
         self.clear()
+
+    @contextmanager
+    def atomic(self):
+        with self._lock:
+            if self._txn_depth > 0:
+                self._txn_depth += 1
+                try:
+                    yield self
+                finally:
+                    self._txn_depth -= 1
+                return
+            snapshot = (
+                self.revision, copy.deepcopy(self._goals), copy.deepcopy(self._quests),
+                copy.deepcopy(self._objectives), copy.deepcopy(self._focus),
+                copy.deepcopy(self._events), copy.deepcopy(self._objective_events),
+                copy.deepcopy(self._claims), copy.deepcopy(self._attempts),
+                copy.deepcopy(self._signals), copy.deepcopy(self._results),
+                copy.deepcopy(self._tokens), copy.deepcopy(self._idempotency),
+                copy.deepcopy(self._imports), copy.deepcopy(self._settings),
+            )
+            self._txn_depth = 1
+            try:
+                yield self
+            except Exception:
+                (self.revision, self._goals, self._quests, self._objectives, self._focus,
+                 self._events, self._objective_events, self._claims, self._attempts,
+                 self._signals, self._results, self._tokens, self._idempotency,
+                 self._imports, self._settings) = snapshot
+                self._txn_depth = 0
+                raise
+            self._txn_depth = 0
+            if self.fail_next_commit:
+                self.fail_next_commit = False
+                (self.revision, self._goals, self._quests, self._objectives, self._focus,
+                 self._events, self._objective_events, self._claims, self._attempts,
+                 self._signals, self._results, self._tokens, self._idempotency,
+                 self._imports, self._settings) = snapshot
+                raise RuntimeError("injected commit failure")
 
     def clear(self):
         with self._lock:
