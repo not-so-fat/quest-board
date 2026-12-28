@@ -332,16 +332,23 @@ class _Ctx:
                     or (field and body.get("dealer_issue") == field) \
                     or (field and body.get("issue") == field):
                 matched.append(s)
-        live = any((_signal_state(s) in LIVE_RUN_STATES or _signal_state(s) is None)
-                   for s in matched)
-        terminal = matched and not live
+        states = [_signal_state(s) for s in matched]
+        dealer_terminal = TERMINAL_RUN_STATES | {"merged", "closed", "done",
+                                                 "gone", "confirmed_gone",
+                                                 "confirmed-gone"}
+        terminal = bool(matched) and all(s in dealer_terminal for s in states)
+        # live dealer states block a fresh start; a matched non-terminal
+        # state outside the live set (e.g. needs_human: the dealer handed
+        # the work back) keeps the item listed but never auto-starts it
+        live = any(s is None or s in LIVE_RUN_STATES for s in states)
         linked = bool(field or matched)
         # a terminal dealer signal clears the link; a bare field with no
         # signal is an unknown-but-linked fact and blocks (fail closed)
         blocks = linked and (live or not matched)
         unknown = bool(field and not matched)
         return {"linked": linked, "blocks_fresh": bool(blocks and not terminal),
-                "live": live, "unknown": unknown, "signals": matched}
+                "live": live, "unknown": unknown, "terminal": terminal,
+                "signals": matched}
 
     # -- dependencies
     def dep_reasons(self, obj):
@@ -481,7 +488,15 @@ class ServeHandlers:
         if preferred and preferred != "any":
             if preferred not in capped:
                 return preferred
-            order = FALLBACK_CLIENTS
+            # preferred-client fallback chains (agent-box documented):
+            # codex -> cursor -> muse; claude -> cursor first
+            chains = {
+                "codex": ["cursor", "muse", "claude"],
+                "claude": ["cursor", "muse", "codex"],
+                "cursor": ["codex", "muse", "claude"],
+                "muse": ["codex", "cursor", "claude"],
+            }
+            order = chains.get(preferred, FALLBACK_CLIENTS)
         elif preferred == "any":
             order = ANY_CLIENT_ORDER + [c for c in FALLBACK_CLIENTS
                                         if c not in ANY_CLIENT_ORDER]
@@ -514,6 +529,9 @@ class ServeHandlers:
             block("on_hold", f"{obj['id']} is on hold")
         if status in ("done", "canceled"):
             block("validation_failed", f"{obj['id']} is {status}")
+
+        if obj.get("handed_over") and not (obj.get("extra") or {}).get("accepted_at"):
+            block("handed_over", f"{obj['id']} is handed over")
 
         # goal / quest state (R02)
         if quest is not None and quest.get("state") == "done":
@@ -589,8 +607,10 @@ class ServeHandlers:
             else:
                 auto_reasons.append(
                     f"action_class {obj.get('action_class')} is not internal")
-        if dealer["blocks_fresh"]:
-            if "dealer-linked: no fresh start" not in auto_reasons:
+        if dealer["linked"] and not dealer["terminal"]:
+            # dealer-linked work stays ranked but never auto-starts,
+            # even when its dealer state is only known-but-not-terminal
+            if "dealer-linked" not in auto_reasons:
                 auto_reasons.append("dealer-linked")
         dep_rs = ctx.dep_reasons(obj)
         for r in dep_rs:
@@ -1145,7 +1165,11 @@ class ServeHandlers:
 
             requested = body.get("key")
             keys = [requested] if requested else list(obj.get("keys") or [])
-            attempt = self._create_attempt(obj, "automatic", body.get("run"))
+            attempt_extra = {}
+            if body.get("runtime"):
+                attempt_extra["runtime"] = body["runtime"]
+            attempt = self._create_attempt(obj, "automatic", body.get("run"),
+                                           attempt_extra or None)
             if keys:
                 self._take_claims(obj, attempt, keys)
             self.repo.append_event({
@@ -1247,6 +1271,10 @@ class ServeHandlers:
             if attempt.get("state") == "failed":
                 raise ApiError(422, "validation_failed",
                                "attempt is failed", "state")
+            if attempt.get("state") != "accepted":
+                raise ApiError(422, "attempt_not_accepted",
+                               "complete requires an accepted run "
+                               "(launch or reconcile first)", "state")
             saved = self._set_attempt_state(attempt, "complete")
             self._drop_claims_for_attempt(attempt["id"])
             return 200, _clean(saved), {}

@@ -1,0 +1,276 @@
+{
+  "command": "core/leader/proactive-check.py check",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": [
+      "personal/G1/Q2",
+      "personal/G1/Q1"
+    ],
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "check_by": "2026-12-24",
+        "goal_id": "personal/G1",
+        "id": "plain-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Plain Item",
+        "waiting_on": "none"
+      },
+      {
+        "action_class": "internal",
+        "check_by": "2026-12-29",
+        "goal_id": "personal/G1",
+        "id": "focused-q2",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q2",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Focused Q2",
+        "waiting_on": "none"
+      },
+      {
+        "action_class": "internal",
+        "check_by": "2026-12-23",
+        "goal_id": "personal/G1",
+        "id": "due-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Due Item",
+        "waiting_on": "other"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R31-accepted-ranking-tier-order",
+  "kind": "accepted",
+  "row": "R31",
+  "rule": "Ranking: tier 0 returns/due, focused quests in focus order, then the rest; nearest date, oldest, board priority, ID.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/due-item": {
+          "action_class": "internal",
+          "check_by": "2026-12-23",
+          "goal_id": "personal/G1",
+          "id": "due-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Due Item",
+          "waiting_on": "other"
+        },
+        "personal/focused-q2": {
+          "action_class": "internal",
+          "check_by": "2026-12-29",
+          "goal_id": "personal/G1",
+          "id": "focused-q2",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q2",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Focused Q2",
+          "waiting_on": "none"
+        },
+        "personal/plain-item": {
+          "action_class": "internal",
+          "check_by": "2026-12-24",
+          "goal_id": "personal/G1",
+          "id": "plain-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Plain Item",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "automatic_start": {
+        "enabled": true,
+        "reason": null,
+        "stopped": false
+      },
+      "candidates": [
+        {
+          "action": "handle",
+          "action_class": "internal",
+          "auto_issues": [],
+          "client": "any",
+          "fits": true,
+          "focus": {
+            "quest": "personal/G1/Q1"
+          },
+          "goal": "personal/G1",
+          "id": "due-item",
+          "nearest": "2026-12-23",
+          "session": "claude-rc:fixture-main",
+          "slot": null,
+          "start_path": "generic",
+          "tier": 0,
+          "why_first": "check due 2026-12-23"
+        },
+        {
+          "action": "start",
+          "action_class": "internal",
+          "auto_issues": [],
+          "client": "any",
+          "fits": true,
+          "focus": {
+            "quest": "personal/G1/Q2"
+          },
+          "goal": "personal/G1",
+          "id": "focused-q2",
+          "nearest": "2026-12-28",
+          "session": "claude-rc:fixture-main",
+          "slot": "codex",
+          "start_path": "quest",
+          "tier": 2,
+          "why_first": "focused quest (personal/G1/Q2)"
+        },
+        {
+          "action": "start",
+          "action_class": "internal",
+          "auto_issues": [],
+          "client": "any",
+          "fits": false,
+          "focus": {
+            "quest": "personal/G1/Q1"
+          },
+          "goal": "personal/G1",
+          "id": "plain-item",
+          "nearest": "2026-12-24",
+          "session": "claude-rc:fixture-main",
+          "slot": null,
+          "start_path": "quest",
+          "tier": 2,
+          "why_first": "focused quest (personal/G1/Q1)"
+        }
+      ],
+      "client_caps": {},
+      "dealer": {
+        "blocking": [],
+        "checked": true,
+        "flagged": [],
+        "open": [],
+        "skipped_today": null
+      },
+      "escalated_to_main": [],
+      "evidence_live_runs": [],
+      "gaps": [],
+      "goals": {
+        "active": [
+          "personal/G1"
+        ],
+        "status": "ok"
+      },
+      "handover": [],
+      "incomplete": [],
+      "invalid_asks": [],
+      "live_runs": [],
+      "malformed": [],
+      "memory": {
+        "available_kb": 4000000,
+        "ok": true
+      },
+      "missing_action_class": [],
+      "not_eligible": [],
+      "open_asks": [],
+      "quest_attempts": [],
+      "quest_close": [],
+      "returned": [],
+      "skipped": [],
+      "slots": {
+        "caps": {},
+        "claude": {
+          "available": true,
+          "capped": false,
+          "live": 0,
+          "max": null
+        },
+        "codex": {
+          "available": true,
+          "capped": false,
+          "live": 0,
+          "max": null
+        },
+        "cursor": {
+          "available": true,
+          "capped": false,
+          "live": 0,
+          "max": null
+        },
+        "free": {},
+        "muse": {
+          "available": true,
+          "capped": false,
+          "live": 0,
+          "max": null
+        },
+        "other_live": 0
+      },
+      "stale_waits": [],
+      "unsent_asks": []
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [],
+    "op": "check"
+  }
+}

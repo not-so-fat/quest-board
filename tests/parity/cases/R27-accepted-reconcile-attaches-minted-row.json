@@ -1,0 +1,176 @@
+{
+  "command": "core/leader/quest-admission.py prepare + uncertain + reconcile",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "goal_id": "personal/G1",
+        "id": "open-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Open Item",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R27-accepted-reconcile-attaches-minted-row",
+  "kind": "accepted",
+  "row": "R27",
+  "rule": "reconcile attaches the Runner row minted from the attempt ID and never relaunches.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [
+        {
+          "accepted_run_id": "rrun-<run>",
+          "attempt_id": "quest-<attempt>",
+          "goal_id": "personal/G1",
+          "keys": [
+            "task:personal/open-item"
+          ],
+          "leader": "personal",
+          "run_id": "rrun-<run>",
+          "runtime": "codex",
+          "session": "claude-rc:fixture-main",
+          "slot": "codex",
+          "state": "in_flight",
+          "task_id": "personal/open-item"
+        }
+      ],
+      "objectives": {
+        "personal/open-item": {
+          "action_class": "internal",
+          "evidence": [
+            "rrun-<run> leader codex (quest-attempt: quest-<attempt>)"
+          ],
+          "goal_id": "personal/G1",
+          "id": "open-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Open Item",
+          "waiting_on": "run"
+        }
+      }
+    },
+    "view": {
+      "prepare": {
+        "action_class": "internal",
+        "attempt_id": "quest-<attempt>",
+        "dispatchable": true,
+        "goal_id": "personal/G1",
+        "keys": [
+          "task:personal/open-item"
+        ],
+        "runtime": "codex",
+        "session": "claude-rc:fixture-main",
+        "slot": "codex",
+        "state": "pending",
+        "task_id": "personal/open-item"
+      },
+      "steps": [
+        {
+          "exit": 0,
+          "refusal": null,
+          "step": "prepare"
+        },
+        {
+          "exit": 0,
+          "refusal": null,
+          "step": "uncertain"
+        },
+        {
+          "exit": 0,
+          "refusal": null,
+          "stdout": [
+            "{",
+            "  \"accepted_deck\": \"leader\",",
+            "  \"accepted_run_id\": \"rrun-<run>\",",
+            "  \"action_class\": \"internal\",",
+            "  \"attempt_id\": \"quest-<attempt>\",",
+            "  \"brief_sha256\": \"<sha>\",",
+            "  \"created_pt\": \"<time>\",",
+            "  \"deck\": \"leader\",",
+            "  \"goal_id\": \"personal/G1\",",
+            "  \"keys\": [",
+            "    \"task:personal/open-item\"",
+            "  ],",
+            "  \"leader\": \"personal\",",
+            "  \"lock_token\": \"<token>\",",
+            "  \"plan_step_id\": null,",
+            "  \"run_id\": \"rrun-<run>\",",
+            "  \"runtime\": \"codex\",",
+            "  \"session\": \"claude-rc:fixture-main\",",
+            "  \"slot\": \"codex\",",
+            "  \"state\": \"in_flight\",",
+            "  \"task_id\": \"personal/open-item\",",
+            "  \"updated_pt\": \"<time>\"",
+            "}"
+          ],
+          "step": "reconcile"
+        }
+      ]
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [
+      "personal/open-item",
+      "--runtime",
+      "codex"
+    ],
+    "args2": [],
+    "op": "attempt-reconcile"
+  }
+}

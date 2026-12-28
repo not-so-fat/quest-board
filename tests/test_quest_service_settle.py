@@ -513,6 +513,28 @@ class TestGrading(ServeCase):
         self.assertEqual([], [l for l in self.evidence() if l.startswith("done check")])
 
 
+    def test_record_to_review_clears_waiting_on(self):
+        # parity R46: a partial-outcome record settles waiting_on to none
+        self.repo.upsert_attempt(attempt())
+        self.store_result(agent_result(outcome="partial", status="failed"))
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("review", body["status"])
+        self.assertEqual("none", body["waiting_on"])
+
+    def test_scratch_cleanup_child_title_says_leftover(self):
+        # parity R48: cleanup children are titled "Clean up scratch leftover <path>"
+        self.repo.upsert_attempt(attempt())
+        self.store_result(agent_result())
+        st, body = self.post_obj("record", {"source": "run-1",
+                                            "scratch_flagged": ["scratch/notes.txt"]})
+        self.assertEqual(200, st, body)
+        kids = self.children()
+        self.assertEqual(1, len(kids), kids)
+        self.assertEqual("Clean up scratch leftover scratch/notes.txt",
+                         kids[0]["title"])
+
+
 class TestDealerLinked(ServeCase):
     def _dealer_obj(self, oid="mara/O40"):
         self.repo.upsert_objective(objective(
@@ -542,6 +564,20 @@ class TestDealerLinked(ServeCase):
         self.assertEqual(200, st, body)
         self.assertEqual("done", body["status"])
         self.assertEqual("pass", body["done_check_grade"]["state"])
+
+    def test_dealer_done_takes_no_grade_evidence_line(self):
+        # parity R51: dealer-linked records are never graded from a
+        # result, so no done-check evidence line is appended either
+        self._dealer_obj()
+        self.repo.put_objective_event(
+            {"id": "mara/O40/E1", "objective_id": "mara/O40", "leader": "mara",
+             "kind": "evidence", "body": "NOT-1600 merged into main",
+             "at": "2026-01-15T12:00:00-08:00"})
+        st, body = self.post_obj("record", {"source": "run-dealer", "status": "done"},
+                                 oid="mara/O40")
+        self.assertEqual(200, st, body)
+        self.assertFalse([l for l in self.evidence("mara/O40")
+                          if l.startswith("done check ")], self.evidence("mara/O40"))
 
     def test_dealer_signal_merge_counts(self):
         self._dealer_obj()

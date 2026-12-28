@@ -1,0 +1,93 @@
+{
+  "command": "core/leader/ledger-child.py --new",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          },
+          {
+            "by": "2026-12-01",
+            "done_on": "2026-12-02",
+            "done_when": "the closed outcome exists",
+            "id": "Q3",
+            "state": "done",
+            "summary": "Finished quest sentence.",
+            "title": "Closed quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R02-refused-create-under-closed-quest",
+  "kind": "refused",
+  "row": "R02",
+  "rule": "A closed quest takes no new objective.",
+  "then": {
+    "accepted": false,
+    "refusal": "ledger-child: the new item would not be a valid dispatchable item:\n- quest 'personal/G1/Q3' is closed (state: done; an open item needs a quest with state: active)",
+    "state_after": {
+      "attempts": [],
+      "objectives": {}
+    },
+    "view": {
+      "stdout": []
+    },
+    "warnings": [
+      "ledger-child: the new item would not be a valid dispatchable item:",
+      "- quest 'personal/G1/Q3' is closed (state: done; an open item needs a quest with state: active)"
+    ]
+  },
+  "when": {
+    "args": [
+      "--new",
+      "closed-quest-item",
+      "--title",
+      "File under the closed quest",
+      "--goal",
+      "personal/G1",
+      "--quest",
+      "personal/G1/Q3"
+    ],
+    "op": "create-new"
+  }
+}

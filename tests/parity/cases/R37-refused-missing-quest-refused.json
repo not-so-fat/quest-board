@@ -1,0 +1,96 @@
+{
+  "command": "core/leader/ledger-check.py --validate",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "goal_id": "personal/G1",
+        "id": "questless-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": null,
+        "status": "active",
+        "title": "Questless Item",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R37-refused-missing-quest-refused",
+  "kind": "refused",
+  "row": "R37",
+  "rule": "An open item with no quest at all is refused.",
+  "then": {
+    "accepted": false,
+    "refusal": "questless-item: item questless-item: missing quest, so it would not show under any quest; set quest: personal/G<n>/Q<n> of an active goal or quest: misc for deliberately ungrouped work",
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/questless-item": {
+          "action_class": "internal",
+          "goal_id": "personal/G1",
+          "id": "questless-item",
+          "owner": "leader:personal",
+          "status": "active",
+          "title": "Questless Item",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "problems": [
+        "questless-item: item questless-item: missing quest, so it would not show under any quest; set quest: personal/G<n>/Q<n> of an active goal or quest: misc for deliberately ungrouped work"
+      ]
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [],
+    "op": "validate"
+  }
+}

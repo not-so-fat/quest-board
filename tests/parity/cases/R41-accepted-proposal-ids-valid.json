@@ -1,0 +1,113 @@
+{
+  "command": "core/leader/ledger-check.py --validate",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "ask": "Approve prop-alpha and prop-beta? I recommend yes.",
+        "asked_at": "2026-12-22T09:00:00-08:00",
+        "check_by": "2026-12-24",
+        "goal_id": "personal/G1",
+        "id": "proposal-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "proposal_ids": [
+          "prop-alpha",
+          "prop-beta"
+        ],
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "waiting",
+        "title": "Proposal Item",
+        "waiting_on": "owner"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R41-accepted-proposal-ids-valid",
+  "kind": "accepted",
+  "row": "R41",
+  "rule": "proposal_ids is a unique list with a valid asked_at, and the ask lists every ID verbatim.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/proposal-item": {
+          "action_class": "internal",
+          "ask": "Approve prop-alpha and prop-beta? I recommend yes.",
+          "asked_at": "<time>",
+          "check_by": "2026-12-24",
+          "goal_id": "personal/G1",
+          "id": "proposal-item",
+          "owner": "leader:personal",
+          "proposal_ids": [
+            "prop-alpha",
+            "prop-beta"
+          ],
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "waiting",
+          "title": "Proposal Item",
+          "waiting_on": "owner"
+        }
+      }
+    },
+    "view": {
+      "problems": []
+    },
+    "warnings": [
+      "proposal-item: warning: ask is a question (\"Approve prop-alpha and prop-beta? I…\"); write an imperative or noun phrase (e.g. \"Review the draft\" or \"Pilot decision\")"
+    ]
+  },
+  "when": {
+    "args": [],
+    "op": "validate"
+  }
+}

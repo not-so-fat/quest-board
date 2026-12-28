@@ -1,0 +1,111 @@
+{
+  "command": "core/leader/ledger-check.py --lock",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          },
+          {
+            "by": "2026-12-01",
+            "done_on": "2026-12-02",
+            "done_when": "the closed outcome exists",
+            "id": "Q3",
+            "state": "done",
+            "summary": "Finished quest sentence.",
+            "title": "Closed quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "goal_id": "personal/G1",
+        "id": "closed-quest-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q3",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Closed Quest Item",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R02-refused-dispatch-under-closed-quest",
+  "kind": "refused",
+  "row": "R02",
+  "rule": "An open item under a closed quest never dispatches.",
+  "then": {
+    "accepted": false,
+    "refusal": "Do not dispatch: Ledger closed-quest-item (<home>/leaders/personal/ledger/closed-quest-item.md) has no applicable quest, so its run would not show on the Quest board.\n- quest 'personal/G1/Q3' is closed (state: done; an open item needs a quest with state: active)\nSet the owning goal and an active quest on the item, for example:\n  goal_id: personal/G1\n  quest: personal/G1/Q<n>\n(list them with `python3 <repo>/core/goal-brief.py goals --leader personal`; add a quest first when none fits). For deliberately ungrouped work use `quest: misc` (Miscellaneous); with `goal_id: none` also add a body line `No goal: <reason>`.\nThen dispatch again. Ledger-override and Session-override do not bypass this check.",
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/closed-quest-item": {
+          "action_class": "internal",
+          "goal_id": "personal/G1",
+          "id": "closed-quest-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q3",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Closed Quest Item",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "stdout": []
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [
+      "--owner",
+      "leader:personal",
+      "--lock",
+      "closed-quest-item"
+    ],
+    "op": "keys"
+  }
+}

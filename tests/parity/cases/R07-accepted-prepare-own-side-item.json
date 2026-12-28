@@ -1,0 +1,128 @@
+{
+  "command": "core/leader/quest-admission.py prepare",
+  "given": {
+    "caller": {
+      "is_main": false,
+      "leader": "personal",
+      "session": "claude-rc:fixture-side"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "goal_id": "personal/G1",
+        "id": "side-owned",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-side",
+        "status": "active",
+        "title": "Side Owned",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R07-accepted-prepare-own-side-item",
+  "kind": "accepted",
+  "row": "R07",
+  "rule": "A fresh start goes to the session the item names.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [
+        {
+          "attempt_id": "quest-<attempt>",
+          "goal_id": "personal/G1",
+          "keys": [
+            "task:personal/side-owned"
+          ],
+          "leader": "personal",
+          "runtime": "codex",
+          "session": "claude-rc:fixture-side",
+          "slot": "codex",
+          "state": "pending",
+          "task_id": "personal/side-owned"
+        }
+      ],
+      "objectives": {
+        "personal/side-owned": {
+          "action_class": "internal",
+          "goal_id": "personal/G1",
+          "id": "side-owned",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-side",
+          "status": "active",
+          "title": "Side Owned",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "prepare": {
+        "action_class": "internal",
+        "attempt_id": "quest-<attempt>",
+        "dispatchable": true,
+        "goal_id": "personal/G1",
+        "keys": [
+          "task:personal/side-owned"
+        ],
+        "runtime": "codex",
+        "session": "claude-rc:fixture-side",
+        "slot": "codex",
+        "state": "pending",
+        "task_id": "personal/side-owned"
+      }
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [
+      "personal/side-owned",
+      "--runtime",
+      "codex"
+    ],
+    "op": "prepare"
+  }
+}

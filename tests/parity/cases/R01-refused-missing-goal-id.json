@@ -1,0 +1,97 @@
+{
+  "command": "core/leader/ledger-check.py --validate",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "goal_id": null,
+        "id": "no-goal-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "status": "active",
+        "title": "No Goal Item",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R01-refused-missing-goal-id",
+  "kind": "refused",
+  "row": "R01",
+  "rule": "A create without goal_id is refused.",
+  "then": {
+    "accepted": false,
+    "refusal": "no-goal-item: quest 'personal/G1/Q1' is not under goal_id '(missing)'; set goal_id: personal/G1\nno-goal-item: missing goal_id (<leader>/G<n>, or none with a 'No goal:' body line)",
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/no-goal-item": {
+          "action_class": "internal",
+          "id": "no-goal-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "status": "active",
+          "title": "No Goal Item",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "problems": [
+        "no-goal-item: quest 'personal/G1/Q1' is not under goal_id '(missing)'; set goal_id: personal/G1",
+        "no-goal-item: missing goal_id (<leader>/G<n>, or none with a 'No goal:' body line)"
+      ]
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [],
+    "op": "validate"
+  }
+}

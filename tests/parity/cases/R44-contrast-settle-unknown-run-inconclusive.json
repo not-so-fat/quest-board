@@ -1,0 +1,114 @@
+{
+  "command": "core/leader/proactive-check.py settle-run-end",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "evidence": [
+          "rrun-fixture0001 builder codex"
+        ],
+        "goal_id": "personal/G1",
+        "id": "settle-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Settle Item",
+        "waiting_on": "run"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R44-contrast-settle-unknown-run-inconclusive",
+  "kind": "contrast",
+  "row": "R44",
+  "rule": "An unknown run state stays unknown: settle is inconclusive and the item is untouched.",
+  "then": {
+    "accepted": false,
+    "refusal": "settle-run-end: inconclusive: Deck did not report wanted run(s): rrun-fixture0001; no settlement proven for: rrun-fixture0001; retry next scan",
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/settle-item": {
+          "action_class": "internal",
+          "evidence": [
+            "rrun-fixture0001 builder codex"
+          ],
+          "goal_id": "personal/G1",
+          "id": "settle-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Settle Item",
+          "waiting_on": "run"
+        }
+      }
+    },
+    "view": {
+      "steps": [
+        {
+          "exit": 3,
+          "refusal": "settle-run-end: inconclusive: Deck did not report wanted run(s): rrun-fixture0001; no settlement proven for: rrun-fixture0001; retry next scan",
+          "stdout": []
+        }
+      ]
+    },
+    "warnings": [
+      "settle-run-end: inconclusive: Deck did not report wanted run(s): rrun-fixture0001; no settlement proven for: rrun-fixture0001; retry next scan"
+    ]
+  },
+  "when": {
+    "args": [
+      "--run",
+      "rrun-fixture0001"
+    ],
+    "op": "settle-run-end"
+  }
+}

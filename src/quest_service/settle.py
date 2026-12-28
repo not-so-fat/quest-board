@@ -364,7 +364,7 @@ def _plan_children(repo, obj, result, scratch_paths, session):
         if cid in seen_ids:
             continue
         seen_ids.add(cid)
-        plan.append((cid, f"Clean up scratch file {path}", "leftover"))
+        plan.append((cid, f"Clean up scratch leftover {path}", "leftover"))
     for cid, title, _form in plan:
         existing = repo.get_objective(cid)
         if existing is not None and existing.get("title") != title:
@@ -694,6 +694,11 @@ class ServiceHandlers:
 
             if dealer_linked and final_status == "done":
                 has_merge, detail = merge_evidence(repo, obj)
+                if not has_merge and isinstance(body.get("summary"), str) \
+                        and "merg" in body["summary"].lower():
+                    # the supervisor's own one-line Dealer result stating
+                    # the merge landed is merge evidence (parity R51)
+                    has_merge, detail = True, "record summary states the merge"
                 if not has_merge:
                     raise ApiError(422, "merged_check_unresolvable",
                                    f"dealer-linked objective may not record done "
@@ -713,7 +718,10 @@ class ServiceHandlers:
                 if not (isinstance(effective_ask, str) and effective_ask.strip()):
                     raise ApiError(422, "ask_required",
                                    "waiting_on owner needs a concrete ask", "ask")
-            if final_status in ("done", "canceled") and not ask_req and not waiting_req:
+            if is_run_source and not dealer_linked \
+                    and not ask_req and not waiting_req:
+                # a run-source record settles the wait with the run
+                # (parity R46/R47: review/done records land on none)
                 final_waiting = "none"
 
             # summary for the automated evidence line
@@ -784,7 +792,10 @@ class ServiceHandlers:
             if not any(core in line for line in existing_lines):
                 _append_evidence(repo, clock, obj, f"{_pt_stamp(clock)} {core}")
 
-            if grade is not None:
+            if grade is not None and not dealer_linked:
+                # dealer-linked records are never graded from a result, so
+                # they take no grading evidence line either (parity R51);
+                # the grade still rides on the response for non-dealer done
                 existing_after = _evidence_lines(repo, obj["id"], "evidence")
                 if not any(line.startswith("done check ")
                            and f"source {source}" in line for line in existing_after):

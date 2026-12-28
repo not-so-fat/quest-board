@@ -1,0 +1,131 @@
+{
+  "command": "core/leader/proactive-check.py record",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "evidence": [
+          "rrun-fixture0001 builder codex",
+          "rrun-fixture0002 builder codex"
+        ],
+        "goal_id": "personal/G1",
+        "id": "rec-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Rec Item",
+        "waiting_on": "run"
+      }
+    ],
+    "result": {
+      "excluded": [],
+      "kept": [],
+      "ledger": "rec-item",
+      "leftovers": [],
+      "outcome": "done",
+      "run": "rrun-fixture0001",
+      "schema": "agent-result/1",
+      "summary": "The fixture outcome landed.",
+      "unverified": [],
+      "verified": []
+    },
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R45-refused-record-stale-run-source",
+  "kind": "refused",
+  "row": "R45",
+  "rule": "A run source must be the item's latest run.",
+  "then": {
+    "accepted": false,
+    "refusal": "record failed: item rec-item: source rrun-fixture0001 is not the item's latest run (rrun-fixture0002); an older result cannot settle it — record rrun-fixture0002 instead",
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/rec-item": {
+          "action_class": "internal",
+          "evidence": [
+            "rrun-fixture0001 builder codex",
+            "rrun-fixture0002 builder codex"
+          ],
+          "goal_id": "personal/G1",
+          "id": "rec-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Rec Item",
+          "waiting_on": "run"
+        }
+      }
+    },
+    "view": {
+      "steps": [
+        {
+          "exit": 2,
+          "refusal": "record failed: item rec-item: source rrun-fixture0001 is not the item's latest run (rrun-fixture0002); an older result cannot settle it — record rrun-fixture0002 instead",
+          "stdout": []
+        }
+      ]
+    },
+    "warnings": [
+      "record failed: item rec-item: source rrun-fixture0001 is not the item's latest run (rrun-fixture0002); an older result cannot settle it — record rrun-fixture0002 instead"
+    ]
+  },
+  "when": {
+    "args": [
+      "--leader",
+      "personal",
+      "--item",
+      "rec-item",
+      "--source",
+      "rrun-fixture0001"
+    ],
+    "op": "record"
+  }
+}
