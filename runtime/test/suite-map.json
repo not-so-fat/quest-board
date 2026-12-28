@@ -35,7 +35,13 @@
       "python": "tests/test_work_view.py",
       "node": "runtime/test/attempt.test.mjs",
       "status": "ported",
-      "covers": "Admission (claimObjective/createAttempt) and attempt transitions (accept/uncertain/fail/complete/reconcile) ported from work.py ServeHandlers: foreign-session, dependency, hold, wait, stop and capacity refusals, cross-leader shared-key race (winner holds all keys, loser none), accepted/uncertain/reconciled/failed/completed run associations and terminal claim release. getWork ranking/tier rules remain with their own port ticket."
+      "covers": "Admission (claimObjective/createAttempt) and attempt transitions (accept/uncertain/fail/complete/reconcile) ported from work.py ServeHandlers: foreign-session, dependency, hold, wait, stop and capacity refusals, cross-leader shared-key race (winner holds all keys, loser none), accepted/uncertain/reconciled/failed/completed run associations and terminal claim release."
+    },
+    {
+      "python": "tests/test_work_view.py",
+      "node": "runtime/test/work.test.mjs",
+      "status": "ported",
+      "covers": "Serve-mode work-view read projections ported: candidate/blocked ranking, session scope, signals, groups/stale flags, returned-vs-review, miscellaneous goal-none rows, outstanding asks, context verdict, active claims and auto-start state."
     },
     {
       "python": "tests/test_routine_scheduler.py",
@@ -47,7 +53,7 @@
       "python": "tests/test_board.py",
       "node": "runtime/test/contract.test.mjs",
       "status": "ported",
-      "covers": "getBoard projection + ETag/304 contract cases."
+      "covers": "getBoard projection + ETag/304 contract cases; live board reads (signals, unlinked bucket, done entries, quest evidence, focus diagnostics) also covered in runtime/test/work.test.mjs scenario 12."
     },
     {
       "python": "tests/test_live_board.py",
