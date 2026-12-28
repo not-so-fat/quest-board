@@ -1074,3 +1074,45 @@ test('17 duplicate-key and unsafe-integer identity on routine, SQLite and direct
     canonicalJson(JSON.parse('{"effort":9007199254740993}'), floatPathsFromJsonText('{"effort":9007199254740993}')),
     '{"effort": 9007199254740993}');
 });
+
+test('18 direct handler new/child/leftover/update surfaces persist exact big ints from JSON.parsed bodies', () => {
+  // Test 17 proved the routine/request direct surface persists the
+  // recorded wire lexeme. The other direct handler surfaces fed a
+  // JSON.parse'd body (collapsed Number) plus its floatPaths must
+  // persist the same exact integer on create (new/child/leftover)
+  // and on update, never the rounded neighbour.
+  const repo = new MemoryRepository();
+  const clock = new FixedClock(CLOCK_ISO);
+  const handlers = createServeLifecycleHandlers(repo, clock);
+  const ctxFor = (raw, params) => ({
+    params, query: {}, headers: {},
+    body: JSON.parse(raw), token: { session: 'claude:s3', scopes: ['write:mara'] },
+    floatPaths: floatPathsFromJsonText(raw),
+  });
+
+  const rawNew = '{"form":"new","title":"Direct new big","quest":"misc","effort":9007199254740993}';
+  const [s1, rec1] = handlers.createObjective(ctxFor(rawNew, { l: 'mara' }));
+  assert.equal(s1, 201);
+  assert.equal(rec1.extra.effort, 9007199254740993n);
+  assert.equal(repo.getObjective(rec1.id).extra.effort, 9007199254740993n);
+
+  const rawChild = `{"form":"child","title":"Direct child big","parent":"${rec1.id}","meta":{"score":9007199254740993}}`;
+  const [s2, rec2] = handlers.createObjective(ctxFor(rawChild, { l: 'mara' }));
+  assert.equal(s2, 201);
+  assert.equal(rec2.extra.meta.score, 9007199254740993n);
+  assert.equal(repo.getObjective(rec2.id).extra.meta.score, 9007199254740993n);
+
+  const rawLeftover = `{"form":"leftover","title":"Direct leftover big","parent":"${rec1.id}","effort":9007199254740993}`;
+  const [s3, rec3] = handlers.createObjective(ctxFor(rawLeftover, { l: 'mara' }));
+  assert.equal(s3, 201);
+  assert.equal(rec3.extra.effort, 9007199254740993n);
+  assert.equal(repo.getObjective(rec3.id).extra.effort, 9007199254740993n);
+
+  const rawUpdate = '{"effort":9007199254740993,"meta":{"score":-9007199254740993}}';
+  const [s4, rec4] = handlers.updateObjective(ctxFor(rawUpdate, { l: 'mara', id: rec1.id }));
+  assert.equal(s4, 200);
+  assert.equal(rec4.extra.effort, 9007199254740993n);
+  assert.equal(rec4.extra.meta.score, -9007199254740993n);
+  assert.equal(repo.getObjective(rec1.id).extra.effort, 9007199254740993n);
+  assert.equal(repo.getObjective(rec1.id).extra.meta.score, -9007199254740993n);
+});

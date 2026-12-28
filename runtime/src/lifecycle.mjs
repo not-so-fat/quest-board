@@ -279,7 +279,7 @@ function payloadHashFor(body, floatPaths) {
 // distinguishes. Only plain objects/arrays are rebuilt; anything
 // else (and any path not recorded) passes through untouched.
 const MAX_SAFE_BIGINT = 9007199254740991n;
-function restoreIntLexemes(value, floatPaths, path = []) {
+export function restoreIntLexemes(value, floatPaths, path = []) {
   const lexemes = floatPaths?.intLexemes;
   if (!lexemes?.size) return value;
   const lexeme = lexemes.get(JSON.stringify(path));
@@ -648,7 +648,12 @@ export function createServeLifecycleHandlers(repo, clock) {
   return {
     createObjective(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      // Direct callers may hand in a JSON.parse'd body whose unsafe
+      // integers collapsed to neighbouring Numbers; ctx.floatPaths
+      // carries the wire lexemes, so restore them before any create
+      // form builds its record (new/child/leftover included, not
+      // only the routine path through insertRoutineObjective).
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       const token = ctx.token ?? {};
       const form = body.form || 'new';
       if (!readable(body.title) && !readable(body.label)) {
@@ -681,7 +686,7 @@ export function createServeLifecycleHandlers(repo, clock) {
 
     updateObjective(ctx) {
       const leader = ctx.params.l;
-      const patch = { ...(ctx.body ?? {}) };
+      const patch = { ...restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null) };
       return repo.atomic(() => {
         const obj = objectiveInLeader(ctx);
         for (const bad of ['handed_over', 'evidence', 'answers', 'answer']) {
@@ -735,7 +740,7 @@ export function createServeLifecycleHandlers(repo, clock) {
     },
 
     answerObjective(ctx) {
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       let text = body.body;
       if (text === undefined) text = body.text ?? '';
       if (typeof text !== 'string' || text.includes('\n') || text.includes('\r')) {
@@ -767,7 +772,7 @@ export function createServeLifecycleHandlers(repo, clock) {
     },
 
     askObjective(ctx) {
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (!readable(body.ask)) {
         throw err(422, 'ask_required', 'ask is required', 'ask');
       }
@@ -828,7 +833,7 @@ export function createServeLifecycleHandlers(repo, clock) {
     },
 
     handoverObjective(ctx) {
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       return repo.atomic(() => {
         const obj = objectiveInLeader(ctx);
         if (['done', 'canceled'].includes(obj.status)) {

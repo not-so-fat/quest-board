@@ -34,7 +34,7 @@ import { ApiError } from './errors.mjs';
 import { createAttemptHandlers } from './attempt.mjs';
 import { notImplementedHandler } from './registry.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
-import { SERVE_LIFECYCLE_OPERATIONS, createServeLifecycleHandlers, readable } from './lifecycle.mjs';
+import { SERVE_LIFECYCLE_OPERATIONS, createServeLifecycleHandlers, readable, restoreIntLexemes } from './lifecycle.mjs';
 import {
   serveGetAsks, serveGetBoard, serveGetObjectiveContext, serveGetWork, serveListClaims,
 } from './work.mjs';
@@ -324,7 +324,7 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
     // lifecycle.mjs ports (see the assign below).
     createObjective(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       const existing = repo.listObjectives(leader).map((o) => o.id);
       const oid = `${leader}/O${nextNumbered(existing, `${leader}/O`)}`;
       const record = {
@@ -353,7 +353,7 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
       if (obj.leader !== ctx.params.l) {
         throw new ApiError(404, 'not_found', `objective ${ctx.params.id} not found`, 'id');
       }
-      const merged = mergeObjectiveFields(obj, ctx.body ?? {});
+      const merged = mergeObjectiveFields(obj, restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null));
       merged.session = obj.session ?? null;
       merged.raised_in = obj.raised_in ?? null;
       validateMergedCheck(merged);
@@ -365,7 +365,7 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
     // ---- simple writes (no lifecycle rules) ----
     createGoal(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (serve) {
         const [ownerQuote, source] = requireOwnerQuote(body);
         return repo.atomic(() => {
@@ -401,7 +401,7 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
     },
     changeGoal(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (serve) {
         const [ownerQuote, source] = requireOwnerQuote(body);
         return repo.atomic(() => {
@@ -446,7 +446,7 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
     },
     createQuest(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (serve && !readable(body.title)) {
         throw new ApiError(422, 'title_required', 'quest title is required', 'title');
       }
@@ -485,7 +485,7 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
     },
     updateQuest(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (serve) {
         const mutable = new Set(['title', 'summary', 'done_when', 'by']);
         for (const k of Object.keys(body)) {
