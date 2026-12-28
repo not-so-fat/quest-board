@@ -1,0 +1,59 @@
+{
+  "description": "Map of existing Python suites to Node test entry points (NOT-1650). 'ported' suites run in Node today; 'boundary' suites are represented by the frozen contract cases / stub enumeration until the domain port lands; 'oracle' suites remain Python-only development oracles and are not Node entry points.",
+  "suites": [
+    {
+      "python": "tests/test_quest_service.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "ported",
+      "covers": "OpenAPI walk + handler enumeration (TestOpenAPIWalk), HTTP layer auth/scope/session/idempotency/If-Match (TestHttpLayer), CLI result --check + exit codes (TestResultCheckOffline), drift enumeration (TestDrift, registry half). Fake-server scripting (TestFakeServer) is a boundary stub: scripted-response control API is not part of this slice."
+    },
+    {
+      "python": "src/quest_service/conformance.py via tests/test_quest_service.py::TestRepository",
+      "node": "runtime/test/repository-conformance.test.mjs",
+      "status": "ported",
+      "covers": "run_repository_conformance against MemoryRepository."
+    },
+    {
+      "python": "tests/test_quest_service_store.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "boundary",
+      "covers": "Atomic commit / injected-failure / ordered-events scenario over the memory adapter. The node:sqlite store port is a follow-up ticket; its suite maps there."
+    },
+    {
+      "python": "tests/test_quest_service_settle.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "boundary",
+      "covers": "submitResult/runEnd/recordObjective/closeQuest enumerated as explicit 501 stubs (STUB_OPERATIONS); settlement rules port with the domain ticket."
+    },
+    {
+      "python": "tests/test_work_view.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "boundary",
+      "covers": "getWork projection handler registered; tier/ranking rules port with the work-view ticket."
+    },
+    {
+      "python": "tests/test_routine_scheduler.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "boundary",
+      "covers": "Routine operations enumerated as explicit 501 stubs; scheduler port is a follow-up ticket."
+    },
+    {
+      "python": "tests/test_board.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "ported",
+      "covers": "getBoard projection + ETag/304 contract cases."
+    },
+    {
+      "python": "tests/test_live_board.py",
+      "node": "tests/live-board.test.mjs",
+      "status": "oracle",
+      "covers": "Existing root Node live-board suite; untouched by this slice (root npm wrapper belongs to NOT-1645)."
+    },
+    {
+      "python": "tests/test_parity_replay.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "boundary",
+      "covers": "Parity cases (tests/parity/cases) replay against lifecycle rules; enumerated here, replayed once handlers land."
+    }
+  ]
+}
