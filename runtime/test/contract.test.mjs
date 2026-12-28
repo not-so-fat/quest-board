@@ -342,3 +342,146 @@ test('11 ported regressions: revoked-token flow and leader-bound admin claims', 
     await svc.close();
   }
 });
+
+test('12 invalid success response becomes 503 store_unavailable and is never idempotency-stored', async () => {
+  // Python parity (http_api.py response validation): a handler success
+  // body that fails the operation's OpenAPI response schema is turned
+  // into 503 store_unavailable carrying the schema path, in both
+  // modes, before any idempotency result is stored.
+  const svc = await startService();
+  seedTwoLeaders(svc.repo);
+  try {
+    svc.repo.upsertGoal({
+      id: 'mara/G9', leader: 'mara', title: 'Bad state goal', why: null,
+      priority: null, review_date: null, state: 'bogus', banner: null,
+      color: null, version: 1, extra: {},
+    });
+    const res = await svc.request('GET', '/v1/leaders/mara/goals', { token: 'qs-fixture-mara-read' });
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+    assert.equal(res.body.code, 'store_unavailable');
+    assert.equal(res.body.field, '/items/2/state');
+    assert.match(res.body.message, /^fake produced invalid response at \/items\/2\/state: /);
+    // Write path: an objective whose stored session breaks the
+    // Objective schema pattern makes the update response invalid.
+    const obj = svc.repo.getObjective('mara/O1');
+    const bumped = svc.repo.upsertObjective({ ...obj, session: 'evil:bad' });
+    const write = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+      body: { title: 'Nope' },
+      token: 'qs-fixture-mara-write',
+      headers: { 'Idempotency-Key': 'badresp-1', 'If-Match': String(bumped.version) },
+    });
+    assert.equal(write.status, 503, JSON.stringify(write.body));
+    assert.equal(write.body.code, 'store_unavailable');
+    assert.equal(write.body.field, '/session');
+    assert.match(write.body.message, /^fake produced invalid response at \/session: /);
+    // The invalid success was not stored: no replay record exists and
+    // a retry under a fresh key (at the now-current version) is
+    // evaluated again as 503, never replayed as a stored success.
+    const scope = 'tok-mara-write|POST|/v1/leaders/mara/objectives/mara/O1/update|badresp-1';
+    assert.equal(svc.repo.getIdempotency(scope), null);
+    const current = svc.repo.getObjective('mara/O1');
+    const retry = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+      body: { title: 'Nope' },
+      token: 'qs-fixture-mara-write',
+      headers: { 'Idempotency-Key': 'badresp-2', 'If-Match': String(current.version) },
+    });
+    assert.equal(retry.status, 503, JSON.stringify(retry.body));
+    assert.equal(retry.body.code, 'store_unavailable');
+  } finally {
+    await svc.close();
+  }
+  // Serve mode renders the same refusal with its own mode prefix.
+  const serveSvc = await startService({ mode: 'serve' });
+  seedTwoLeaders(serveSvc.repo);
+  try {
+    serveSvc.repo.upsertGoal({
+      id: 'mara/G9', leader: 'mara', title: 'Bad state goal', why: null,
+      priority: null, review_date: null, state: 'bogus', banner: null,
+      color: null, version: 1, extra: {},
+    });
+    const res = await serveSvc.request('GET', '/v1/leaders/mara/goals', { token: 'qs-fixture-mara-read' });
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+    assert.equal(res.body.code, 'store_unavailable');
+    assert.equal(res.body.field, '/items/2/state');
+    assert.match(res.body.message, /^serve produced invalid response at \/items\/2\/state: /);
+  } finally {
+    await serveSvc.close();
+  }
+});
+
+test('13 serve projections: quest_close rows, board evidence/done/unlinked, context grades', () => {
+  const ctxFor = (params) => ({ params, query: {}, body: {}, token: { scopes: ['admin'] }, headers: {} });
+  const serveSvc = makeService({ mode: 'serve' });
+  seedTwoLeaders(serveSvc.repo);
+  const repo = serveSvc.repo;
+  // Evidence feeds the serve board quest entry; a grade feeds only
+  // the serve context.
+  repo.putObjectiveEvent({
+    id: 'ev-board-1', objective_id: 'mara/O1', leader: 'mara',
+    kind: 'evidence', body: 'chassis measured', at: '2026-01-15T12:00:00-08:00',
+  });
+  repo.putObjectiveEvent({
+    id: 'gr-1', objective_id: 'mara/O1', leader: 'mara',
+    kind: 'grade', body: 'pass', at: '2026-01-15T12:00:00-08:00',
+  });
+  // Stale open objective -> stale quest_close row for Q2; an empty
+  // active quest -> no_open row.
+  const o2 = repo.getObjective('mara/O2');
+  repo.upsertObjective({ ...o2, check_by: '2026-01-10' });
+  const q3 = repo.getQuest('mara/G1/Q2');
+  repo.upsertQuest({
+    ...q3, id: 'mara/G1/Q3', title: 'Empty quest', done_when: 'nothing left',
+  });
+  // Goal-less objective -> unlinked bucket; done objective -> done list.
+  const o1 = repo.getObjective('mara/O1');
+  repo.upsertObjective({
+    ...o1, id: 'mara/O9', title: 'Orphan', goal_id: null, quest: 'misc',
+    depends_on: [], extra: {},
+  });
+  repo.upsertObjective({
+    ...o1, id: 'mara/O10', title: 'Finished', status: 'done',
+    extra: { done_date: '2026-01-14' },
+  });
+
+  const [, board] = serveSvc.registry.handler('getBoard')(ctxFor({ l: 'mara' }));
+  const g1 = board.goals.find((g) => g.id === 'mara/G1');
+  assert.deepEqual(g1.quests.find((q) => q.id === 'mara/G1/Q1').evidence, ['chassis measured']);
+  assert.deepEqual(g1.done, [{ id: 'mara/O10', title: 'Finished', date: '2026-01-14' }]);
+  const bucket = board.goals.at(-1);
+  assert.equal(bucket.id, 'none');
+  assert.equal(bucket.title, 'No goal');
+  assert.equal(bucket.unlinked, true);
+  assert.deepEqual(bucket.objectives.map((o) => o.id), ['mara/O9']);
+
+  const [, work] = serveSvc.registry.handler('getWork')(ctxFor({ l: 'mara' }));
+  assert.deepEqual(
+    work.quest_close.map((r) => [r.id, r.reason, r.done_when, r.objective_ids, r.open_objective_ids]),
+    [
+      ['mara/G1/Q2', 'stale', null, ['mara/O2'], ['mara/O2']],
+      ['mara/G1/Q3', 'no_open', 'nothing left', [], []],
+    ],
+  );
+
+  const [, context] = serveSvc.registry.handler('getObjectiveContext')(
+    ctxFor({ l: 'mara', id: 'mara/O1' }),
+  );
+  assert.deepEqual(context.grades.map((g) => g.id), ['gr-1']);
+  // Cross-leader serve context is refused at the handler too.
+  assert.throws(
+    () => serveSvc.registry.handler('getObjectiveContext')(ctxFor({ l: 'mara', id: 'jin/O1' })),
+    (err) => err.status === 404 && err.code === 'not_found' && err.field === 'id',
+  );
+
+  // Fake mode keeps the FakeHandlers context shape: no grades key,
+  // and the same cross-leader read is unscoped there (Python parity).
+  const fakeSvc = makeService({ mode: 'fake' });
+  seedTwoLeaders(fakeSvc.repo);
+  fakeSvc.repo.putObjectiveEvent({
+    id: 'gr-1', objective_id: 'mara/O1', leader: 'mara',
+    kind: 'grade', body: 'pass', at: '2026-01-15T12:00:00-08:00',
+  });
+  const [, fakeContext] = fakeSvc.registry.handler('getObjectiveContext')(
+    ctxFor({ l: 'mara', id: 'mara/O1' }),
+  );
+  assert.equal('grades' in fakeContext, false);
+});
