@@ -423,6 +423,14 @@ test('7 invalid flags and usage errors exit 2 with exact Python stderr and no re
     [['goals', 'list', '--leader', 'mara', '--token-file', '/tmp/token-path'], unrecognized('--token-file <redacted>')],
     [['goals', '--token', SECRET, 'list', '--leader', 'mara'],
       "usage: quest goals [-h] {list,create,change} ...\nquest goals: error: argument action: invalid choice: '<redacted>' (choose from 'list', 'create', 'change')\n"],
+    // Case variants Python argparse also treats as unrecognized must
+    // not leak the following credential value either.
+    [['goals', 'list', '--leader', 'mara', '--TOKEN', SECRET], unrecognized('--TOKEN <redacted>')],
+    [['goals', 'list', '--leader', 'mara', `--Token=${SECRET}`], unrecognized('--Token=<redacted>')],
+    [['goals', '--TOKEN', SECRET, 'list', '--leader', 'mara'],
+      "usage: quest goals [-h] {list,create,change} ...\nquest goals: error: argument action: invalid choice: '<redacted>' (choose from 'list', 'create', 'change')\n"],
+    // An option-like credential value at leaf level is still a value.
+    [['goals', 'list', '--leader', 'mara', '--token', `-${SECRET}`], unrecognized('--token <redacted>')],
     [['goals', 'create', '--leader', 'mara', '--priority', 'banana'], `${GOALS_CREATE_USAGE}\nquest goals create: error: argument --priority: invalid int value: 'banana'\n`],
     [['goals', 'create', '--leader', 'mara', '--if-match', '1.5'], `${GOALS_CREATE_USAGE}\nquest goals create: error: argument --if-match: invalid int value: '1.5'\n`],
     [['events', 'list', '--after', 'soon'], `${EVENTS_LIST_USAGE}\nquest events list: error: argument --after: invalid int value: 'soon'\n`],
@@ -454,6 +462,7 @@ test('7 invalid flags and usage errors exit 2 with exact Python stderr and no re
     assert.equal(r.code, 2, `${JSON.stringify(argv)} -> ${r.code} ${r.stdout} ${r.stderr}`);
     assert.equal(r.stdout, '', JSON.stringify(argv));
     assert.equal(r.stderr, expectedStderr, JSON.stringify(argv));
+    assert.ok(!r.stdout.includes(SECRET) && !r.stderr.includes(SECRET), JSON.stringify(argv));
     assert.equal(r.requests.length, 0, JSON.stringify(argv));
   }
   // The --token cases above redact the credential value (Python echoes
@@ -483,6 +492,25 @@ test('8 unavailable service exits 2 without credentials; refusal exits 1', async
   assert.equal(down.stdout, '');
   assert.match(down.stderr, /^quest: .*ECONNREFUSED/);
   assert.ok(!down.stderr.includes(SECRET));
+  // A transport error whose message happens to carry the credential
+  // (e.g. a proxy/transport echo) must not reach stderr either.
+  const leakyTransport = await runFixture(
+    ['--token', SECRET, 'goals', 'list', '--leader', 'mara'],
+    { throw: new Error(`dial failed for Bearer ${SECRET}`) });
+  assert.equal(leakyTransport.code, 2);
+  assert.equal(leakyTransport.stdout, '');
+  assert.ok(!leakyTransport.stderr.includes(SECRET), leakyTransport.stderr);
+  assert.ok(leakyTransport.stderr.includes('<redacted>'), leakyTransport.stderr);
+  // Likewise a service refusal message echoing the credential is
+  // scrubbed on stdout, keeping the documented error shape and exit 1.
+  const leakyRefusal = await runFixture(
+    ['--token', SECRET, 'goals', 'list', '--leader', 'mara'],
+    { status: 401, body: { code: 'unauthorized', message: `bad credential ${SECRET}`, field: 'Authorization' } });
+  assert.equal(leakyRefusal.code, 1);
+  assert.equal(leakyRefusal.stderr, '');
+  assert.ok(!leakyRefusal.stdout.includes(SECRET), leakyRefusal.stdout);
+  assert.equal(leakyRefusal.stdout,
+    '{"code": "unauthorized", "message": "bad credential <redacted>", "field": "Authorization"}\n');
   // Real bin against a dead port (test_cli_error_exit_2 replay).
   const proc = await runCli('bin/quest.mjs',
     ['--base-url', 'http://127.0.0.1:1', '--token', 'qs-nope', 'goals', 'list', '--leader', 'mara']);

@@ -264,7 +264,11 @@ class UsageError extends Error {
 // its value becomes an unrecognized argument (or, at group level, the
 // purported action). Collect those values from argv — exact flags and
 // unique-prefix abbreviations, `--flag=value` and `--flag value`
-// forms — and scrub them from every usage detail.
+// forms, in any letter case (a case variant is likewise unrecognized
+// by argparse and echoes its value) — and scrub them from command
+// output. A separate value counts even when it is option-like with a
+// single dash (`--token -SECRET`); only a following long flag is
+// treated as a different argument, not as the credential.
 const CREDENTIAL_FLAGS = ['token', 'token-file'];
 
 function credentialValues(argv, extra = []) {
@@ -275,7 +279,7 @@ function credentialValues(argv, extra = []) {
     const token = argv[i];
     if (typeof token !== 'string' || !token.startsWith('--')) continue;
     const eq = token.indexOf('=');
-    const name = token.slice(2, eq >= 0 ? eq : undefined);
+    const name = token.slice(2, eq >= 0 ? eq : undefined).toLowerCase();
     if (!name) continue;
     if (!CREDENTIAL_FLAGS.some((flag) => flag === name || flag.startsWith(name))) continue;
     if (eq >= 0) {
@@ -283,7 +287,7 @@ function credentialValues(argv, extra = []) {
       continue;
     }
     const next = argv[i + 1];
-    if (next != null && !isOptionLike(next)) consider(next);
+    if (next != null && !(typeof next === 'string' && next.startsWith('--'))) consider(next);
   }
   // Longest first, so a shorter value that is a substring of a longer
   // one does not partially consume the longer match.
@@ -296,6 +300,15 @@ function redactCredentials(text, values) {
     if (v) out = out.split(v).join('<redacted>');
   }
   return out;
+}
+
+// Scrub the live credential (flag / env / token-file content, as
+// resolved on the client) from a diagnostic string. Defense in depth
+// behind the argv scan: transport and service messages can echo the
+// credential back, and it must still never reach command output.
+function scrubCredentialText(text, values) {
+  const live = [...new Set(values.filter(Boolean))].sort((a, b) => b.length - a.length);
+  return redactCredentials(String(text), live);
 }
 
 // CPython int() syntax: surrounding whitespace, an optional sign,
@@ -706,10 +719,14 @@ export async function runQuest(argv, {
         : `${err.usage}\n${err.prog}: error: ${detail}\n`);
       return 2;
     }
-    writeStderr(`${err.message}\n`);
+    writeStderr(`${scrubCredentialText(err.message, credentialValues(argv, [env.QUEST_SERVICE_TOKEN]))}\n`);
     return 2;
   }
   const { group, action, flags } = parsed;
+  // Live credential values for scrubbing non-usage diagnostics. The
+  // token-file path itself is a path (kept in the dedicated read-error
+  // message below); the secret is the token value / file content.
+  const flagSecrets = [flags.token, env.QUEST_SERVICE_TOKEN];
 
   const makeClient = () => new QuestClient(
     flags['base-url'] ?? env.QUEST_SERVICE_URL ?? 'http://127.0.0.1:8765',
@@ -726,12 +743,13 @@ export async function runQuest(argv, {
       client = makeClient();
     } catch (err) {
       if (err.tokenFileRead) {
-        writeStderr(`quest: cannot read --token-file ${err.tokenFile}: ${err.message}\n`);
+        writeStderr(`quest: cannot read --token-file ${err.tokenFile}: ${scrubCredentialText(err.message, flagSecrets)}\n`);
       } else {
-        writeStderr(`quest: ${err.message}\n`);
+        writeStderr(`quest: ${scrubCredentialText(err.message, flagSecrets)}\n`);
       }
       return 2;
     }
+    const secrets = [client.token, ...flagSecrets];
     try {
       const result = await work(client);
       // cli.py prints json.dumps(...): Python separators/escaping.
@@ -739,14 +757,17 @@ export async function runQuest(argv, {
       return 0;
     } catch (err) {
       if (err instanceof QuestApiError) {
-        writeStdout(`${pythonJsonDumps({ code: err.code, message: err.message, field: err.field ?? null })}\n`);
+        // Documented refusal shape on stdout, exit 1 — with any echoed
+        // credential scrubbed from the service message.
+        const message = scrubCredentialText(err.message, secrets);
+        writeStdout(`${pythonJsonDumps({ code: err.code, message, field: err.field ?? null })}\n`);
         return 1;
       }
       if (err instanceof QuestTransportError || err.transport) {
-        writeStderr(`quest: ${err.message}\n`);
+        writeStderr(`quest: ${scrubCredentialText(err.message, secrets)}\n`);
         return 2;
       }
-      writeStderr(`quest: ${err.message}\n`);
+      writeStderr(`quest: ${scrubCredentialText(err.message, secrets)}\n`);
       return 2;
     }
   };
@@ -756,7 +777,7 @@ export async function runQuest(argv, {
     try {
       raw = flags.input ? readFileSync(flags.input, 'utf8') : stdinText;
     } catch (err) {
-      writeStderr(`quest: cannot read --input ${flags.input}: ${err.message}\n`);
+      writeStderr(`quest: cannot read --input ${flags.input}: ${scrubCredentialText(err.message, flagSecrets)}\n`);
       return 2;
     }
     let payload;
@@ -769,7 +790,9 @@ export async function runQuest(argv, {
     if (flags.check) {
       const schema = JSON.parse(readFileSync(RESULT_SCHEMA_PATH, 'utf8'));
       const errors = validateAgentResult(payload, schema);
-      for (const e of errors) writeStderr(`invalid agent-result/1 at ${e.path}: ${e.message}\n`);
+      for (const e of errors) {
+        writeStderr(`${scrubCredentialText(`invalid agent-result/1 at ${e.path}: ${e.message}`, flagSecrets)}\n`);
+      }
       return errors.length ? 1 : 0;
     }
     const isObject = payload !== null && typeof payload === 'object' && !Array.isArray(payload);
