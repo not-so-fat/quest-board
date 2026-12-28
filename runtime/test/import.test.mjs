@@ -17,10 +17,18 @@
 // harness bodies and the CLI client), plus 2 repair-round-5
 // regressions (tests 14-15: staged/activated values keep big ints
 // and integral floats exact beyond original_bytes, and the
-// idempotency hash distinguishes 1 from 1.0 and 0 from -0.0). Run:
+// idempotency hash distinguishes 1 from 1.0 and 0 from -0.0), plus
+// repair-round-4 regressions (tests 16-17: a big int in a *known*
+// integer field (goal priority) stays exact and readable on memory
+// and SQLite (no 503), and the CLI stdout / fake-mode import paths
+// keep the same wire types). Run:
 //   node --test runtime/test/import.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { SqliteRepository } from '../src/sqlite_repository.mjs';
 import { OPENAPI_PATH, runCli, seedTwoLeaders, startService } from '../src/harness.mjs';
 import { pythonJsonDumpsSorted } from '../src/import-staging.mjs';
 import { parsePythonJson } from '../src/python-json.mjs';
@@ -943,5 +951,127 @@ test('15 idempotency distinguishes 1 from 1.0 and 0 from -0.0 under one key (rep
     assert.equal(svc.repo.listImports().length, importsBefore + 2);
   } finally {
     await svc.close();
+  }
+});
+
+test('16 big int in a known integer field (goal priority) activates and reads back exact, on memory and SQLite (repair round 4)', async () => {
+  // Test 14 pinned unknown fields (objective extra). A big int in a
+  // schema-typed integer field is the same Python int on the wire:
+  // staging and activation must keep it exact, and every later read
+  // (goals list, board snapshot) must serve it instead of failing
+  // response validation (503) or rounding through a JS number.
+  const rawPayload = (oid) => '{"leaders":{"mara":{'
+    + '"goals":[{"id":"mara/G5","title":"Imported goal","state":"active","priority":9007199254740993}],'
+    + '"quests":[{"id":"mara/G5/Q1","leader":"mara","goal_id":"mara/G5","title":"Imported quest","state":"active","weight":9007199254740997}],'
+    + `"objectives":[{"id":"${oid}","leader":"mara","title":"Title for ${oid}",`
+    + '"owner":"leader:mara","goal_id":"mara/G5","quest":"mara/G5/Q1","session":"claude:s1",'
+    + '"big_seq":9007199254740993,"legacy_score":1.0}]}}}';
+  const stageActivateCheck = async (svc, oid) => {
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: `{"leader":"mara","payload":${rawPayload(oid)}}`, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body ?? created.text));
+    const stagedGoal = svc.repo.getImport(created.body.id).payload.leaders.mara.goals[0];
+    assert.equal(stagedGoal.priority, 9007199254740993n);
+    const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(activated.status, 200, JSON.stringify(activated.body ?? activated.text));
+    assert.equal(svc.repo.getGoal('mara/G5').priority, 9007199254740993n);
+    assert.equal(svc.repo.getQuest('mara/G5/Q1').extra.weight, 9007199254740997n);
+    assert.equal(svc.repo.getObjective(oid).extra.big_seq, 9007199254740993n);
+    // Reads validate against the schema: the big-int priority must
+    // read back as an exact integer everywhere (never 503, never
+    // the rounded double ...992/...996).
+    const goals = await call(svc, 'GET', '/v1/leaders/mara/goals', { token: READ });
+    assert.equal(goals.status, 200, JSON.stringify(goals.body ?? goals.text));
+    assert.ok(goals.text.includes('"priority":9007199254740993'), goals.text);
+    assert.equal(goals.text.includes('9007199254740992'), false, goals.text);
+    const board = await call(svc, 'GET', '/v1/leaders/mara/board', { token: READ });
+    assert.equal(board.status, 200, JSON.stringify(board.body ?? board.text));
+    assert.ok(board.text.includes('"priority":9007199254740993'), board.text);
+    const obj = await call(svc, 'GET', `/v1/leaders/mara/objectives/${oid}`, { token: READ });
+    assert.equal(obj.status, 200, JSON.stringify(obj.body ?? obj.text));
+    assert.ok(obj.text.includes('9007199254740993'), obj.text);
+    assert.ok(obj.text.includes('"legacy_score":1.0'), obj.text);
+  };
+
+  const memorySvc = await serveSeeded();
+  try {
+    await stageActivateCheck(memorySvc, 'mara/O90');
+  } finally {
+    await memorySvc.close();
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'quest-import-sqlite-'));
+  const dbPath = join(dir, 'imports.db');
+  try {
+    const repo = new SqliteRepository(dbPath);
+    const sqliteSvc = await startService({ mode: 'serve', repo });
+    try {
+      seedTwoLeaders(sqliteSvc.repo);
+      await stageActivateCheck(sqliteSvc, 'mara/O91');
+    } finally {
+      await sqliteSvc.close();
+      repo.close();
+    }
+    // Restart on the same database: the exact ints and the float
+    // type survive the store round-trip.
+    const reopened = new SqliteRepository(dbPath);
+    try {
+      assert.equal(reopened.getGoal('mara/G5').priority, 9007199254740993n);
+      assert.equal(reopened.getObjective('mara/O91').extra.big_seq, 9007199254740993n);
+      const dumps = pythonJsonDumpsSorted(reopened.getObjective('mara/O91').extra);
+      assert.ok(dumps.includes('"legacy_score": 1.0'), dumps);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('17 CLI stdout and fake-mode imports keep big ints and integral floats exact (repair round 4)', async () => {
+  // The CLI prints the response it parsed; parsing that text with a
+  // plain JSON.parse would round big ints and collapse 1.0 before
+  // printing, even when the wire response was exact. Fake-mode
+  // import storage must stage from the same typed wire payload as
+  // serve mode (Python fake handlers see json.loads values too).
+  const rawPayload = (oid, score) => '{"leaders":{"mara":{'
+    + '"goals":[{"id":"mara/G5","title":"Imported goal","state":"active"}],'
+    + '"quests":[{"id":"mara/G5/Q1","leader":"mara","goal_id":"mara/G5","title":"Imported quest","state":"active"}],'
+    + `"objectives":[{"id":"${oid}","leader":"mara","title":"Title for ${oid}",`
+    + '"owner":"leader:mara","goal_id":"mara/G5","quest":"mara/G5/Q1","session":"claude:s1",'
+    + `"legacy_score":${score},"big_seq":9007199254740993}]}}}`;;
+  const svc = await serveSeeded();
+  try {
+    const cli = await runCli('bin/quest.mjs', [
+      '--base-url', svc.baseUrl, '--token', ADMIN, 'imports', 'create',
+      '--set', 'leader=mara', '--set', `payload=${rawPayload('mara/O92', '1.0')}`,
+      '--idempotency-key', 'cli-types-17',
+    ]);
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.ok(cli.stdout.includes('"big_seq":9007199254740993'), cli.stdout);
+    assert.equal(cli.stdout.includes('9007199254740992'), false, cli.stdout);
+    assert.ok(cli.stdout.includes('"legacy_score":1.0'), cli.stdout);
+  } finally {
+    await svc.close();
+  }
+
+  const fake = await startService({ mode: 'fake' });
+  seedTwoLeaders(fake.repo);
+  try {
+    const created = await call(fake, 'POST', '/v1/imports', {
+      body: `{"leader":"mara","payload":${rawPayload('mara/O93', '2.0')}}`, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body ?? created.text));
+    assert.ok(created.text.includes('9007199254740993'), created.text);
+    assert.equal(created.text.includes('9007199254740992'), false, created.text);
+    const stored = fake.repo.getImport(created.body.id);
+    assert.equal(stored.payload.leaders.mara.objectives[0].big_seq, 9007199254740993n);
+    const dumps = pythonJsonDumpsSorted(stored.payload.leaders.mara.objectives[0]);
+    assert.ok(dumps.includes('"legacy_score": 2.0'), dumps);
+  } finally {
+    await fake.close();
   }
 });
