@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startService } from '../src/harness.mjs';
-import { insertRoutineObjective, readable, canonicalJson, floatPathsFromJsonText, sha256Hex } from '../src/lifecycle.mjs';
+import { insertRoutineObjective, createServeLifecycleHandlers, readable, canonicalJson, floatPathsFromJsonText, sha256Hex } from '../src/lifecycle.mjs';
 import { FixedClock } from '../src/clock.mjs';
 
 const CLOCK_ISO = '2026-01-15T12:00:00-08:00';
@@ -627,9 +627,14 @@ test('14 unicode-only titles are readable (Python str.isalnum parity)', async ()
 test('15 create_hash matches Python for integral floats (wire 1.0) and ints (wire 1)', async () => {
   const { svc, repo, fresh } = await serve();
   try {
-    // A JS number literal 1.0 is 1; canonicalJson renders it the way
-    // Python json.dumps renders the float 1.0.
-    assert.equal(canonicalJson({ effort: 1.0 }), '{"effort": 1.0}');
+    // A JS number literal 1.0 is 1. canonicalJson renders the
+    // Python float only when the wire paths mark it a float; with
+    // no wire paths (a direct in-memory caller) an integral JS
+    // number renders as the int JSON.stringify emits on the wire
+    // (Python parses wire `1` as int), and never as 1.0.
+    assert.equal(canonicalJson({ effort: 1.0 }, floatPathsFromJsonText('{"effort":1.0}')), '{"effort": 1.0}');
+    assert.equal(canonicalJson({ effort: 1.0 }), '{"effort": 1}');
+    assert.equal(canonicalJson({ effort: 1.5 }), '{"effort": 1.5}');
     const pyFloatHash = sha256Hex('{"effort": 1.0, "form": "request", "id": "mara/RF1", "quest": "misc", "title": "Float effort request"}');
     const pyIntHash = sha256Hex('{"effort": 1, "form": "request", "id": "mara/RF2", "quest": "misc", "title": "Int effort request"}');
     // Objectives as the Python service would have stamped them.
@@ -722,6 +727,57 @@ test('15 create_hash matches Python for integral floats (wire 1.0) and ints (wir
     assert.equal(dcreated2, false);
     assert.throws(
       () => repo.atomic(() => insertRoutineObjective(repo, clock, 'mara', rbody, null, { floatPaths: new Set() })),
+      (e) => e.status === 409 && e.code === 'payload_conflict' && e.field === 'id',
+    );
+
+    // Direct in-memory submissions carry no wire lexemes. An
+    // in-memory {effort: 1} is the int payload Python sees on the
+    // wire, so it must NOT replay a wire-float (1.0) creation —
+    // through the handler or insertRoutineObjective alike — while
+    // the same submission with wire float paths replays. And an
+    // in-memory creation stamps the int hash: wire-int replays,
+    // wire-float conflicts.
+    const handlers = createServeLifecycleHandlers(repo, clock);
+    const directBody = { id: 'mara/RF9', form: 'request', title: 'Direct handler cross request', quest: 'misc', effort: 1 };
+    const [hs1] = repo.atomic(() => handlers.createObjective({
+      params: { l: 'mara' }, body: { ...directBody }, token: { session: 'claude:s3' },
+      floatPaths: floatPathsFromJsonText('{"effort":1.0}'),
+    }));
+    assert.equal(hs1, 201);
+    const revDirect = repo.revision;
+    assert.throws(
+      () => repo.atomic(() => handlers.createObjective({
+        params: { l: 'mara' }, body: { ...directBody }, token: { session: 'claude:s3' },
+      })),
+      (e) => e.status === 409 && e.code === 'payload_conflict' && e.field === 'id',
+    );
+    assert.equal(repo.revision, revDirect);
+    const [hs2] = repo.atomic(() => handlers.createObjective({
+      params: { l: 'mara' }, body: { ...directBody }, token: { session: 'claude:s3' },
+      floatPaths: floatPathsFromJsonText('{"effort":1.0}'),
+    }));
+    assert.equal(hs2, 200);
+    assert.equal(repo.revision, revDirect);
+    assert.throws(
+      () => repo.atomic(() => insertRoutineObjective(repo, clock, 'mara', { ...directBody }, null)),
+      (e) => e.status === 409 && e.code === 'payload_conflict' && e.field === 'id',
+    );
+    assert.equal(repo.revision, revDirect);
+
+    const [ds9] = repo.atomic(() => insertRoutineObjective(repo, clock, 'mara',
+      { id: 'mara/RF10', form: 'routine', title: 'Direct int request', quest: 'misc', effort: 1 }, null));
+    assert.equal(ds9, 201);
+    assert.equal(repo.getObjective('mara/RF10').extra.create_hash,
+      sha256Hex('{"effort": 1, "form": "routine", "id": "mara/RF10", "quest": "misc", "title": "Direct int request"}'));
+    const [ds10, , dcreated10] = repo.atomic(() => insertRoutineObjective(repo, clock, 'mara',
+      { id: 'mara/RF10', form: 'routine', title: 'Direct int request', quest: 'misc', effort: 1 }, null,
+      { floatPaths: floatPathsFromJsonText('{"effort":1}') }));
+    assert.equal(ds10, 200);
+    assert.equal(dcreated10, false);
+    assert.throws(
+      () => repo.atomic(() => insertRoutineObjective(repo, clock, 'mara',
+        { id: 'mara/RF10', form: 'routine', title: 'Direct int request', quest: 'misc', effort: 1 }, null,
+        { floatPaths: floatPathsFromJsonText('{"effort":1.0}') })),
       (e) => e.status === 409 && e.code === 'payload_conflict' && e.field === 'id',
     );
   } finally { await svc.close(); }

@@ -211,15 +211,21 @@ export function floatPathsFromJsonText(text) {
 }
 
 // Canonical JSON for the create_hash stamp. `floatPaths` (from
-// floatPathsFromJsonText) marks wire-float numbers; without it
-// every number renders as a Python float, matching what a JS
-// caller means by a literal like 1.0.
+// floatPathsFromJsonText) marks wire-float numbers. Without it
+// (a direct in-memory caller) a number renders as JSON.stringify
+// would put it on the wire — integral values as ints, the payload
+// Python parses from `1` — while non-integral values can only be
+// floats and keep the Python float rendering. Rendering integral
+// in-memory numbers as floats would replay an int submission
+// against a wire-float creation Python rejects as conflicting.
 export function canonicalJson(value, floatPaths = null, path = []) {
   if (value === null || value === undefined) return 'null';
   if (typeof value === 'string') return pyJsonString(value);
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) return pyFloatRepr(value);
-    const isFloat = floatPaths === null || floatPaths.has(JSON.stringify(path));
+    const isFloat = floatPaths === null
+      ? !Number.isInteger(value)
+      : floatPaths.has(JSON.stringify(path));
     return isFloat ? pyFloatRepr(value) : JSON.stringify(value);
   }
   if (typeof value === 'boolean') return value ? 'true' : 'false';
@@ -234,9 +240,9 @@ function payloadHashFor(body, floatPaths) {
 
 // The single hash a replay must match: the wire-faithful rendering
 // when floatPaths is known (1 and 1.0 are different Python payloads
-// and conflict), otherwise the JS-number float rendering that
-// payloadHashFor stamps for in-memory callers. Accepting any other
-// rendering would replay a payload Python rejects as conflicting.
+// and conflict), otherwise the in-memory rendering canonicalJson
+// stamps for direct callers. Accepting any other rendering would
+// replay a payload Python rejects as conflicting.
 function createHashMatches(body, floatPaths, stored) {
   return stored === payloadHashFor(body, floatPaths);
 }
