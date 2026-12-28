@@ -134,6 +134,19 @@ class ServeCase(unittest.TestCase):
             "id": f"{oid}/E1", "objective_id": oid, "leader": "mara",
             "kind": "evidence", "body": "proof", "at": NOW})
 
+    def add_attempt(self, oid, aid, run, state="complete"):
+        return self.repo.upsert_attempt({
+            "id": aid, "objective_id": oid, "leader": "mara",
+            "kind": "manual", "state": state, "run": run,
+            "version": 1, "created_at": NOW, "updated_at": NOW, "extra": {}})
+
+    def add_result(self, run, extra=None):
+        return self.repo.put_result({
+            "run": run, "leader": "mara",
+            "result": {"schema": "agent-result/1", "run": run,
+                       "status": "complete", "summary": "fixture result"},
+            "received_at": NOW, "extra": extra or {}})
+
     def answer(self, oid, date, text="fixture answer"):
         self.repo.put_objective_event({
             "id": f"{oid}/A1", "objective_id": oid, "leader": "mara",
@@ -353,12 +366,16 @@ class TestWorkView(ServeCase):
         self.assertTrue(any("closed" in r for r in self.blocked_reasons(w, "mara/O1")))
         self.assertNotIn("mara/O1", self.cand_ids(w))
 
-    def test_returned_review_and_due_checks_tier0(self):
+    def test_review_without_result_not_returned_and_due_checks_tier0(self):
         self.add_obj("mara/O1", status="review", waiting_on="owner", title="Handle me")
         self.add_obj("mara/O2", check_by="2026-01-19", title="Due check")
         self.add_obj("mara/O3", check_by="2026-02-01", title="Not due")
         w = self.work()
-        self.assertIn("mara/O1", [o["id"] for o in w["returned"]])
+        # review status alone is not a return: no run result is stored yet,
+        # but the review row stays visible as a tier-0 candidate
+        self.assertNotIn("mara/O1", [o["id"] for o in w["returned"]])
+        self.assertIn("mara/O1",
+                      [e["objective_id"] for e in w["groups"]["needs-verification"]])
         self.assertIn("mara/O2", [o["id"] for o in w["due_checks"]])
         self.assertNotIn("mara/O3", [o["id"] for o in w["due_checks"]])
         self.assertEqual(0, self.cand(w, "mara/O1")["tier"])
@@ -402,6 +419,9 @@ class TestWorkView(ServeCase):
                      ask="Please verify the fixture outcome",
                      check_by="2026-01-19", title="Returned for review",
                      **under_quest)
+        self.add_attempt("mara/Oreview", "mara/Oreview/A1", "due-review-run")
+        self.signal("run", "due-review-run", {"state": "complete"})
+        self.add_result("due-review-run")
 
         w = self.work()
         due_ids = [o["id"] for o in w["due_checks"]]
@@ -462,6 +482,130 @@ class TestWorkView(ServeCase):
         for oid in ("mara/Owait-none", "mara/Owait-other", "mara/Odue-other"):
             self.assertIn(oid, [o["id"] for o in w_after["due_checks"]])
 
+    def test_review_without_result_then_current_result_returned_once(self):
+        self.add_obj("mara/O1", status="review", waiting_on="owner",
+                     title="Returned run work")
+        self.add_attempt("mara/O1", "mara/O1/A1", "fixture-run-1")
+        self.signal("run", "fixture-run-1", {"state": "complete"})
+        w = self.work()
+        # review visibility is preserved without a stored result ...
+        self.assertIn("mara/O1", self.cand_ids(w))
+        self.assertEqual(0, self.cand(w, "mara/O1")["tier"])
+        self.assertIn("mara/O1",
+                      [e["objective_id"] for e in w["groups"]["needs-verification"]])
+        # ... but it is not a return until the current run's result exists
+        self.assertNotIn("mara/O1", [o["id"] for o in w["returned"]])
+        self.add_result("fixture-run-1")
+        w2 = self.work()
+        self.assertEqual(["mara/O1"],
+                         [o["id"] for o in w2["returned"]],
+                         "a current result makes the review a return, exactly once")
+
+    def test_obsolete_result_from_previous_attempt_not_returned(self):
+        self.add_obj("mara/O1", status="review", waiting_on="owner",
+                     title="Second attempt pending review")
+        self.add_attempt("mara/O1", "mara/O1/A1", "fixture-run-old")
+        self.signal("run", "fixture-run-old", {"state": "complete"})
+        self.add_result("fixture-run-old")
+        # a newer attempt supersedes the previous one
+        self.add_attempt("mara/O1", "mara/O1/A2", "fixture-run-new")
+        self.signal("run", "fixture-run-new", {"state": "complete"})
+        w = self.work()
+        self.assertNotIn("mara/O1", [o["id"] for o in w["returned"]],
+                         "the previous attempt's result is obsolete")
+        self.assertIn("mara/O1",
+                      [e["objective_id"] for e in w["groups"]["needs-verification"]])
+        self.add_result("fixture-run-new")
+        w2 = self.work()
+        self.assertEqual(["mara/O1"], [o["id"] for o in w2["returned"]])
+
+    def test_returned_respects_session_visibility_and_closed_exclusion(self):
+        self.add_obj("mara/O1", status="review", waiting_on="owner",
+                     session=SIDE, title="Side session return")
+        self.add_attempt("mara/O1", "mara/O1/A1", "fixture-run-side")
+        self.signal("run", "fixture-run-side", {"state": "complete"})
+        self.add_result("fixture-run-side")
+        self.add_obj("mara/O2", status="done", title="Closed return")
+        self.add_attempt("mara/O2", "mara/O2/A1", "fixture-run-done")
+        self.signal("run", "fixture-run-done", {"state": "complete"})
+        self.add_result("fixture-run-done")
+        w_main = self.work(token=MAIN_WRITE)
+        self.assertNotIn("mara/O1", [o["id"] for o in w_main["returned"]],
+                         "another session's return is not visible to main")
+        self.assertNotIn("mara/O2", [o["id"] for o in w_main["returned"]],
+                         "a closed item is never a return")
+        w_side = self.work(token=SIDE_WRITE)
+        self.assertEqual(["mara/O1"], [o["id"] for o in w_side["returned"]])
+
+    def test_returned_via_idempotency_link_to_latest_attempt(self):
+        # has_current_result mirrors reconcileAttempt: a result submitted
+        # against an attempt id (before accept stamped its run) counts
+        # for that attempt only, not for a later one.
+        self.add_obj("mara/O1", status="review", waiting_on="owner",
+                     title="Idempotency-linked return")
+        self.add_attempt("mara/O1", "mara/O1/A1", None)
+        w = self.work()
+        self.assertNotIn("mara/O1", [o["id"] for o in w["returned"]])
+        self.assertIn("mara/O1",
+                      [e["objective_id"] for e in w["groups"]["needs-verification"]])
+        self.repo.put_result({
+            "run": "fixture-runner-idem-1", "leader": "mara",
+            "result": {"schema": "agent-result/1", "run": "fixture-runner-idem-1",
+                       "status": "complete", "summary": "fixture result"},
+            "received_at": NOW, "extra": {"idempotency_key": "mara/O1/A1"}})
+        w2 = self.work()
+        self.assertEqual(["mara/O1"], [o["id"] for o in w2["returned"]],
+                         "result linked by idempotency_key to the latest attempt")
+        # a newer attempt makes that idempotency link obsolete
+        self.add_attempt("mara/O1", "mara/O1/A2", None)
+        w3 = self.work()
+        self.assertNotIn("mara/O1", [o["id"] for o in w3["returned"]],
+                         "previous attempt's idempotency-linked result is obsolete")
+        self.repo.put_result({
+            "run": "fixture-runner-idem-2", "leader": "mara",
+            "result": {"schema": "agent-result/1", "run": "fixture-runner-idem-2",
+                       "status": "complete", "summary": "fixture result"},
+            "received_at": NOW, "extra": {"idempotency_key": "mara/O1/A2"}})
+        w4 = self.work()
+        self.assertEqual(["mara/O1"], [o["id"] for o in w4["returned"]])
+
+    def test_returned_via_claim_run_on_latest_attempt(self):
+        # has_current_result also accepts a result for the run recorded
+        # on a claim belonging to the latest attempt, even when the
+        # attempt's own run has no result and no idempotency link exists.
+        self.add_obj("mara/O1", status="review", waiting_on="owner",
+                     title="Claim-linked return")
+        self.add_attempt("mara/O1", "mara/O1/A1", "fixture-run-attempt")
+        self.signal("run", "fixture-run-attempt", {"state": "complete"})
+        self.repo.upsert_claim({
+            "key": "fixture-claim-1", "leader": "mara",
+            "objective_id": "mara/O1", "attempt_id": "mara/O1/A1",
+            "run": "fixture-run-claimed-1", "version": 1,
+            "created_at": NOW, "extra": {}})
+        self.signal("run", "fixture-run-claimed-1", {"state": "complete"})
+        w = self.work()
+        self.assertNotIn("mara/O1", [o["id"] for o in w["returned"]],
+                         "claim run has no stored result yet")
+        self.add_result("fixture-run-claimed-1")
+        w2 = self.work()
+        self.assertEqual(["mara/O1"], [o["id"] for o in w2["returned"]],
+                         "result for the latest attempt's claim run counts")
+        # a claim on a previous attempt no longer counts for the latest
+        self.add_attempt("mara/O1", "mara/O1/A2", "fixture-run-attempt-2")
+        self.signal("run", "fixture-run-attempt-2", {"state": "complete"})
+        self.repo.upsert_claim({
+            "key": "fixture-claim-2", "leader": "mara",
+            "objective_id": "mara/O1", "attempt_id": "mara/O1/A2",
+            "run": "fixture-run-claimed-2", "version": 1,
+            "created_at": NOW, "extra": {}})
+        self.signal("run", "fixture-run-claimed-2", {"state": "complete"})
+        w3 = self.work()
+        self.assertNotIn("mara/O1", [o["id"] for o in w3["returned"]],
+                         "previous attempt's claim result is obsolete")
+        self.add_result("fixture-run-claimed-2")
+        w4 = self.work()
+        self.assertEqual(["mara/O1"], [o["id"] for o in w4["returned"]])
+
     def test_session_scope_unknown_never_released_blank_main_only(self):
         self.signal("session", MAIN, {"state": "live", "main": True})
         self.add_obj("mara/O1", session=SIDE, title="Side session work")
@@ -485,7 +629,7 @@ class TestWorkView(ServeCase):
         w2 = self.work(token=MAIN_WRITE)
         self.assertIn("mara/O1", self.cand_ids(w2))
 
-    def test_dealer_linked_no_fresh_start_return_still_listed(self):
+    def test_dealer_linked_no_fresh_start_review_still_listed(self):
         self.add_obj("mara/O1", status="review", waiting_on="owner",
                      dealer_issue="dealer-1", title="Returned dealer work")
         self.signal("dealer-issue", "dealer-1", {"state": "live"})
@@ -493,7 +637,10 @@ class TestWorkView(ServeCase):
         self.signal("dealer-issue", "dealer-2", {"state": "queued"})
         self.add_obj("mara/O3", title="Free work")
         w = self.work()
-        self.assertIn("mara/O1", [o["id"] for o in w["returned"]])
+        # no stored run result: listed as review/blocked, not as a return
+        self.assertNotIn("mara/O1", [o["id"] for o in w["returned"]])
+        self.assertIn("mara/O1",
+                      [e["objective_id"] for e in w["groups"]["needs-verification"]])
         self.assertNotIn("mara/O1", self.cand_ids(w))
         self.assertNotIn("mara/O2", self.cand_ids(w))
         self.assertTrue(any("dealer" in r for r in self.blocked_reasons(w, "mara/O2")))
@@ -759,6 +906,9 @@ class TestWorkView(ServeCase):
         unfocused = {"goal_id": "mara/G1", "quest": "mara/G1/Qu"}
         self.add_obj("mara/Orev", status="review", waiting_on="owner",
                      title="Returned", **unfocused)
+        self.add_attempt("mara/Orev", "mara/Orev/A1", "tier-review-run")
+        self.signal("run", "tier-review-run", {"state": "complete"})
+        self.add_result("tier-review-run")
         self.add_obj("mara/Ofocused-old", check_by="2026-01-10",
                      title="Focused overdue", **focused)
         self.add_obj("mara/Ounfocused-old", check_by="2026-01-05",
