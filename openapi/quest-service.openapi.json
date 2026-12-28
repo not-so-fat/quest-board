@@ -41,7 +41,8 @@
       "validation_failed",
       "version_conflict",
       "idempotency_required",
-      "store_unavailable"
+      "store_unavailable",
+      "scheduler_conflict"
     ],
     "x-scopes": [
       "read:<leader>",
@@ -113,7 +114,8 @@
               "validation_failed",
               "version_conflict",
               "idempotency_required",
-              "store_unavailable"
+              "store_unavailable",
+              "scheduler_conflict"
             ]
           },
           "message": {
@@ -2438,6 +2440,18 @@
             "items": {
               "$ref": "#/components/schemas/ObjectiveEvent"
             }
+          },
+          "routines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Routine"
+            }
+          },
+          "routine_firings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoutineFiring"
+            }
           }
         }
       },
@@ -2519,6 +2533,382 @@
           },
           "queued": {
             "type": "integer"
+          }
+        }
+      },
+      "Routine": {
+        "type": "object",
+        "required": [
+          "id",
+          "leader",
+          "title",
+          "schedule",
+          "timezone",
+          "instructions",
+          "enabled",
+          "scheduler",
+          "version"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "leader": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule": {
+            "type": "string",
+            "minLength": 1
+          },
+          "timezone": {
+            "type": "string",
+            "minLength": 1
+          },
+          "instructions": {
+            "type": "string",
+            "minLength": 1
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "scheduler": {
+            "type": "string",
+            "enum": [
+              "local",
+              "hosted"
+            ]
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^(claude-rc|claude|codex|orca):.+$"
+          },
+          "goal_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quest": {
+            "type": "string"
+          },
+          "no_goal_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "action_class": {
+            "enum": [
+              "internal",
+              "money",
+              "owner-time",
+              "goal-scope",
+              "outward-facing",
+              "deploy",
+              null
+            ]
+          },
+          "done_tier": {
+            "enum": [
+              "file",
+              "merged",
+              "url",
+              "verified",
+              "owner",
+              null
+            ]
+          },
+          "done_check": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_due_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "extra": {
+            "type": "object"
+          }
+        }
+      },
+      "RoutineFiring": {
+        "type": "object",
+        "required": [
+          "leader",
+          "routine_id",
+          "due_at",
+          "firing_id",
+          "objective_id",
+          "source"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "leader": {
+            "type": "string"
+          },
+          "routine_id": {
+            "type": "string"
+          },
+          "due_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "firing_id": {
+            "type": "string"
+          },
+          "objective_id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "extra": {
+            "type": "object"
+          }
+        }
+      },
+      "CreateRoutineRequest": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "schedule",
+          "instructions"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule": {
+            "type": "string"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "instructions": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "scheduler": {
+            "type": "string",
+            "enum": [
+              "local",
+              "hosted"
+            ]
+          },
+          "goal_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quest": {
+            "type": "string"
+          },
+          "no_goal_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "action_class": {
+            "enum": [
+              "internal",
+              "money",
+              "owner-time",
+              "goal-scope",
+              "outward-facing",
+              "deploy",
+              null
+            ]
+          },
+          "done_tier": {
+            "enum": [
+              "file",
+              "merged",
+              "url",
+              "verified",
+              "owner",
+              null
+            ]
+          },
+          "done_check": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "RoutineList": {
+        "type": "object",
+        "required": [
+          "leader",
+          "items",
+          "revision"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "leader": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Routine"
+            }
+          }
+        }
+      },
+      "RoutineTickFired": {
+        "type": "object",
+        "required": [
+          "leader",
+          "routine_id",
+          "due_at",
+          "firing_id",
+          "objective_id",
+          "wake"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "leader": {
+            "type": "string"
+          },
+          "routine_id": {
+            "type": "string"
+          },
+          "due_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "firing_id": {
+            "type": "string"
+          },
+          "objective_id": {
+            "type": "string"
+          },
+          "wake": {
+            "type": "boolean"
+          }
+        }
+      },
+      "RoutineTickSkipped": {
+        "type": "object",
+        "required": [
+          "leader",
+          "routine_id",
+          "due_at"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "leader": {
+            "type": "string"
+          },
+          "routine_id": {
+            "type": "string"
+          },
+          "due_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "RoutineTick": {
+        "type": "object",
+        "required": [
+          "leader",
+          "fired",
+          "skipped",
+          "revision"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "leader": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "fired": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoutineTickFired"
+            }
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoutineTickSkipped"
+            }
           }
         }
       }
@@ -8496,6 +8886,647 @@
                 "schema": {
                   "$ref": "#/components/schemas/Error"
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/leaders/{l}/routines": {
+      "get": {
+        "operationId": "listRoutines",
+        "x-scopes": [
+          "read:<leader>"
+        ],
+        "summary": "List a leader's routines",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "l",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing or revoked token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "wrong scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "stale entity version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not implemented (serve skeleton)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createRoutine",
+        "x-scopes": [
+          "write:<leader>"
+        ],
+        "summary": "Create or update the routine the local scheduler owns (scheduler=local) or another scheduler owns (scheduler=hosted); a routine enabled under one scheduler cannot be enabled under another",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "l",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Routine"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing or revoked token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "wrong scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "stale entity version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not implemented (serve skeleton)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRoutineRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/leaders/{l}/routines/tick": {
+      "post": {
+        "operationId": "tickRoutines",
+        "x-scopes": [
+          "write:<leader>"
+        ],
+        "summary": "Fire scheduled routines due by now through the local service clock; each due occurrence creates one routine objective and one wake event, keyed by leader, routine and due instant",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "l",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineTick"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing or revoked token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "wrong scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "stale entity version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not implemented (serve skeleton)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/leaders/{l}/routines/{id}/pause": {
+      "post": {
+        "operationId": "pauseRoutine",
+        "x-scopes": [
+          "write:<leader>"
+        ],
+        "summary": "Pause a routine; occurrences passing while paused are dropped",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "l",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Routine"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing or revoked token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "wrong scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "stale entity version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not implemented (serve skeleton)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/leaders/{l}/routines/{id}/resume": {
+      "post": {
+        "operationId": "resumeRoutine",
+        "x-scopes": [
+          "write:<leader>"
+        ],
+        "summary": "Resume a locally owned routine; occurrences that passed while paused are dropped, not queued",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "l",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Routine"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing or revoked token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "wrong scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "stale entity version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not implemented (serve skeleton)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyRequest"
               }
             }
           }

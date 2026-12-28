@@ -52,11 +52,17 @@ CREATE INDEX idx_claims_leader ON claims (leader);
 CREATE INDEX idx_tokens_secret ON tokens (secret);
 CREATE INDEX idx_imports_leader ON imports (leader);
 """),
+    (3, """
+CREATE TABLE routines (leader TEXT NOT NULL, routine_id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, scheduler TEXT, version INTEGER NOT NULL, revision INTEGER NOT NULL, record TEXT NOT NULL, PRIMARY KEY (leader, routine_id));
+CREATE TABLE routine_firings (leader TEXT NOT NULL, routine_id TEXT NOT NULL, due_at TEXT NOT NULL, objective_id TEXT, firing_id TEXT, revision INTEGER NOT NULL, record TEXT NOT NULL, PRIMARY KEY (leader, routine_id, due_at));
+CREATE INDEX idx_routines_leader ON routines (leader);
+CREATE INDEX idx_routine_firings_leader ON routine_firings (leader);
+"""),
 ]
 
 _TABLES = ["goals", "quests", "objectives", "focus", "events", "objective_events",
            "claims", "attempts", "signals", "results", "tokens", "idempotency",
-           "imports", "settings"]
+           "imports", "settings", "routines", "routine_firings"]
 
 
 class StoreUnavailable(RuntimeError):
@@ -331,6 +337,41 @@ class SQLiteRepository(Repository):
 
     def list_results(self):
         return self._list("results")
+
+    # routines / routine firings (NOT-1629)
+    def upsert_routine(self, record):
+        return self._upsert("routines", ["leader", "routine_id"],
+                            [record["leader"], record["id"]], record,
+                            {"enabled": 1 if record.get("enabled") else 0,
+                             "scheduler": record.get("scheduler")})
+
+    def get_routine(self, leader, routine_id):
+        return self._get("routines", ["leader", "routine_id"], [leader, routine_id])
+
+    def list_routines(self, leader=None):
+        return self._list("routines", "leader=?" if leader else None,
+                          (leader,) if leader else ())
+
+    def put_routine_firing(self, record):
+        with self.atomic():
+            rec = copy.deepcopy(record)
+            rec["revision"] = self._bump()
+            self._conn.execute(
+                "INSERT INTO routine_firings (leader, routine_id, due_at, objective_id, firing_id, revision, record) "
+                "VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(leader, routine_id, due_at) DO UPDATE SET objective_id=excluded.objective_id, "
+                "firing_id=excluded.firing_id, revision=excluded.revision, record=excluded.record",
+                (rec.get("leader"), rec.get("routine_id"), rec.get("due_at"),
+                 rec.get("objective_id"), rec.get("firing_id"), rec["revision"], json.dumps(rec)))
+            return copy.deepcopy(rec)
+
+    def get_routine_firing(self, leader, routine_id, due_at):
+        return self._get("routine_firings", ["leader", "routine_id", "due_at"],
+                         [leader, routine_id, due_at])
+
+    def list_routine_firings(self, leader=None):
+        return self._list("routine_firings", "leader=?" if leader else None,
+                          (leader,) if leader else ())
 
     def put_objective_event(self, record):
         with self.atomic():

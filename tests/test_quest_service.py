@@ -402,6 +402,7 @@ class TestDrift(unittest.TestCase):
             "Attempt": domain.Attempt, "Claim": domain.Claim, "Signal": domain.Signal,
             "Token": domain.Token, "Import": domain.ImportRow, "Event": domain.Event,
             "ObjectiveEvent": domain.ObjectiveEvent, "StoredResult": domain.StoredResult,
+            "Routine": domain.Routine, "RoutineFiring": domain.RoutineFiring,
         }
         for name, cls in mapping.items():
             schema_fields = set(schemas[name]["properties"].keys())

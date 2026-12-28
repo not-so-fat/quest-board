@@ -22,6 +22,10 @@ _BODY_ATTRS = {
     "review_date": "review_date", "banner": "banner", "color": "color",
     "session": "session", "run": "run", "key": "key", "kind": "kind",
     "quest": "quest", "check_by": "check_by", "status": "status",
+    "schedule": "schedule", "timezone": "timezone", "instructions": "instructions",
+    "scheduler": "scheduler", "action_class": "action_class",
+    "done_tier": "done_tier", "done_check": "done_check",
+    "no_goal_reason": "no_goal_reason",
 }
 
 
@@ -77,6 +81,14 @@ def _add_common(p):
     p.add_argument("--quest")
     p.add_argument("--check-by")
     p.add_argument("--status")
+    p.add_argument("--schedule")
+    p.add_argument("--timezone")
+    p.add_argument("--instructions")
+    p.add_argument("--scheduler")
+    p.add_argument("--action-class")
+    p.add_argument("--done-tier")
+    p.add_argument("--done-check")
+    p.add_argument("--no-goal-reason")
 
 
 def _build_quest_parser():
@@ -106,6 +118,16 @@ def _build_quest_parser():
     def focus_args(p):
         p.add_argument("--focus", action="append", help="quest ID, repeatable (max 3)")
     leaf(group("focus"), "set", focus_args)
+
+    def routine_args(p):
+        p.add_argument("--enabled", action="store_true", help="enable on create (the default)")
+        p.add_argument("--disabled", action="store_true", help="create paused")
+    g = group("routines")
+    leaf(g, "list")
+    leaf(g, "create", routine_args)
+    leaf(g, "pause")
+    leaf(g, "resume")
+    leaf(g, "tick")
 
     g = group("objectives")
     for name in ["list", "get", "context", "create", "update", "evidence", "ask",
@@ -180,6 +202,17 @@ def _dispatch(client, args):
         if action == "close": return client.closeQuest(L, I, **kw)
     if group == "focus" and action == "set":
         return client.setFocus(L, **kw)
+    if group == "routines":
+        if action == "list": return client.listRoutines(L)
+        if action == "create":
+            if getattr(args, "disabled", False):
+                body["enabled"] = False
+            elif getattr(args, "enabled", False):
+                body["enabled"] = True
+            return client.createRoutine(L, **kw)
+        if action == "pause": return client.pauseRoutine(L, I, **kw)
+        if action == "resume": return client.resumeRoutine(L, I, **kw)
+        if action == "tick": return client.tickRoutines(L, **kw)
     if group == "objectives":
         table = {
             "list": lambda: client.listObjectives(L, status=args.status, quest=args.quest),
@@ -308,6 +341,8 @@ def main_service(argv=None):
         if name == "serve":
             p.add_argument("--db", default=os.environ.get("QUEST_SERVICE_DB", "quest-service.db"),
                            help="SQLite store path (serve only)")
+            p.add_argument("--tick-seconds", type=float, default=30,
+                           help="seconds between in-service routine ticks (0 disables; serve only)")
     bp = sub.add_parser("backup", help="daily backup of the SQLite store to a copy file")
     bp.add_argument("--db", required=True, help="SQLite store path")
     bp.add_argument("--out", required=True, help="backup destination path")
@@ -334,6 +369,24 @@ def main_service(argv=None):
     if args.token_file:
         _seed_tokens_from_file(repo, args.token_file)
     server = make_server(args.host, args.port, repo, mode=args.command)
+    if args.command == "serve" and getattr(args, "tick_seconds", 0) and args.tick_seconds > 0:
+        # The local service fires its own routines: tick in-process
+        # on the service clock instead of relying on an external
+        # scheduler. Occurrences are keyed by leader+routine+due
+        # instant, so overlapping or repeated ticks cannot duplicate.
+        import threading
+        from .service import ServiceHandlers as _RoutineServiceHandlers
+
+        def _ticker():
+            handlers = _RoutineServiceHandlers(repo, server.clock)
+            while True:
+                try:
+                    handlers.tick_all_routines()
+                except Exception as exc:  # keep serving; next tick retries
+                    print(f"quest-service routine tick failed: {exc}", file=sys.stderr)
+                threading.Event().wait(args.tick_seconds)
+
+        threading.Thread(target=_ticker, name="routine-ticker", daemon=True).start()
     if args.command == "fake":
         fixtures = args.fixtures or str(DATA_DIR / "fake-fixtures" / "two-leaders.json")
         if Path(fixtures).exists():

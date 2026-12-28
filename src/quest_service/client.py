@@ -350,3 +350,28 @@ class QuestClient:
         return self._request("POST", f"/v1/imports/{import_id}/abort", self._body(body, kw),
                              idempotency_key, expected_version)
     def abort_import(self, *a, **kw): return self.abortImport(*a, **kw)
+
+    # -- routines (persisted schedules fired inside the service) --
+    def createRoutine(self, leader, body=None, idempotency_key=None, expected_version=None, **kw):
+        return self._request("POST", f"/v1/leaders/{leader}/routines", self._body(body, kw),
+                             idempotency_key, expected_version)
+    def create_routine(self, *a, **kw): return self.createRoutine(*a, **kw)
+
+    def listRoutines(self, leader):
+        return self._request("GET", f"/v1/leaders/{leader}/routines")
+    def list_routines(self, leader): return self.listRoutines(leader)
+
+    def pauseRoutine(self, leader, routine_id, body=None, idempotency_key=None, expected_version=None, **kw):
+        return self._request("POST", f"/v1/leaders/{leader}/routines/{routine_id}/pause",
+                             self._body(body, kw), idempotency_key, expected_version)
+    def pause_routine(self, *a, **kw): return self.pauseRoutine(*a, **kw)
+
+    def resumeRoutine(self, leader, routine_id, body=None, idempotency_key=None, expected_version=None, **kw):
+        return self._request("POST", f"/v1/leaders/{leader}/routines/{routine_id}/resume",
+                             self._body(body, kw), idempotency_key, expected_version)
+    def resume_routine(self, *a, **kw): return self.resumeRoutine(*a, **kw)
+
+    def tickRoutines(self, leader, body=None, idempotency_key=None, expected_version=None, **kw):
+        return self._request("POST", f"/v1/leaders/{leader}/routines/tick",
+                             self._body(body, kw), idempotency_key, expected_version)
+    def tick_routines(self, *a, **kw): return self.tickRoutines(*a, **kw)

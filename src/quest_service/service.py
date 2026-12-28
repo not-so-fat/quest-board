@@ -11,10 +11,13 @@ import re
 import secrets
 from datetime import datetime
 
-from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
+from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS, ROUTINE_FIELDS
 from .errors import ApiError
 from .http_api import FakeHandlers, _clean_record, _next_numbered, _objective_or_404, public_token
 from .repository import merge_objective_fields
+from .routines import (DEFAULT_TIMEZONE, LOCAL_SCHEDULER, SCHEDULERS,
+                       _iso_utc, cursor_of, parse_schedule,
+                       parse_timezone, routine_dues, tick_routines)
 
 _PLACEHOLDERS = {"", "?", "...", "todo", "tbd", "wip", "n/a", "none", "null"}
 
@@ -666,6 +669,200 @@ class ServiceHandlers(FakeHandlers):
             out["diagnostics"] = diagnostics
             out["history"] = history
             return 200, out, {}
+
+    # ---------- routines: persisted schedules fired by tick ----------
+    def _routine_or_404(self, leader, routine_id):
+        rec = self.repo.get_routine(leader, routine_id)
+        if rec is None:
+            raise _err(404, "not_found", "routine not found", "id")
+        return rec
+
+    def createRoutine(self, ctx):
+        leader, body = ctx["params"]["l"], ctx["body"] or {}
+        routine_id = body.get("id")
+        if not _readable(routine_id) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(routine_id).strip()):
+            raise _err(422, "validation_failed",
+                       "routine id must be one slug ([A-Za-z0-9][A-Za-z0-9._-]*)", "id")
+        routine_id = str(routine_id).strip()
+        if not _readable(body.get("title")):
+            raise _err(422, "title_required", "routine title is required", "title")
+        if not _readable(body.get("instructions")):
+            raise _err(422, "validation_failed", "routine instructions are required", "instructions")
+        try:
+            parse_schedule(body.get("schedule"))
+        except ValueError as exc:
+            raise _err(422, "validation_failed", str(exc), "schedule")
+        tz_name = body.get("timezone") or DEFAULT_TIMEZONE
+        try:
+            parse_timezone(tz_name)
+        except ValueError as exc:
+            raise _err(422, "validation_failed", str(exc), "timezone")
+        scheduler = body.get("scheduler") or LOCAL_SCHEDULER
+        if scheduler not in SCHEDULERS:
+            raise _err(422, "validation_failed",
+                       f"scheduler must be one of {sorted(SCHEDULERS)}", "scheduler")
+        enabled = body.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise _err(422, "validation_failed", "enabled must be a boolean", "enabled")
+        quest = body.get("quest") or "misc"
+        with self.repo.atomic():
+            existing = self.repo.get_routine(leader, routine_id)
+            if existing is not None and existing.get("scheduler") != scheduler \
+                    and existing.get("enabled"):
+                raise _err(409, "scheduler_conflict",
+                           "routine is enabled under a different scheduler; "
+                           "pause it before moving it to another scheduler", "scheduler")
+            if quest != "misc" or body.get("goal_id"):
+                self._validate_goal_quest(leader, body.get("goal_id"), quest,
+                                          body.get("no_goal_reason"))
+            now_iso = self.clock.now_iso()
+            token_session = ctx["token"].get("session")
+            rec = {
+                "id": routine_id, "leader": leader, "title": body.get("title", ""),
+                "label": body.get("label"), "schedule": str(body.get("schedule")).strip(),
+                "timezone": str(tz_name).strip(), "instructions": body.get("instructions"),
+                "enabled": enabled, "scheduler": scheduler,
+                "session": token_session or (existing.get("session") if existing else None),
+                "goal_id": body.get("goal_id"), "quest": quest,
+                "no_goal_reason": body.get("no_goal_reason"),
+                "action_class": body.get("action_class"),
+                "done_tier": body.get("done_tier"), "done_check": body.get("done_check"),
+                "schedule_cursor": now_iso, "last_due_at": None,
+                "created_at": now_iso, "version": 1, "extra": {},
+            }
+            for k, v in body.items():
+                if k not in ROUTINE_FIELDS:
+                    rec["extra"][k] = v
+            if existing is not None:
+                same = all(existing.get(k) == rec[k] for k in
+                           ("title", "label", "schedule", "timezone", "instructions",
+                            "enabled", "scheduler", "session", "goal_id", "quest",
+                            "no_goal_reason", "action_class", "done_tier", "done_check"))
+                if same:
+                    return 200, _clean_record(existing), {}
+                # A new schedule/time zone/scheduler starts evaluating
+                # from now; tweaking text keeps the cursor so no due
+                # instant is silently skipped or replayed.
+                moved = (existing.get("scheduler") != scheduler
+                         or existing.get("schedule") != rec["schedule"]
+                         or existing.get("timezone") != rec["timezone"])
+                if not moved:
+                    rec["schedule_cursor"] = existing.get("schedule_cursor")
+                    rec["last_due_at"] = existing.get("last_due_at")
+                    rec["created_at"] = existing.get("created_at")
+                rec["extra"] = {**rec["extra"], **(existing.get("extra") or {})}
+                for k, v in body.items():
+                    if k not in ROUTINE_FIELDS:
+                        rec["extra"][k] = v
+                saved = self.repo.upsert_routine(rec)
+                _event(self.repo, self.clock, "routine.updated", leader, routine_id,
+                       {"scheduler": scheduler, "enabled": enabled})
+                return 200, _clean_record(saved), {}
+            saved = self.repo.upsert_routine(rec)
+            _event(self.repo, self.clock, "routine.created", leader, routine_id,
+                   {"scheduler": scheduler, "enabled": enabled,
+                    "schedule": rec["schedule"], "timezone": rec["timezone"]})
+            return 201, _clean_record(saved), {}
+
+    def listRoutines(self, ctx):
+        leader = ctx["params"]["l"]
+        items = [_clean_record(r) for r in self.repo.list_routines(leader)]
+        items.sort(key=lambda r: r.get("id") or "")
+        return 200, {"leader": leader, "items": items, "revision": self.repo.revision}, {}
+
+    def pauseRoutine(self, ctx):
+        leader = ctx["params"]["l"]
+        with self.repo.atomic():
+            rec = self._routine_or_404(leader, ctx["params"]["id"])
+            if rec.get("enabled"):
+                rec = dict(rec)
+                rec["enabled"] = False
+                saved = self.repo.upsert_routine(rec)
+                _event(self.repo, self.clock, "routine.paused", leader, saved["id"],
+                       {"scheduler": saved.get("scheduler")})
+                return 200, _clean_record(saved), {}
+            return 200, _clean_record(rec), {}
+
+    def resumeRoutine(self, ctx):
+        leader = ctx["params"]["l"]
+        with self.repo.atomic():
+            rec = self._routine_or_404(leader, ctx["params"]["id"])
+            if (rec.get("scheduler") or LOCAL_SCHEDULER) != LOCAL_SCHEDULER:
+                raise _err(409, "scheduler_conflict",
+                           "this routine is owned by another scheduler; "
+                           "only its own scheduler may enable it locally", "scheduler")
+            if rec.get("enabled"):
+                return 200, _clean_record(rec), {}
+            now = self.clock.now()
+            rec = dict(rec)
+            # Occurrences that passed while paused are dropped, not
+            # queued: advance the cursor past them before enabling.
+            try:
+                dues = routine_dues(rec, cursor_of(rec, now), now)
+            except ValueError:
+                dues = []
+            if dues:
+                rec["schedule_cursor"] = _iso_utc(dues[-1])
+            rec["enabled"] = True
+            saved = self.repo.upsert_routine(rec)
+            _event(self.repo, self.clock, "routine.resumed", leader, saved["id"],
+                   {"scheduler": saved.get("scheduler"),
+                    "skipped_dues": [_iso_utc(d) for d in dues]})
+            return 200, _clean_record(saved), {}
+
+    def _fire_routine_occurrence(self, routine, due, identity):
+        """Create one scheduled occurrence objective. Reuses the
+        routine-form objective shape (``_base_objective`` merge and
+        merged-record validation); manual fires go through
+        ``createObjective`` with a caller-chosen firing id instead
+        and never reach this path."""
+        firing_id, objective_id, due_at = identity
+        leader = routine["leader"]
+        quest = routine.get("quest") or "misc"
+        if quest != "misc" or routine.get("goal_id"):
+            self._validate_goal_quest(leader, routine.get("goal_id"), quest,
+                                      routine.get("no_goal_reason"))
+        body = {
+            "title": routine.get("title", ""), "label": routine.get("label"),
+            "form": "routine", "routine_id": routine["id"],
+            "routine_firing_id": firing_id, "goal_id": routine.get("goal_id"),
+            "quest": quest, "no_goal_reason": routine.get("no_goal_reason"),
+            "wake": True, "action_class": routine.get("action_class") or "internal",
+            "done_tier": routine.get("done_tier"), "done_check": routine.get("done_check"),
+            "owner": f"leader:{leader}",
+        }
+        rec = self._base_objective(leader, body, objective_id, routine.get("session"))
+        rec["session"] = routine.get("session")
+        rec["raised_in"] = routine.get("session")
+        extra = dict(rec.get("extra") or {})
+        extra.update({
+            "routine_source": "scheduled-local",
+            "instructions": routine.get("instructions"),
+            "due_at": due_at, "timezone": routine.get("timezone"),
+            "schedule": routine.get("schedule"),
+        })
+        rec["extra"] = extra
+        self._validate_merged_objective(rec)
+        saved = self.repo.upsert_objective(rec)
+        _event(self.repo, self.clock, "objective.created", leader, objective_id,
+               {"form": "routine", "routine_id": routine["id"],
+                "routine_firing_id": firing_id})
+        # the wake: one event per occurrence, announced to the leader
+        _event(self.repo, self.clock, "routine.fired", leader, objective_id,
+               {"routine_id": routine["id"], "routine_firing_id": firing_id,
+                "due_at": due_at, "objective_id": objective_id, "wake": True})
+        return saved
+
+    def tickRoutines(self, ctx):
+        leader = ctx["params"]["l"]
+        result = tick_routines(self.repo, self.clock, self._fire_routine_occurrence,
+                               leader=leader)
+        return 200, {"leader": leader, "fired": result["fired"],
+                     "skipped": result["skipped"], "revision": self.repo.revision}, {}
+
+    def tick_all_routines(self):
+        """Background-ticker entry point (``quest-service serve``)."""
+        return tick_routines(self.repo, self.clock, self._fire_routine_occurrence)
 
     # ---------- reads that differ ----------
     def getObjectiveContext(self, ctx):

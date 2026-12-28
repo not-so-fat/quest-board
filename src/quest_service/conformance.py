@@ -98,6 +98,30 @@ def run_repository_conformance(tc, factory):
     repo.put_setting("auto_start", "mara", {"leader": "mara", "enabled": True})
     tc.assertTrue(repo.get_setting("auto_start", "mara")["enabled"])
 
+    # routines + firings (NOT-1629): keyed by (leader, routine, due)
+    r = repo.upsert_routine({"id": "daily-brief", "leader": "mara", "title": "Brief",
+                             "schedule": "daily 06:00", "timezone": "America/Los_Angeles",
+                             "instructions": "Write the brief", "enabled": True,
+                             "scheduler": "local", "quest": "misc", "version": 1})
+    tc.assertEqual(1, r["version"])
+    tc.assertEqual("daily-brief", repo.get_routine("mara", "daily-brief")["id"])
+    tc.assertIsNone(repo.get_routine("jin", "daily-brief"))
+    tc.assertEqual(["daily-brief"], [x["id"] for x in repo.list_routines("mara")])
+    tc.assertEqual([], repo.list_routines("jin"))
+    r2 = repo.upsert_routine({**r, "enabled": False})
+    tc.assertEqual(2, r2["version"])
+    f = repo.put_routine_firing({"leader": "mara", "routine_id": "daily-brief",
+                                 "due_at": "2026-01-15T14:00:00+00:00",
+                                 "firing_id": "mara/daily-brief@2026-01-15T14:00:00+00:00",
+                                 "objective_id": "mara/routine-daily-brief-20260115T140000Z",
+                                 "source": "scheduled-local", "created_at": "2026-01-15T14:00:00+00:00"})
+    tc.assertEqual("mara/daily-brief@2026-01-15T14:00:00+00:00", f["firing_id"])
+    got = repo.get_routine_firing("mara", "daily-brief", "2026-01-15T14:00:00+00:00")
+    tc.assertEqual("mara/routine-daily-brief-20260115T140000Z", got["objective_id"])
+    tc.assertIsNone(repo.get_routine_firing("mara", "daily-brief", "2026-01-16T14:00:00+00:00"))
+    tc.assertEqual(1, len(repo.list_routine_firings("mara")))
+    tc.assertEqual([], repo.list_routine_firings("jin"))
+
     # global revision only ever moves forward, one per commit-ish write
     rev = repo.revision
     repo.upsert_goal({"id": "mara/G2", "leader": "mara", "title": "later", "state": "active"})

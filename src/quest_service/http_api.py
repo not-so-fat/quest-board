@@ -591,6 +591,17 @@ class FakeHandlers:
     def activateImport(self, ctx): return self._import_transition(ctx, "active")
     def abortImport(self, ctx): return self._import_transition(ctx, "aborted")
 
+    # routines (NOT-1629): the fake shares the serve-mode rules
+    def _routine_handlers(self):
+        from .service import ServiceHandlers
+        return ServiceHandlers(self.repo, self.clock)
+
+    def createRoutine(self, ctx): return self._routine_handlers().createRoutine(ctx)
+    def listRoutines(self, ctx): return self._routine_handlers().listRoutines(ctx)
+    def pauseRoutine(self, ctx): return self._routine_handlers().pauseRoutine(ctx)
+    def resumeRoutine(self, ctx): return self._routine_handlers().resumeRoutine(ctx)
+    def tickRoutines(self, ctx): return self._routine_handlers().tickRoutines(ctx)
+
 
 # ---------- state loading ----------
 
@@ -628,6 +639,10 @@ def load_state(repo, state, clock=None):
         repo.put_result(copy.deepcopy(r))
     for imp in state.get("imports") or []:
         repo.upsert_import(copy.deepcopy(imp))
+    for r in state.get("routines") or []:
+        repo.upsert_routine(copy.deepcopy(r))
+    for f in state.get("routine_firings") or []:
+        repo.put_routine_firing(copy.deepcopy(f))
     for e in state.get("events") or []:
         repo.append_event(copy.deepcopy(e))
     for leader, rec in (state.get("auto_start") or {}).items():
@@ -679,6 +694,9 @@ def _resolve_entity_version(repo, route, params):
     if opid in ("updateImport", "activateImport", "abortImport"):
         imp = repo.get_import(params.get("id", ""))
         return imp.get("version") if imp else None
+    if opid in ("pauseRoutine", "resumeRoutine"):
+        rec = repo.get_routine(params.get("l", ""), params.get("id", ""))
+        return rec.get("version") if rec else None
     return None
 
 
@@ -686,6 +704,7 @@ IF_MATCH_REQUIRED_OPS = OBJECTIVE_OPS | {
     "acceptAttempt", "uncertainAttempt", "failAttempt", "completeAttempt",
     "reconcileAttempt", "updateQuest", "closeQuest", "changeGoal",
     "updateImport", "activateImport", "abortImport",
+    "pauseRoutine", "resumeRoutine",
 }
 
 
