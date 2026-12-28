@@ -13,7 +13,7 @@ from datetime import datetime
 
 from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
 from .errors import ApiError
-from .http_api import FakeHandlers, _clean_record, _next_numbered, _objective_or_404, public_token
+from .http_api import OPENAPI, FakeHandlers, _clean_record, _next_numbered, _objective_or_404, public_token
 from .repository import merge_objective_fields
 
 _PLACEHOLDERS = {"", "?", "...", "todo", "tbd", "wip", "n/a", "none", "null"}
@@ -1023,6 +1023,12 @@ _STATUS_SYNONYMS = {
 _GOAL_STATE_SYNONYMS = {"paused": "inactive", "archived": "inactive", "complete": "inactive"}
 _OBJECTIVE_STATUSES = {"active", "waiting", "review", "hold", "done", "canceled"}
 _WAITING = {"owner", "run", "other", "none"}
+# The OpenAPI enum for Objective.action_class (null/absent stay valid):
+# an unsupported class reaching storage fails response validation on
+# every leader read, so staging rejects it into the invalid-row report.
+_ACTION_CLASSES = tuple(
+    v for v in OPENAPI["components"]["schemas"]["Objective"]["properties"]["action_class"]["enum"]
+    if v is not None)
 
 
 def _normalize_row(kind, row, leader, report):
@@ -1114,6 +1120,10 @@ def _stage_import(repo, payload, default_leader):
             if o.get("status", "active") not in _OBJECTIVE_STATUSES:
                 bad = True
             if o.get("waiting_on", "none") not in _WAITING:
+                bad = True
+            # action_class (after legacy-alias normalization above) must
+            # stay inside the OpenAPI enum; absent/null are valid
+            if o.get("action_class") is not None and o.get("action_class") not in _ACTION_CLASSES:
                 bad = True
             # Referential rules (quest exists, quest under goal, goal
             # active, `none` reason) are record-validity rules enforced
