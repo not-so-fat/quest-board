@@ -15,9 +15,15 @@
     },
     {
       "python": "tests/test_quest_service_store.py",
+<<<<<<< HEAD
       "node": "runtime/test/state.test.mjs",
       "status": "ported",
       "covers": "NOT-1653: the LifecycleMixin cases (create forms, update/merged validation, evidence/answer/ask, hold/resume, handover/accept, goal/quest/focus owner rules) replay against the Node serve handlers in runtime/src/lifecycle.mjs. The SQLite-only classes (restart/backup/CLI serve) remain Python oracles until the node:sqlite adapter lands."
+=======
+      "node": "runtime/test/store.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1651 store scenarios (10): pre-port Python DB read-back of every table, Node write/restart compare, conformance op script vs memory, mid-transaction + injected-commit rollback with single-commit retry, unsupported-schema refusal, v1->v3 migration, online WAL backup, CLI serve --db/backup restart, closed-store 503/reopen. Service-lifecycle halves of that suite remain boundary until their domain port lands."
+>>>>>>> origin/main
     },
     {
       "python": "tests/test_quest_service_settle.py",

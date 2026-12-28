@@ -33,6 +33,7 @@ runtime/
     lifecycle.mjs       serve objective lifecycle (NOT-1653) + insertRoutineObjective
     http.mjs            routing + cross-cutting boundary checks
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
+    sqlite_repository.mjs node:sqlite adapter over the Python store schema (NOT-1651)
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
     validation.mjs      OpenAPI request-schema validator (port of validation.py)
@@ -42,6 +43,7 @@ runtime/
     contract.test.mjs   focused contract scenarios (see below)
     state.test.mjs      NOT-1653 lifecycle scenarios (12)
     repository-conformance.test.mjs   ported conformance regression
+    store.test.mjs      NOT-1651 node:sqlite store scenarios (10)
     contract-cases.json portable HTTP/CLI cases captured from Python
     suite-map.json      Python suite -> Node entry-point map
 ```
@@ -82,6 +84,33 @@ runtime/
   `mergeObjectiveFields`, and `atomic(fn)` transactions that roll
   back all writes, events, and the revision on any exception or
   on the injected `failNextCommit` failure. Synchronous API.
+- **SQLite repository** (`sqlite_repository.mjs`, NOT-1651): the
+  `node:sqlite` adapter behind the same interface. It opens
+  existing quest databases written by
+  `src/quest_service/sqlite_repository.py` in place — same tables,
+  same record JSON, same ordered migrations (`schema_migrations`
+  1–3, applied in place on older files). New writes follow the
+  memory adapter's revision allocation (one per write); pre-port
+  rows are read back verbatim, and event `seq` is guarded by
+  `max(seq)+1` so the old writer's grouped-atomic events (seq
+  ahead of the meta revision) never collide. One known divergence
+  from memory, inherited from the Python pair: `putResult` stamps
+  `revision` but no synthesized `version` (the `results` table has
+  no version column). An applied migration version outside 1–3 (or
+  a non-contiguous set, or quest tables without the ledger) is
+  refused with `UnsupportedSchemaError` before any write, leaving
+  rows and revision untouched. `backup(dest)` is an online
+  consistent copy via `VACUUM INTO` (reads committed WAL state;
+  `node:sqlite` exposes no backup API in Node 22.14), returns the
+  copy's revision, and refuses to overwrite the source file — by
+  file identity (device+inode/realpath), so symlink, hardlink and
+  symlinked-directory aliases of the source are refused too. The
+  copy is built and verified at a temporary path in the destination
+  directory and renamed into place only on success, so a failed
+  backup leaves the previous backup at the destination intact.
+  `close()` makes every access throw `StoreUnavailable` (the HTTP
+  layer surfaces it as `503 store_unavailable`); `reopen()` recovers
+  the same revision.
 - **Clock**: injected `PTClock` (system time in
   America/Los_Angeles) or `FixedClock` for deterministic tests;
   `nowIso()`/`todayIso()` mirror `clock.py` formats.
@@ -154,18 +183,25 @@ bins and in the test harness.
 ```sh
 node --test runtime/test/contract.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
+<<<<<<< HEAD
 node --test runtime/test/state.test.mjs
+=======
+node --test runtime/test/store.test.mjs
+>>>>>>> origin/main
 # or: cd runtime && npm test
 
 node runtime/bin/quest-service.mjs fake --port 8765   # seeds two-leaders
+node runtime/bin/quest-service.mjs serve --db quest-service.db --port 1913
+node runtime/bin/quest-service.mjs backup --db quest-service.db --out backup.db
 node runtime/bin/quest.mjs goals list --leader mara --token qs-fixture-mara-read
 printf '{"schema":"agent-result/1","run":"r1","status":"complete","summary":"ok"}' \
   | node runtime/bin/quest.mjs result submit --check
 ```
 
-`serve` currently boots over the memory adapter; `--db` is parsed
-for CLI compatibility and noted on stderr until the `node:sqlite`
-adapter lands. Routine ticking is likewise a follow-up.
+`serve` boots over the `node:sqlite` store when `--db` (or
+`QUEST_SERVICE_DB`) is given and over memory otherwise; `fake`
+always boots over seeded memory, as in Python. Routine ticking
+is likewise a follow-up.
 
 ## Tests and evidence
 
@@ -203,4 +239,16 @@ body, persisted fields and event order exactly. Current run:
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is
-asserted by scenario 10.
+asserted by scenario 10. The store suite is now `ported` to
+`store.test.mjs` (NOT-1651, 10 scenarios): a synthetic pre-port
+database is generated with the Python writer in the test only and
+read back verbatim in Node (all tables, closed rows, event
+cursors); Node writes survive restart and a Python reopen; the
+conformance op script matches memory (results `version`
+normalized, as documented above); mid-transaction and injected
+commit failures roll back with single-commit retries; a future
+schema version and a non-database file are refused without
+touching rows; a v1-only file migrates in place; an online
+backup taken over uncheckpointed WAL writes restores the same
+revision; the real `serve --db` / `backup` CLI round-trips; and a
+closed store surfaces `503 store_unavailable` until `reopen()`.
