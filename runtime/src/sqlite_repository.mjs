@@ -19,8 +19,11 @@
 // - backup(destination) is an online, consistent copy (VACUUM INTO,
 //   which reads committed WAL state) returning the copy's revision.
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import {
+  lstatSync, mkdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync,
+} from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 
 // Migrations mirror MIGRATIONS in src/quest_service/sqlite_repository.py
 // statement for statement. Do not edit applied migrations; append only.
@@ -98,6 +101,60 @@ export class UnsupportedSchemaError extends StoreUnavailable {
 
 const clone = (v) => (v == null ? v : structuredClone(v));
 const KNOWN_VERSIONS = new Set(MIGRATIONS.map((m) => m.version));
+
+const SIDECAR_SUFFIXES = ['', '-wal', '-shm', '-journal'];
+
+// Lexical existence (a dangling symlink counts), unlike existsSync
+// which follows links and reports false for one.
+function lexists(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+// True when two paths name the same file, however spelled: identical
+// resolved strings, same device+inode (hardlinks, symlink or
+// symlinked-directory aliases, case-only differences on
+// case-insensitive filesystems), or the same realpath. A dangling
+// symlink at `b` naming `a` also counts (stat/realpath fail on `b`).
+function sameFile(a, b) {
+  const ra = resolve(a);
+  const rb = resolve(b);
+  if (ra === rb) return true;
+  try {
+    const sa = statSync(ra);
+    const sb = statSync(rb);
+    if (sa.dev === sb.dev && sa.ino === sb.ino) return true;
+  } catch { /* one side may not exist yet */ }
+  try {
+    if (realpathSync(ra) === realpathSync(rb)) return true;
+  } catch { /* one side may not exist yet */ }
+  try {
+    if (lstatSync(rb).isSymbolicLink()) {
+      const target = resolve(dirname(rb), readlinkSync(rb));
+      if (target === ra) return true;
+      try {
+        if (realpathSync(target) === realpathSync(ra)) return true;
+      } catch { /* dangling chain */ }
+      try {
+        const st = statSync(target);
+        const ss = statSync(ra);
+        if (st.dev === ss.dev && st.ino === ss.ino) return true;
+      } catch { /* dangling chain */ }
+    }
+  } catch { /* no link at b */ }
+  return false;
+}
+
+function removeFileAndSidecars(path) {
+  for (const suffix of SIDECAR_SUFFIXES) {
+    rmSync(`${path}${suffix}`, { force: true });
+  }
+}
 
 export class SqliteRepository {
   constructor(path) {
@@ -554,8 +611,16 @@ export class SqliteRepository {
     // Online backup: VACUUM INTO reads a consistent committed
     // snapshot (WAL frames included) without stopping the writer.
     // node:sqlite has no backup() API in Node 22.14; VACUUM INTO is
-    // the SQL-level equivalent. The destination is replaced as in
-    // the old writer (which backs up over the target file).
+    // the SQL-level equivalent.
+    //
+    // The destination is never removed up front. The copy is built
+    // and verified at a temporary path in the destination directory;
+    // only then is the old destination moved aside and the copy
+    // renamed into place, so a failed backup leaves the previous
+    // backup intact (and a failed rename restores it). The source
+    // itself is protected by file identity (device+inode / realpath),
+    // not by comparing path strings, so a backup opened through a
+    // symlink cannot unlink the live database via its real path.
     this._ensure();
     if (this._txnDepth > 0) {
       throw new StoreUnavailable('sqlite store: backup cannot run inside a transaction');
@@ -565,27 +630,89 @@ export class SqliteRepository {
       throw new StoreUnavailable('sqlite store: backup destination must be a file path');
     }
     const destPath = resolve(dest);
-    if (this.path !== ':memory:' && resolve(this.path) === destPath) {
+    if (this.path !== ':memory:' && sameFile(resolve(this.path), destPath)) {
       throw new StoreUnavailable('sqlite store: backup destination must not be the store itself');
     }
-    mkdirSync(dirname(destPath), { recursive: true });
-    if (existsSync(destPath)) {
-      if (!statSync(destPath).isFile()) {
+    const destDir = dirname(destPath);
+    mkdirSync(destDir, { recursive: true });
+    if (lexists(destPath)) {
+      let followed = null;
+      try {
+        followed = statSync(destPath);
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
+      }
+      // A dangling symlink has no follower: renaming over it replaces
+      // the link itself below, never its (missing) target.
+      if (followed && !followed.isFile()) {
         throw new StoreUnavailable(`sqlite store: backup destination is not a file: ${dest}`);
       }
-      rmSync(destPath, { force: true });
-      rmSync(`${destPath}-wal`, { force: true });
-      rmSync(`${destPath}-shm`, { force: true });
     }
-    const literal = destPath.replaceAll("'", "''");
-    this._conn.exec(`VACUUM INTO '${literal}'`);
-    this._conn.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-    const check = new DatabaseSync(destPath, { readOnly: true });
+    const stamp = `${process.pid}-${randomUUID()}`;
+    const base = basename(destPath);
+    const tmpPath = join(destDir, `.${base}.backup-tmp-${stamp}`);
+    let revision;
     try {
-      const row = check.prepare("SELECT value FROM meta WHERE key = 'revision'").get();
-      return row ? Number(row.value) : 0;
-    } finally {
-      check.close();
+      const literal = tmpPath.replaceAll("'", "''");
+      this._conn.exec(`VACUUM INTO '${literal}'`);
+      this._conn.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      // Verify the copy before it may replace the destination. Open
+      // read-write (not read-only) so any WAL sidecar of the copy is
+      // checkpointed into its main file on close.
+      const check = new DatabaseSync(tmpPath);
+      try {
+        check.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        const integ = check.prepare('PRAGMA integrity_check').get();
+        const integValue = integ ? Object.values(integ)[0] : null;
+        if (integValue !== 'ok') {
+          throw new StoreUnavailable(
+            `sqlite store: backup verification failed integrity_check: ${integValue}`,
+          );
+        }
+        const row = check.prepare("SELECT value FROM meta WHERE key = 'revision'").get();
+        if (!row) {
+          throw new StoreUnavailable('sqlite store: backup verification failed: missing revision');
+        }
+        revision = Number(row.value);
+      } finally {
+        check.close();
+      }
+    } catch (err) {
+      removeFileAndSidecars(tmpPath);
+      throw err;
     }
+    // Replace the destination: move the old file (and its sidecars)
+    // aside first so a failed rename can restore it, then rename the
+    // verified copy into place (same directory, so the rename is
+    // atomic) and only then discard the old file.
+    const trashPath = join(destDir, `.${base}.backup-old-${stamp}`);
+    const moved = [];
+    const moveAside = (from, to) => {
+      if (lexists(from)) {
+        renameSync(from, to);
+        moved.push([from, to]);
+      }
+    };
+    try {
+      for (const suffix of SIDECAR_SUFFIXES) {
+        moveAside(`${destPath}${suffix}`, `${trashPath}${suffix}`);
+      }
+      renameSync(tmpPath, destPath);
+    } catch (err) {
+      for (const [from, to] of moved.reverse()) {
+        try {
+          if (lexists(to) && !lexists(from)) renameSync(to, from);
+        } catch { /* best-effort restore */ }
+      }
+      removeFileAndSidecars(tmpPath);
+      throw err;
+    }
+    try {
+      removeFileAndSidecars(trashPath);
+      for (const suffix of SIDECAR_SUFFIXES.slice(1)) {
+        rmSync(`${tmpPath}${suffix}`, { force: true });
+      }
+    } catch { /* the verified copy is in place; stale temps are harmless */ }
+    return revision;
   }
 }

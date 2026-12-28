@@ -98,7 +98,12 @@ runtime/
   rows and revision untouched. `backup(dest)` is an online
   consistent copy via `VACUUM INTO` (reads committed WAL state;
   `node:sqlite` exposes no backup API in Node 22.14), returns the
-  copy's revision, and refuses to overwrite the source file.
+  copy's revision, and refuses to overwrite the source file — by
+  file identity (device+inode/realpath), so symlink, hardlink and
+  symlinked-directory aliases of the source are refused too. The
+  copy is built and verified at a temporary path in the destination
+  directory and renamed into place only on success, so a failed
+  backup leaves the previous backup at the destination intact.
   `close()` makes every access throw `StoreUnavailable` (the HTTP
   layer surfaces it as `503 store_unavailable`); `reopen()` recovers
   the same revision.

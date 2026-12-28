@@ -13,7 +13,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
+  existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -562,6 +562,57 @@ test('8 online backup includes uncheckpointed WAL writes at a consistent revisio
     assert.throws(() => again.backup(dbPath), /itself|same/);
   } finally {
     again.close();
+  }
+  // Alias refusal: the source opened through a symlink (or reached
+  // through a hardlink / symlink destination) is the same file, so
+  // backing up onto the underlying path must refuse — never unlink
+  // the live source — and leave every row readable afterwards.
+  const linkPath = join(dir, 'store-link.db');
+  symlinkSync(dbPath, linkPath);
+  const hardPath = join(dir, 'store-hard.db');
+  linkSync(dbPath, hardPath);
+  const viaLink = new SqliteRepository(linkPath);
+  try {
+    assert.throws(() => viaLink.backup(dbPath), /itself|same/, 'backup via symlink onto the real path');
+    assert.throws(() => viaLink.backup(linkPath), /itself|same/, 'backup onto the symlink path itself');
+    assert.throws(() => viaLink.backup(hardPath), /itself|same/, 'backup onto a hardlink of the source');
+  } finally {
+    viaLink.close();
+  }
+  const viaReal = new SqliteRepository(dbPath);
+  try {
+    assert.throws(() => viaReal.backup(linkPath), /itself|same/, 'backup onto a symlink naming the source');
+    assert.equal(viaReal.getGoal('mara/G1').title, 'Backed up', 'source intact after alias refusals');
+    assert.equal(viaReal.getGoal('mara/G2').title, 'After backup');
+    assert.ok(viaReal.listEvents().length >= 1, 'source events intact after alias refusals');
+  } finally {
+    viaReal.close();
+  }
+  // A backup that fails after the copy is built (here: the source's
+  // meta table is dropped externally, so the copy cannot verify)
+  // must not destroy the previous backup at the destination.
+  const doomedPath = join(dir, 'doomed.db');
+  const preservedPath = join(dir, 'preserved.db');
+  const doomed = new SqliteRepository(doomedPath);
+  doomed.upsertGoal({ id: 'mara/G1', leader: 'mara', title: 'Preserved goal', state: 'active' });
+  const preservedRev = doomed.backup(preservedPath);
+  const before = new SqliteRepository(preservedPath);
+  const beforeSnap = snapshotAll(before);
+  before.close();
+  const saboteur = new DatabaseSync(doomedPath);
+  try {
+    saboteur.exec('DROP TABLE meta');
+  } finally {
+    saboteur.close();
+  }
+  assert.throws(() => doomed.backup(preservedPath));
+  doomed.close();
+  const preserved = new SqliteRepository(preservedPath);
+  try {
+    assert.equal(preserved.revision, preservedRev, 'previous backup revision survives a failed backup');
+    assert.deepEqual(snapshotAll(preserved), beforeSnap, 'previous backup rows survive a failed backup');
+  } finally {
+    preserved.close();
   }
 });
 
