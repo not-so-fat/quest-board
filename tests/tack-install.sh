@@ -5,10 +5,15 @@
 # tarball into an empty home/cache with no credentials and no owner
 # configuration, and proves the preserved core works with no private
 # module present:
-#   - tarball inventory: renderer + shim only, no tests, no service
-#     package, no caches, no generated version file, no dependencies,
-#     no install hooks, no network fetch in the shim;
-#   - quest-board --help exits 0 and --version matches package.json;
+#   - tarball inventory: exact reviewed allowlist (renderer + shim
+#     only; no tests, no service package, no caches, no generated
+#     version file), self-tested against a deliberately defective
+#     pack listing containing a private module;
+#   - no dependencies, no install hooks, no network fetch in shim;
+#   - quest-board --help exits 0 and --version matches package.json
+#     (including with older Python metadata on PYTHONPATH), and the
+#     bundled renderer runs even from a directory containing a
+#     conflicting quest_board module;
 #   - a synthetic quest-board-snapshot/1 validates and renders over
 #     loopback with no owner state;
 #   - the default listener binds loopback only.
@@ -102,49 +107,75 @@ else
   fail "tarball missing: $TARBALL"
 fi
 
-echo "== tarball inventory =="
-if python3 -I - "$WORK/pack.json" <<'PY'
+echo "== tarball inventory (exact allowlist) =="
+# The packed set must match the reviewed inventory exactly: any
+# added file -- a private module, an unrelated new file under
+# src/quest_board/, a cache -- fails, as does any missing file.
+cat > "$WORK/check-inventory.py" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     files = [entry["path"] for entry in json.load(fh)[0]["files"]]
-required = {
+expected = {
     "package.json",
     "LICENSE",
     "README.md",
     "bin/quest-board.js",
+    "src/quest_board/__init__.py",
+    "src/quest_board/__main__.py",
     "src/quest_board/cli.py",
     "src/quest_board/server.py",
     "src/quest_board/snapshot.py",
     "src/quest_board/render.py",
+    "src/quest_board/assets/__init__.py",
     "src/quest_board/assets/board.css",
     "src/quest_board/assets/board.js",
 }
-missing = sorted(required.difference(files))
 problems = []
-if missing:
-    problems.append("missing required files: " + ", ".join(missing))
-for path in files:
-    low = path.lower()
-    if low.startswith("tests/"):
-        problems.append("test tree shipped: " + path)
-    if "quest_service" in low:
-        problems.append("service package shipped (excluded from npm): " + path)
-    if "__pycache__" in low or low.endswith(".pyc"):
-        problems.append("python cache shipped: " + path)
-    if low.endswith("/_version.py"):
-        problems.append("generated version file shipped: " + path)
-    if low.startswith(".git/") or low == ".npmrc":
-        problems.append("vcs/config shipped: " + path)
+for path in sorted(expected.difference(files)):
+    problems.append("missing required file: " + path)
+for path in sorted(set(files).difference(expected)):
+    problems.append("unexpected file in tarball: " + path)
 for problem in problems:
     print("FAIL " + problem)
 print("packed files: " + ", ".join(sorted(files)))
 sys.exit(1 if problems else 0)
 PY
-then
-  ok "tarball contains only the renderer, shim and package metadata"
+if python3 -I "$WORK/check-inventory.py" "$WORK/pack.json"; then
+  ok "tarball matches the exact reviewed 13-file inventory"
 else
   fail "tarball inventory"
 fi
+# Self-test: prove the exclusion assertion actually catches a defect
+# by feeding the checker a deliberately defective pack listing that
+# reaches the inventory assertion -- a private service module and an
+# unrelated added file under src/quest_board/ (the latter slips past
+# a required-files-plus-name-patterns check). The checker must
+# reject it and name both intruders.
+python3 -I - "$WORK/pack.json" "$WORK/bad-pack.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+data[0]["files"] += [
+    {"path": "src/quest_service/cli.py"},
+    {"path": "src/quest_board/private_extra.py"},
+]
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(data, fh)
+PY
+if python3 -I "$WORK/check-inventory.py" "$WORK/bad-pack.json" \
+      > "$WORK/bad-inventory.out" 2>&1; then
+  fail "inventory checker accepted a defective pack with a private module"
+else
+  ok "inventory checker rejects a pack containing a private module (self-test)"
+fi
+for intruder in "src/quest_service/cli.py" "src/quest_board/private_extra.py"; do
+  if grep -q "$intruder" "$WORK/bad-inventory.out"; then
+    ok "inventory checker names the intruder: $intruder"
+  else
+    fail "inventory checker did not name intruder $intruder"
+    cat "$WORK/bad-inventory.out" >&2
+  fi
+done
 
 echo "== package metadata: no deps, no install hooks =="
 cat > "$WORK/check-meta.py" <<'PY'
@@ -228,6 +259,47 @@ if [ -n "$EXPECTED_VERSION" ] && [ "$GOT_VERSION" = "$EXPECTED_VERSION" ]; then
   ok "quest-board --version prints $EXPECTED_VERSION (package.json version)"
 else
   fail "quest-board --version '$GOT_VERSION' != package version '$EXPECTED_VERSION'"
+fi
+
+echo "== --version wins over stale installed Python metadata =="
+# Simulate a machine with an older pip/uv quest-board install: a
+# quest_board-0.0.9 dist-info on PYTHONPATH. The npm bundle must
+# still report the pinned npm version, not the older metadata --
+# a fresh venv (above) never exposes this.
+mkdir -p "$WORK/fake-dist/quest_board-0.0.9.dist-info"
+cat > "$WORK/fake-dist/quest_board-0.0.9.dist-info/METADATA" <<'EOF'
+Metadata-Version: 2.1
+Name: quest-board
+Version: 0.0.9
+EOF
+GOT_VERSION_OLD="$(PYTHONPATH="$WORK/fake-dist" "$BIN" --version 2>/dev/null || true)"
+if [ -n "$EXPECTED_VERSION" ] && [ "$GOT_VERSION_OLD" = "$EXPECTED_VERSION" ]; then
+  ok "quest-board --version prints $EXPECTED_VERSION despite older Python metadata 0.0.9"
+else
+  fail "quest-board --version with older Python metadata on PYTHONPATH: '$GOT_VERSION_OLD' != '$EXPECTED_VERSION'"
+fi
+
+echo "== bundled renderer runs independent of caller directory =="
+# Python -m puts the caller's cwd ahead of PYTHONPATH, so a
+# quest_board package in the invocation directory must not shadow
+# the pinned bundled renderer. Plant a conflicting module whose
+# __main__ prints a marker and exits nonzero; the installed bin
+# invoked from that directory must run the bundled renderer.
+mkdir -p "$WORK/conflict/quest_board"
+: > "$WORK/conflict/quest_board/__init__.py"
+cat > "$WORK/conflict/quest_board/__main__.py" <<'PY'
+print("CONFLICTING-CWD-MODULE-RAN")
+raise SystemExit(99)
+PY
+CONFLICT_OUT="$(cd "$WORK/conflict" && "$BIN" --help 2>&1)"
+CONFLICT_STATUS=$?
+if [ "$CONFLICT_STATUS" -eq 0 ] \
+    && printf '%s' "$CONFLICT_OUT" | grep -q 'serve' \
+    && ! printf '%s' "$CONFLICT_OUT" | grep -q 'CONFLICTING-CWD-MODULE-RAN'; then
+  ok "quest-board --help from a directory with a conflicting quest_board module runs the bundled renderer"
+else
+  fail "quest-board --help from conflicting-cwd directory (status $CONFLICT_STATUS)"
+  printf '%s\n' "$CONFLICT_OUT" >&2
 fi
 
 echo "== synthetic snapshot: validate and render with no owner state =="
