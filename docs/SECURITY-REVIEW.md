@@ -42,7 +42,11 @@ repository history reachable from the PR head (17 commits):
   (five Python modules, the assets package marker, CSS and JS).
   No tests, no `quest_service`, no caches, no generated version
   file, no VCS or configuration files. `bash tests/tack-install.sh`
-  re-checks this inventory on every run and fails if it grows.
+  re-checks this inventory on every run against an exact allowlist
+  (any added or missing file fails) and self-tests the checker
+  against a deliberately defective pack listing containing a
+  private service module and an unrelated added file, proving the
+  exclusion assertion reaches its check.
 - Code paths: the board server, snapshot fetching/validation, the
   quest-service HTTP layer and CLI defaults, the new npm shim, and
   every subprocess invocation reachable from the shipped renderer.
@@ -106,17 +110,25 @@ repository history reachable from the PR head (17 commits):
   under the MIT licence in `LICENSE`.
 - `bin/quest-board.js` makes no network calls and spawns no shell.
   It probes candidate interpreters for Python >= 3.10 (or honours
-  `QUEST_BOARD_PYTHON`), then execs `python -m quest_board` with
-  `PYTHONPATH` pointed at the bundled `src/` tree and the caller's
-  arguments passed through untouched. If no suitable Python
-  exists it prints the prerequisite and exits nonzero without
-  fetching anything. The bundled renderer is standard-library
-  only, so a stock Python installation is sufficient.
+  `QUEST_BOARD_PYTHON`), then runs a fixed `python -c` bootstrap
+  with the caller's arguments passed through untouched. The
+  bootstrap removes the caller's directory (`""`/cwd) from
+  `sys.path` and puts the bundled `src/` tree first before loading
+  `quest_board`, so a `quest_board` package in the invocation
+  directory cannot shadow the pinned bundled renderer (as
+  `python -m` with `PYTHONPATH` would allow). If no suitable
+  Python exists it prints the prerequisite and exits nonzero
+  without fetching anything. The bundled renderer is
+  standard-library only, so a stock Python installation is
+  sufficient.
 - The pinned renderer is the bundled `src/quest_board/` tree at
-  this package's version: `--version` reports the npm package
-  version when no Python package metadata is present, and reports
-  the installed Python metadata first when the uv/pip install is
-  in use. Existing Python/uv installs are behaviourally unchanged.
+  this package's version: in the npm layout (sibling `package.json`,
+  no generated `_version.py`) `--version` reports the npm package
+  version even when older Python `quest-board` metadata is present
+  elsewhere on `sys.path`; uv/pip installs (generated
+  `_version.py` / installed metadata, no sibling manifest) keep
+  reporting their installed Python version. Existing Python/uv
+  installs are behaviourally unchanged.
 
 ### Paths that could expose the user's machine
 
@@ -136,8 +148,9 @@ repository history reachable from the PR head (17 commits):
   the page generator, so snapshot content cannot inject markup
   into the served page through the title/quest fields.
 - The shim reads no configuration files, writes nothing to disk,
-  and inherits the caller's environment only to pass `PYTHONPATH`
-  through. Nothing in the npm package reads cloud credentials,
+  and sets no `PYTHONPATH` of its own; the bootstrap puts the
+  bundled tree first on `sys.path` regardless of the caller's
+  environment. Nothing in the npm package reads cloud credentials,
   SSH keys, browser profiles, or home-directory state.
 
 ### Private / concerning features kept out of the public package
@@ -161,10 +174,14 @@ repository history reachable from the PR head (17 commits):
   self-tests).
 - `npm pack --dry-run --json` — the 13-file inventory above.
 - `bash tests/tack-install.sh` — passed in this session (macOS):
-  pack, inventory assertions, offline `--ignore-scripts` install
-  from the packed tarball into an empty home/cache, `--help`
-  exit 0, `--version` equals the package version, synthetic
-  snapshot validates and renders, default bind is loopback.
+  pack, exact-inventory assertions (plus the defective-pack
+  self-test), offline `--ignore-scripts` install from the packed
+  tarball into an empty home/cache, `--help` exit 0, `--version`
+  equals the package version (including with an older Python
+  `quest-board` dist-info on `PYTHONPATH`, and when invoked from a
+  directory containing a conflicting `quest_board` module, which
+  must not shadow the bundled renderer), synthetic snapshot
+  validates and renders, default bind is loopback.
   CI additionally runs the same script on Ubuntu 24.04 and macOS.
 - Full history greps as described under "Scope and method".
 
