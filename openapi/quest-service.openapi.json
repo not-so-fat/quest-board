@@ -857,6 +857,95 @@
             "items": {
               "type": "string"
             }
+          },
+          "ledger": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "enum": [
+              "done",
+              "partial",
+              "blocked",
+              "failed",
+              null
+            ]
+          },
+          "verified": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "claim",
+                "failed_first",
+                "passes_now"
+              ],
+              "additionalProperties": true,
+              "properties": {
+                "claim": {
+                  "type": "string",
+                  "minLength": 3
+                },
+                "failed_first": {
+                  "type": "string",
+                  "minLength": 3
+                },
+                "passes_now": {
+                  "type": "string",
+                  "minLength": 3
+                }
+              }
+            }
+          },
+          "unverified": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "claim",
+                "because"
+              ],
+              "additionalProperties": true,
+              "properties": {
+                "claim": {
+                  "type": "string",
+                  "minLength": 3
+                },
+                "because": {
+                  "type": "string",
+                  "minLength": 3
+                }
+              }
+            }
+          },
+          "excluded": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "scope",
+                "because"
+              ],
+              "additionalProperties": true,
+              "properties": {
+                "scope": {
+                  "type": "string",
+                  "minLength": 3
+                },
+                "because": {
+                  "type": "string",
+                  "minLength": 3
+                }
+              }
+            }
+          },
+          "leftovers": {
+            "type": "array"
+          },
+          "kept": {
+            "type": "array"
           }
         }
       },
@@ -1254,6 +1343,13 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Attempt"
+            }
+          },
+          "quest_close": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
             }
           }
         }
@@ -1839,7 +1935,8 @@
               "accepted",
               "uncertain",
               "failed",
-              "complete"
+              "complete",
+              "lost"
             ]
           },
           "scratch_flagged": {
@@ -1890,6 +1987,12 @@
             "items": {
               "type": "object",
               "additionalProperties": true
+            }
+          },
+          "scratch_flagged": {
+            "type": "array",
+            "items": {
+              "type": "string"
             }
           }
         }
@@ -2079,6 +2182,12 @@
             ],
             "format": "date",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "evidence": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

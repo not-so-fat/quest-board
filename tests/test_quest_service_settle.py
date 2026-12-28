@@ -1,0 +1,818 @@
+"""NOT-1602 rule tests: run-end settle, record, grading, quest close,
+result submission and claim release on the in-memory repository."""
+import copy
+import http.client
+import json
+import os
+import subprocess
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from quest_service.clock import FixedClock  # noqa: E402
+from quest_service.http_api import make_server  # noqa: E402
+from quest_service.repository import InMemoryRepository  # noqa: E402
+from quest_service.settle import quest_close_rows  # noqa: E402
+
+WRITE = "qs-settle-write"
+JINWRITE = "qs-settle-jin-write"
+READ = "qs-settle-read"
+SIGNALS = "qs-settle-signals"
+RUNTok1 = "qs-settle-run-1"
+TODAY = "2026-01-15"
+
+
+def req(port, method, path, body=None, token=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    h = {"Content-Type": "application/json"}
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    if headers:
+        h.update(headers)
+    conn.request(method, path, json.dumps(body) if body is not None else None, h)
+    resp = conn.getresponse()
+    raw = resp.read().decode()
+    conn.close()
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        parsed = {"raw": raw}
+    return resp.status, parsed
+
+
+def objective(oid="mara/O1", **over):
+    leader = oid.split("/")[0]
+    rec = {
+        "id": oid, "leader": leader, "title": f"Title for {oid}", "label": None,
+        "owner": f"leader:{leader}",
+        "session": "claude:session-mara-1" if leader == "mara" else "codex:session-jin-1",
+        "raised_in": "claude:session-mara-1" if leader == "mara" else "codex:session-jin-1",
+        "status": "active", "waiting_on": "run", "check_by": "2026-03-01",
+        "goal_id": f"{leader}/G1", "quest": f"{leader}/G1/Q1",
+        "no_goal_reason": None, "parent": None, "depends_on": [], "keys": [],
+        "skip": False, "action_class": "internal", "done_tier": None,
+        "done_check": None, "client": None, "wake": False, "handed_over": False,
+        "reported": False, "ask": None, "asked_at": None, "proposal_ids": [],
+        "recommendations": None, "dealer_issue": None, "routine_id": None,
+        "routine_firing_id": None, "version": 1, "extra": {},
+    }
+    rec.update(over)
+    return rec
+
+
+def quest(qid="mara/G1/Q1", **over):
+    rec = {"id": qid, "leader": qid.split("/")[0], "goal_id": "/".join(qid.split("/")[:2]),
+           "title": "Quest title", "summary": None, "state": "active",
+           "done_when": "finish line is met", "by": "2026-02-10", "done": None,
+           "version": 1, "extra": {}}
+    rec.update(over)
+    return rec
+
+
+def attempt(aid="mara/O1/A1", run="run-1", **over):
+    rec = {"id": aid, "objective_id": aid.rsplit("/A", 1)[0],
+           "leader": aid.split("/")[0], "kind": "automatic", "state": "pending",
+           "run": run, "version": 1, "created_at": "2026-01-15T12:00:00-08:00",
+           "updated_at": "2026-01-15T12:00:00-08:00", "extra": {}}
+    rec.update(over)
+    return rec
+
+
+def agent_result(run="run-1", ledger="mara/O1", outcome="done", status="complete",
+                 summary="Did the work", **over):
+    rec = {"schema": "agent-result/1", "run": run, "status": status, "summary": summary,
+           "ledger": ledger, "outcome": outcome}
+    rec.update(over)
+    return rec
+
+
+def seed_tokens(repo):
+    repo.put_token({"id": "tok-write", "leader": "mara", "label": "w", "scopes": ["write:mara", "read:mara"],
+                    "session": "claude:session-mara-1", "run": None, "revoked": False,
+                    "_secret": WRITE, "created_at": None, "version": 1})
+    repo.put_token({"id": "tok-jin", "leader": "jin", "label": "jw", "scopes": ["write:jin", "read:jin"],
+                    "session": "codex:session-jin-1", "run": None, "revoked": False,
+                    "_secret": JINWRITE, "created_at": None, "version": 1})
+    repo.put_token({"id": "tok-read", "leader": "mara", "label": "r", "scopes": ["read:mara"],
+                    "session": None, "run": None, "revoked": False,
+                    "_secret": READ, "created_at": None, "version": 1})
+    repo.put_token({"id": "tok-signals", "leader": None, "label": "s", "scopes": ["signals", "read:mara"],
+                    "session": None, "run": None, "revoked": False,
+                    "_secret": SIGNALS, "created_at": None, "version": 1})
+    repo.put_token({"id": "tok-run1", "leader": None, "label": "run", "scopes": ["result:run-1"],
+                    "session": None, "run": "run-1", "revoked": False,
+                    "_secret": RUNTok1, "created_at": None, "version": 1})
+
+
+class FailOnceRepo(InMemoryRepository):
+    """Raises once on the parent-objective write when armed."""
+    armed = False
+    target_id = None
+
+    def upsert_objective(self, record):
+        if self.armed and record.get("id") == self.target_id:
+            self.armed = False
+            raise RuntimeError("injected failure after child creation")
+        return super().upsert_objective(record)
+
+
+class ServeCase(unittest.TestCase):
+    mode = "serve"
+    repo_factory = InMemoryRepository
+
+    @classmethod
+    def setUpClass(cls):
+        cls.repo = cls.repo_factory()
+        cls.clock = FixedClock("2026-01-15T13:00:00-08:00")
+        cls.server = make_server("127.0.0.1", 0, cls.repo, mode=cls.mode, clock=cls.clock)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.repo.clear()
+        self.repo.armed = False
+        seed_tokens(self.repo)
+        self.repo.upsert_goal({"id": "mara/G1", "leader": "mara", "title": "Goal",
+                               "state": "active", "version": 1, "extra": {}})
+        self.repo.upsert_goal({"id": "jin/G1", "leader": "jin", "title": "Goal",
+                               "state": "active", "version": 1, "extra": {}})
+        self.repo.upsert_quest(quest())
+        self.repo.upsert_objective(objective())
+        self.repo.upsert_attempt(attempt())
+        self._n = 0
+
+    def key(self, stem="k"):
+        self._n += 1
+        return f"{stem}-{self._n}"
+
+    def headers(self, oid="mara/O1", stem="k"):
+        ver = self.repo.get_objective(oid)["version"]
+        return {"Idempotency-Key": self.key(stem), "If-Match": str(ver)}
+
+    def post_obj(self, suffix, body, oid="mara/O1", token=WRITE, stem="k", headers=None):
+        leader = oid.split("/")[0]
+        return req(self.port, "POST", f"/v1/leaders/{leader}/objectives/{oid}/{suffix}",
+                   body, token=token, headers=headers or self.headers(oid, stem))
+
+    def store_result(self, result, run=None):
+        run = run or result.get("run")
+        self.repo.put_result({"run": run, "leader": "mara", "result": copy.deepcopy(result),
+                              "received_at": "2026-01-15T12:30:00-08:00"})
+
+    def evidence(self, oid="mara/O1", kind=None):
+        return [e["body"] for e in self.repo.list_objective_events(oid, kind)
+                if isinstance(e.get("body"), str)]
+
+    def children(self, parent="mara/O1"):
+        return [o for o in self.repo.list_objectives() if o.get("parent") == parent]
+
+
+class TestRunEnd(ServeCase):
+    def test_settles_terminal_run_and_releases_claim(self):
+        self.repo.upsert_claim({"key": "key-1", "leader": "mara", "objective_id": "mara/O1",
+                                "attempt_id": "mara/O1/A1", "run": "run-1", "version": 1})
+        st, body = self.post_obj("run-end", {"run": "run-1", "state": "complete"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("review", body["status"])
+        self.assertEqual("none", body["waiting_on"])
+        att = self.repo.get_attempt("mara/O1/A1")
+        self.assertEqual("complete", att["state"])
+        lines = [l for l in self.evidence() if "run-end run-1:" in l]
+        self.assertEqual(1, len(lines), lines)
+        self.assertIsNone(self.repo.get_claim("key-1"))
+        types = [e["type"] for e in self.repo.list_events()]
+        self.assertIn("objective.run_end", types)
+
+    def test_refused_unlinked_and_nonterminal(self):
+        st, body = self.post_obj("run-end", {"run": "run-zzz", "state": "complete"})
+        self.assertEqual(404, st, body)
+        st, body = self.post_obj("run-end", {"run": "run-1", "state": "pending"})
+        self.assertEqual(422, st, body)
+        obj = self.repo.get_objective("mara/O1")
+        self.assertEqual("active", obj["status"])
+        self.assertEqual([], self.evidence())
+
+    def test_lost_names_node(self):
+        st, body = self.post_obj("run-end", {"run": "run-1", "state": "lost", "node": "node-a"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("review", body["status"])
+        lines = [l for l in self.evidence() if "run-end run-1:" in l]
+        self.assertEqual(1, len(lines))
+        self.assertIn("lost", lines[0])
+        self.assertIn("node-a", lines[0])
+
+
+class TestRecordBasics(ServeCase):
+    def test_latest_run_required(self):
+        self.repo.upsert_attempt(attempt("mara/O1/A2", run="run-2"))
+        self.store_result(agent_result(run="run-1"))
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(409, st, body)
+        self.assertEqual("not_latest_run", body["code"])
+        self.assertEqual([], self.evidence())
+        self.store_result(agent_result(run="run-2"))
+        st, body = self.post_obj("record", {"source": "run-2"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+
+    def test_outcome_to_status_mapping(self):
+        cases = [("done", "done"), ("partial", "review"), ("blocked", "review"),
+                 ("failed", "review")]
+        for i, (outcome, want) in enumerate(cases):
+            oid = f"mara/O{10 + i}"
+            self.repo.upsert_objective(objective(oid))
+            self.repo.upsert_attempt(attempt(f"{oid}/A1", run=f"run-o{i}"))
+            self.store_result(agent_result(run=f"run-o{i}", ledger=oid, outcome=outcome,
+                                           status="complete" if outcome == "done" else "failed"))
+            st, body = self.post_obj("record", {"source": f"run-o{i}"}, oid=oid)
+            self.assertEqual(200, st, (outcome, body))
+            self.assertEqual(want, body["status"], outcome)
+
+    def test_explicit_status_wins_over_outcome(self):
+        self.store_result(agent_result(outcome="partial", status="failed"))
+        st, body = self.post_obj("record", {"source": "run-1", "status": "waiting",
+                                            "waiting_on": "other"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("waiting", body["status"])
+        self.assertEqual("other", body["waiting_on"])
+
+    def test_dealer_source_without_run(self):
+        st, body = self.post_obj("record", {"source": "NOT-9999", "status": "review"})
+        self.assertEqual(200, st, body)
+        lines = [l for l in self.evidence() if "automated NOT-9999:" in l]
+        self.assertEqual(1, len(lines))
+
+    def test_done_without_stored_result_refused_but_review_ok(self):
+        st, body = self.post_obj("record", {"source": "run-1", "status": "done"})
+        self.assertEqual(422, st, body)
+        self.assertEqual("result_missing", body["code"])
+        self.assertEqual("active", self.repo.get_objective("mara/O1")["status"])
+        self.assertEqual([], self.evidence())
+        st, body = self.post_obj("record", {"source": "run-1", "status": "review"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("review", body["status"])
+
+    def test_owner_ask_sets_waiting_and_reported(self):
+        self.store_result(agent_result(outcome="blocked", status="failed"))
+        st, body = self.post_obj("record", {"source": "run-1", "ask": "Which colour wins?"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("owner", body["waiting_on"])
+        self.assertEqual("Which colour wins?", body["ask"])
+        self.assertTrue(body["reported"])
+
+    def test_owner_waiting_without_ask_refused_creates_nothing(self):
+        self.repo.upsert_objective(objective("mara/O1", ask=None))
+        st, body = self.post_obj("record", {"source": "run-1", "status": "waiting",
+                                            "waiting_on": "owner"})
+        self.assertEqual(422, st, body)
+        self.assertEqual("ask_required", body["code"])
+        obj = self.repo.get_objective("mara/O1")
+        self.assertEqual("active", obj["status"])
+        self.assertEqual([], self.evidence())
+        self.assertEqual([], self.children())
+
+
+class TestRecordChildren(ServeCase):
+    def test_leftovers_become_children_and_replay_no_dup(self):
+        self.store_result(agent_result(leftovers=[
+            {"title": "Fix the paint"},
+            {"title": "Second leftover", "id": "mara/O1-second"},
+            {"title": "Linked one", "link": "mara/O9"},
+        ]))
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        kids = {c["id"]: c for c in self.children()}
+        self.assertEqual({"mara/O1-fix-the-paint", "mara/O1-second"}, set(kids))
+        kid = kids["mara/O1-fix-the-paint"]
+        self.assertEqual("mara/O1", kid["parent"])
+        self.assertEqual("mara/G1", kid["goal_id"])
+        self.assertEqual("mara/G1/Q1", kid["quest"])
+        self.assertEqual("claude:session-mara-1", kid["session"])
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        self.assertEqual(2, len(self.children()))
+
+    def test_leftover_without_title_refused_creates_nothing(self):
+        self.store_result(agent_result(leftovers=[{"title": "Fine leftover"}, {"nope": 1}]))
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(422, st, body)
+        self.assertIn("title", body.get("field") or "")
+        self.assertEqual([], self.children())
+        self.assertEqual([], self.evidence())
+        self.assertEqual("active", self.repo.get_objective("mara/O1")["status"])
+
+    def test_scratch_flagged_cleanup_children_after_run_end(self):
+        st, body = self.post_obj("run-end", {"run": "run-1", "state": "complete",
+                                             "scratch_flagged": ["tmp/a.txt", "tmp/keep.txt"]})
+        self.assertEqual(200, st, body)
+        self.assertEqual([], [c for c in self.children() if "cleanup" in c["id"]])
+        self.store_result(agent_result(outcome="partial", status="failed",
+                                       kept=["tmp/keep.txt"]))
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        kids = self.children()
+        self.assertEqual(1, len(kids), kids)
+        self.assertIn("tmp/a.txt", kids[0]["title"])
+        self.assertIn("cleanup", kids[0]["id"])
+
+    def test_scratch_all_kept_creates_no_child(self):
+        self.store_result(agent_result(outcome="partial", status="failed",
+                                       kept=["tmp/a.txt"]),
+                          )
+        st, body = self.post_obj("run-end", {"run": "run-1", "state": "complete",
+                                             "scratch_flagged": ["tmp/a.txt"]})
+        self.assertEqual(200, st, body)
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        self.assertEqual([], self.children())
+
+
+class TestRecordEntries(ServeCase):
+    def _record_with(self, **over):
+        self.store_result(agent_result(**over))
+        return self.post_obj("record", {"source": "run-1"})
+
+    def test_valid_entries_and_unverified_returned_at_done(self):
+        st, body = self._record_with(
+            verified=[{"claim": "tests pass", "failed_first": "red build first",
+                       "passes_now": "green build now"}],
+            unverified=[{"claim": "visual check", "because": "no browser here"}],
+            excluded=[{"scope": "old fixtures", "because": "superseded"}])
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+        self.assertEqual(1, len(body["unverified"]))
+        self.assertEqual("visual check", body["unverified"][0]["claim"])
+
+    def test_malformed_verified_refused(self):
+        st, body = self._record_with(
+            verified=[{"claim": "tests pass", "failed_first": "re", "passes_now": "green"}])
+        self.assertEqual(422, st, body)
+        self.assertIn("failed_first", body.get("field") or body.get("message") or "")
+        self.assertEqual("active", self.repo.get_objective("mara/O1")["status"])
+        self.assertEqual([], self.evidence())
+
+    def test_malformed_unverified_refused(self):
+        st, body = self._record_with(
+            unverified=[{"claim": "visual check", "because": "no"}])
+        self.assertEqual(422, st, body)
+        self.assertIn("because", body.get("field") or body.get("message") or "")
+        self.assertEqual("active", self.repo.get_objective("mara/O1")["status"])
+
+    def test_malformed_excluded_refused(self):
+        st, body = self._record_with(excluded=[{"scope": "x", "because": "superseded"}])
+        self.assertEqual(422, st, body)
+        self.assertIn("scope", body.get("field") or body.get("message") or "")
+        self.assertEqual("active", self.repo.get_objective("mara/O1")["status"])
+
+    def test_ledger_mismatch_refused(self):
+        st, body = self._record_with(ledger="mara/O2")
+        self.assertEqual(422, st, body)
+        self.assertEqual("/ledger", body.get("field"))
+        self.assertEqual([], self.evidence())
+
+
+class TestGrading(ServeCase):
+    def _done_record(self, oid="mara/O1", tier=None, check=None, result_over=None,
+                     probes=None, extra_seed=None):
+        over = {}
+        if tier is not None:
+            over["done_tier"] = tier
+        if check is not None:
+            over["done_check"] = check
+        self.repo.upsert_objective(objective(oid, **over))
+        run = f"run-{oid.split('/')[-1].lower()}"
+        self.repo.upsert_attempt(attempt(f"{oid}/A1", run=run))
+        self.store_result(agent_result(run=run, ledger=oid, **(result_over or {})))
+        if extra_seed:
+            extra_seed(oid)
+        body_in = {"source": run}
+        if probes is not None:
+            body_in["probes"] = probes
+        return self.post_obj("record", body_in, oid=oid), run
+
+    def test_file_tier_pass_unmet_ungraded(self):
+        (st, body), _ = self._done_record("mara/O21", tier="file",
+                                          probes=[{"file_exists": True}])
+        self.assertEqual(200, st, body)
+        self.assertEqual("pass", body["done_check_grade"]["state"])
+        self.assertEqual("done", body["status"])
+        (st, body), _ = self._done_record("mara/O22", tier="file",
+                                          probes=[{"file_exists": False}])
+        self.assertEqual(200, st, body)
+        self.assertEqual("unmet", body["done_check_grade"]["state"])
+        self.assertEqual("done", body["status"])  # non-pass never refuses
+        (st, body), _ = self._done_record("mara/O23", tier="file")
+        self.assertEqual(200, st, body)
+        self.assertEqual("ungraded", body["done_check_grade"]["state"])
+        lines = [l for l in self.evidence("mara/O23") if l.startswith("done check ")]
+        self.assertEqual(1, len(lines))
+        self.assertIn("ungraded (file):", lines[0])
+
+    def test_url_tier(self):
+        (st, body), _ = self._done_record("mara/O24", tier="url",
+                                          probes=[{"url_status": 200}])
+        self.assertEqual("pass", body["done_check_grade"]["state"], body)
+        (st, body), _ = self._done_record("mara/O25", tier="url",
+                                          probes=[{"url_status": 404}])
+        self.assertEqual("unmet", body["done_check_grade"]["state"], body)
+        (st, body), _ = self._done_record("mara/O26", tier="url")
+        self.assertEqual("ungraded", body["done_check_grade"]["state"], body)
+        (st, body), _ = self._done_record("mara/O27", tier="url",
+                                          probes=[{"url_status": "banana"}])
+        self.assertEqual("invalid", body["done_check_grade"]["state"], body)
+
+    def test_verified_tier(self):
+        good = {"verified": [{"claim": "tests pass", "failed_first": "red build",
+                              "passes_now": "green build"}]}
+        (st, body), _ = self._done_record("mara/O28", tier="verified", result_over=good)
+        self.assertEqual("pass", body["done_check_grade"]["state"], body)
+        (st, body), _ = self._done_record("mara/O29", tier="verified")
+        self.assertEqual("unmet", body["done_check_grade"]["state"], body)
+
+    def test_owner_tier_reads_newest_answer(self):
+        def seed_answer(oid):
+            self.repo.put_objective_event(
+                {"id": f"{oid}/E1", "objective_id": oid, "leader": "mara",
+                 "kind": "answer", "body": "Owner said ship it",
+                 "at": "2026-01-15T12:00:00-08:00"})
+        (st, body), _ = self._done_record("mara/O30", tier="owner", extra_seed=seed_answer)
+        self.assertEqual("pass", body["done_check_grade"]["state"], body)
+        (st, body), _ = self._done_record("mara/O31", tier="owner")
+        self.assertEqual("unmet", body["done_check_grade"]["state"], body)
+
+    def test_merged_tier_reads_merge_evidence(self):
+        def seed_merge(oid):
+            self.repo.put_objective_event(
+                {"id": f"{oid}/E1", "objective_id": oid, "leader": "mara",
+                 "kind": "evidence", "body": "NOT-1600 merged into main",
+                 "at": "2026-01-15T12:00:00-08:00"})
+        (st, body), _ = self._done_record("mara/O32", tier="merged",
+                                          check="NOT-1600 merged", extra_seed=seed_merge)
+        self.assertEqual("pass", body["done_check_grade"]["state"], body)
+        (st, body), _ = self._done_record("mara/O33", tier="merged",
+                                          check="NOT-1601 merged")
+        self.assertEqual("unmet", body["done_check_grade"]["state"], body)
+
+    def test_missing_tier_grades_missing(self):
+        (st, body), _ = self._done_record("mara/O34")
+        self.assertEqual(200, st, body)
+        self.assertEqual("missing", body["done_check_grade"]["state"])
+
+    def test_merged_update_validation(self):
+        self.repo.upsert_objective(objective("mara/O35", done_tier="merged",
+                                             done_check="work is merged now"))
+        st, body = self.post_obj("update", {"title": "Still vague"}, oid="mara/O35")
+        self.assertEqual(422, st, body)
+        self.assertEqual("merged_check_unresolvable", body["code"])
+        st, body = self.post_obj("update", {"done_check": "NOT-1600 merged"}, oid="mara/O35")
+        self.assertEqual(200, st, body)
+
+    def test_canceled_closes_without_grading(self):
+        self.store_result(agent_result())
+        st, body = self.post_obj("record", {"source": "run-1", "status": "canceled"})
+        self.assertEqual(200, st, body)
+        self.assertNotIn("done_check_grade", body)
+        self.assertEqual([], [l for l in self.evidence() if l.startswith("done check")])
+
+
+class TestDealerLinked(ServeCase):
+    def _dealer_obj(self, oid="mara/O40"):
+        self.repo.upsert_objective(objective(
+            oid, done_tier="verified", dealer_issue="NOT-1600"))
+        self.repo.upsert_attempt(attempt(f"{oid}/A1", run="run-dealer"))
+        # malformed result entries must be ignored for dealer-linked items
+        self.store_result(agent_result(
+            run="run-dealer", ledger=oid,
+            verified=[{"claim": "x"}]))
+
+    def test_no_merge_refuses_done_and_ignores_result(self):
+        self._dealer_obj()
+        st, body = self.post_obj("record", {"source": "run-dealer", "status": "done"},
+                                 oid="mara/O40")
+        self.assertEqual(422, st, body)
+        self.assertEqual("merged_check_unresolvable", body["code"])
+        self.assertEqual([], self.evidence("mara/O40"))
+
+    def test_merge_evidence_allows_done_despite_bad_result(self):
+        self._dealer_obj()
+        self.repo.put_objective_event(
+            {"id": "mara/O40/E1", "objective_id": "mara/O40", "leader": "mara",
+             "kind": "evidence", "body": "NOT-1600 merged into main",
+             "at": "2026-01-15T12:00:00-08:00"})
+        st, body = self.post_obj("record", {"source": "run-dealer", "status": "done"},
+                                 oid="mara/O40")
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+        self.assertEqual("pass", body["done_check_grade"]["state"])
+
+    def test_dealer_signal_merge_counts(self):
+        self._dealer_obj()
+        self.repo.put_signal({"kind": "dealer-issue", "key": "NOT-1600", "leader": "mara",
+                              "body": {"state": "merged"},
+                              "observed_at": "2026-01-15T12:00:00-08:00", "version": 1})
+        st, body = self.post_obj("record", {"source": "run-dealer", "status": "done"},
+                                 oid="mara/O40")
+        self.assertEqual(200, st, body)
+        self.assertEqual("pass", body["done_check_grade"]["state"], body)
+
+
+class TestQuestClose(ServeCase):
+    def _close(self, qid, body, leader="mara"):
+        q = self.repo.get_quest(qid)
+        return req(self.port, "POST", f"/v1/leaders/{leader}/quests/{qid}/close", body,
+                   token=WRITE if leader == "mara" else JINWRITE,
+                   headers={"Idempotency-Key": self.key("qc"),
+                            "If-Match": str(q["version"])})
+
+    def test_refused_with_open_objective(self):
+        st, body = self._close("mara/G1/Q1", {"evidence": "all shipped"})
+        self.assertEqual(409, st, body)
+        self.assertEqual("open_objectives", body["code"])
+
+    def test_refused_with_no_done_when(self):
+        self.repo.upsert_quest(quest("mara/G1/Q2", done_when=None))
+        st, body = self._close("mara/G1/Q2", {"evidence": "all shipped"})
+        self.assertEqual(422, st, body)
+        self.assertEqual("done_when_missing", body["code"])
+
+    def test_accepted_stores_evidence_keeps_by(self):
+        self.repo.upsert_objective(objective("mara/O1", status="done"))
+        self.repo.upsert_objective(objective("mara/O50", status="done"))
+        st, body = self._close("mara/G1/Q1", {"evidence": "finish line met by jig run"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["state"])
+        self.assertEqual(TODAY, body["done"])
+        self.assertEqual("2026-02-10", body["by"])
+        self.assertEqual("finish line met by jig run", body["evidence"])
+
+    def test_quest_close_rows(self):
+        # Q1: only a done objective -> no_open row with done_when
+        self.repo.upsert_objective(objective("mara/O1", status="done"))
+        self.repo.upsert_objective(objective("mara/O51", status="done"))
+        # stale-only quest
+        self.repo.upsert_quest(quest("mara/G1/Q3"))
+        self.repo.upsert_objective(objective("mara/O52", quest="mara/G1/Q3",
+                                             check_by="2026-01-01"))
+        # verification-only quest
+        self.repo.upsert_quest(quest("mara/G1/Q4"))
+        self.repo.upsert_objective(objective("mara/O53", quest="mara/G1/Q4",
+                                             status="review", check_by="2026-03-01"))
+        # active quest with fresh work -> no row
+        self.repo.upsert_quest(quest("mara/G1/Q5"))
+        self.repo.upsert_objective(objective("mara/O54", quest="mara/G1/Q5",
+                                             check_by="2026-03-01"))
+        # done quest -> never a row
+        self.repo.upsert_quest(quest("mara/G1/Q6", state="done"))
+        rows = {r["quest_id"]: r for r in quest_close_rows(self.repo, "mara", TODAY)}
+        self.assertEqual("no_open", rows["mara/G1/Q1"]["reason"])
+        self.assertEqual("finish line is met", rows["mara/G1/Q1"]["done_when"])
+        self.assertEqual("stale", rows["mara/G1/Q3"]["reason"])
+        self.assertEqual("verification", rows["mara/G1/Q4"]["reason"])
+        self.assertNotIn("mara/G1/Q5", rows)
+        self.assertNotIn("mara/G1/Q6", rows)
+        # and over HTTP GET /work
+        st, body = req(self.port, "GET", "/v1/leaders/mara/work", token=READ)
+        self.assertEqual(200, st, body)
+        ids = {r["quest_id"] for r in body["quest_close"]}
+        self.assertEqual({"mara/G1/Q1", "mara/G1/Q3", "mara/G1/Q4"}, ids)
+
+
+class TestResultSubmission(ServeCase):
+    def _submit(self, run, payload, token, key=None):
+        return req(self.port, "POST", f"/v1/runs/{run}/result", payload, token=token,
+                   headers={"Idempotency-Key": key or self.key("res")})
+
+    def test_run_token_submits_and_replaces_own(self):
+        st, body = self._submit("run-1", agent_result(summary="first"), RUNTok1)
+        self.assertEqual(201, st, body)
+        st, body = self._submit("run-1", agent_result(summary="second"), RUNTok1)
+        self.assertEqual(201, st, body)
+        st, body = req(self.port, "GET", "/v1/runs/run-1/result", token=READ)
+        self.assertEqual(200, st, body)
+        self.assertEqual("second", body["result"]["summary"])
+
+    def test_run_token_refused_for_another_run_signals_allowed(self):
+        st, body = self._submit("run-2", agent_result(run="run-2", ledger="mara/O1"), RUNTok1)
+        self.assertEqual(403, st, body)
+        st, body = self._submit("run-2", agent_result(run="run-2", ledger="mara/O1"), SIGNALS)
+        self.assertEqual(201, st, body)
+
+    def test_malformed_entry_422_names_field_stores_nothing(self):
+        payload = agent_result(verified=[{"claim": "x", "failed_first": "red build",
+                                          "passes_now": "green build"}])
+        st, body = self._submit("run-1", payload, RUNTok1)
+        self.assertEqual(422, st, body)
+        blob = json.dumps(body)
+        self.assertIn("/verified/0/claim", blob)
+        self.assertIsNone(self.repo.get_result("run-1"))
+
+    def test_ledger_mismatch_422(self):
+        st, body = self._submit("run-1", agent_result(ledger="mara/O2"), RUNTok1)
+        self.assertEqual(422, st, body)
+        self.assertEqual("/ledger", body.get("field"))
+        self.assertIsNone(self.repo.get_result("run-1"))
+
+    def test_locked_after_verdict(self):
+        st, body = self._submit("run-1", agent_result(), RUNTok1)
+        self.assertEqual(201, st, body)
+        st, body = self.post_obj("record", {"source": "run-1", "status": "review"})
+        self.assertEqual(200, st, body)
+        st, body = self._submit("run-1", agent_result(summary="too late"), SIGNALS)
+        self.assertEqual(409, st, body)
+        self.assertEqual("result_locked", body["code"])
+        self.assertEqual("Did the work", self.repo.get_result("run-1")["result"]["summary"])
+
+
+class TestExactlyOnce(ServeCase):
+    def _setup_done_record(self):
+        self.repo.upsert_objective(objective("mara/O1", done_tier="file"))
+        self.repo.upsert_attempt(attempt())
+        self.store_result(agent_result(
+            leftovers=[{"title": "Leftover one"}]))
+        self.repo.upsert_claim({"key": "key-1", "leader": "mara", "objective_id": "mara/O1",
+                                "attempt_id": "mara/O1/A1", "run": "run-1", "version": 1})
+
+    def test_record_replayed_five_times(self):
+        self._setup_done_record()
+        for _i in range(5):
+            st, body = self.post_obj("record", {"source": "run-1",
+                                                "probes": [{"file_exists": True}]})
+            self.assertEqual(200, st, body)
+        auto = [l for l in self.evidence() if "automated run-1:" in l]
+        grade = [l for l in self.evidence() if l.startswith("done check ")]
+        self.assertEqual(1, len(auto), auto)
+        self.assertEqual(1, len(grade), grade)
+        self.assertEqual(1, len(self.children()))
+        # same idempotency key replay adds nothing either
+        st1, b1 = self.post_obj("record", {"source": "run-1",
+                                           "probes": [{"file_exists": True}]},
+                                headers={"Idempotency-Key": "same-key-1",
+                                         "If-Match": "1"})
+        self.assertEqual(1, len([l for l in self.evidence() if "automated run-1:" in l]))
+
+    def test_run_end_replayed_five_times(self):
+        for _i in range(5):
+            st, body = self.post_obj("run-end", {"run": "run-1", "state": "complete"})
+            self.assertEqual(200, st, body)
+        lines = [l for l in self.evidence() if "run-end run-1:" in l]
+        self.assertEqual(1, len(lines))
+        types = [e["type"] for e in self.repo.list_events()]
+        self.assertEqual(1, types.count("objective.run_end"))
+
+    def test_twenty_concurrent_records_commit_once(self):
+        self._setup_done_record()
+        # HTTP level: optimistic If-Match lets one win and the rest
+        # answer 412; the committed state must still be exactly once.
+        version = self.repo.get_objective("mara/O1")["version"]
+        results = []
+
+        def worker(i):
+            for _try in range(3):
+                try:
+                    st, body = req(self.port, "POST", "/v1/leaders/mara/objectives/mara/O1/record",
+                                   {"source": "run-1", "probes": [{"file_exists": True}]},
+                                   token=WRITE,
+                                   headers={"Idempotency-Key": f"conc-{i}", "If-Match": str(version)})
+                    results.append(st)
+                    return
+                except Exception:
+                    continue
+            results.append(599)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertTrue(all(s in (200, 412) for s in results), results)
+        self.assertIn(200, results)
+        auto = [l for l in self.evidence() if "automated run-1:" in l]
+        grade = [l for l in self.evidence() if l.startswith("done check ")]
+        self.assertEqual(1, len(auto), auto)
+        self.assertEqual(1, len(grade), grade)
+        self.assertEqual(1, len(self.children()))
+
+    def test_twenty_concurrent_handler_records_commit_once(self):
+        # Handler level on the in-memory repository (no If-Match race):
+        # twenty identical concurrent records all return and commit once.
+        from quest_service.settle import ServiceHandlers
+        self._setup_done_record()
+        handler = ServiceHandlers(self.repo, self.clock)
+        outcomes = []
+
+        def direct(_i):
+            ctx = {"params": {"l": "mara", "id": "mara/O1"},
+                   "body": {"source": "run-1", "probes": [{"file_exists": True}]},
+                   "token": {"session": "claude:session-mara-1"}, "query": {}, "headers": {}}
+            try:
+                st, _body, _h = handler.recordObjective(ctx)
+                outcomes.append(st)
+            except Exception as exc:  # pragma: no cover
+                outcomes.append(repr(exc))
+
+        threads = [threading.Thread(target=direct, args=(i,)) for i in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([200] * 20, sorted(outcomes, key=str), outcomes)
+        auto = [l for l in self.evidence() if "automated run-1:" in l]
+        grade = [l for l in self.evidence() if l.startswith("done check ")]
+        self.assertEqual(1, len(auto), auto)
+        self.assertEqual(1, len(grade), grade)
+        self.assertEqual(1, len(self.children()))
+
+
+class TestAtomicity(ServeCase):
+    repo_factory = FailOnceRepo
+
+    def test_failure_after_child_creation_rolls_back_then_retry(self):
+        self.repo.upsert_objective(objective("mara/O1", done_tier="file"))
+        self.repo.upsert_attempt(attempt())
+        self.store_result(agent_result(leftovers=[{"title": "Leftover one"}]))
+        before_version = self.repo.get_objective("mara/O1")["version"]
+        self.repo.armed = True
+        self.repo.target_id = "mara/O1"
+        st, body = self.post_obj("record", {"source": "run-1",
+                                            "probes": [{"file_exists": True}]})
+        self.assertEqual(503, st, body)
+        self.assertEqual([], self.children())
+        self.assertEqual([], self.evidence())
+        obj = self.repo.get_objective("mara/O1")
+        self.assertEqual("active", obj["status"])
+        self.assertEqual(before_version, obj["version"])
+        # retry commits everything once
+        st, body = self.post_obj("record", {"source": "run-1",
+                                            "probes": [{"file_exists": True}]})
+        self.assertEqual(200, st, body)
+        self.assertEqual(1, len(self.children()))
+        self.assertEqual(1, len([l for l in self.evidence() if "automated run-1:" in l]))
+
+
+class TestClaimsEndWithRunFake(ServeCase):
+    """Claim release proven through the fake claim endpoint."""
+    mode = "fake"
+
+    def test_claim_after_run_end_and_after_closing_record(self):
+        self.repo.upsert_objective(objective("jin/O1"))
+        self.repo.upsert_claim({"key": "shared-key", "leader": "mara",
+                                "objective_id": "mara/O1", "attempt_id": "mara/O1/A1",
+                                "run": "run-1", "version": 1})
+        # another leader cannot claim while held
+        st, body = self.post_obj("claim", {"key": "shared-key"}, oid="jin/O1",
+                                 token=JINWRITE)
+        self.assertIn(st, (403, 409), body)
+        # run-end releases
+        st, body = self.post_obj("run-end", {"run": "run-1", "state": "complete"})
+        self.assertEqual(200, st, body)
+        st, body = self.post_obj("claim", {"key": "shared-key"}, oid="jin/O1",
+                                 token=JINWRITE)
+        self.assertEqual(200, st, body)
+        # closing record releases the run's claims too
+        self.repo.upsert_claim({"key": "shared-key-2", "leader": "mara",
+                                "objective_id": "mara/O1", "attempt_id": "mara/O1/A1",
+                                "run": "run-1", "version": 1})
+        self.store_result(agent_result())
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        self.assertIsNone(self.repo.get_claim("shared-key-2"))
+
+
+class TestOfflineCheck(unittest.TestCase):
+    def run_check(self, payload):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src")
+        env.pop("QUEST_SERVICE_URL", None)
+        return subprocess.run(
+            [sys.executable, "-m", "quest_service.cli", "quest", "result", "submit", "--check"],
+            input=json.dumps(payload), capture_output=True, text=True, env=env, cwd=str(ROOT))
+
+    def test_entry_errors_offline_without_service(self):
+        payload = agent_result(
+            verified=[{"claim": "tests pass", "failed_first": "red build",
+                       "passes_now": "green build"}],
+            unverified=[{"claim": "visual check", "because": "no"}])
+        p = self.run_check(payload)
+        self.assertNotEqual(0, p.returncode, p.stdout + p.stderr)
+        self.assertIn("/unverified/0/because", p.stdout + p.stderr)
+
+    def test_valid_with_entries_offline(self):
+        payload = agent_result(
+            verified=[{"claim": "tests pass", "failed_first": "red build",
+                       "passes_now": "green build"}])
+        p = self.run_check(payload)
+        self.assertEqual(0, p.returncode, p.stdout + p.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,932 @@
+"""Run-end settle, record, grading and quest close rules (NOT-1602).
+
+These handlers implement the serve-mode rules for ``runEnd``,
+``recordObjective``, ``closeQuest``, ``submitResult``, ``getWork``
+(the ``quest_close`` rows) and the merged-tier half of
+``updateObjective`` against the ``Repository`` interface.  The fake
+server delegates to the same handlers for these operations so the
+rules can be tested over the in-memory repository in either mode.
+
+Amendment semantics (2026-12-28): results are submitted to
+``POST /v1/runs/{run}/result`` and stored; ``/record`` takes only
+``{source, status?, waiting_on?, ask?, probes?}`` and reads the
+stored result for a run source; ``/run-end`` takes
+``{run, state, scratch_flagged?[]}`` and flagged paths become
+cleanup children at record time; claims end with their run.
+"""
+import copy
+import json
+import re
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+
+from .errors import ApiError
+from .repository import merge_objective_fields
+from .validation import Validator
+
+DATA_DIR = Path(__file__).parent / "data"
+try:
+    _RESULT_SCHEMA = json.loads((DATA_DIR / "agent-result-1.schema.json").read_text())
+except (OSError, ValueError):
+    _RESULT_SCHEMA = {}
+RESULT_VALIDATOR = Validator(_RESULT_SCHEMA)
+
+TERMINAL_RUN_STATES = {"complete", "failed", "uncertain", "lost"}
+ATTEMPT_STATES = {"pending", "accepted", "uncertain", "failed", "complete"}
+OUTCOME_TO_STATUS = {"done": "done", "partial": "review",
+                     "blocked": "review", "failed": "review"}
+ENTRY_FIELDS = {
+    "verified": ("claim", "failed_first", "passes_now"),
+    "unverified": ("claim", "because"),
+    "excluded": ("scope", "because"),
+}
+
+
+# ---------- small helpers ----------
+
+def clean(record):
+    return {k: v for k, v in copy.deepcopy(record or {}).items() if not k.startswith("_")}
+
+
+def _objective_or_404(repo, oid):
+    obj = repo.get_objective(oid)
+    if obj is None:
+        raise ApiError(404, "not_found", f"objective {oid} not found", "id")
+    return obj
+
+
+def _event(repo, clock, etype, leader, entity_id, body=None):
+    return repo.append_event({
+        "type": etype, "leader": leader, "entity_id": entity_id,
+        "at": clock.now_iso(), "body": body or {},
+    })
+
+
+def _pt_stamp(clock):
+    return clock.now().strftime("%Y-%m-%d %H:%M") + " PT"
+
+
+def _append_evidence(repo, clock, obj, text, kind="evidence"):
+    existing = repo.list_objective_events(obj["id"])
+    ev = {
+        "id": f"{obj['id']}/E{len(existing) + 1}", "objective_id": obj["id"],
+        "leader": obj.get("leader"), "kind": kind, "body": text,
+        "at": clock.now_iso(),
+    }
+    _event(repo, clock, f"objective.{kind}", obj.get("leader"), obj["id"], {"body": text})
+    ev["seq"] = repo.revision
+    ev["revision"] = repo.revision
+    repo.put_objective_event(ev)
+    return ev
+
+
+def _evidence_lines(repo, objective_id, kind=None):
+    return [e.get("body", "") for e in repo.list_objective_events(objective_id, kind)
+            if isinstance(e.get("body"), str)]
+
+
+def slugify(text):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
+    slug = slug[:60].strip("-")
+    return slug or "item"
+
+
+def _attempts_for(repo, objective_id):
+    return repo.list_attempts(objective_id)
+
+
+def _attempt_for_run(repo, objective_id, run):
+    return [a for a in _attempts_for(repo, objective_id) if a.get("run") == run]
+
+
+def _latest_run(repo, objective_id):
+    runs = [a.get("run") for a in _attempts_for(repo, objective_id) if a.get("run")]
+    return runs[-1] if runs else None
+
+
+def _extra(obj):
+    extra = dict(obj.get("extra") or {})
+    return extra
+
+
+# ---------- atomicity / locking over the in-memory repository ----------
+
+_STORE_ATTRS = ("_goals", "_quests", "_objectives", "_focus", "_events",
+                "_objective_events", "_claims", "_attempts", "_signals",
+                "_results", "_tokens", "_idempotency", "_imports", "_settings")
+
+
+def _snapshot(repo):
+    snap = {}
+    for attr in _STORE_ATTRS:
+        if hasattr(repo, attr):
+            snap[attr] = copy.deepcopy(getattr(repo, attr))
+    snap["revision"] = getattr(repo, "revision", 0)
+    return snap
+
+
+def _restore(repo, snap):
+    for attr, value in snap.items():
+        if attr == "revision":
+            try:
+                repo.revision = value
+            except Exception:
+                pass
+        else:
+            setattr(repo, attr, copy.deepcopy(value))
+
+
+@contextmanager
+def locked_atomic(repo):
+    """Serialize writers and roll the in-memory store back on failure.
+
+    Pre-validation in the handlers means ordinary refusals write
+    nothing; the snapshot covers a store failure raised after some
+    writes (for example after child creation, before the parent).
+    """
+    lock = getattr(repo, "_lock", None)
+    if lock is not None:
+        lock.acquire()
+    snap = _snapshot(repo)
+    try:
+        yield
+    except Exception:
+        if snap:
+            _restore(repo, snap)
+        raise
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+# ---------- claims ----------
+
+def _delete_claim(repo, key):
+    delete = getattr(repo, "delete_claim", None)
+    if callable(delete):
+        try:
+            delete(key)
+            return
+        except Exception:
+            pass
+    store = getattr(repo, "_claims", None)
+    if isinstance(store, dict):
+        store.pop(key, None)
+
+
+def release_run_claims(repo, objective_id=None, run=None):
+    """Release claims held by a run (all of an objective's claims when
+    ``run`` is None), so another leader's objective can claim the key."""
+    for claim in list(repo.list_claims()):
+        if objective_id is not None and claim.get("objective_id") != objective_id:
+            continue
+        if run is not None:
+            matched = claim.get("run") == run
+            if not matched and claim.get("attempt_id"):
+                att = repo.get_attempt(claim["attempt_id"])
+                matched = bool(att and att.get("run") == run)
+            if not matched:
+                continue
+        _delete_claim(repo, claim["key"])
+
+
+# ---------- dealer link / merge evidence ----------
+
+_REF_RE = re.compile(r"([A-Z][A-Z0-9]{1,9}-\d+|#\d+|https?://\S+)")
+
+
+def extract_refs(text):
+    return _REF_RE.findall(str(text or ""))
+
+
+def has_named_link(text, dealer_issue=None):
+    """True when a done check names a ticket, PR or Dealer link."""
+    if dealer_issue:
+        return True
+    t = str(text or "")
+    if _REF_RE.search(t):
+        return True
+    return bool(re.search(r"\b(pull request|PR|dealer)\b", t, re.I)
+                and re.search(r"[A-Za-z0-9]", t))
+
+
+def dealer_issue_id(obj):
+    """The structured Dealer issue identifier for an objective, or None."""
+    raw = (obj or {}).get("dealer_issue")
+    if raw is None or raw == "" or raw == {}:
+        return None
+    if isinstance(raw, dict):
+        for key in ("issue", "id", "key", "ticket", "ref", "url", "dealer_issue"):
+            val = raw.get(key)
+            if val:
+                refs = extract_refs(str(val))
+                return refs[0] if refs else str(val)
+        return json.dumps(raw, sort_keys=True)
+    refs = extract_refs(str(raw))
+    return refs[0] if refs else str(raw)
+
+
+def _merge_detail(repo, obj, refs):
+    """(has_merge, detail) from merge evidence lines / dealer signal."""
+    wanted = [r.lower() for r in refs if r]
+    for sig in repo.list_signals("dealer-issue"):
+        blob = json.dumps(sig.get("body") or {}).lower()
+        key = str(sig.get("key") or "").lower()
+        if wanted and not any(w in key or w in blob for w in wanted):
+            continue
+        body = sig.get("body") or {}
+        state = str(body.get("state") or body.get("status") or body.get("result") or "").lower()
+        if body.get("merged") is True or state in ("merged", "closed", "done", "complete"):
+            return True, f"dealer-issue signal {sig.get('key')} shows {state or 'merged'}"
+    for line in _evidence_lines(repo, obj["id"], "evidence"):
+        low = line.lower()
+        if wanted and not any(w in low for w in wanted):
+            continue
+        if "merg" in low:
+            return True, line[:160]
+    return False, "no merge evidence"
+
+
+def merge_evidence(repo, obj):
+    refs = []
+    did = dealer_issue_id(obj)
+    if did:
+        refs.append(did)
+    refs += extract_refs(obj.get("done_check"))
+    # de-dup preserving order
+    seen, out = set(), []
+    for r in refs:
+        if r.lower() not in seen:
+            seen.add(r.lower())
+            out.append(r)
+    return _merge_detail(repo, obj, out)
+
+
+def validate_merged_check(record):
+    """R50: an open merged-tier item whose check names no ticket, PR
+    or Dealer link is a validation problem (raised on /update)."""
+    if (record or {}).get("status") in ("done", "canceled"):
+        return
+    if (record or {}).get("done_tier") != "merged":
+        return
+    if (record or {}).get("dealer_issue"):
+        return
+    if not has_named_link(record.get("done_check")):
+        raise ApiError(422, "merged_check_unresolvable",
+                       "done_check for a merged-tier objective must name a ticket, "
+                       "pull request or Dealer link", "done_check")
+
+
+# ---------- result validation (R46 / R49) ----------
+
+def _field_ok(value):
+    if isinstance(value, bool):
+        return value is True
+    return isinstance(value, str) and len(value.strip()) >= 3
+
+
+def validate_result_entries(result):
+    """Return [(field_path, message)] for malformed R49 entries."""
+    errors = []
+    if not isinstance(result, dict):
+        return [("/result", "result must be an object")]
+    for section, fields in ENTRY_FIELDS.items():
+        entries = result.get(section)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            errors.append((f"/{section}", f"{section} must be a list"))
+            continue
+        for i, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                errors.append((f"/{section}/{i}", f"{section} entry must be an object"))
+                continue
+            for fname in fields:
+                if not _field_ok(entry.get(fname)):
+                    errors.append((f"/{section}/{i}/{fname}",
+                                   f"{section} entry {i} needs a {fname} of at least 3 characters"))
+    outcome = result.get("outcome")
+    if outcome is not None and outcome not in OUTCOME_TO_STATUS:
+        errors.append(("/outcome", f"outcome {outcome!r} is not one of done/partial/blocked/failed"))
+    return errors
+
+
+def validate_result_object(result, expected_run=None, expected_ledger=None):
+    """Full validation for submission: published schema, path run,
+    ledger (when known) and R49 entries. Returns [(field, message)]."""
+    errors = []
+    schema_errors = RESULT_VALIDATOR.validate(result, _RESULT_SCHEMA) if _RESULT_SCHEMA else []
+    for e in schema_errors:
+        errors.append((e.path or "/", e.message))
+    if isinstance(result, dict):
+        if expected_run is not None and result.get("run") is not None \
+                and result.get("run") != expected_run:
+            errors.append(("/run", "result run does not match the path run"))
+        if expected_ledger is not None and result.get("ledger") is not None \
+                and result.get("ledger") != expected_ledger:
+            errors.append(("/ledger", "result ledger does not match the run's objective"))
+        errors += validate_result_entries(result)
+    # de-dup identical field errors (schema + entry checks overlap)
+    seen, out = set(), []
+    for item in errors:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _stored_result_obj(repo, run):
+    rec = repo.get_result(run) if run else None
+    if rec is None:
+        return None, None
+    result = rec.get("result")
+    if result is None and rec.get("schema"):
+        result = rec
+    return rec, result
+
+
+def _run_objective_id(repo, run):
+    for att in repo.list_attempts():
+        if att.get("run") == run:
+            return att.get("objective_id")
+    return None
+
+
+def _result_locked(repo, run):
+    for obj in repo.list_objectives():
+        if run in ((_extra(obj).get("recorded_sources") or [])):
+            return True
+    return False
+
+
+# ---------- leftovers / scratch children (R47 / R48) ----------
+
+def _parse_leftover(entry):
+    if isinstance(entry, str):
+        return {"title": entry, "id": None, "link": None}
+    if isinstance(entry, dict):
+        title = entry.get("title") or entry.get("text") or entry.get("summary") or entry.get("name")
+        pid = entry.get("id") or entry.get("proposed_id")
+        return {"title": title, "id": pid, "link": entry.get("link")}
+    return {"title": None, "id": None, "link": None}
+
+
+def _kept_paths(result):
+    kept = set()
+    for item in ((result or {}).get("kept") or []):
+        if isinstance(item, str):
+            kept.add(item)
+        elif isinstance(item, dict):
+            p = item.get("path") or item.get("file")
+            if p:
+                kept.add(p)
+    return kept
+
+
+def _child_record(parent, cid, title, session, form="leftover"):
+    sess = session or parent.get("session") or parent.get("raised_in") or "claude:quest-service"
+    return {
+        "id": cid, "leader": parent.get("leader"), "title": title, "label": None,
+        "owner": f"leader:{parent.get('leader')}", "session": sess,
+        "raised_in": parent.get("raised_in") or sess, "status": "active",
+        "waiting_on": "none", "check_by": None, "goal_id": parent.get("goal_id"),
+        "quest": parent.get("quest") or "misc", "no_goal_reason": parent.get("no_goal_reason"),
+        "parent": parent["id"], "depends_on": [], "keys": [], "skip": False,
+        "action_class": None, "done_tier": None, "done_check": None, "client": None,
+        "wake": False, "handed_over": False, "reported": False, "ask": None,
+        "asked_at": None, "proposal_ids": [], "recommendations": None,
+        "dealer_issue": None, "routine_id": None, "routine_firing_id": None,
+        "form": form, "version": 1, "extra": {},
+    }
+
+
+def _plan_children(repo, obj, result, scratch_paths, session):
+    """Validate the whole child plan before any write (atomicity)."""
+    plan = []  # (id, title, form)
+    seen_ids = set()
+    leftovers = (result or {}).get("leftovers") or []
+    if not isinstance(leftovers, list):
+        raise ApiError(422, "result_invalid", "leftovers must be a list", "/leftovers")
+    for i, entry in enumerate(leftovers):
+        parsed = _parse_leftover(entry)
+        if parsed["link"]:
+            continue
+        title = parsed["title"]
+        if not title or not str(title).strip():
+            raise ApiError(422, "result_invalid",
+                           f"leftover {i} needs a title", f"/leftovers/{i}/title")
+        cid = parsed["id"] or f"{obj['id']}-{slugify(title)}"
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        plan.append((cid, str(title), "leftover"))
+    kept = _kept_paths(result)
+    for path in scratch_paths or []:
+        if path in kept:
+            continue
+        cid = f"{obj['id']}-cleanup-{slugify(path)}"
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        plan.append((cid, f"Clean up scratch file {path}", "leftover"))
+    for cid, title, _form in plan:
+        existing = repo.get_objective(cid)
+        if existing is not None and existing.get("title") != title:
+            raise ApiError(409, "key_conflict",
+                           f"objective {cid} already exists with a different title", "id")
+    return plan
+
+
+# ---------- done-check grading (R50 / R51) ----------
+
+def _normalize_probes(probes):
+    if isinstance(probes, dict):
+        return [probes]
+    if isinstance(probes, list):
+        return [p for p in probes if isinstance(p, dict)]
+    return []
+
+
+def _probe_value(probes, *keys):
+    for probe in _normalize_probes(probes):
+        for key in keys:
+            if key in probe:
+                return True, probe[key]
+    return False, None
+
+
+def _truthy(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "yes", "ok", "pass", "passed", "exists")
+    return bool(value)
+
+
+def grade_done_check(repo, obj, result, probes, source):
+    """Grade the done check once for a source. Never refuses."""
+    tier = obj.get("done_tier") or "none"
+    dealer_id = dealer_issue_id(obj)
+    if dealer_id:
+        has_merge, detail = merge_evidence(repo, obj)
+        return {"state": "pass" if has_merge else "unmet", "tier": tier,
+                "detail": f"dealer-linked from merge evidence alone: {detail}",
+                "source": source}
+    if tier == "none":
+        return {"state": "missing", "tier": tier,
+                "detail": "no done tier recorded", "source": source}
+    if tier == "merged":
+        if not obj.get("done_check"):
+            return {"state": "missing", "tier": tier,
+                    "detail": "no done check recorded", "source": source}
+        has_merge, detail = merge_evidence(repo, obj)
+        return {"state": "pass" if has_merge else "unmet", "tier": tier,
+                "detail": detail, "source": source}
+    if tier == "verified":
+        if result is None:
+            return {"state": "missing", "tier": tier,
+                    "detail": "no stored result to verify against", "source": source}
+        verified = result.get("verified") or []
+        if not verified:
+            return {"state": "unmet", "tier": tier,
+                    "detail": "result has no verified entries", "source": source}
+        ok = all(_field_ok(e.get("passes_now")) and e.get("passes_now") is not False
+                 for e in verified if isinstance(e, dict))
+        return {"state": "pass" if ok else "unmet", "tier": tier,
+                "detail": f"{len(verified)} verified entr{'y' if len(verified)==1 else 'ies'} pass now",
+                "source": source}
+    if tier == "owner":
+        answers = [e.get("body") for e in repo.list_objective_events(obj["id"], "answer")
+                   if isinstance(e.get("body"), str) and e.get("body").strip()]
+        if answers:
+            return {"state": "pass", "tier": tier,
+                    "detail": f"newest answer: {answers[-1][:160]}", "source": source}
+        return {"state": "unmet", "tier": tier,
+                "detail": "no owner answer recorded", "source": source}
+    if tier == "file":
+        found, value = _probe_value(probes, "file_exists")
+        if not found:
+            found, value = _probe_value(probes, "exists")
+        if not found:
+            return {"state": "ungraded", "tier": tier,
+                    "detail": "no file_exists probe supplied", "source": source}
+        if _truthy(value):
+            return {"state": "pass", "tier": tier, "detail": "probe file_exists", "source": source}
+        if value is False or (isinstance(value, str) and value.strip().lower() in ("false", "no", "missing")):
+            return {"state": "unmet", "tier": tier, "detail": "probe reports file missing", "source": source}
+        return {"state": "invalid", "tier": tier,
+                "detail": f"unusable file_exists probe value {value!r}", "source": source}
+    if tier == "url":
+        found, value = _probe_value(probes, "url_status")
+        if not found:
+            found, value = _probe_value(probes, "status")
+        if not found:
+            return {"state": "ungraded", "tier": tier,
+                    "detail": "no url_status probe supplied", "source": source}
+        code = None
+        if isinstance(value, int) and not isinstance(value, bool):
+            code = value
+        elif isinstance(value, str) and value.strip().isdigit():
+            code = int(value.strip())
+        if code is not None:
+            state = "pass" if 200 <= code < 400 else "unmet"
+            return {"state": state, "tier": tier,
+                    "detail": f"probe url_status {code}", "source": source}
+        if isinstance(value, str) and value.strip().lower() in ("ok", "pass", "passed"):
+            return {"state": "pass", "tier": tier, "detail": "probe url_status ok", "source": source}
+        return {"state": "invalid", "tier": tier,
+                "detail": f"unusable url_status probe value {value!r}", "source": source}
+    return {"state": "invalid", "tier": tier,
+            "detail": f"unknown done tier {tier!r}", "source": source}
+
+
+# ---------- quest_close rows for GET /work (R36) ----------
+
+def _is_stale(obj, today):
+    check_by = obj.get("check_by")
+    return bool(today and check_by and str(check_by) < str(today))
+
+
+def _is_verification_left(obj):
+    return obj.get("status") == "review"
+
+
+def quest_close_rows(repo, leader, today=""):
+    """Rows for active quests ready to close: no open objectives, only
+    stale objectives, or only verification left. Never done quests
+    or misc. The no-open row carries done_when."""
+    rows = []
+    objectives = repo.list_objectives(leader)
+    for quest in repo.list_quests(leader):
+        qid = quest.get("id")
+        if not qid or qid == "misc" or quest.get("state") != "active":
+            continue
+        in_quest = [o for o in objectives if o.get("quest") == qid]
+        open_objs = [o for o in in_quest if o.get("status") not in ("done", "canceled")]
+        if not open_objs:
+            reason = "no_open"
+        elif all(_is_stale(o, today) for o in open_objs):
+            reason = "stale"
+        elif all(_is_verification_left(o) for o in open_objs):
+            reason = "verification"
+        else:
+            continue
+        rows.append({
+            "id": qid, "quest_id": qid, "quest": qid, "leader": leader,
+            "state": quest.get("state"), "reason": reason,
+            "done_when": quest.get("done_when"),
+            "objective_ids": [o["id"] for o in in_quest],
+            "open_objective_ids": [o["id"] for o in open_objs],
+        })
+    return rows
+
+
+# ---------- handlers ----------
+
+class ServiceHandlers:
+    def __init__(self, repo, clock):
+        self.repo = repo
+        self.clock = clock
+
+    # -- result submission (amendment 1) --
+    def submitResult(self, ctx):
+        repo, clock = self.repo, self.clock
+        run = ctx["params"]["run"]
+        body = ctx["body"] or {}
+        with locked_atomic(repo):
+            if _result_locked(repo, run):
+                raise ApiError(409, "result_locked",
+                               "a verdict has been recorded for this run; its result is locked", "run")
+            expected_ledger = _run_objective_id(repo, run)
+            errors = validate_result_object(body, expected_run=run,
+                                              expected_ledger=expected_ledger)
+            if errors:
+                field, message = errors[0]
+                raise ApiError(422, "result_invalid", message, field)
+            token = ctx.get("token") or {}
+            leader = token.get("leader")
+            if not leader and expected_ledger:
+                obj = repo.get_objective(expected_ledger)
+                leader = obj.get("leader") if obj else None
+            rec = {"run": run, "leader": leader, "result": copy.deepcopy(body),
+                   "received_at": clock.now_iso()}
+            saved = repo.put_result(rec)
+            saved["revision"] = repo.revision
+            _event(repo, clock, "run.result", leader, run, {"status": body.get("status")})
+            return 201, clean(saved), {}
+
+    # -- stored result read (amendment 1) --
+    def getRunResult(self, ctx):
+        rec, _result = _stored_result_obj(self.repo, ctx["params"]["run"])
+        if rec is None:
+            raise ApiError(404, "result_missing",
+                           f"no stored result for run {ctx['params']['run']}", "run")
+        return 200, clean(rec), {}
+
+    # -- run-end settle (R44) --
+    def runEnd(self, ctx):
+        repo, clock = self.repo, self.clock
+        with locked_atomic(repo):
+            obj = _objective_or_404(repo, ctx["params"]["id"])
+            body = ctx["body"] or {}
+            run, state = body.get("run"), body.get("state")
+            attempts = _attempt_for_run(repo, obj["id"], run)
+            if not attempts:
+                raise ApiError(404, "not_found",
+                               f"run {run} is not linked to objective {obj['id']}", "run")
+            if state not in TERMINAL_RUN_STATES:
+                raise ApiError(422, "validation_failed",
+                               f"run-end state {state!r} is not terminal", "state")
+            existing = _evidence_lines(repo, obj["id"], "evidence")
+            if any(f"run-end {run}:" in line for line in existing):
+                return 200, clean(obj), {}
+            if obj.get("status") in ("done", "canceled"):
+                return 200, clean(obj), {}
+            for att in attempts:
+                rec = copy.deepcopy(att)
+                rec["state"] = state if state in ATTEMPT_STATES else "complete"
+                rec["updated_at"] = clock.now_iso()
+                repo.upsert_attempt(rec)
+            flagged = body.get("scratch_flagged") or []
+            extra = _extra(obj)
+            pending = list(extra.get("pending_scratch") or [])
+            pending.append({"run": run, "paths": list(flagged)})
+            extra["pending_scratch"] = pending
+            extra["last_run_end"] = {"run": run, "state": state,
+                                     "scratch_flagged": list(flagged)}
+            new = copy.deepcopy(obj)
+            new["status"] = "review"
+            new["waiting_on"] = "none"
+            new["extra"] = extra
+            saved = repo.upsert_objective(new)
+            node = body.get("node") or body.get("host") or body.get("worker")
+            line = f"{_pt_stamp(clock)} PT run-end {run}: {state}"
+            if state == "lost":
+                line += f" (lost on {node})" if node else " (lost)"
+            _append_evidence(repo, clock, obj, line)
+            release_run_claims(repo, objective_id=obj["id"], run=run)
+            _event(repo, clock, "objective.run_end", obj.get("leader"), obj["id"],
+                   {"run": run, "state": state})
+            return 200, clean(saved), {}
+
+    # -- record (R45-R51) --
+    def recordObjective(self, ctx):
+        repo, clock = self.repo, self.clock
+        token = ctx.get("token") or {}
+        with locked_atomic(repo):
+            obj = _objective_or_404(repo, ctx["params"]["id"])
+            body = ctx["body"] or {}
+            source = body.get("source")
+            status_req = body.get("status")
+            waiting_req = body.get("waiting_on")
+            ask_req = body.get("ask") if "ask" in body else None
+            probes = body.get("probes") or []
+
+            dealer_id = dealer_issue_id(obj)
+            dealer_linked = dealer_id is not None
+
+            attempts = _attempts_for(repo, obj["id"])
+            linked_runs = [a.get("run") for a in attempts if a.get("run")]
+            stored_rec, result = _stored_result_obj(repo, source)
+            signal_run = repo.get_signal("run", source) if source else None
+            claim_run = any(c.get("run") == source and c.get("objective_id") == obj["id"]
+                            for c in repo.list_claims())
+            is_run_source = bool(source in linked_runs or stored_rec is not None
+                                 or signal_run or claim_run)
+            if is_run_source and linked_runs and _latest_run(repo, obj["id"]) != source:
+                raise ApiError(409, "not_latest_run",
+                               f"source {source} is not the latest run of {obj['id']}", "source")
+
+            if dealer_linked:
+                result = None  # R51: never validated or graded from result
+
+            # final status: explicit, else outcome, else stored status
+            if status_req:
+                final_status = status_req
+            elif is_run_source and result is not None:
+                outcome = result.get("outcome")
+                if outcome in OUTCOME_TO_STATUS:
+                    final_status = OUTCOME_TO_STATUS[outcome]
+                elif result.get("status") == "complete":
+                    final_status = "done"
+                elif result.get("status") in ("failed", "uncertain"):
+                    final_status = "review"
+                else:
+                    final_status = obj.get("status")
+            else:
+                final_status = obj.get("status")
+
+            if final_status == "done" and is_run_source and not dealer_linked \
+                    and stored_rec is None:
+                raise ApiError(422, "result_missing",
+                               f"no stored result for run {source}", "source")
+
+            if is_run_source and result is not None and not dealer_linked:
+                errors = []
+                if result.get("run") is not None and result.get("run") != source:
+                    errors.append(("/run", "stored result run does not match the source run"))
+                if result.get("ledger") is not None and result.get("ledger") != obj["id"]:
+                    errors.append(("/ledger", "stored result ledger does not match this objective"))
+                errors += [(f, m) for f, m in validate_result_entries(result)
+                           if f not in ("/outcome",)]
+                # outcome itself was already mapped above; a bad outcome
+                # present in the stored result is still a refusal reason
+                errors += [(f, m) for f, m in validate_result_entries(result)
+                           if f == "/outcome"]
+                if errors:
+                    field, message = errors[0]
+                    code = "result_invalid"
+                    raise ApiError(422, code, message, field)
+
+            if dealer_linked and final_status == "done":
+                has_merge, detail = merge_evidence(repo, obj)
+                if not has_merge:
+                    raise ApiError(422, "merged_check_unresolvable",
+                                   f"dealer-linked objective may not record done "
+                                   f"without merge evidence: {detail}", "source")
+
+            # waiting_on / ask (R17, R42)
+            effective_ask = ask_req if ask_req else obj.get("ask")
+            if waiting_req:
+                final_waiting = waiting_req
+            elif ask_req:
+                final_waiting = "owner"
+            else:
+                final_waiting = obj.get("waiting_on") or "none"
+            if ask_req:
+                final_waiting = "owner"
+            if final_waiting == "owner" or waiting_req == "owner":
+                if not (isinstance(effective_ask, str) and effective_ask.strip()):
+                    raise ApiError(422, "ask_required",
+                                   "waiting_on owner needs a concrete ask", "ask")
+            if final_status in ("done", "canceled") and not ask_req and not waiting_req:
+                final_waiting = "none"
+
+            # summary for the automated evidence line
+            if is_run_source and result is not None:
+                summary = result.get("summary") or f"recorded {final_status}"
+            elif body.get("summary"):
+                summary = body["summary"]
+            elif dealer_linked:
+                summary = f"dealer {source} recorded {final_status}"
+            else:
+                summary = f"recorded {final_status}"
+
+            # children plan: leftovers from the stored result + scratch
+            extra = _extra(obj)
+            scratch_paths = []
+            for pending in extra.get("pending_scratch") or []:
+                scratch_paths += list(pending.get("paths") or [])
+            scratch_paths += list(body.get("scratch_flagged") or [])
+            effective_result = result if (is_run_source and not dealer_linked) else None
+            plan = _plan_children(repo, obj, effective_result, scratch_paths,
+                                  token.get("session"))
+
+            grade = None
+            if final_status == "done":
+                grade = grade_done_check(repo, obj, effective_result, probes, source)
+
+            # ---- write phase (atomic via locked_atomic snapshot) ----
+            created_ids = []
+            for cid, title, form in plan:
+                if repo.get_objective(cid) is None:
+                    repo.upsert_objective(
+                        _child_record(obj, cid, title, token.get("session"), form))
+                    created_ids.append(cid)
+            # refresh obj after child writes (ids only; parent unchanged)
+            current = repo.get_objective(obj["id"]) or obj
+            extra = _extra(current)
+            recorded = list(extra.get("recorded_sources") or [])
+            if source not in recorded:
+                recorded.append(source)
+            extra["recorded_sources"] = recorded
+            extra["last_record"] = {"source": source, "status": final_status,
+                                    "waiting_on": final_waiting, "probes": probes}
+            if grade is not None:
+                grades = dict(extra.get("done_grades") or {})
+                grades[source] = grade
+                extra["done_grades"] = grades
+            # pending scratch for this source is consumed at record
+            pending = [p for p in (extra.get("pending_scratch") or [])
+                       if not (is_run_source and p.get("run") == source)]
+            if pending:
+                extra["pending_scratch"] = pending
+            elif "pending_scratch" in extra:
+                extra["pending_scratch"] = []
+            new = copy.deepcopy(current)
+            new["status"] = final_status
+            new["waiting_on"] = final_waiting
+            if ask_req:
+                new["ask"] = ask_req
+                new["asked_at"] = clock.now_iso()
+                new["reported"] = True
+            elif "ask" in body and ask_req is None and waiting_req != "owner":
+                new["ask"] = None
+            new["extra"] = extra
+            saved = repo.upsert_objective(new)
+
+            existing_lines = _evidence_lines(repo, obj["id"], "evidence")
+            core = f"automated {source}: {summary}"
+            if not any(core in line for line in existing_lines):
+                _append_evidence(repo, clock, obj, f"{_pt_stamp(clock)} PT {core}")
+
+            if grade is not None:
+                existing_after = _evidence_lines(repo, obj["id"], "evidence")
+                if not any(line.startswith("done check ")
+                           and f"source {source}" in line for line in existing_after):
+                    _append_evidence(
+                        repo, clock, obj,
+                        f"done check {grade['state']} ({grade['tier']}): "
+                        f"source {source}: {grade['detail']}")
+
+            if final_status in ("done", "canceled"):
+                if is_run_source:
+                    release_run_claims(repo, objective_id=obj["id"], run=source)
+                else:
+                    release_run_claims(repo, objective_id=obj["id"], run=None)
+
+            _event(repo, clock, "objective.recorded", obj.get("leader"), obj["id"],
+                   {"source": source, "status": final_status})
+
+            out = clean(saved)
+            out["recorded_source"] = source
+            out["children"] = [cid for cid, _t, _f in plan]
+            out["created_children"] = created_ids
+            if grade is not None:
+                out["done_check_grade"] = grade
+                out["grade"] = grade
+            unverified = []
+            if final_status == "done" and effective_result is not None:
+                unverified = copy.deepcopy(effective_result.get("unverified") or [])
+            out["unverified"] = unverified
+            return 200, out, {}
+
+    # -- quest close (R36) --
+    def closeQuest(self, ctx):
+        repo, clock = self.repo, self.clock
+        with locked_atomic(repo):
+            quest = repo.get_quest(ctx["params"]["id"])
+            if quest is None:
+                raise ApiError(404, "not_found", "quest not found", "id")
+            if quest.get("state") == "done":
+                return 200, clean(quest), {}
+            body = ctx["body"] or {}
+            evidence = body.get("evidence")
+            if not (isinstance(evidence, str) and evidence.strip()):
+                # backward-compatible fake callers may send a done
+                # date alone; the rule needs an evidence statement
+                if not body.get("done"):
+                    raise ApiError(422, "validation_failed",
+                                   "quest close needs an evidence statement", "evidence")
+                evidence = body.get("done")
+            open_objs = [o for o in repo.list_objectives(quest.get("leader"))
+                         if o.get("quest") == quest["id"]
+                         and o.get("status") not in ("done", "canceled")]
+            if open_objs:
+                raise ApiError(409, "open_objectives",
+                               f"quest {quest['id']} still has open objectives", "id")
+            if not quest.get("done_when"):
+                raise ApiError(422, "done_when_missing",
+                               "quest has no done_when finish line", "done_when")
+            rec = copy.deepcopy(quest)
+            rec["state"] = "done"
+            rec["done"] = body.get("done") or clock.today_iso()
+            rec["evidence"] = evidence
+            extra = dict(rec.get("extra") or {})
+            extra["close_evidence"] = evidence
+            rec["extra"] = extra
+            saved = repo.upsert_quest(rec)
+            _event(repo, clock, "quest.closed", quest.get("leader"), quest["id"],
+                   {"evidence": evidence})
+            return 200, clean(saved), {}
+
+    # -- work view with quest_close rows --
+    def getWork(self, ctx):
+        repo, clock = self.repo, self.clock
+        leader = ctx["params"]["l"]
+        objs = [o for o in repo.list_objectives(leader)
+                if o.get("status") not in ("done", "canceled")]
+        body = {
+            "leader": leader, "revision": repo.revision,
+            "objectives": [clean(o) for o in objs],
+            "claims": [clean(c) for c in repo.list_claims(leader)],
+            "attempts": [clean(a) for a in repo.list_attempts() if a.get("leader") == leader],
+            "quest_close": quest_close_rows(repo, leader, clock.today_iso()),
+        }
+        return 200, body, {}
+
+    # -- merged-tier validation half of /update (R50) --
+    def updateObjective(self, ctx):
+        repo, clock = self.repo, self.clock
+        with locked_atomic(repo):
+            obj = _objective_or_404(repo, ctx["params"]["id"])
+            merged = merge_objective_fields(obj, ctx["body"] or {})
+            merged["session"] = obj.get("session")
+            merged["raised_in"] = obj.get("raised_in")
+            validate_merged_check(merged)
+            saved = repo.upsert_objective(merged)
+            _event(repo, clock, "objective.updated", ctx["params"]["l"], saved["id"])
+            return 200, clean(saved), {}

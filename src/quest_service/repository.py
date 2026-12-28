@@ -50,6 +50,10 @@ class Repository(ABC):
     def get_claim(self, key): ...
     @abstractmethod
     def list_claims(self, leader=None, key=None): ...
+    def delete_claim(self, key):
+        """Release a claim key. Default: unsupported (returns False);
+        stores that support release override it (additive, NOT-1602)."""
+        return False
     @abstractmethod
     def upsert_attempt(self, record): ...
     @abstractmethod
@@ -230,6 +234,10 @@ class InMemoryRepository(Repository):
     def list_claims(self, leader=None, key=None):
         return self._list(self._claims, lambda r: (leader is None or r.get("leader") == leader)
                           and (key is None or r.get("key") == key))
+
+    def delete_claim(self, key):
+        with self._lock:
+            return self._claims.pop(key, None) is not None
 
     def upsert_attempt(self, record):
         return self._upsert(self._attempts, record["id"], record)

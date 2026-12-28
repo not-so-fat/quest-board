@@ -163,9 +163,15 @@ class TestOpenAPIWalk(ServerCase):
                 return {"to": "leader:mara"}
             return {}
         failures = []
+        # NOT-1602 implemented these serve-mode handlers; the rest of
+        # the skeleton still answers 501 until their tickets land.
+        implemented = {"runEnd", "recordObjective", "closeQuest",
+                       "submitResult", "getRunResult", "getWork", "updateObjective"}
         for path, methods in sorted(doc["paths"].items()):
             for method, operation in methods.items():
                 opid = operation["operationId"]
+                if opid in implemented:
+                    continue
                 concrete = (path.replace("{l}", "mara").replace("{id}", "mara/O1")
                             .replace("{aid}", "mara/O1/A1").replace("{run}", "run-x")
                             .replace("{kind}", "run").replace("{key}", "run-x"))
