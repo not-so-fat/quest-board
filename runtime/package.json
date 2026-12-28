@@ -9,9 +9,14 @@
   },
   "bin": {
     "quest": "./bin/quest.mjs",
-    "quest-service": "./bin/quest-service.mjs"
+    "quest-service": "./bin/quest-service.mjs",
+    "quest-board": "./bin/quest-board"
   },
   "scripts": {
+<<<<<<< HEAD
     "test": "node --test test/contract.test.mjs test/http.test.mjs test/repository-conformance.test.mjs test/store.test.mjs test/cli.test.mjs test/work.test.mjs"
+=======
+    "test": "node --test test/contract.test.mjs test/http.test.mjs test/repository-conformance.test.mjs test/view.test.mjs test/store.test.mjs test/work.test.mjs"
+>>>>>>> origin/main
   }
 }
