@@ -233,7 +233,7 @@ test('5 OpenAPI walk regression: scopes, error codes, success and 401/403 per op
   assert.equal(merged.version, undefined);
 });
 
-test('6 HTTP contract cases match the frozen Python baseline exactly', async () => {
+test('6 HTTP contract cases match the frozen Python baseline exactly', async (t) => {
   assert.ok(cases.http.length >= 10);
   const runCase = async (c) => {
     const clock = c.seedWorkRanking?.clock ? new FixedClock(c.seedWorkRanking.clock) : undefined;
@@ -258,10 +258,14 @@ test('6 HTTP contract cases match the frozen Python baseline exactly', async () 
       await svc.close();
     }
   };
-  for (const c of cases.http) await runCase(c);
+  // Per-case subtests (NOT-1664 repair): a failure in an early case
+  // must not mask later cases, so each case — e.g.
+  // serve-work-implicit-none-blocks-tier2-and-tier3 — reports its own
+  // failure (with its own step0 excerpt) in a single run.
+  for (const c of cases.http) await t.test(c.name, async () => runCase(c));
   // Node-only boundary expectations (stubbed lifecycle ports) are
   // kept separate from the Python baseline cases above.
-  for (const c of cases.nodeOnly ?? []) await runCase(c);
+  for (const c of cases.nodeOnly ?? []) await t.test(c.name, async () => runCase(c));
 });
 
 test('7 CLI contract cases match streams and exit codes', async () => {
