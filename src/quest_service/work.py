@@ -472,7 +472,16 @@ class ServeHandlers:
         if obj.get("status") == "review":
             return 0
         check_by = obj.get("check_by")
-        if check_by and str(check_by)[:10] <= ctx.today:
+        waiting_on = obj.get("waiting_on")
+        waiting = str(waiting_on).strip().lower() if waiting_on is not None else None
+        # NOT-1623: a merely overdue ordinary active item (waiting_on
+        # none) keeps its normal ranking tier below (uptime/focused/
+        # rest); a past check alone does not promote it to tier 0.  It
+        # remains visible in due_checks, which is computed separately.
+        # Only a due *waiting* item becomes a tier-0 handle row (files
+        # R18/R31: due other-wait with no live run), as does a return.
+        if check_by and str(check_by)[:10] <= ctx.today \
+                and waiting not in (None, "", "none"):
             return 0
         if self._is_uptime(obj):
             return 1
