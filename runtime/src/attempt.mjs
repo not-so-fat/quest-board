@@ -732,8 +732,14 @@ function updateClaimRuns(repo, attemptId, run) {
 function attemptOr404(repo, ctx) {
   const oid = ctx.params.id;
   const aid = ctx.params.aid;
+  const leader = ctx.params.l;
   const attempt = repo.getAttempt(aid);
-  if (!attempt || attempt.objective_id !== oid) {
+  // Scope to the path leader, mirroring objectiveOr404Leader on the
+  // admission paths: HTTP auth binds the token to the path leader
+  // only, so without this a foreign leader's token could transition
+  // (and release the claims of) another leader's attempt.
+  if (!attempt || attempt.objective_id !== oid
+    || (leader && attempt.leader !== leader)) {
     throw new ApiError(404, 'not_found', `attempt ${aid} not found`, 'aid');
   }
   return attempt;

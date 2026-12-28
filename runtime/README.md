@@ -39,7 +39,7 @@ runtime/
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
   test/
     contract.test.mjs   10 focused scenarios (see below)
-    attempt.test.mjs    10 focused admission/attempt scenarios (NOT-1656)
+    attempt.test.mjs    11 focused admission/attempt scenarios (NOT-1656)
     repository-conformance.test.mjs   ported conformance regression
     contract-cases.json portable HTTP/CLI cases captured from Python
     suite-map.json      Python suite -> Node entry-point map
@@ -184,7 +184,7 @@ exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
 from the Python baseline arrays.
 
-`attempt.test.mjs` holds 10 focused NOT-1656 scenarios ported from
+`attempt.test.mjs` holds 11 focused NOT-1656 scenarios ported from
 `tests/test_work_view.py` admission/attempt cases: automatic and
 manual all-keys claims, foreign-session (incl. title-overlap)
 refusals, dependency/hold/wait refusals with no partial writes,
@@ -196,7 +196,9 @@ double-claim on retry, fail/complete terminal releases of exactly
 their own keys, accepted claims never expiring by time while
 unaccepted attempts expire failed after 3600s, and item-close plus
 the shared `releaseRunClaims` settlement primitive freeing only
-the correct keys. Current run: 10 attempt tests pass, 13 contract
+the correct keys, and attempt transitions scoped to the path
+leader (a foreign leader's token gets 404 and cannot fail or
+release another leader's attempt). Current run: 11 attempt tests pass, 13 contract
 tests pass, 1 conformance test passes.
 
 `suite-map.json` maps each Python suite to its Node entry point

@@ -376,3 +376,37 @@ test('10 terminal item close and shared releaseRunClaims free only the correct k
     assert.equal(h.repo.getClaim('k1').objective_id, 'mara/O2', 'other objective untouched');
   } finally { await h.svc.close(); }
 });
+
+test('11 attempt transitions are scoped to the path leader: a foreign leader cannot fail Jin\'s attempt', async () => {
+  const h = await setup();
+  try {
+    h.addObj('jin/O1', {
+      session: JIN_SESS, raised_in: JIN_SESS, keys: ['k-jin'], title: 'Jin work',
+    });
+    const cl = await h.claim('jin/O1', { leader: 'jin', token: 't-jin-write' });
+    assert.equal(cl.status, 200, JSON.stringify(cl.body));
+    const aid = cl.body.attempt_id;
+    assert.equal(h.repo.getAttempt(aid).leader, 'jin');
+    const versionBefore = h.repo.getAttempt(aid).version;
+    // A write:mara token passes HTTP auth for the mara path, but the
+    // attempt belongs to jin: every transition under mara must 404
+    // without touching Jin's attempt or releasing its keys.
+    for (const action of ['fail', 'accept', 'uncertain', 'complete', 'reconcile']) {
+      const res = await h.transition(action, 'jin/O1', aid, {
+        leader: 'mara', token: 't-main-write', body: { run: 'run-mara' },
+      });
+      assert.equal(res.status, 404, `${action}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.code, 'not_found', action);
+    }
+    const after = h.repo.getAttempt(aid);
+    assert.equal(after.state, 'pending', 'foreign fail left state untouched');
+    assert.equal(after.version, versionBefore, 'foreign transitions did not write');
+    assert.equal(h.repo.getClaim('k-jin').objective_id, 'jin/O1', 'foreign fail did not release keys');
+    assert.equal(h.repo.getClaim('k-jin').attempt_id, aid);
+    // The owning leader on its own path still works and releases terminally.
+    const ok = await h.transition('fail', 'jin/O1', aid, { leader: 'jin', token: 't-jin-write' });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.state, 'failed');
+    assert.equal(h.repo.getClaim('k-jin'), null);
+  } finally { await h.svc.close(); }
+});
