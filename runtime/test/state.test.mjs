@@ -6,7 +6,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startService } from '../src/harness.mjs';
-import { insertRoutineObjective, createServeLifecycleHandlers, readable, canonicalJson, floatPathsFromJsonText, sha256Hex, parseJsonText, stringifyJson } from '../src/lifecycle.mjs';
+import { insertRoutineObjective, createServeLifecycleHandlers, readable, canonicalJson, floatPathsFromJsonText, sha256Hex } from '../src/lifecycle.mjs';
+import { parseJsonText, stringifyJson } from '../src/wireJson.mjs';
+import { MemoryRepository } from '../src/repository.mjs';
 import { SqliteRepository } from '../src/sqlite_repository.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -919,4 +921,133 @@ test('16 duplicate JSON keys are last-wins; unsafe integers keep distinct wire i
     assertRefused(await rawPost(`{${dupBigBase},"effort":9007199254740992}`, 'rf14'), 409, 'payload_conflict', 'Idempotency-Key');
     assert.equal(repo.revision, revDupBig);
   } finally { await svc.close(); }
+});
+
+test('17 duplicate-key and unsafe-integer identity on routine, SQLite and direct surfaces', async () => {
+  // The two blocking replay shapes — a duplicate key whose final
+  // occurrence is an int after an earlier float, and neighbour
+  // integers beyond Number.MAX_SAFE_INTEGER — must conflict (never
+  // replay) on every create surface, while the exact wire payload
+  // still replays. Test 16 covers form=request over HTTP on the
+  // memory store; this scenario covers form=routine over HTTP, a
+  // SQLite-backed serve store across close/reopen, and the direct
+  // handler / insertRoutineObjective surfaces fed JSON.parse'd
+  // bodies (exactly how a JS caller would submit raw JSON today).
+  const { svc, repo } = await serve();
+  try {
+    const post = (raw, key, token = ROUTINE) => svc.request('POST', '/v1/leaders/mara/objectives', {
+      token, headers: { 'Idempotency-Key': key }, rawBody: raw,
+    });
+
+    // form=routine over HTTP: dup float->int conflicts by create
+    // hash under a fresh key and by cached response under the same
+    // key; the exact float payload replays.
+    const rBase = '{"id":"mara/RT1","form":"routine","title":"Routine dup request","quest":"misc"';
+    assert.equal((await post(`${rBase},"effort":1.0}`, 'rt1')).status, 201);
+    const revR = repo.revision;
+    assertRefused(await post(`${rBase},"effort":1.0,"effort":1}`, 'rt1-dup'), 409, 'payload_conflict', 'id');
+    assertRefused(await post(`${rBase},"effort":1.0,"effort":1}`, 'rt1'), 409, 'payload_conflict', 'Idempotency-Key');
+    assert.equal(repo.revision, revR);
+    assert.equal((await post(`${rBase},"effort":1.0}`, 'rt1-replay')).status, 200);
+    assert.equal(repo.revision, revR);
+
+    // form=routine neighbour big ints conflict the same way, and
+    // the persisted value keeps the exact wire digits.
+    const rbBase = '{"id":"mara/RT2","form":"routine","title":"Routine big request","quest":"misc"';
+    assert.equal((await post(`${rbBase},"effort":9007199254740993}`, 'rt2')).status, 201);
+    assert.equal(repo.getObjective('mara/RT2').extra.effort, 9007199254740993n);
+    assertRefused(await post(`${rbBase},"effort":9007199254740992}`, 'rt2-next'), 409, 'payload_conflict', 'id');
+    assertRefused(await post(`${rbBase},"effort":9007199254740992}`, 'rt2'), 409, 'payload_conflict', 'Idempotency-Key');
+    assert.equal((await post(`${rbBase},"effort":9007199254740993}`, 'rt2-replay')).status, 200);
+  } finally { await svc.close(); }
+
+  // SQLite-backed serve store: the same conflicts hold over HTTP,
+  // and after close/reopen the persisted create_hash and BigInt
+  // value still replay the exact payload and refuse the neighbour.
+  const dbDir = mkdtempSync(join(tmpdir(), 'quest-wire-'));
+  try {
+    const dbPath = join(dbDir, 'store.db');
+    const sqliteRepo = new SqliteRepository(dbPath);
+    const sqliteSvc = await startService({ mode: 'serve', repo: sqliteRepo });
+    seed(sqliteRepo);
+    try {
+      const post = (raw, key) => sqliteSvc.request('POST', '/v1/leaders/mara/objectives', {
+        token: REQUEST, headers: { 'Idempotency-Key': key }, rawBody: raw,
+      });
+      const sBase = '{"id":"mara/RS1","form":"request","title":"Sqlite dup request","quest":"misc"';
+      assert.equal((await post(`${sBase},"effort":1.0}`, 'rs1')).status, 201);
+      assertRefused(await post(`${sBase},"effort":1.0,"effort":1}`, 'rs1-dup'), 409, 'payload_conflict', 'id');
+      assertRefused(await post(`${sBase},"effort":1.0,"effort":1}`, 'rs1'), 409, 'payload_conflict', 'Idempotency-Key');
+      const sbBase = '{"id":"mara/RS2","form":"request","title":"Sqlite big request","quest":"misc"';
+      const created = await post(`${sbBase},"effort":9007199254740993}`, 'rs2');
+      assert.equal(created.status, 201, created.text);
+      assert.ok(created.text.includes('"effort":9007199254740993'), created.text);
+      assertRefused(await post(`${sbBase},"effort":9007199254740992}`, 'rs2-next'), 409, 'payload_conflict', 'id');
+    } finally { await sqliteSvc.close(); }
+    sqliteRepo.close();
+
+    const reopened = new SqliteRepository(dbPath);
+    assert.equal(reopened.getObjective('mara/RS2').extra.effort, 9007199254740993n);
+    const reopenedSvc = await startService({ mode: 'serve', repo: reopened });
+    try {
+      const post = (raw, key) => reopenedSvc.request('POST', '/v1/leaders/mara/objectives', {
+        token: REQUEST, headers: { 'Idempotency-Key': key }, rawBody: raw,
+      });
+      const sbBase = '{"id":"mara/RS2","form":"request","title":"Sqlite big request","quest":"misc"';
+      assert.equal((await post(`${sbBase},"effort":9007199254740993}`, 'rs2-replay')).status, 200);
+      assertRefused(await post(`${sbBase},"effort":9007199254740992}`, 'rs2-next2'), 409, 'payload_conflict', 'id');
+      assertRefused(await post(`${sbBase},"effort":9007199254740992}`, 'rs2'), 409, 'payload_conflict', 'Idempotency-Key');
+    } finally { await reopenedSvc.close(); reopened.close(); }
+  } finally { rmSync(dbDir, { recursive: true, force: true }); }
+
+  // Direct surfaces with JSON.parse'd bodies: the collapsed Number
+  // must not replay a neighbour payload when floatPaths carries
+  // the wire lexemes (duplicate keys last-wins).
+  const directRepo = new MemoryRepository();
+  const clock = new FixedClock(CLOCK_ISO);
+  const floatRaw = '{"id":"mara/RD1","form":"routine","title":"Direct dup request","quest":"misc","effort":1.0}';
+  const dupRaw = '{"id":"mara/RD1","form":"routine","title":"Direct dup request","quest":"misc","effort":1.0,"effort":1}';
+  const [dStatus, , dCreated] = directRepo.atomic(() => insertRoutineObjective(
+    directRepo, clock, 'mara', JSON.parse(floatRaw), null,
+    { floatPaths: floatPathsFromJsonText(floatRaw) }));
+  assert.equal(dStatus, 201);
+  assert.equal(dCreated, true);
+  const [rStatus, , rCreated] = directRepo.atomic(() => insertRoutineObjective(
+    directRepo, clock, 'mara', JSON.parse(floatRaw), null,
+    { floatPaths: floatPathsFromJsonText(floatRaw) }));
+  assert.equal(rStatus, 200);
+  assert.equal(rCreated, false);
+  assert.throws(() => directRepo.atomic(() => insertRoutineObjective(
+    directRepo, clock, 'mara', JSON.parse(dupRaw), null,
+    { floatPaths: floatPathsFromJsonText(dupRaw) })),
+    (e) => e.status === 409 && e.code === 'payload_conflict');
+
+  const big92Raw = '{"id":"mara/RD2","form":"routine","title":"Direct big request","quest":"misc","effort":9007199254740992}';
+  const big93Raw = '{"id":"mara/RD2","form":"routine","title":"Direct big request","quest":"misc","effort":9007199254740993}';
+  directRepo.atomic(() => insertRoutineObjective(
+    directRepo, clock, 'mara', JSON.parse(big92Raw), null,
+    { floatPaths: floatPathsFromJsonText(big92Raw) }));
+  assert.throws(() => directRepo.atomic(() => insertRoutineObjective(
+    directRepo, clock, 'mara', JSON.parse(big93Raw), null,
+    { floatPaths: floatPathsFromJsonText(big93Raw) })),
+    (e) => e.status === 409 && e.code === 'payload_conflict');
+
+  // The serve lifecycle handler itself, fed a JSON.parse'd
+  // duplicate-key body plus its floatPaths, conflicts the same way.
+  const handlers = createServeLifecycleHandlers(directRepo, clock);
+  const handlerCtx = (raw) => ({
+    params: { l: 'mara' }, query: {}, headers: {},
+    body: JSON.parse(raw), token: { session: 'claude:s3', scopes: ['request:mara'] },
+    floatPaths: floatPathsFromJsonText(raw),
+  });
+  assert.throws(() => handlers.createObjective(handlerCtx(dupRaw)),
+    (e) => e.status === 409 && e.code === 'payload_conflict' && e.field === 'id');
+  assert.equal(handlers.createObjective(handlerCtx(floatRaw))[0], 200);
+  // canonicalJson under JSON.parse: final duplicate occurrence wins.
+  assert.equal(
+    canonicalJson(JSON.parse('{"effort":1.0,"effort":1}'), floatPathsFromJsonText('{"effort":1.0,"effort":1}')),
+    '{"effort": 1}');
+  assert.equal(
+    canonicalJson(JSON.parse('{"effort":9007199254740993}'), floatPathsFromJsonText('{"effort":9007199254740993}')),
+    '{"effort": 9007199254740993}');
 });
