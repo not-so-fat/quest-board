@@ -97,6 +97,15 @@ class Repository(ABC):
     @abstractmethod
     def get_setting(self, name, key): ...
 
+    # Additive (NOT-1601): claim lifecycle needs deletion, reconcile
+    # needs to find a Runner row.  Concrete defaults keep other
+    # implementations instantiable until they override them.
+    def delete_claim(self, key):
+        raise NotImplementedError("delete_claim")
+
+    def list_results(self):
+        raise NotImplementedError("list_results")
+
 
 RESERVED = {"id", "leader", "version", "revision", "session", "raised_in"}
 
@@ -328,3 +337,14 @@ class InMemoryRepository(Repository):
         with self._lock:
             v = self._settings.get((name, key))
             return copy.deepcopy(v) if v else None
+
+    def delete_claim(self, key):
+        with self._lock:
+            if key not in self._claims:
+                return False
+            del self._claims[key]
+            self._commit()
+            return True
+
+    def list_results(self):
+        return self._list(self._results)
