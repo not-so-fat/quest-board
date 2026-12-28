@@ -9,7 +9,7 @@
 // match exactly — a mutated status or missing operation fails.
 
 import { readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { ApiError } from './errors.mjs';
@@ -116,15 +116,29 @@ export function seedTwoLeaders(repo) {
 }
 
 // Run a CLI bin entry point, capturing streams and exit code.
+// Async spawn (not spawnSync) so cases against an in-process
+// service started by the same test process can be answered.
 export function runCli(binRelativePath, args, { input = '', env = {} } = {}) {
   const bin = resolve(RUNTIME_ROOT, binRelativePath);
-  const proc = spawnSync(process.execPath, [bin, ...args], {
-    input,
-    encoding: 'utf8',
-    env: { ...process.env, ...env },
-    timeout: 30000,
+  return new Promise((resolvePromise) => {
+    const proc = spawn(process.execPath, [bin, ...args], {
+      env: { ...process.env, ...env },
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => proc.kill('SIGKILL'), 30000);
+    proc.stdout.on('data', (d) => { stdout += d; });
+    proc.stderr.on('data', (d) => { stderr += d; });
+    proc.on('error', (error) => {
+      clearTimeout(timer);
+      resolvePromise({ status: null, stdout, stderr, error });
+    });
+    proc.on('close', (status) => {
+      clearTimeout(timer);
+      resolvePromise({ status, stdout, stderr, error: null });
+    });
+    proc.stdin.end(input);
   });
-  return { status: proc.status, stdout: proc.stdout ?? '', stderr: proc.stderr ?? '', error: proc.error ?? null };
 }
 
 // Pick dotted paths out of a JSON value: 'items[].id' collects ids,

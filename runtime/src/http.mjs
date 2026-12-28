@@ -74,8 +74,7 @@ function pyListRepr(items) {
 function parseIfMatch(value) {
   if (value == null) return null;
   const v = String(value).trim().replace(/^(W\/)?"?/, '').replace(/"$/, '');
-  const n = Number(v);
-  return Number.isInteger(n) && String(n) === v.replace(/^0+(?=\d)/, '') ? n : (v === '' ? -1 : (Number.isInteger(Number(v)) ? Number(v) : -1));
+  return /^-?\d+$/.test(v) ? Number(v) : -1;
 }
 
 function resolveEntityVersion(repo, opid, params) {
@@ -260,7 +259,7 @@ export function createServiceServer({ repo, clock, registry, doc }) {
         for (const candidate of routes) {
           if (candidate.method !== method) continue;
           const m = candidate.regex.exec(pathname);
-          if (m) { route = candidate; params = m.groups; break; }
+          if (m) { route = candidate; params = { ...(m.groups ?? {}) }; break; }
         }
         if (!route) {
           throw new ApiError(404, 'not_found', `no route ${method} ${pathname}`, 'path');
@@ -274,6 +273,7 @@ export function createServiceServer({ repo, clock, registry, doc }) {
         if (err instanceof ApiError) {
           send(err.status, err.body());
         } else {
+          if (process.env.QUEST_SERVICE_DEBUG) console.error(err);
           send(503, { code: 'store_unavailable', message: String(err?.message ?? err), field: null });
         }
       }

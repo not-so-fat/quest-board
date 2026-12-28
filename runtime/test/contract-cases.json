@@ -1,0 +1,304 @@
+{
+  "description": "Portable contract cases frozen from the Python baseline (tests/test_quest_service.py scenarios run against the Python fake server seeded with tests/fixtures/quest-service/two-leaders.json under FixedClock 2026-01-15T12:00:00-08:00, seed revision 29). Each HTTP case runs against a fresh seeded service; steps share state within the case. Mutating an expected status, header, or picked JSON fails the comparison in runtime/test/contract.test.mjs. Cases named *-stub-* freeze the Node boundary placeholder (501) for lifecycle operations whose domain port has not landed; they are not Python baseline values.",
+  "http": [
+    {
+      "name": "missing-token-401",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "GET", "path": "/v1/leaders/mara/goals" },
+          "expect": {
+            "status": 401,
+            "headers": { "content-type": "application/json" },
+            "json": { "code": "unauthorized", "message": "missing or revoked token", "field": "Authorization" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "list-goals-read-success",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "GET", "path": "/v1/leaders/mara/goals", "token": "qs-fixture-mara-read" },
+          "expect": {
+            "status": 200,
+            "headers": { "content-type": "application/json" },
+            "jsonPick": { "leader": "mara", "items[].id": ["mara/G1", "mara/G2"], "items[].title": ["Ship the fixture robot", "Keep a tidy fixture notebook"], "revision": 29 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "list-objectives-waiting-success",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "GET", "path": "/v1/leaders/mara/objectives?status=waiting", "token": "qs-fixture-mara-read" },
+          "expect": {
+            "status": 200,
+            "jsonPick": { "leader": "mara", "items[].id": ["mara/O2"], "revision": 29 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "board-etag-and-304",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "GET", "path": "/v1/leaders/mara/board", "token": "qs-fixture-mara-read" },
+          "expect": {
+            "status": 200,
+            "headers": { "content-type": "application/json", "etag": "\"29\"" },
+            "jsonPick": {
+              "schema": "quest-board-snapshot/1",
+              "generated_at": "2026-01-15T12:00:00-08:00",
+              "leader": "mara",
+              "revision": 29,
+              "goals[].id": ["mara/G1", "mara/G2"],
+              "goals[].quests[].id": [["mara/G1/Q1", "mara/G1/Q2"], []],
+              "goals[].objectives[].id": [["mara/O1", "mara/O2"], []]
+            }
+          }
+        },
+        {
+          "request": { "method": "GET", "path": "/v1/leaders/mara/board", "token": "qs-fixture-mara-read", "headers": { "If-None-Match": "\"29\"" } },
+          "expect": { "status": 304, "headers": { "etag": "\"29\"" }, "text": "" }
+        }
+      ]
+    },
+    {
+      "name": "objective-context-success",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "GET", "path": "/v1/leaders/mara/objectives/mara/O1/context", "token": "qs-fixture-mara-read" },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "objective.id": "mara/O1",
+              "goal.id": "mara/G1",
+              "quest.id": "mara/G1/Q1",
+              "attempts[].id": ["mara/O1/A1"],
+              "claims[].key": ["fixture-key-1"],
+              "evidence": [],
+              "answers": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "get-run-result-success",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "GET", "path": "/v1/runs/run-fixture-1/result", "token": "qs-fixture-run-1" },
+          "expect": {
+            "status": 200,
+            "jsonPick": { "run": "run-fixture-1", "leader": "mara", "result.run": "run-fixture-1", "result.status": "complete", "revision": 26 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "list-claims-by-key-success",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "GET", "path": "/v1/claims?key=fixture-key-1", "token": "qs-fixture-mara-read" },
+          "expect": {
+            "status": 200,
+            "jsonPick": { "items[].key": ["fixture-key-1"], "items[].objective_id": ["mara/O1"], "revision": 29 }
+          }
+        }
+      ]
+    },
+    {
+      "name": "wrong-scope-403",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "POST", "path": "/v1/leaders/mara/objectives", "token": "qs-fixture-mara-read", "headers": { "Idempotency-Key": "ws-1" }, "body": { "form": "new", "title": "x" } },
+          "expect": {
+            "status": 403,
+            "headers": { "content-type": "application/json" },
+            "json": { "code": "forbidden", "message": "token lacks required scope ['write:<leader>', 'request:<leader>', 'routine:<leader>']", "field": "Authorization" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "write-without-session-422",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "POST", "path": "/v1/leaders/mara/objectives/mara/O1/accept", "token": "qs-fixture-mara-write-nosession", "headers": { "Idempotency-Key": "sess-1", "If-Match": "1" }, "body": {} },
+          "expect": {
+            "status": 422,
+            "json": { "code": "session_required", "message": "a write token bound to no session cannot drive objective transitions", "field": "session" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "body-session-field-422",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "POST", "path": "/v1/leaders/mara/objectives/mara/O1/update", "token": "qs-fixture-mara-write", "headers": { "Idempotency-Key": "bodysess-1", "If-Match": "1" }, "body": { "session": "claude:evil", "title": "Hijack" } },
+          "expect": {
+            "status": 422,
+            "json": { "code": "immutable_field", "message": "session is stamped by the service from the caller's token", "field": "session" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "stale-version-412",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "POST", "path": "/v1/leaders/mara/objectives/mara/O1/update", "token": "qs-fixture-mara-write", "headers": { "Idempotency-Key": "stale-1", "If-Match": "99" }, "body": { "title": "Stale" } },
+          "expect": {
+            "status": 412,
+            "json": { "code": "version_conflict", "message": "expected If-Match 1", "field": "If-Match" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "idempotency-required-422",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "POST", "path": "/v1/leaders/mara/goals", "token": "qs-fixture-mara-write", "body": { "title": "G" } },
+          "expect": {
+            "status": 422,
+            "json": { "code": "idempotency_required", "message": "every write needs an Idempotency-Key", "field": "Idempotency-Key" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "idempotency-replay-and-conflict",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "POST", "path": "/v1/leaders/mara/goals", "token": "qs-fixture-mara-write", "headers": { "Idempotency-Key": "idem-1" }, "body": { "title": "Baseline goal" } },
+          "expect": {
+            "status": 201,
+            "jsonPick": { "id": "mara/G3", "leader": "mara", "title": "Baseline goal", "state": "active", "version": 1, "revision": 30 }
+          }
+        },
+        {
+          "request": { "method": "POST", "path": "/v1/leaders/mara/goals", "token": "qs-fixture-mara-write", "headers": { "Idempotency-Key": "idem-1" }, "body": { "title": "Baseline goal" } },
+          "expect": {
+            "status": 201,
+            "jsonPick": { "id": "mara/G3", "leader": "mara", "title": "Baseline goal", "state": "active", "version": 1, "revision": 30 }
+          }
+        },
+        {
+          "request": { "method": "POST", "path": "/v1/leaders/mara/goals", "token": "qs-fixture-mara-write", "headers": { "Idempotency-Key": "idem-1" }, "body": { "title": "Different" } },
+          "expect": {
+            "status": 409,
+            "json": { "code": "payload_conflict", "message": "Idempotency-Key was already used with a different body", "field": "Idempotency-Key" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "unknown-route-404",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "GET", "path": "/v1/nope", "token": "qs-fixture-mara-read" },
+          "expect": {
+            "status": 404,
+            "json": { "code": "not_found", "message": "no route GET /v1/nope", "field": "path" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "unknown-objective-404",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "GET", "path": "/v1/leaders/mara/objectives/mara/O9", "token": "qs-fixture-mara-read" },
+          "expect": {
+            "status": 404,
+            "json": { "code": "not_found", "message": "objective mara/O9 not found", "field": "id" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "stub-lifecycle-501",
+      "seed": "two-leaders",
+      "steps": [
+        {
+          "request": { "method": "POST", "path": "/v1/leaders/mara/objectives/mara/O1/accept", "token": "qs-fixture-mara-write", "headers": { "Idempotency-Key": "stub-accept-1", "If-Match": "1" }, "body": {} },
+          "expect": {
+            "status": 501,
+            "headers": { "content-type": "application/json" },
+            "json": { "code": "not_implemented", "message": "acceptObjective is not implemented yet", "field": null }
+          }
+        }
+      ]
+    }
+  ],
+  "cli": [
+    {
+      "name": "result-check-valid",
+      "argv": ["result", "submit", "--check"],
+      "stdin": "{\"schema\":\"agent-result/1\",\"run\":\"r1\",\"status\":\"complete\",\"summary\":\"ok\"}",
+      "expect": { "exit": 0, "stdout": "", "stderr": "" }
+    },
+    {
+      "name": "result-check-missing-run",
+      "argv": ["result", "submit", "--check"],
+      "stdin": "{\"schema\":\"agent-result/1\",\"status\":\"complete\",\"summary\":\"ok\"}",
+      "expect": { "exit": 1, "stderrContains": ["invalid agent-result/1 at /run:"] }
+    },
+    {
+      "name": "result-check-bad-status",
+      "argv": ["result", "submit", "--check"],
+      "stdin": "{\"schema\":\"agent-result/1\",\"run\":\"r1\",\"status\":\"banana\",\"summary\":\"ok\"}",
+      "expect": { "exit": 1, "stderrContains": ["invalid agent-result/1 at /status:"] }
+    },
+    {
+      "name": "result-check-bad-schema",
+      "argv": ["result", "submit", "--check"],
+      "stdin": "{\"schema\":\"agent-result/9\",\"run\":\"r1\",\"status\":\"complete\",\"summary\":\"ok\"}",
+      "expect": { "exit": 1, "stderrContains": ["invalid agent-result/1 at /schema:"] }
+    },
+    {
+      "name": "result-check-invalid-json",
+      "argv": ["result", "submit", "--check"],
+      "stdin": "not json",
+      "expect": { "exit": 2, "stderr": "invalid agent-result/1 at /: input is not valid JSON\n" }
+    },
+    {
+      "name": "transport-error-exit-2",
+      "argv": ["--base-url", "http://127.0.0.1:1", "--token", "qs-nope", "goals", "list", "--leader", "mara"],
+      "stdin": "",
+      "expect": { "exit": 2, "stderrContains": ["quest:"] }
+    },
+    {
+      "name": "refused-exit-1",
+      "server": true,
+      "argv": ["--base-url", "{{baseUrl}}", "--token", "qs-nope", "goals", "list", "--leader", "mara"],
+      "stdin": "",
+      "expect": { "exit": 1, "stdoutJsonPick": { "code": "unauthorized", "field": "Authorization" } }
+    },
+    {
+      "name": "goals-list-success-exit-0",
+      "server": true,
+      "argv": ["--base-url", "{{baseUrl}}", "--token", "qs-fixture-mara-read", "goals", "list", "--leader", "mara"],
+      "stdin": "",
+      "expect": { "exit": 0, "stdoutJsonPick": { "leader": "mara", "items[].id": ["mara/G1", "mara/G2"], "revision": 29 } }
+    }
+  ]
+}
