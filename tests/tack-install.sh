@@ -245,38 +245,68 @@ fi
 # Serve with NO --host flag: the printed listen address is the actual
 # bound address, which must be loopback. Then prove the synthetic
 # goal renders through the npm-installed shim.
-cat > "$WORK/free-port.py" <<'PY'
-import socket
-sock = socket.socket()
-sock.bind(("127.0.0.1", 0))
-print(sock.getsockname()[1])
-sock.close()
-PY
-PORT="$("$WORK/venv/bin/python" -I "$WORK/free-port.py")"
+#
+# --port 0 lets the server bind an ephemeral port itself (no
+# probe-a-free-port-then-bind race) and report the actual port in its
+# listening line, which the probe parses. The probe talks to loopback
+# through an opener with an empty ProxyHandler: urllib's default
+# opener honours http_proxy/https_proxy env vars (and, on macOS,
+# system-configuration proxies) with no bypass for 127.0.0.1 unless
+# no_proxy says so, which can divert the loopback request to a proxy
+# that refuses or never reaches the server -- the server is up and
+# listening, yet the probe reports it did not answer.
 if [ -x "$BIN" ]; then
   "$BIN" serve --snapshot-cmd "cat $WORK/synthetic-snapshot.json" \
-    --port "$PORT" > "$WORK/serve.out" 2> "$WORK/serve.err" &
+    --port 0 > "$WORK/serve.out" 2> "$WORK/serve.err" &
   SERVE_PID=$!
 fi
-if "$WORK/venv/bin/python" -I - "$PORT" "$WORK/serve.err" <<'PY'
-import sys, time, urllib.request
-port, errfile = sys.argv[1], sys.argv[2]
+if "$WORK/venv/bin/python" -I - "$WORK/serve.err" <<'PY'
+import re, sys, time, urllib.request
+errfile = sys.argv[1]
+
+def read_err():
+    try:
+        with open(errfile, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+# Phase 1: wait for the server's own listening line. It is printed
+# after bind+listen with the actual bound address, so its host is the
+# default-bind proof and its port is where to connect. A traceback in
+# stderr means the server died; stop polling and report it.
+host = port = None
+listen_re = re.compile(r"listening on http://(\S+):(\d+)")
+deadline = time.time() + 30
+while time.time() < deadline:
+    match = listen_re.search(read_err())
+    if match:
+        host, port = match.group(1), match.group(2)
+        break
+    if "Traceback" in read_err():
+        break
+    time.sleep(0.1)
+assert host is not None, "server never reported a listening address; stderr: %r" % read_err()
+assert host == "127.0.0.1", "default bind is not loopback: %r" % read_err()
+assert "0.0.0.0" not in read_err(), "default bind exposes all interfaces"
+
+# Phase 2: fetch the page directly over loopback (never via a proxy),
+# recording the last error so a failure names what actually happened.
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 body = None
-deadline = time.time() + 15
+last_error = None
+deadline = time.time() + 30
 while time.time() < deadline:
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%s/" % port, timeout=2) as resp:
+        with opener.open("http://127.0.0.1:%s/" % port, timeout=2) as resp:
             body = resp.read().decode("utf-8")
         break
-    except Exception:
+    except Exception as exc:  # server may still be starting
+        last_error = exc
         time.sleep(0.2)
-assert body is not None, "server did not answer on loopback"
+assert body is not None, (
+    "server did not answer on loopback: %r; stderr: %r" % (last_error, read_err()))
 assert "Assemble the synthetic chassis" in body, "synthetic quest missing from page"
-with open(errfile, encoding="utf-8") as fh:
-    listen_line = fh.read()
-expected = "listening on http://127.0.0.1:%s" % port
-assert expected in listen_line, "default bind is not loopback: %r" % listen_line
-assert "0.0.0.0" not in listen_line, "default bind exposes all interfaces"
 print("synthetic render + loopback-only default bind ok")
 PY
 then
