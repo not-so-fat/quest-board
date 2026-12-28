@@ -31,11 +31,8 @@ runtime/
     handlers.mjs        per-operation handlers + explicit stub list
     http.mjs            routing + cross-cutting boundary checks
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
-<<<<<<< HEAD
     attempt.mjs         admission + attempt transitions (NOT-1656, work.py port)
-=======
     sqlite_repository.mjs node:sqlite adapter over the Python store schema (NOT-1651)
->>>>>>> origin/main
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
     validation.mjs      OpenAPI request-schema validator (port of validation.py)
@@ -43,7 +40,7 @@ runtime/
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
   test/
     contract.test.mjs   10 focused scenarios (see below)
-    attempt.test.mjs    11 focused admission/attempt scenarios (NOT-1656)
+    attempt.test.mjs    12 focused admission/attempt scenarios (NOT-1656)
     repository-conformance.test.mjs   ported conformance regression
     store.test.mjs      NOT-1651 node:sqlite store scenarios (10)
     contract-cases.json portable HTTP/CLI cases captured from Python
@@ -181,11 +178,8 @@ bins and in the test harness.
 ```sh
 node --test runtime/test/contract.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
-<<<<<<< HEAD
 node --test runtime/test/attempt.test.mjs
-=======
 node --test runtime/test/store.test.mjs
->>>>>>> origin/main
 # or: cd runtime && npm test
 
 node runtime/bin/quest-service.mjs fake --port 8765   # seeds two-leaders
@@ -223,7 +217,7 @@ exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
 from the Python baseline arrays.
 
-`attempt.test.mjs` holds 11 focused NOT-1656 scenarios ported from
+`attempt.test.mjs` holds 12 focused NOT-1656 scenarios ported from
 `tests/test_work_view.py` admission/attempt cases: automatic and
 manual all-keys claims, foreign-session (incl. title-overlap)
 refusals, dependency/hold/wait refusals with no partial writes,
@@ -237,8 +231,11 @@ unaccepted attempts expire failed after 3600s, and item-close plus
 the shared `releaseRunClaims` settlement primitive freeing only
 the correct keys, and attempt transitions scoped to the path
 leader (a foreign leader's token gets 404 and cannot fail or
-release another leader's attempt). Current run: 11 attempt tests pass, 13 contract
-tests pass, 1 conformance test passes.
+release another leader's attempt), and automatic admission
+checking a caller-requested `body.key` against live claims,
+declared-only holders, accepted attempts, and non-string keys
+before writing any claim. Current run: 12 attempt tests pass, 13 contract
+tests pass, 1 conformance test passes, 10 store tests pass.
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is
