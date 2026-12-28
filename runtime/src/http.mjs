@@ -12,6 +12,7 @@ import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 import { SchemaValidator } from './validation.mjs';
+import { loadState } from './state.mjs';
 
 export const OBJECTIVE_OPS = new Set([
   'createObjective', 'updateObjective', 'addEvidence', 'askObjective',
@@ -124,6 +125,101 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   }
   const routes = buildRoutes(doc);
   const validator = new SchemaValidator(doc);
+  // Fake-mode control state (port of the Python fake's
+  // fake_requests / fake_scripts): recorded requests have their
+  // Authorization header redacted, exactly as in Python.
+  const fakeRequests = [];
+  const fakeScripts = [];
+
+  function recordFakeRequest(method, pathname, query, headers, body, status, opid) {
+    if (mode !== 'fake') return;
+    if (!method || !pathname || pathname.startsWith('/__fake/')) return;
+    const tokenHdr = headers.authorization ?? '';
+    const flatQuery = {};
+    for (const [k, v] of Object.entries(query ?? {})) flatQuery[k] = Array.isArray(v) ? v[0] : v;
+    fakeRequests.push({
+      method, path: pathname,
+      query: flatQuery,
+      headers: {
+        authorization: tokenHdr ? 'Bearer <redacted>' : null,
+        'idempotency-key': headers['idempotency-key'] ?? null,
+        'if-match': headers['if-match'] ?? null,
+      },
+      body, status, operation_id: opid ?? null,
+    });
+  }
+
+  function takeScript(route, method, pathname) {
+    for (let i = 0; i < fakeScripts.length; i += 1) {
+      const entry = fakeScripts[i];
+      if (entry.method !== method.toUpperCase()) continue;
+      if (entry.path === route.template || entry.path === pathname || route.regex.test(entry.path)) {
+        return fakeScripts.splice(i, 1)[0].respond;
+      }
+    }
+    return null;
+  }
+
+  function queueScript(body) {
+    const match = body?.match ?? {};
+    let method = body?.method || match.method;
+    let path = body?.path || match.path || match.route;
+    const routeStr = body?.route || match.route;
+    if (routeStr && String(routeStr).includes(' ')) {
+      const sp = String(routeStr).indexOf(' ');
+      method = String(routeStr).slice(0, sp);
+      path = String(routeStr).slice(sp + 1);
+    }
+    if (!method || !path) {
+      throw new ApiError(400, 'validation_failed', 'invalid script at /match: need method and path', '/match');
+    }
+    const route = routes.find((candidate) => candidate.method === String(method).toUpperCase()
+      && (candidate.template === path || candidate.regex.test(path)));
+    if (!route) {
+      throw new ApiError(400, 'validation_failed', `invalid script at /match/path: no such route ${method} ${path}`, '/match/path');
+    }
+    const respond = body?.respond ?? {};
+    const status = respond.status;
+    const respBody = respond.body || {};
+    const opResponses = route.operation.responses ?? {};
+    if (status === null || status === undefined || !(String(status) in opResponses)) {
+      throw new ApiError(400, 'validation_failed',
+        `invalid script at /respond/status: undocumented status ${status} for ${route.opid}`, '/respond/status');
+    }
+    const respSchema = opResponses[String(status)]?.content?.['application/json']?.schema;
+    if (respSchema !== undefined) {
+      const errors = validator.validate(respBody, respSchema);
+      if (errors.length) {
+        const e = errors[0];
+        throw new ApiError(400, 'validation_failed', `invalid scripted response at ${e.path}: ${e.message}`, e.path);
+      }
+    }
+    fakeScripts.push({ method: String(method).toUpperCase(), path, respond: [status, respBody] });
+    return [200, { ok: true, queued: fakeScripts.length }];
+  }
+
+  function fakeControl(pathname, method, body) {
+    if (mode !== 'fake') {
+      throw new ApiError(404, 'not_found', 'fake control API is disabled', 'path');
+    }
+    if (pathname === '/__fake/state' && method === 'PUT') {
+      loadState(repo, body ?? {});
+      return [200, { ok: true }];
+    }
+    if (pathname === '/__fake/state' && method === 'DELETE') {
+      repo.clear();
+      fakeRequests.length = 0;
+      fakeScripts.length = 0;
+      return [200, { ok: true }];
+    }
+    if (pathname === '/__fake/script' && method === 'POST') {
+      return queueScript(body ?? {});
+    }
+    if (pathname === '/__fake/requests' && method === 'GET') {
+      return [200, { requests: [...fakeRequests] }];
+    }
+    throw new ApiError(404, 'not_found', `no fake control route ${pathname}`, 'path');
+  }
 
   function serveRoute(route, params, query, headers, body, method, pathname) {
     const auth = headers.authorization ?? '';
@@ -234,6 +330,22 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
+    // Scripted fake responses are taken after request validation
+    // and before the handler, as in Python; a scripted success is
+    // stored for idempotency replay like a handler success.
+    if (mode === 'fake') {
+      const scripted = takeScript(route, method, pathname);
+      if (scripted) {
+        const [status, respBody] = scripted;
+        if (status < 400 && idemScope) {
+          repo.putIdempotency(idemScope, {
+            hash: bodyHash, status, body: structuredClone(respBody),
+          });
+        }
+        return [status, respBody, {}];
+      }
+    }
+
     const ctx = { params, query, body, token, headers, mode };
     let result;
     try {
@@ -281,6 +393,12 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
+      let recordOpid = null;
+      let recordBody = {};
+      let recordQuery = {};
+      let recordHeaders = {};
+      let recordPath = '';
+      let recordMethod = '';
       try {
         const url = new URL(req.url, 'http://127.0.0.1');
         const pathname = url.pathname;
@@ -290,6 +408,10 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         const headers = {};
         for (const [k, v] of Object.entries(req.headers)) headers[k.toLowerCase()] = v;
         const method = req.method.toUpperCase();
+        recordPath = pathname;
+        recordMethod = method;
+        recordQuery = query;
+        recordHeaders = headers;
 
         let body = {};
         const rawBody = Buffer.concat(chunks).toString('utf8');
@@ -304,6 +426,13 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
             }
           }
         }
+        recordBody = body;
+
+        if (pathname.startsWith('/__fake/')) {
+          const [status, respBody] = fakeControl(pathname, method, body);
+          send(status, respBody);
+          return;
+        }
 
         let route = null;
         let params = null;
@@ -315,15 +444,19 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         if (!route) {
           throw new ApiError(404, 'not_found', `no route ${method} ${pathname}`, 'path');
         }
+        recordOpid = route.opid;
         for (const k of Object.keys(params)) {
           try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
         }
         const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname);
+        recordFakeRequest(method, pathname, query, headers, body, status, route.opid);
         send(status, status === 304 ? null : respBody, outHeaders);
       } catch (err) {
         if (err instanceof ApiError) {
+          recordFakeRequest(recordMethod, recordPath, recordQuery, recordHeaders, recordBody, err.status, recordOpid);
           send(err.status, err.body());
         } else {
+          recordFakeRequest(recordMethod, recordPath, recordQuery, recordHeaders, recordBody, 503, recordOpid);
           if (process.env.QUEST_SERVICE_DEBUG) console.error(err);
           send(503, { code: 'store_unavailable', message: String(err?.message ?? err), field: null });
         }
@@ -335,6 +468,10 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   server.clock = clock;
   server.mode = mode;
   server.registry = registry;
+  server.fakeRequests = fakeRequests;
+  server.fake_requests = fakeRequests;
+  server.fakeScripts = fakeScripts;
+  server.fake_scripts = fakeScripts;
   server.serveHandler = (opid) => registry.handler(opid);
   return server;
 }

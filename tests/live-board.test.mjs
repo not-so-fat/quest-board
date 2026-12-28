@@ -1,11 +1,13 @@
-// Live quest-board test (node --test): spawns the real `quest-service
-// fake` and the real `quest-board serve --quest-url ... --leader ...`
-// page server over loopback, seeds >=150 mixed objectives via
-// PUT /__fake/state, times ten full GET / responses, then moves the
-// fake's state to a board standing for a record and an answer and
-// checks the next HTML and JSON agree with the new revision.
-// Unavailable cases (scripted 503, malformed board) must answer an
-// explicit 502 and the next healthy load must recover.
+// Live quest-board test (node --test): spawns the real Node
+// `quest-service fake` and the real Node `quest-board serve
+// --quest-url ... --leader ...` page server over loopback, seeds
+// >=150 mixed objectives via PUT /__fake/state, times ten full
+// GET / responses, then moves the fake's state to a board
+// standing for a record and an answer and checks the next HTML
+// and JSON agree with the new revision. Unavailable cases
+// (scripted 503, malformed board) must answer an explicit 502
+// and the next healthy load must recover. No Python runtime is
+// involved on either side.
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import path from "node:path";
@@ -14,7 +16,6 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SRC = path.join(ROOT, "src");
 const LEADER = "mara";
 const SECRET = "qs-fixture-mara-read";
 
@@ -30,22 +31,15 @@ function freePort() {
   });
 }
 
-function spawnPython(code, args) {
-  const child = spawn("python3", ["-I", "-c", code, SRC, ...args], {
+function spawnNodeBin(relPath, args) {
+  const child = spawn(process.execPath, [path.join(ROOT, "runtime", relPath), ...args], {
     cwd: ROOT,
     stdio: ["ignore", "pipe", "pipe"],
   });
   children.push(child);
-  child.stderr.on("data", (d) => process.stderr.write(`[py] ${d}`));
+  child.stderr.on("data", (d) => process.stderr.write(`[node] ${d}`));
   return child;
 }
-
-const PY_MAIN =
-  "import sys; sys.path.insert(0, sys.argv[1]);" +
-  "from quest_service.cli import main; sys.exit(main(sys.argv[2:]))";
-const PY_BOARD =
-  "import sys; sys.path.insert(0, sys.argv[1]);" +
-  "from quest_board.cli import main; sys.exit(main(sys.argv[2:]))";
 
 async function waitFor(url, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
@@ -195,11 +189,11 @@ before(async () => {
   const pagePort = await freePort();
   fakeUrl = `http://127.0.0.1:${fakePort}`;
   pageUrl = `http://127.0.0.1:${pagePort}`;
-  spawnPython(PY_MAIN, ["fake", "--host", "127.0.0.1", "--port", String(fakePort)]);
-  // The fake loads no fixtures by default in this harness beyond its
-  // packaged ones; state is replaced wholesale below.
+  spawnNodeBin("bin/quest-service.mjs", ["fake", "--host", "127.0.0.1", "--port", String(fakePort)]);
+  // The fake loads its packaged two-leaders fixture by default in
+  // this harness; state is replaced wholesale below.
   await waitFor(`${fakeUrl}/__fake/requests`);
-  spawnPython(PY_BOARD, [
+  spawnNodeBin("bin/quest-board", [
     "serve",
     "--quest-url", fakeUrl,
     "--leader", LEADER,
