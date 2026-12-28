@@ -134,7 +134,6 @@ class ServeCase(unittest.TestCase):
             "id": f"{oid}/E1", "objective_id": oid, "leader": "mara",
             "kind": "evidence", "body": "proof", "at": NOW})
 
-<<<<<<< HEAD
     def add_attempt(self, oid, aid, run, state="complete"):
         return self.repo.upsert_attempt({
             "id": aid, "objective_id": oid, "leader": "mara",
@@ -147,7 +146,7 @@ class ServeCase(unittest.TestCase):
             "result": {"schema": "agent-result/1", "run": run,
                        "status": "complete", "summary": "fixture result"},
             "received_at": NOW, "extra": extra or {}})
-=======
+
     def answer(self, oid, date, text="fixture answer"):
         self.repo.put_objective_event({
             "id": f"{oid}/A1", "objective_id": oid, "leader": "mara",
@@ -164,7 +163,6 @@ class ServeCase(unittest.TestCase):
                        f"/v1/leaders/mara/objectives/{oid}/context", token=token)
         self.assertEqual(200, st, body)
         return body
->>>>>>> origin/main
 
     # -- HTTP helpers
     def work(self, leader="mara", token=MAIN_WRITE):
