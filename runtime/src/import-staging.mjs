@@ -111,6 +111,7 @@ function pythonNumber(value) {
 // ": " separators, ensure_ascii escaping.
 export function pythonJsonDumpsSorted(value) {
   if (value === null) return 'null';
+  if (typeof value === 'bigint') return value.toString();
   if (typeof value === 'string') return pythonJsonString(value);
   // A PythonFloat (or any Number object carrying one) keeps the
   // float type the wire literal had, however integral its value.

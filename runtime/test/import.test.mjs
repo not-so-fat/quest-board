@@ -10,15 +10,17 @@
 // its fixes and rejected rows, leave every read unchanged on abort,
 // and expose the valid batch atomically on activation.
 //
-// Budget: 9 focused scenarios, plus 3 repair-round regressions
-// (tests 10-12: a `__proto__` leader key, Python float formatting
-// in original_bytes, and integral-valued float preservation through
-// the HTTP parser). Run:
+// Budget: 9 focused scenarios, plus 4 repair-round regressions
+// (tests 10-13: a `__proto__` leader key, Python float formatting
+// in original_bytes, integral-valued float preservation through
+// the HTTP parser, and the same preservation through typed-object
+// harness bodies and the CLI client). Run:
 //   node --test runtime/test/import.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { OPENAPI_PATH, seedTwoLeaders, startService } from '../src/harness.mjs';
+import { OPENAPI_PATH, runCli, seedTwoLeaders, startService } from '../src/harness.mjs';
 import { pythonJsonDumpsSorted } from '../src/import-staging.mjs';
+import { parsePythonJson } from '../src/python-json.mjs';
 import { loadOpenApi } from '../src/registry.mjs';
 
 const ADMIN = 'qs-fixture-jin-admin';
@@ -786,6 +788,55 @@ test('12 integral-valued JSON floats keep Python type in original_bytes end to e
     assert.ok(originalBytes.includes('"neg_zero": -0.0'), originalBytes);
     assert.ok(originalBytes.includes('"exp_score": 100.0'), originalBytes);
     assert.ok(originalBytes.includes('"seq": 3'), originalBytes);
+  } finally {
+    await svc.close();
+  }
+});
+
+test('13 integral floats and big ints survive typed-object harness bodies and the CLI client (repair round 4)', async () => {
+  // Test 12 covers raw wire text. The other JS-native clients must
+  // not re-collapse the types on the way out: a harness caller
+  // holding a parsePythonJson-typed payload object, and the quest
+  // CLI client forwarding --set payload=<raw manifest>. Python's
+  // json.loads also keeps arbitrary-precision ints exact
+  // (9007199254740993), which a JS Number cannot represent.
+  const rawPayload = (oid, score) => '{"leaders":{"mara":{'
+    + '"goals":[{"id":"mara/G5","title":"Imported goal","state":"active"}],'
+    + '"quests":[{"id":"mara/G5/Q1","goal_id":"mara/G5","title":"Imported quest","state":"active"}],'
+    + `"objectives":[{"id":"${oid}","leader":"mara","title":"Title for ${oid}",`
+    + '"owner":"leader:mara","goal_id":"mara/G5","quest":"mara/G5/Q1","session":"claude:s1",'
+    + `"legacy_score":${score},"neg_zero":-0.0,"exp_score":1e2,"seq":3,"big_seq":9007199254740993}]}}}`;
+  const assertOriginalBytes = (originalBytes, score) => {
+    assert.ok(originalBytes.includes(`"legacy_score": ${score}`), originalBytes);
+    assert.ok(originalBytes.includes('"neg_zero": -0.0'), originalBytes);
+    assert.ok(originalBytes.includes('"exp_score": 100.0'), originalBytes);
+    assert.ok(originalBytes.includes('"seq": 3'), originalBytes);
+    assert.ok(originalBytes.includes('"big_seq": 9007199254740993'), originalBytes);
+  };
+  const svc = await serveSeeded();
+  try {
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload: parsePythonJson(rawPayload('mara/O63', '1.0')) },
+      token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assertOriginalBytes(created.body.extra.original_bytes, '1.0');
+
+    const updated = await call(svc, 'PUT', `/v1/imports/${created.body.id}`, {
+      body: { payload: parsePythonJson(rawPayload('mara/O64', '2.0')) },
+      token: ADMIN, version: created.body.version,
+    });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    assertOriginalBytes(updated.body.extra.original_bytes, '2.0');
+
+    const cli = await runCli('bin/quest.mjs', [
+      '--base-url', svc.baseUrl, '--token', ADMIN, 'imports', 'create',
+      '--set', 'leader=mara', '--set', `payload=${rawPayload('mara/O65', '3.0')}`,
+      '--idempotency-key', 'cli-float-13',
+    ]);
+    assert.equal(cli.status, 0, cli.stderr);
+    const cliBody = JSON.parse(cli.stdout);
+    assertOriginalBytes(cliBody.extra.original_bytes, '3.0');
   } finally {
     await svc.close();
   }

@@ -18,6 +18,7 @@ import { MemoryRepository } from './repository.mjs';
 import { HandlerRegistry, loadOpenApi } from './registry.mjs';
 import { registerHandlers } from './handlers.mjs';
 import { createServiceServer } from './http.mjs';
+import { stringifyPreservingPythonFloats } from './python-json.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RUNTIME_ROOT = resolve(here, '..');
@@ -98,8 +99,10 @@ export async function startService(options = {}) {
         headers: h,
         // A string body is sent verbatim (raw wire JSON), so tests can
         // put literals like 1.0 on the wire that a JS object cannot
-        // distinguish from 1.
-        body: body == null ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+        // distinguish from 1. Object bodies serialize PythonFloat /
+        // BigInt values with their Python types intact (1.0, -0.0,
+        // exact big ints) instead of collapsing them via JSON.stringify.
+        body: body == null ? undefined : typeof body === 'string' ? body : stringifyPreservingPythonFloats(body),
       });
       const text = await res.text();
       let json = null;

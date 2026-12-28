@@ -126,7 +126,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   const routes = buildRoutes(doc);
   const validator = new SchemaValidator(doc);
 
-  function serveRoute(route, params, query, headers, body, method, pathname, typedBody = body) {
+  function serveRoute(route, params, query, headers, body, method, pathname, typedBody = body, rawBody = '') {
     const auth = headers.authorization ?? '';
     const secret = /^bearer\s+/i.test(auth) ? auth.replace(/^bearer\s+/i, '').trim() : null;
     const token = secret ? repo.getTokenBySecret(secret) : null;
@@ -235,7 +235,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
-    const ctx = { params, query, body, typedBody, token, headers, mode };
+    const ctx = { params, query, body, typedBody, rawBody, token, headers, mode };
     let result;
     try {
       result = handler(ctx);
@@ -332,7 +332,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         for (const k of Object.keys(params)) {
           try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
         }
-        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname, typedBody);
+        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname, typedBody, rawBody);
         send(status, status === 304 ? null : respBody, outHeaders);
       } catch (err) {
         if (err instanceof ApiError) {

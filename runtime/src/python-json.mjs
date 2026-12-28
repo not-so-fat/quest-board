@@ -19,6 +19,9 @@
 // drives every handler, and this typed result is carried
 // alongside (`ctx.typedBody`) solely for `original_bytes`, the
 // one place the Python number type is observable in the store.
+// Integer literals outside the JS safe-integer range likewise
+// stay exact as BigInt (Python ints are arbitrary precision;
+// 9007199254740993 must not round to 9007199254740992).
 
 export class PythonFloat extends Number {}
 
@@ -124,7 +127,13 @@ export function parsePythonJson(text) {
     const value = Number(token);
     // Python: a fraction or exponent makes the literal a float,
     // however integral its value (1.0, -0.0, 1e2).
-    return /[.eE]/.test(token) ? new PythonFloat(value) : value;
+    if (/[.eE]/.test(token)) return new PythonFloat(value);
+    // Python ints are arbitrary precision: keep literals beyond
+    // the JS safe-integer range exact as BigInt instead of
+    // rounding them through Number.
+    const bi = BigInt(token);
+    return bi <= BigInt(Number.MAX_SAFE_INTEGER) && bi >= BigInt(Number.MIN_SAFE_INTEGER)
+      ? value : bi;
   }
 
   function parseLiteral(word, value) {
@@ -193,6 +202,7 @@ export function stringifyPreservingPythonFloats(value) {
     return Number.isFinite(v) ? pythonFloatRepr(v) : 'null';
   }
   if (value === null) return 'null';
+  if (typeof value === 'bigint') return value.toString();
   if (typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
   if (typeof value === 'boolean') return value ? 'true' : 'false';

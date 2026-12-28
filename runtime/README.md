@@ -219,7 +219,8 @@ fails. Node-only stub expectations live under `nodeOnly`, separate
 from the Python baseline arrays. Current run:
 14 tests pass (13 contract scenarios + ported conformance).
 
-`import.test.mjs` (NOT-1654) holds 9 focused scenarios replaying
+`import.test.mjs` (NOT-1654) holds 9 focused scenarios plus 4
+repair-round regressions replaying
 `TestTokens`/`TestImports` from `tests/test_quest_service_store.py`
 over loopback HTTP against the memory repository in serve mode:
 (1) token creation secrecy + wrong-scope refusal, (2) revocation
@@ -235,7 +236,11 @@ invalid row blocking activation, (8) abort leaving every read
 (including seeded active attempt/claim) unchanged plus state
 guards, (9) a mixed legacy fixture with seeded active attempts
 and claims activating atomically and idempotently with focus
-diagnostics. Current run: 9 tests pass.
+diagnostics. Current run: 13 tests pass. The repair regressions
+cover a `__proto__` leader key, Python float formatting in
+`original_bytes`, and integral-valued float (`1.0`/`-0.0`/`1e2`)
+plus arbitrary-precision int preservation through the HTTP
+parser, typed-object harness bodies and the CLI client.
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is

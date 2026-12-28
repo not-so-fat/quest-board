@@ -34,6 +34,25 @@ import { mergeObjectiveFields } from './repository.mjs';
 import {
   actionClassesFromDoc, importObjective, pythonJsonDumpsSorted, setOwn, stageImport,
 } from './import-staging.mjs';
+import { parsePythonJson } from './python-json.mjs';
+
+// The payload as parsed from the wire with Python number types
+// intact (float literals as PythonFloat, big ints as BigInt), for
+// rendering original_bytes. HTTP dispatch supplies ctx.typedBody
+// (and ctx.rawBody); direct handler callers may supply either, or
+// hand PythonFloat/BigInt values in body.payload. A plain
+// JSON.parse body carries no type information to recover, so it
+// is the fallback — never a new refusal.
+function wirePayload(ctx, body) {
+  if (ctx.typedBody && 'payload' in ctx.typedBody) return ctx.typedBody.payload;
+  if (typeof ctx.rawBody === 'string' && ctx.rawBody) {
+    try {
+      const typed = parsePythonJson(ctx.rawBody);
+      if (typed && typeof typed === 'object' && 'payload' in typed) return typed.payload;
+    } catch { /* fall through to the plain body */ }
+  }
+  return body?.payload;
+}
 
 export const STUB_OPERATIONS = Object.freeze([
   'acceptAttempt', 'acceptObjective', 'addEvidence', 'answerObjective',
@@ -764,8 +783,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       // original_bytes renders the payload as parsed from the wire,
       // float literals included (ctx.typedBody); direct callers who
       // hand PythonFloat values in their payload get the same forms.
-      const originalPayload = ctx.typedBody && 'payload' in ctx.typedBody
-        ? ctx.typedBody.payload : payload;
+      const originalPayload = wirePayload(ctx, body);
       return repo.atomic(() => {
         const { normalized, report, invalid, counts } = stageImport(
           repo, payload, leader, { actionClasses },
@@ -810,9 +828,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
           rec.counts = counts;
           // As on create: render the typed wire payload so float
           // literals (1.0, -0.0, 1e2) keep their Python types.
-          extra.original_bytes = pythonJsonDumpsSorted(
-            ctx.typedBody && 'payload' in ctx.typedBody ? ctx.typedBody.payload : body.payload,
-          );
+          extra.original_bytes = pythonJsonDumpsSorted(wirePayload(ctx, body));
           extra.report = report;
           extra.invalid_ids = invalid;
           extra.leaders = Object.keys(normalized.leaders ?? {}).sort();
