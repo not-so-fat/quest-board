@@ -163,7 +163,12 @@ async function callApi({ baseUrl, token, method, path, body, flags, fetchImpl })
   }
   const text = await res.text();
   let parsed = null;
-  try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
+  // Typed parse, as in Python: printing this response must not
+  // round big ints or collapse integral floats (1.0 -> 1) the way
+  // a plain JSON.parse + JSON.stringify round-trip would.
+  try { parsed = text ? parsePythonJson(text) : null; } catch {
+    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
+  }
   if (res.status >= 400) {
     throw new ApiErrorInfo(res.status, parsed?.code ?? 'unknown', parsed?.message ?? '', parsed?.field ?? null);
   }
@@ -333,7 +338,7 @@ export async function runQuest(argv, {
         baseUrl, token, method: 'POST', path: `/v1/runs/${encodeURIComponent(run)}/result`,
         body: payload, flags, fetchImpl,
       });
-      writeStdout(`${JSON.stringify(result)}\n`);
+      writeStdout(`${stringifyPreservingPythonFloats(result)}\n`);
       return 0;
     } catch (err) {
       if (err.transport) { writeStderr(`quest: ${err.message}\n`); return 2; }
@@ -351,7 +356,7 @@ export async function runQuest(argv, {
   }
   try {
     const result = await callApi({ baseUrl, token, ...request, flags, fetchImpl });
-    writeStdout(`${JSON.stringify(result)}\n`);
+    writeStdout(`${stringifyPreservingPythonFloats(result)}\n`);
     return 0;
   } catch (err) {
     if (err.transport) { writeStderr(`quest: ${err.message}\n`); return 2; }

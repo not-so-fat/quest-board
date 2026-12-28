@@ -13,6 +13,11 @@ function pyTypeName(value) {
   if (Array.isArray(value)) return 'list';
   if (typeof value === 'boolean') return 'bool';
   if (typeof value === 'string') return 'str';
+  // BigInt is a Python int beyond the JS safe range; a Number
+  // object is a PythonFloat whose subclass structuredClone dropped
+  // (JSON.parse never produces Number objects).
+  if (typeof value === 'bigint') return 'int';
+  if (value instanceof Number) return 'float';
   if (typeof value === 'number') return Number.isInteger(value) ? 'int' : 'float';
   return 'dict';
 }
@@ -20,12 +25,28 @@ function pyTypeName(value) {
 function typeOk(instance, t) {
   if (t === 'null') return instance === null;
   if (t === 'boolean') return typeof instance === 'boolean';
-  if (t === 'integer') return typeof instance === 'number' && Number.isInteger(instance);
-  if (t === 'number') return typeof instance === 'number' && !Number.isNaN(instance);
+  if (t === 'integer') return (typeof instance === 'number' && Number.isInteger(instance))
+    || typeof instance === 'bigint';
+  if (t === 'number') return (typeof instance === 'number' && !Number.isNaN(instance))
+    || typeof instance === 'bigint'
+    || (instance instanceof Number && !Number.isNaN(instance.valueOf()));
   if (t === 'string') return typeof instance === 'string';
   if (t === 'array') return Array.isArray(instance);
-  if (t === 'object') return instance !== null && typeof instance === 'object' && !Array.isArray(instance);
+  if (t === 'object') return instance !== null && typeof instance === 'object' && !Array.isArray(instance) && !(instance instanceof Number);
   return true;
+}
+
+// Enum equality across the Python number types a typed parse
+// produces: BigInt 1n equals int 1, a Number object (cloned
+// PythonFloat) equals its double. Non-numeric values use ===.
+function numericEqual(a, b) {
+  if (a === b) return true;
+  const num = (v) => (typeof v === 'bigint' ? Number(v)
+    : v instanceof Number ? v.valueOf()
+    : typeof v === 'number' ? v : null);
+  const na = num(a);
+  const nb = num(b);
+  return na !== null && nb !== null && na === nb;
 }
 
 function validDate(s) {
@@ -88,7 +109,7 @@ export class SchemaValidator {
     if ('const' in schema && instance !== schema.const) {
       err(path, `must equal ${pyRepr(schema.const)}`);
     }
-    if ('enum' in schema && !schema.enum.includes(instance)) {
+    if ('enum' in schema && !schema.enum.some((v) => numericEqual(instance, v))) {
       err(path, `${pyRepr(instance)} not in ${pyListRepr(schema.enum)}`);
     }
     const expected = schema.type;
@@ -108,8 +129,11 @@ export class SchemaValidator {
       if (schema.format === 'date' && !validDate(instance)) err(path, 'not a YYYY-MM-DD date');
       else if (schema.format === 'date-time' && !validDateTime(instance)) err(path, 'not an ISO date-time');
     }
-    if (typeof instance === 'number' && !Number.isNaN(instance)) {
-      if (schema.minimum !== undefined && instance < schema.minimum) err(path, 'below minimum');
+    if (schema.minimum !== undefined) {
+      const numeric = typeof instance === 'bigint' ? Number(instance)
+        : instance instanceof Number ? instance.valueOf()
+        : typeof instance === 'number' ? instance : null;
+      if (numeric !== null && !Number.isNaN(numeric) && numeric < schema.minimum) err(path, 'below minimum');
     }
     if (Array.isArray(instance)) {
       if (schema.minItems !== undefined && instance.length < schema.minItems) err(path, 'fewer than minItems');
@@ -118,7 +142,7 @@ export class SchemaValidator {
         instance.forEach((item, i) => errors.push(...this.validate(item, schema.items, `${path}/${i}`)));
       }
     }
-    if (instance !== null && typeof instance === 'object' && !Array.isArray(instance)) {
+    if (instance !== null && typeof instance === 'object' && !Array.isArray(instance) && !(instance instanceof Number)) {
       for (const key of schema.required ?? []) {
         if (!(key in instance)) err(`${path}/${key}`, 'required field missing');
       }
@@ -141,6 +165,8 @@ export function pyRepr(value) {
   if (value === true) return 'True';
   if (value === false) return 'False';
   if (typeof value === 'string') return `'${value.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`;
+  if (typeof value === 'bigint') return value.toString();
+  if (value instanceof Number) return String(value.valueOf());
   if (Array.isArray(value)) return `[${value.map(pyRepr).join(', ')}]`;
   if (typeof value === 'object') {
     return `{${Object.entries(value).map(([k, v]) => `${pyRepr(k)}: ${pyRepr(v)}`).join(', ')}}`;

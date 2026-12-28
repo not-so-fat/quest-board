@@ -284,9 +284,11 @@ export function stageImport(repo, payload, defaultLeader, { actionClasses = FALL
   const declared = payload.counts;
   if (isPlainObject(declared)) {
     for (const kind of ['goals', 'quests', 'objectives']) {
-      if (has(declared, kind) && Number.isInteger(declared[kind])) {
+      // Declared counts arrive from the typed wire parse: an int
+      // in range is a JS number, beyond it a BigInt (Python int).
+      if (has(declared, kind) && (Number.isInteger(declared[kind]) || typeof declared[kind] === 'bigint')) {
         const actual = Object.values(counts).reduce((sum, c) => sum + c[kind], 0);
-        if (actual !== declared[kind]) {
+        if (BigInt(actual) !== BigInt(declared[kind])) {
           throw err(422, 'validation_failed',
             `partial manifest: counts.${kind}=${declared[kind]} but ${actual} rows staged`, 'counts');
         }

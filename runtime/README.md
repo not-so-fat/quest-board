@@ -39,7 +39,7 @@ runtime/
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
   test/
     contract.test.mjs   13 focused scenarios (see below)
-    import.test.mjs     9 token/import scenarios (NOT-1654)
+    import.test.mjs     9 token/import scenarios plus repair regressions (NOT-1654)
     repository-conformance.test.mjs   ported conformance regression
     store.test.mjs      NOT-1651 node:sqlite store scenarios (10)
     contract-cases.json portable HTTP/CLI cases captured from Python
@@ -219,7 +219,7 @@ fails. Node-only stub expectations live under `nodeOnly`, separate
 from the Python baseline arrays. Current run:
 14 tests pass (13 contract scenarios + ported conformance).
 
-`import.test.mjs` (NOT-1654) holds 9 focused scenarios plus 4
+`import.test.mjs` (NOT-1654) holds 9 focused scenarios plus 8
 repair-round regressions replaying
 `TestTokens`/`TestImports` from `tests/test_quest_service_store.py`
 over loopback HTTP against the memory repository in serve mode:
@@ -236,11 +236,15 @@ invalid row blocking activation, (8) abort leaving every read
 (including seeded active attempt/claim) unchanged plus state
 guards, (9) a mixed legacy fixture with seeded active attempts
 and claims activating atomically and idempotently with focus
-diagnostics. Current run: 13 tests pass. The repair regressions
+diagnostics. Current run: 17 tests pass. The repair regressions
 cover a `__proto__` leader key, Python float formatting in
 `original_bytes`, and integral-valued float (`1.0`/`-0.0`/`1e2`)
 plus arbitrary-precision int preservation through the HTTP
-parser, typed-object harness bodies and the CLI client.
+parser, typed-object harness bodies and the CLI client — in the
+staged payload and activated records (unknown and known fields,
+memory and SQLite), the CLI's printed output, fake-mode import
+storage, and the Idempotency-Key body hash (a `1` → `1.0` twin
+under one key is a 409 `payload_conflict`, never a cached replay).
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is

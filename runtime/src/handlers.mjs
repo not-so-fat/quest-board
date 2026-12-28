@@ -252,7 +252,7 @@ function serveBoard(repo, clock, leader, etag) {
     for (const goal of goals) {
       const entry = { id: goal.id, title: goal.title };
       if (typeof goal.why === 'string') entry.why = goal.why;
-      if (Number.isInteger(goal.priority)) entry.priority = goal.priority;
+      if (Number.isInteger(goal.priority) || typeof goal.priority === 'bigint') entry.priority = goal.priority;
       const mapped = goalStates[goal.state];
       if (mapped) entry.state = mapped;
       if (typeof goal.banner === 'string') entry.banner = goal.banner;
@@ -774,8 +774,11 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       const iid = `imp-${nextNumbered(existing, 'imp-')}`;
       if (!serve) {
         const rec = {
+          // FakeHandlers ports see json.loads values too: stage the
+          // stored payload from the typed wire payload so big ints
+          // and integral floats survive, as in serve mode.
           id: iid, leader: body.leader ?? null,
-          state: 'draft', payload: body.payload ?? {}, counts: {}, version: 1, extra: {},
+          state: 'draft', payload: wirePayload(ctx, body) ?? {}, counts: {}, version: 1, extra: {},
         };
         return [201, clean(repo.upsertImport(rec)), {}];
       }
@@ -969,7 +972,11 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     if (!imp) throw new ApiError(404, 'not_found', 'import not found', 'id');
     const rec = structuredClone(imp);
     for (const k of ['payload', 'counts', 'state']) {
-      if (ctx.body && k in ctx.body) rec[k] = structuredClone(ctx.body[k]);
+      if (ctx.body && k in ctx.body) {
+        // Typed wire payload for `payload`, as on create (see above).
+        rec[k] = k === 'payload' ? structuredClone(wirePayload(ctx, ctx.body))
+          : structuredClone(ctx.body[k]);
+      }
     }
     return rec;
   }
