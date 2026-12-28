@@ -5,11 +5,12 @@ dependency. This directory freezes the *boundary* of the planned
 Node port of the quest service: the operation registry, repository
 and transaction interfaces, the memory adapter, the HTTP boundary
 rules, a test harness, and the local bin layout. Domain lifecycle
-rules (objective transitions, attempts, settlement, routines, work
-ranking) are **not** ported here; their operations are registered
-explicitly as `501 not_implemented` stubs so the boundary is
-complete and enumerable today and each later port ticket replaces
-exactly one stub. Goal → Quest → Objective → run remains
+rules are ported ticket by ticket (attempts landed in NOT-1656);
+the not-yet-ported operations (objective transitions, settlement,
+routines, work ranking) are registered explicitly as
+`501 not_implemented` stubs so the boundary is complete and
+enumerable today and each later port ticket replaces exactly one
+stub. Goal → Quest → Objective → run remains
 service-owned (see `openapi/quest-service.openapi.json`).
 
 Independent of the root npm wrapper (NOT-1645): nothing here reads
@@ -33,6 +34,7 @@ runtime/
     http.mjs            routing + cross-cutting boundary checks
     fake.mjs            /__fake/* controls, scripted responses, request recording, state loading
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
+    attempt.mjs         admission + attempt transitions (NOT-1656, work.py port)
     sqlite_repository.mjs node:sqlite adapter over the Python store schema (NOT-1651)
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
@@ -46,6 +48,7 @@ runtime/
     work.mjs            serve-mode read projections (work.py + getBoard)
   test/
     contract.test.mjs   focused boundary/contract scenarios (see below)
+    attempt.test.mjs    13 focused admission/attempt scenarios (NOT-1656)
     work.test.mjs       ported work-view/board scenarios (NOT-1655)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
     repository-conformance.test.mjs   ported conformance regression
@@ -158,13 +161,19 @@ runtime/
   quest-update mutability, readable titles, focus diagnostics and
   history). Fake mode also implements the `FakeHandlers`
   `createObjective`/`updateObjective` ports (token-stamped session,
-  created/updated events, merged-tier check). The remaining
-  lifecycle/attempt operations, `submitResult`, `runEnd`,
+  created/updated events, merged-tier check). Serve mode also
+  implements admission and attempt transitions from `attempt.mjs`
+  (NOT-1656, work.py `ServeHandlers`): `claimObjective`,
+  `createAttempt`, `acceptAttempt`, `uncertainAttempt`,
+  `failAttempt`, `completeAttempt`, `reconcileAttempt`, with the
+  shared `preflightCommon` and claim-release primitives
+  (`releaseRunClaims`, `releaseClaimsForAttempt`, `purgeClaims`)
+  exported for the settlement port. The remaining
+  lifecycle operations, `submitResult`, `runEnd`,
   `recordObjective`, `closeQuest`, and all six routine operations are
   stubbed with the frozen 501 shape
   (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
-  and listed in `STUB_OPERATIONS` (serve mode stubs the full list;
-  fake mode stubs all but the two objective writes above).
+  and listed in `STUB_OPERATIONS`. Fake mode implements the two objective writes above and stubs attempt operations.
   Fake-mode `getWork` is the FakeHandlers projection plus
   `quest_close` rows. Serve-mode reads are the `work.py` /
   `service.py` projections in `work.mjs` (NOT-1655): `getWork`
@@ -252,6 +261,7 @@ node --test runtime/test/contract.test.mjs
 node --test runtime/test/work.test.mjs
 node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
+node --test runtime/test/attempt.test.mjs
 node --test runtime/test/view.test.mjs
 node --test tests/live-board.test.mjs
 node --test runtime/test/store.test.mjs
@@ -296,6 +306,28 @@ exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
 from the Python baseline arrays.
 
+`attempt.test.mjs` holds 13 focused NOT-1656 scenarios ported from
+`tests/test_work_view.py` admission/attempt cases: automatic and
+manual all-keys claims, foreign-session (incl. title-overlap)
+refusals, dependency/hold/wait refusals with no partial writes,
+auto-start stop and missing-capacity refusals, a concurrent
+cross-leader race on a shared key (one winner holds all its keys,
+the loser holds none and created no attempt), uncertain →
+reconciled run association with replay/conflict checks and no
+double-claim on retry, fail/complete terminal releases of exactly
+their own keys, accepted claims never expiring by time while
+unaccepted attempts expire failed after 3600s, and item-close plus
+the shared `releaseRunClaims` settlement primitive freeing only
+the correct keys, and attempt transitions scoped to the path
+leader (a foreign leader's token gets 404 and cannot fail or
+release another leader's attempt), and automatic admission
+checking a caller-requested `body.key` against live claims,
+declared-only holders, accepted attempts, and non-string keys
+before writing any claim, and the manual claim path refusing
+live-claimed requested/declared keys under string-normalized
+comparison (numeric recorded key vs string request and vice
+versa), re-checked inside the claim's atomic commit.
+
 `work.test.mjs` (NOT-1655) holds the scenarios ported from
 `tests/test_work_view.py` read cases and the `getBoard`
 projection: candidate/auto/client tiers, the blocked matrix,
@@ -307,8 +339,7 @@ unknown so they cannot authorize dispatch), outstanding asks,
 the context verdict, ranking
 with focus/ties/auto-start, groups and stale flags, live
 board ETag/signal/unlinked reads, and single-transaction
-consistency under a mid-read write. Admission-write cases in
-the Python suite stay with the stubbed lifecycle ticket.
+consistency under a mid-read write.
 
 `http.test.mjs` (NOT-1652) holds 12 focused loopback scenarios
 replaying `test_quest_service.py` transport cases: (1) fake
