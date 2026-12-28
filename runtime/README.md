@@ -40,13 +40,9 @@ runtime/
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
   test/
-<<<<<<< HEAD
-    contract.test.mjs   10 focused scenarios (see below)
-    attempt.test.mjs    12 focused admission/attempt scenarios (NOT-1656)
-=======
     contract.test.mjs   focused boundary/contract scenarios (see below)
+    attempt.test.mjs    12 focused admission/attempt scenarios (NOT-1656)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
->>>>>>> origin/main
     repository-conformance.test.mjs   ported conformance regression
     store.test.mjs      NOT-1651 node:sqlite store scenarios (10)
     contract-cases.json portable HTTP/CLI cases captured from Python
@@ -244,7 +240,6 @@ exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
 from the Python baseline arrays.
 
-<<<<<<< HEAD
 `attempt.test.mjs` holds 12 focused NOT-1656 scenarios ported from
 `tests/test_work_view.py` admission/attempt cases: automatic and
 manual all-keys claims, foreign-session (incl. title-overlap)
@@ -264,7 +259,7 @@ checking a caller-requested `body.key` against live claims,
 declared-only holders, accepted attempts, and non-string keys
 before writing any claim. Current run: 12 attempt tests pass, 13 contract
 tests pass, 1 conformance test passes, 10 store tests pass.
-=======
+
 `http.test.mjs` (NOT-1652) holds 12 focused loopback scenarios
 replaying `test_quest_service.py` transport cases: (1) fake
 state load + schema-invalid refusal, (2) scripted responses
@@ -278,7 +273,6 @@ state unchanged, (11) idempotency replay/conflict with
 independent-entity commits, (12) serve-mode rejection of fake
 controls. Current run: 26 tests pass (13 contract scenarios +
 12 HTTP transport scenarios + 1 ported conformance suite).
->>>>>>> origin/main
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is
