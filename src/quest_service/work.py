@@ -425,9 +425,9 @@ class ServeHandlers:
             return True
         session = caller["session"]
         if session is None:
-            # a session-less read token cannot be scoped; writes are
-            # rejected earlier by the session_required layer
-            return True
+            # no acting session (and not the admin exemption above):
+            # no session-scoped row is shown
+            return False
         target = obj.get("session")
         if target and target == session:
             return True
@@ -442,7 +442,7 @@ class ServeHandlers:
             return True
         session = caller["session"]
         if session is None:
-            return True
+            return False
         target = obj.get("session")
         if target and target == session:
             return True

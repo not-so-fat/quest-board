@@ -26,6 +26,7 @@ OLD = "2026-01-20T09:00:00-08:00"  # 3h before NOW: past the 3600s TTL
 MAIN_WRITE = "t-main-write"
 SIDE_WRITE = "t-side-write"
 MAIN_READ = "t-main-read"
+NOSESSION_READ = "t-nosession-read"
 JIN_WRITE = "t-jin-write"
 SIGNALS = "t-signals"
 ADMIN = "t-admin"
@@ -77,6 +78,8 @@ class ServeCase(unittest.TestCase):
                    scopes=["write:mara", "read:mara"], session=SIDE)
         seed_token(self.repo, secret=MAIN_READ, leader="mara",
                    scopes=["read:mara"], session=MAIN)
+        seed_token(self.repo, secret=NOSESSION_READ, leader="mara",
+                   scopes=["read:mara"], session=None)
         seed_token(self.repo, secret=JIN_WRITE, leader="jin",
                    scopes=["write:jin", "read:jin"], session=JIN_SESS)
         seed_token(self.repo, secret=SIGNALS, leader=None,
@@ -296,6 +299,10 @@ class TestWorkView(ServeCase):
         w_side = self.work(token=SIDE_WRITE)
         self.assertIn("mara/O1", self.cand_ids(w_side))
         self.assertNotIn("mara/O2", self.cand_ids(w_side))
+        # a caller with no acting session sees no session-scoped rows
+        w_none = self.work(token=NOSESSION_READ)
+        self.assertEqual([], w_none["candidates"])
+        self.assertEqual([], w_none["blocked"])
         # confirmed gone releases the side item to main
         self.signal("session", SIDE, {"state": "confirmed_gone"})
         w2 = self.work(token=MAIN_WRITE)
