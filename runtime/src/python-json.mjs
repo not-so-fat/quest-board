@@ -17,8 +17,9 @@
 //
 // The HTTP boundary parses twice: the plain `JSON.parse` result
 // drives every handler, and this typed result is carried
-// alongside (`ctx.typedBody`) solely for `original_bytes`, the
-// one place the Python number type is observable in the store.
+// alongside (`ctx.typedBody`) for import staging, the
+// idempotency hash, and `original_bytes` — the places the Python
+// number type is observable.
 // Integer literals outside the JS safe-integer range likewise
 // stay exact as BigInt (Python ints are arbitrary precision;
 // 9007199254740993 must not round to 9007199254740992).
@@ -193,9 +194,12 @@ export function parsePythonJson(text) {
 
 // JSON.stringify semantics except PythonFloat values serialize as
 // Python float literals (1.0, -0.0, 100.0) instead of collapsing
-// to ints. Plain numbers keep JSON.stringify's rendering.
+// to ints. Plain numbers keep JSON.stringify's rendering. A plain
+// Number object (a PythonFloat after structuredClone, which drops
+// the subclass) also serializes as a float: JSON.parse never
+// produces Number objects, so one only ever means a cloned float.
 export function stringifyPreservingPythonFloats(value) {
-  if (value instanceof PythonFloat) {
+  if (value instanceof Number) {
     const v = value.valueOf();
     // Wire JSON cannot carry Infinity/NaN; JSON.stringify emits
     // null for them, and so does this serializer.

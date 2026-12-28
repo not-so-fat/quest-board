@@ -14,7 +14,10 @@
 // (tests 10-13: a `__proto__` leader key, Python float formatting
 // in original_bytes, integral-valued float preservation through
 // the HTTP parser, and the same preservation through typed-object
-// harness bodies and the CLI client). Run:
+// harness bodies and the CLI client), plus 2 repair-round-5
+// regressions (tests 14-15: staged/activated values keep big ints
+// and integral floats exact beyond original_bytes, and the
+// idempotency hash distinguishes 1 from 1.0 and 0 from -0.0). Run:
 //   node --test runtime/test/import.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -837,6 +840,107 @@ test('13 integral floats and big ints survive typed-object harness bodies and th
     assert.equal(cli.status, 0, cli.stderr);
     const cliBody = JSON.parse(cli.stdout);
     assertOriginalBytes(cliBody.extra.original_bytes, '3.0');
+  } finally {
+    await svc.close();
+  }
+});
+
+test('14 staged payload and activated extra keep big ints and integral floats exact (repair round 5)', async () => {
+  // Test 13 pinned original_bytes only; the staged normalized
+  // payload itself (and the objective extra activation writes from
+  // it) must keep the wire numbers too: 9007199254740993 must not
+  // round to 9007199254740992, and 1.0 / -0.0 must stay Python
+  // floats, on create and on update.
+  const rawPayload = (oid, bigSeq) => '{"leaders":{"mara":{'
+    + '"goals":[{"id":"mara/G5","title":"Imported goal","state":"active"}],'
+    + '"quests":[{"id":"mara/G5/Q1","goal_id":"mara/G5","title":"Imported quest","state":"active"}],'
+    + `"objectives":[{"id":"${oid}","leader":"mara","title":"Title for ${oid}",`
+    + '"owner":"leader:mara","goal_id":"mara/G5","quest":"mara/G5/Q1","session":"claude:s1",'
+    + `"legacy_score":1.0,"neg_zero":-0.0,"big_seq":${bigSeq}}]}}}`;
+  const svc = await serveSeeded();
+  try {
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: `{"leader":"mara","payload":${rawPayload('mara/O66', '9007199254740993')}}`, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body ?? created.text));
+    const staged = svc.repo.getImport(created.body.id).payload.leaders.mara.objectives[0];
+    assert.equal(staged.big_seq, 9007199254740993n);
+    const stagedDumps = pythonJsonDumpsSorted(staged);
+    assert.ok(stagedDumps.includes('"big_seq": 9007199254740993'), stagedDumps);
+    assert.ok(stagedDumps.includes('"legacy_score": 1.0'), stagedDumps);
+    assert.ok(stagedDumps.includes('"neg_zero": -0.0'), stagedDumps);
+    // The wire response carries the exact digits too, never the
+    // rounded double.
+    assert.ok(created.text.includes('9007199254740993'), created.text);
+    assert.equal(created.text.includes('9007199254740992'), false, created.text);
+
+    const updated = await call(svc, 'PUT', `/v1/imports/${created.body.id}`, {
+      body: `{"payload":${rawPayload('mara/O67', '9007199254740995')}}`,
+      token: ADMIN, version: created.body.version,
+    });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body ?? updated.text));
+    const restaged = svc.repo.getImport(created.body.id).payload.leaders.mara.objectives[0];
+    assert.equal(restaged.big_seq, 9007199254740995n);
+
+    const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: updated.body.version,
+    });
+    assert.equal(activated.status, 200, JSON.stringify(activated.body ?? activated.text));
+    const obj = svc.repo.getObjective('mara/O67');
+    assert.ok(obj, 'activated objective missing');
+    assert.equal(obj.extra.big_seq, 9007199254740995n);
+    const extraDumps = pythonJsonDumpsSorted(obj.extra);
+    assert.ok(extraDumps.includes('"big_seq": 9007199254740995'), extraDumps);
+    assert.ok(extraDumps.includes('"legacy_score": 1.0'), extraDumps);
+    assert.ok(extraDumps.includes('"neg_zero": -0.0'), extraDumps);
+    const read = await call(svc, 'GET', '/v1/leaders/mara/objectives/mara/O67', { token: READ });
+    assert.equal(read.status, 200, JSON.stringify(read.body ?? read.text));
+    assert.ok(read.text.includes('9007199254740995'), read.text);
+    assert.equal(read.text.includes('9007199254740996'), false, read.text);
+  } finally {
+    await svc.close();
+  }
+});
+
+test('15 idempotency distinguishes 1 from 1.0 and 0 from -0.0 under one key (repair round 5)', async () => {
+  // Python hashes the typed payload: json.loads keeps 1 and 1.0
+  // (and 0 and -0.0) distinct, so reusing an Idempotency-Key with
+  // a float-typed twin of the first body is a 409 payload_conflict,
+  // never a cached replay of the first response.
+  const rawPayload = (oid, score) => '{"leaders":{"mara":{'
+    + '"goals":[{"id":"mara/G5","title":"Imported goal","state":"active"}],'
+    + '"quests":[{"id":"mara/G5/Q1","goal_id":"mara/G5","title":"Imported quest","state":"active"}],'
+    + `"objectives":[{"id":"${oid}","leader":"mara","title":"Title for ${oid}",`
+    + '"owner":"leader:mara","goal_id":"mara/G5","quest":"mara/G5/Q1","session":"claude:s1",'
+    + `"legacy_score":${score}}]}}}`;
+  const svc = await serveSeeded();
+  try {
+    const importsBefore = svc.repo.listImports().length;
+    const mk = (key, oid, score) => svc.request('POST', '/v1/imports', {
+      body: `{"leader":"mara","payload":${rawPayload(oid, score)}}`,
+      token: ADMIN,
+      headers: { 'Idempotency-Key': key },
+    });
+    const first = await mk('idem-types-15a', 'mara/O70', '1');
+    assert.equal(first.status, 201, JSON.stringify(first.body ?? first.text));
+    // Exact replay still returns the cached response.
+    const replay = await mk('idem-types-15a', 'mara/O70', '1');
+    assert.equal(replay.status, 201, JSON.stringify(replay.body ?? replay.text));
+    assert.equal(replay.body.id, first.body.id);
+    // 1 -> 1.0 under the same key conflicts instead of replaying.
+    const floatTwin = await mk('idem-types-15a', 'mara/O70', '1.0');
+    assert.equal(floatTwin.status, 409, JSON.stringify(floatTwin.body ?? floatTwin.text));
+    assert.equal(floatTwin.body.code, 'payload_conflict');
+    assert.equal(floatTwin.body.field, 'Idempotency-Key');
+
+    const zero = await mk('idem-types-15b', 'mara/O71', '0');
+    assert.equal(zero.status, 201, JSON.stringify(zero.body ?? zero.text));
+    const negZero = await mk('idem-types-15b', 'mara/O71', '-0.0');
+    assert.equal(negZero.status, 409, JSON.stringify(negZero.body ?? negZero.text));
+    assert.equal(negZero.body.code, 'payload_conflict');
+
+    // Only the two genuine first requests staged an import.
+    assert.equal(svc.repo.listImports().length, importsBefore + 2);
   } finally {
     await svc.close();
   }

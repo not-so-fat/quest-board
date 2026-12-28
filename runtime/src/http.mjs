@@ -11,7 +11,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
-import { parsePythonJson } from './python-json.mjs';
+import { parsePythonJson, pythonFloatRepr, stringifyPreservingPythonFloats } from './python-json.mjs';
 import { SchemaValidator } from './validation.mjs';
 
 export const OBJECTIVE_OPS = new Set([
@@ -112,11 +112,34 @@ function resolveEntityVersion(repo, opid, params) {
   return null;
 }
 
+// Typed stable stringify for the idempotency body hash. Python
+// hashes json.dumps of the json.loads payload, which keeps 1 and
+// 1.0 (and 0 and -0.0, and arbitrary-precision ints) distinct;
+// hashing the plain JSON.parse body would collapse all of them
+// and replay a cached response (with the first request's
+// original_bytes) for a float-typed twin instead of the Python
+// 409 payload_conflict. Values are tagged by Python type:
+// float:<python repr> for PythonFloat / cloned Number objects,
+// bigint:<digits> for big ints, plain numbers rendered as ints
+// the way Python dumps parsed ints (-0 normalizes to 0).
 function stableStringify(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (value === null) return 'null';
+  if (typeof value === 'bigint') return `bigint:${value.toString()}`;
+  if (value instanceof Number) return `float:${pythonFloatRepr(value.valueOf())}`;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return `float:${value}`;
+    return Number.isInteger(value)
+      ? `int:${BigInt(value === 0 ? 0 : value)}`
+      : `float:${pythonFloatRepr(value)}`;
+  }
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+  if (typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+  }
+  return String(value);
 }
 
 export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' }) {
@@ -182,7 +205,10 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
     const isWrite = method !== 'GET';
     const idemKey = headers['idempotency-key'];
-    const bodyHash = createHash('sha256').update(stableStringify(body ?? {})).digest('hex');
+    // Hash the typed body (ctx.typedBody): Python's boundary hash
+    // sees json.loads types, so 1 vs 1.0 / 0 vs -0.0 / big ints
+    // are different payloads under one Idempotency-Key.
+    const bodyHash = createHash('sha256').update(stableStringify(typedBody ?? body ?? {})).digest('hex');
     let idemScope = null;
     if (isWrite) {
       if (!idemKey) {
@@ -271,7 +297,10 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
   const server = createServer((req, res) => {
     const send = (status, body, outHeaders = {}) => {
-      const raw = body == null ? '' : JSON.stringify(body);
+      // Preserving serializer: a response carrying BigInt or
+      // PythonFloat values (staged imports, objective extras)
+      // must reach the wire exact, not throw or round.
+      const raw = body == null ? '' : (stringifyPreservingPythonFloats(body) ?? 'null');
       res.writeHead(status, {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(raw),
@@ -306,11 +335,13 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
             }
             // Typed shadow parse: identical grammar, but float
             // literals stay Python floats (1.0, -0.0, 1e2) instead
-            // of collapsing to JS numbers. Handlers read the plain
-            // body; import handlers use typedBody only to render
-            // original_bytes with the types the wire carried. If
-            // the typed parser ever disagrees with JSON.parse the
-            // plain body is the fallback, never a new refusal.
+            // of collapsing to JS numbers, and big ints stay exact
+            // as BigInt. Handlers read the plain body; the typed
+            // body drives import staging (so staged values keep
+            // their wire types beyond original_bytes) and the
+            // idempotency hash. If the typed parser ever disagrees
+            // with JSON.parse the plain body is the fallback,
+            // never a new refusal.
             typedBody = body;
             try {
               const typed = parsePythonJson(rawBody);

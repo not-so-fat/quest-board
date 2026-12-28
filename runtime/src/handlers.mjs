@@ -38,11 +38,12 @@ import { parsePythonJson } from './python-json.mjs';
 
 // The payload as parsed from the wire with Python number types
 // intact (float literals as PythonFloat, big ints as BigInt), for
-// rendering original_bytes. HTTP dispatch supplies ctx.typedBody
-// (and ctx.rawBody); direct handler callers may supply either, or
-// hand PythonFloat/BigInt values in body.payload. A plain
-// JSON.parse body carries no type information to recover, so it
-// is the fallback — never a new refusal.
+// staging and rendering original_bytes. HTTP dispatch supplies
+// ctx.typedBody (and ctx.rawBody); direct handler callers may
+// supply either, or hand PythonFloat/BigInt values in
+// body.payload. A plain JSON.parse body carries no type
+// information to recover, so it is the fallback — never a new
+// refusal.
 function wirePayload(ctx, body) {
   if (ctx.typedBody && 'payload' in ctx.typedBody) return ctx.typedBody.payload;
   if (typeof ctx.rawBody === 'string' && ctx.rawBody) {
@@ -779,11 +780,14 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         return [201, clean(repo.upsertImport(rec)), {}];
       }
       const leader = body.leader ?? null;
-      const payload = body.payload ?? {};
-      // original_bytes renders the payload as parsed from the wire,
-      // float literals included (ctx.typedBody); direct callers who
-      // hand PythonFloat values in their payload get the same forms.
-      const originalPayload = wirePayload(ctx, body);
+      // Stage from the typed wire payload, not the plain
+      // JSON.parse body: Python's _stage_import sees json.loads
+      // values, so big ints stay exact and integral floats stay
+      // floats in the normalized payload (and the objective extra
+      // activation writes), not only in original_bytes.
+      const payload = wirePayload(ctx, body) ?? {};
+      // original_bytes renders the same typed payload.
+      const originalPayload = payload;
       return repo.atomic(() => {
         const { normalized, report, invalid, counts } = stageImport(
           repo, payload, leader, { actionClasses },
@@ -821,8 +825,11 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         const rec = structuredClone(imp);
         const extra = { ...(rec.extra ?? {}) };
         if ('payload' in body) {
+          // Stage from the typed wire payload, as on create, so
+          // big ints and integral floats survive in the staged
+          // payload itself, not only in original_bytes.
           const { normalized, report, invalid, counts } = stageImport(
-            repo, body.payload || {}, rec.leader, { actionClasses },
+            repo, wirePayload(ctx, body) || {}, rec.leader, { actionClasses },
           );
           rec.payload = normalized;
           rec.counts = counts;
