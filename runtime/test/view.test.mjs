@@ -128,6 +128,22 @@ test('1 snapshot validation: fixture, schema file, and Python refusals', () => {
 
   assert.throws(() => validateSnapshot({ schema: 'quest-board-snapshot/1', generated_at: 'x' }),
     /'goals' must be an array/);
+
+  // Explicit null collections are malformed (schema types them as
+  // arrays; Python's goal.get(field, []) returns None for an
+  // explicit null and refuses it), while absent fields default.
+  for (const field of ['objectives', 'quests', 'done']) {
+    const nulled = structuredClone(data);
+    nulled.goals[0][field] = null;
+    assert.throws(() => validateSnapshot(nulled),
+      new RegExp(`goals\\[0\\]: ${field} must be an array`),
+      `explicit null ${field} must be refused`);
+  }
+  const absent = structuredClone(data);
+  delete absent.goals[0].objectives;
+  delete absent.goals[0].quests;
+  delete absent.goals[0].done;
+  validateSnapshot(absent);
 });
 
 // ----------------------------------------------------------------

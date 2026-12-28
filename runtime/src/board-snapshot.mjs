@@ -132,19 +132,22 @@ function validateGoal(goal, where) {
     throw new SnapshotError(`${where}: priority must be an integer`);
   }
   for (const field of ['why', 'done_when']) optionalStr(goal, field, where);
-  const objectives = goal.objectives ?? [];
+  // Absent fields default to []; an explicit null is present, not
+  // absent, and is refused below (Python dict.get(field, []) returns
+  // None for an explicit null, which fails the list check too).
+  const objectives = goal.objectives === undefined ? [] : goal.objectives;
   if (!Array.isArray(objectives)) {
     throw new SnapshotError(`${where}: objectives must be an array`);
   }
   objectives.forEach((objective, oi) => {
     checkItem(objective, `${where}.objectives[${oi}]`, true);
   });
-  const quests = goal.quests ?? [];
+  const quests = goal.quests === undefined ? [] : goal.quests;
   if (!Array.isArray(quests)) {
     throw new SnapshotError(`${where}: quests must be an array`);
   }
   quests.forEach((quest, qi) => validateQuest(quest, `${where}.quests[${qi}]`));
-  const done = goal.done ?? [];
+  const done = goal.done === undefined ? [] : goal.done;
   if (!Array.isArray(done)) {
     throw new SnapshotError(`${where}: done must be an array`);
   }
