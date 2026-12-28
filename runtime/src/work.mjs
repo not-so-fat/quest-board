@@ -19,6 +19,13 @@
 import { ApiError } from './errors.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
+// A stored run signal only authorizes treating its run as ended
+// while it is fresh: observed within this window of the read clock
+// (the same 3600s horizon as the attempt TTL). A missing, stale or
+// unobserved (no observed_at) terminal run signal stays unknown and
+// cannot clear the in-flight blocker or authorize dispatch; a fresh
+// signal pushed afterwards changes the next read.
+export const RUN_SIGNAL_TTL_SECONDS = 3600;
 const FALLBACK_CLIENTS = ['codex', 'cursor', 'muse', 'claude'];
 const ANY_CLIENT_ORDER = ['codex', 'claude'];
 const TERMINAL_RUN_STATES = new Set([
@@ -260,6 +267,14 @@ class WorkCtx {
     return out;
   }
 
+  runSignalFresh(sig) {
+    if (!sig || !this.nowDt) return false;
+    const observed = parseDt(sig.observed_at);
+    if (!observed) return false;
+    const ageSeconds = (this.nowDt.getTime() - observed.getTime()) / 1000;
+    return ageSeconds >= 0 && ageSeconds <= RUN_SIGNAL_TTL_SECONDS;
+  }
+
   runEnded(run, objective = null) {
     if (!run) return false;
     if (objective) {
@@ -267,7 +282,7 @@ class WorkCtx {
       if (last && typeof last === 'object' && last.run === run) return true;
     }
     const sig = this.runSignals.get(run);
-    if (sig) return TERMINAL_RUN_STATES.has(signalStateOf(sig));
+    if (sig) return this.runSignalFresh(sig) && TERMINAL_RUN_STATES.has(signalStateOf(sig));
     return false;
   }
 
@@ -291,7 +306,7 @@ class WorkCtx {
     const unknown = [];
     for (const run of this.linkedRuns(obj)) {
       if (this.runEnded(run, obj)) continue;
-      if (!this.runSignals.has(run)) unknown.push(run);
+      if (!this.runSignalFresh(this.runSignals.get(run))) unknown.push(run);
       inflight.push(run);
     }
     return { inflight, unknown };
@@ -818,7 +833,7 @@ export function serveGetWork(repo, clock, leader, token) {
   };
 
   const runUnknown = openVisible.some((o) => ectx.linkedRuns(o).some(
-    (run) => !ectx.runSignals.has(run) && !ectx.runEnded(run, o),
+    (run) => !ectx.runEnded(run, o) && !ectx.runSignalFresh(ectx.runSignals.get(run)),
   ));
   const dealerUnknown = openVisible.some(
     (o) => o.dealer_issue && ectx.dealerInfo(o).signals.length === 0,
@@ -919,7 +934,14 @@ export function serveGetObjectiveContext(repo, clock, leader, oid) {
   const snap = captureReadSnapshot(repo, leader);
   const ectx = new WorkCtx(repo, clock, snap, leader);
   const record = ectx.byId.get(oid) ?? null;
-  if (!record || (leader && record.leader !== leader)) {
+  if (!record) {
+    // Prior handler wire value for a missing objective (Python
+    // getObjectiveContext / objectiveOr404): names the id.
+    throw new ApiError(404, 'not_found', `objective ${oid} not found`, 'id');
+  }
+  if (leader && record.leader !== leader) {
+    // Cross-leader stays the frozen generic 404 (NOT-1650 contract
+    // case serve-objective-context-cross-leader-404).
     throw new ApiError(404, 'not_found', 'objective not found', 'id');
   }
   const focus = ectx.focusFor(record.leader);
