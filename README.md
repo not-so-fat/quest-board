@@ -80,8 +80,11 @@ and client (`quest_service.domain`, `quest_service.client`), the
 offline), and `quest-service serve|fake` sharing one HTTP layer
 (bearer scopes, `Idempotency-Key`, per-entity `If-Match`, injectable
 Pacific Time clock) over a `Repository` interface with an in-memory
-implementation. `serve` is a skeleton: every rule-bearing route
-answers 501 `not_implemented`. `fake` stores what it is given,
+implementation. `serve` implements the run-end settle, record,
+grading, quest-close and result-submission rules over that
+repository (other rule-bearing routes still answer 501
+`not_implemented` until their tickets land); `fake` stores what it
+is given,
 validates every request and response against the OpenAPI document,
 and exposes a test control API: `PUT /__fake/state`,
 `POST /__fake/script`, `GET /__fake/requests`.
