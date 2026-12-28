@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startService } from '../src/harness.mjs';
-import { insertRoutineObjective } from '../src/lifecycle.mjs';
+import { insertRoutineObjective, readable, canonicalJson, sha256Hex } from '../src/lifecycle.mjs';
 import { FixedClock } from '../src/clock.mjs';
 
 const CLOCK_ISO = '2026-01-15T12:00:00-08:00';
@@ -573,5 +573,96 @@ test('12 unmet dependencies permit creation; goal/quest/focus owner rules; routi
     );
     assert.equal(repo.getObjective('mara/RUX').title, 'Exported routine work');
     void versionOf;
+  } finally { await svc.close(); }
+});
+
+test('13 request replay by another leader is 404 and leaks nothing; routine insert likewise', async () => {
+  const { svc, repo, call } = await serve();
+  try {
+    const payload = { id: 'jin/RX1', form: 'request', title: 'Jin requested work', owner: 'leader:jin', quest: 'misc' };
+    const first = await call('POST', '/v1/leaders/jin/objectives', payload, { token: JINWRITE });
+    assert.equal(first.status, 201, JSON.stringify(first.body));
+    assert.equal(first.body.leader, 'jin');
+    const rev = repo.revision;
+    // Same body and id from mara's namespace must not replay jin's record.
+    const cross = await call('POST', '/v1/leaders/mara/objectives', payload, { token: REQUEST });
+    assertRefused(cross, 404, 'not_found', 'id');
+    assert.ok(!JSON.stringify(cross.body).includes('jin'), JSON.stringify(cross.body));
+    assert.equal(repo.revision, rev);
+    assert.equal(repo.getObjective('jin/RX1').leader, 'jin');
+    // Same-leader replay still works.
+    const replay = await call('POST', '/v1/leaders/jin/objectives', payload, { token: JINWRITE });
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+
+    // The exported routine creation path is leader-scoped the same way.
+    const clock = new FixedClock(CLOCK_ISO);
+    const rbody = { id: 'mara/RX2', form: 'routine', title: 'Mara routine work', quest: 'misc' };
+    const [s1, rec1] = repo.atomic(() => insertRoutineObjective(repo, clock, 'mara', rbody, null));
+    assert.equal(s1, 201, JSON.stringify(rec1));
+    const rev2 = repo.revision;
+    assert.throws(
+      () => repo.atomic(() => insertRoutineObjective(repo, clock, 'jin', rbody, null)),
+      (e) => e.status === 404 && e.code === 'not_found' && e.field === 'id',
+    );
+    assert.equal(repo.revision, rev2);
+  } finally { await svc.close(); }
+});
+
+test('14 unicode-only titles are readable (Python str.isalnum parity)', async () => {
+  const { svc, repo, call } = await serve();
+  try {
+    assert.equal(readable('修正する'), true);
+    assert.equal(readable('café'), true);
+    assert.equal(readable('！！！'), false);
+    assert.equal(readable('...'), false);
+    const res = await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'new', title: '修正する', owner: 'leader:mara', goal_id: 'none', quest: 'misc',
+      no_goal_reason: 'one-off chore',
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.equal(repo.getObjective(res.body.id).title, '修正する');
+  } finally { await svc.close(); }
+});
+
+test('15 create_hash matches Python for integral floats (wire 1.0) and ints (wire 1)', async () => {
+  const { svc, repo, fresh } = await serve();
+  try {
+    // A JS number literal 1.0 is 1; canonicalJson renders it the way
+    // Python json.dumps renders the float 1.0.
+    assert.equal(canonicalJson({ effort: 1.0 }), '{"effort": 1.0}');
+    const pyFloatHash = sha256Hex('{"effort": 1.0, "form": "request", "id": "mara/RF1", "quest": "misc", "title": "Float effort request"}');
+    const pyIntHash = sha256Hex('{"effort": 1, "form": "request", "id": "mara/RF2", "quest": "misc", "title": "Int effort request"}');
+    // Objectives as the Python service would have stamped them.
+    fresh('mara/RF1', { form: 'request', quest: 'misc', extra: { create_hash: pyFloatHash } });
+    fresh('mara/RF2', { form: 'request', quest: 'misc', extra: { create_hash: pyIntHash } });
+
+    const rawPost = async (raw, key) => {
+      const res = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json', Authorization: `Bearer ${REQUEST}`,
+          'Idempotency-Key': key,
+        },
+        body: raw,
+      });
+      return { status: res.status, body: await res.json() };
+    };
+    const rev = repo.revision;
+    const floatReplay = await rawPost('{"id":"mara/RF1","form":"request","title":"Float effort request","quest":"misc","effort":1.0}', 'rf1');
+    assert.equal(floatReplay.status, 200, JSON.stringify(floatReplay.body));
+    assert.equal(floatReplay.body.id, 'mara/RF1');
+    const intReplay = await rawPost('{"id":"mara/RF2","form":"request","title":"Int effort request","quest":"misc","effort":1}', 'rf2');
+    assert.equal(intReplay.status, 200, JSON.stringify(intReplay.body));
+    assert.equal(repo.revision, rev);
+
+    // New creations stamp the Python hash of the wire lexemes, nested too.
+    const created = await rawPost('{"id":"mara/RF3","form":"request","title":"Nested float request","quest":"misc","effort":1.0,"meta":{"score":2.0}}', 'rf3');
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.equal(repo.getObjective('mara/RF3').extra.create_hash,
+      sha256Hex('{"effort": 1.0, "form": "request", "id": "mara/RF3", "meta": {"score": 2.0}, "quest": "misc", "title": "Nested float request"}'));
+    const createdInt = await rawPost('{"id":"mara/RF4","form":"request","title":"Nested int request","quest":"misc","effort":1}', 'rf4');
+    assert.equal(createdInt.status, 201, JSON.stringify(createdInt.body));
+    assert.equal(repo.getObjective('mara/RF4').extra.create_hash,
+      sha256Hex('{"effort": 1, "form": "request", "id": "mara/RF4", "quest": "misc", "title": "Nested int request"}'));
   } finally { await svc.close(); }
 });
