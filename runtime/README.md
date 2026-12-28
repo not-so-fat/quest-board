@@ -39,18 +39,13 @@ runtime/
     validation.mjs      OpenAPI request-schema validator (port of validation.py)
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
-    state.mjs           fake-mode loadState (ported from http_api.py)
     board-snapshot.mjs  quest-board-snapshot/1 validation, board adapt, scoped fetch
     board-render.mjs    board page rendering (byte-identical to render.py)
     board-server.mjs    board HTTP server: live fetch, legacy modes, actions
     board-cli.mjs       quest-board CLI: --version, serve, validate
   test/
-<<<<<<< HEAD
-    contract.test.mjs   focused contract scenarios (see below)
-=======
     contract.test.mjs   focused boundary/contract scenarios (see below)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
->>>>>>> origin/main
     repository-conformance.test.mjs   ported conformance regression
     view.test.mjs       board scenarios: ported test_board/test_live_board (NOT-1660)
     store.test.mjs      NOT-1651 node:sqlite store scenarios (10)

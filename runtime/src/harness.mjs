@@ -19,9 +19,6 @@ import { MemoryRepository } from './repository.mjs';
 import { HandlerRegistry, loadOpenApi } from './registry.mjs';
 import { registerHandlers } from './handlers.mjs';
 import { createServiceServer } from './http.mjs';
-import { loadState } from './state.mjs';
-
-export { loadState };
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RUNTIME_ROOT = resolve(here, '..');
@@ -30,8 +27,6 @@ export const OPENAPI_PATH = resolve(REPO_ROOT, 'openapi/quest-service.openapi.js
 export const TWO_LEADERS_PATH = resolve(REPO_ROOT, 'tests/fixtures/quest-service/two-leaders.json');
 export const FIXED_NOW = '2026-01-15T12:00:00-08:00';
 
-<<<<<<< HEAD
-=======
 // State loading lives in fake.mjs (shared with the /__fake/state
 // control); the harness supplies the FakeStateRequest validator so
 // seeding validates exactly like the Python fake, before clearing.
@@ -43,7 +38,6 @@ export function loadState(repo, state) {
   return loadStateImpl(repo, state, { validator: stateValidator, schema: fakeStateSchema });
 }
 
->>>>>>> origin/main
 export function loadFixtureFile(repo, path) {
   return loadState(repo, JSON.parse(readFileSync(path, 'utf8')));
 }
