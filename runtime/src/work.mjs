@@ -1,0 +1,1153 @@
+// Serve-mode work view, asks, objective context and board reads.
+//
+// Port of the read projections in src/quest_service/work.py
+// (ServeHandlers.getWork / getAsks / getObjectiveContext / listClaims
+// and the _Ctx evaluator) and ServiceHandlers.getBoard in
+// service.py. Admission writes (claimObjective, createAttempt and
+// the attempt transitions) stay stubbed in handlers.mjs; this
+// module is read-only and never mutates the repository.
+//
+// Every handler runs inside ONE repo.atomic() read transaction:
+// the revision and every collection the projection needs are
+// captured up front, and all ranking/filtering then runs over
+// those captured records only. A write that lands after the
+// capture cannot leak into the response or move its revision;
+// the next read sees it (a fresh signal changes the next read).
+// The Node server dispatches handlers synchronously, so no other
+// request can interleave mid-handler either way.
+
+import { ApiError } from './errors.mjs';
+
+export const ATTEMPT_TTL_SECONDS = 3600;
+// A stored run or dealer-issue signal only authorizes treating its
+// subject as ended/cleared while it is fresh: observed within this
+// window of the read clock (the same 3600s horizon as the attempt
+// TTL). A missing, stale or unobserved (no observed_at) terminal
+// signal stays unknown and cannot clear the in-flight/dealer
+// blocker or authorize dispatch; a fresh signal pushed afterwards
+// changes the next read.
+export const RUN_SIGNAL_TTL_SECONDS = 3600;
+const FALLBACK_CLIENTS = ['codex', 'cursor', 'muse', 'claude'];
+const ANY_CLIENT_ORDER = ['codex', 'claude'];
+const TERMINAL_RUN_STATES = new Set([
+  'complete', 'completed', 'done', 'failed', 'failure',
+  'canceled', 'cancelled', 'ended', 'error',
+]);
+const LIVE_RUN_STATES = new Set([
+  'running', 'live', 'pending', 'accepted', 'uncertain',
+  'active', 'in-flight', 'inflight', 'queued', 'open',
+]);
+const GONE_STATES = new Set([
+  'gone', 'dead', 'confirmed_gone', 'confirmed-gone', 'ended',
+  'canceled', 'cancelled',
+]);
+const DATE_RE = /(\d{4}-\d{2}-\d{2})/;
+
+export function cleanRecord(record) {
+  if (record == null) return record;
+  const out = {};
+  for (const [k, v] of Object.entries(structuredClone(record))) {
+    if (!k.startsWith('_')) out[k] = v;
+  }
+  return out;
+}
+
+function parseDt(value) {
+  if (value == null) return null;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return new Date(value * 1000);
+  }
+  if (value instanceof Date) return value;
+  const text = String(value).trim();
+  const ms = Date.parse(text.replace(/Z$/, '+00:00'));
+  if (!Number.isNaN(ms)) return new Date(ms);
+  const m = DATE_RE.exec(text);
+  if (!m) return null;
+  const dMs = Date.parse(`${m[1]}T00:00:00Z`);
+  return Number.isNaN(dMs) ? null : new Date(dMs);
+}
+
+function parseDateStr(value) {
+  if (!value) return null;
+  const m = DATE_RE.exec(String(value));
+  if (!m) return null;
+  const [y, mo, d] = m[1].split('-').map(Number);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+    return null;
+  }
+  return m[1];
+}
+
+function idDate(oid) {
+  const m = DATE_RE.exec(oid ?? '');
+  return m ? m[1] : null;
+}
+
+function signalBody(signal) {
+  const b = signal?.body;
+  return b && typeof b === 'object' && !Array.isArray(b) ? b : {};
+}
+
+function signalStateOf(signal) {
+  const b = signalBody(signal);
+  const state = b.state || b.status || b.phase;
+  return state ? String(state).toLowerCase() : null;
+}
+
+// Capture one consistent read snapshot inside a single atomic
+// transaction. repo.atomic joins an outer transaction when the
+// caller already opened one (nested calls join, as in Python).
+export function captureReadSnapshot(repo, leader = null) {
+  return repo.atomic(() => {
+    const revision = repo.revision;
+    const objectives = repo.listObjectives();
+    const goals = repo.listGoals();
+    const quests = repo.listQuests();
+    const attempts = repo.listAttempts();
+    const claims = repo.listClaims();
+    let results = null;
+    try {
+      results = typeof repo.listResults === 'function' ? repo.listResults() : null;
+    } catch {
+      results = null;
+    }
+    const signals = repo.listSignals();
+    const objectiveEvents = [];
+    for (const o of objectives) {
+      try {
+        objectiveEvents.push(...(repo.listObjectiveEvents(o.id) ?? []));
+      } catch { /* repos without objective events read as empty */ }
+    }
+    const focusRec = leader ? repo.getFocus(leader) : null;
+    const autoStartRec = leader ? repo.getSetting('auto_start', leader) : null;
+    const focusHistoryRec = leader ? repo.getSetting('focus_history', leader) : null;
+    return {
+      revision, objectives, goals, quests, attempts, claims, results,
+      signals, objectiveEvents, focusRec, autoStartRec, focusHistoryRec,
+    };
+  });
+}
+
+class WorkCtx {
+  constructor(repo, clock, snap, leader) {
+    this.repo = repo;
+    this.clock = clock;
+    this.leader = leader;
+    this.revision = snap.revision;
+    this.today = clock.todayIso();
+    this.nowDt = parseDt(clock.nowIso());
+    this.objectives = snap.objectives;
+    this.byId = new Map(this.objectives.map((o) => [o.id, o]));
+    this.goals = new Map(snap.goals.map((g) => [g.id, g]));
+    this.quests = new Map(snap.quests.map((q) => [q.id, q]));
+    this.attempts = snap.attempts;
+    this.attemptsById = new Map(this.attempts.map((a) => [a.id, a]));
+    this.attemptsByObj = new Map();
+    for (const a of this.attempts) {
+      const list = this.attemptsByObj.get(a.objective_id) ?? [];
+      list.push(a);
+      this.attemptsByObj.set(a.objective_id, list);
+    }
+    this.claims = snap.claims;
+    this.resultsByRun = new Map();
+    this.resultsListed = snap.results != null;
+    if (this.resultsListed) {
+      for (const rec of snap.results) {
+        if (rec && typeof rec === 'object' && rec.run != null) {
+          this.resultsByRun.set(rec.run, rec);
+        }
+      }
+    }
+    this.signalsByKind = new Map();
+    for (const s of snap.signals) {
+      const list = this.signalsByKind.get(s.kind) ?? [];
+      list.push(s);
+      this.signalsByKind.set(s.kind, list);
+    }
+    this.runSignals = new Map((this.signalsByKind.get('run') ?? []).map((s) => [s.key, s]));
+    this.sessionSignals = new Map((this.signalsByKind.get('session') ?? []).map((s) => [s.key, s]));
+    this.objectiveEvents = snap.objectiveEvents;
+    this.focusRec = snap.focusRec;
+    this.autoStartSetting = snap.autoStartRec;
+    this.cappedClients = this._cappedClients();
+    this.evidenceIds = new Set();
+    for (const ev of this.objectiveEvents) {
+      if (ev.kind === 'evidence') this.evidenceIds.add(ev.objective_id);
+    }
+    for (const o of this.objectives) {
+      if (o.extra?.evidence) this.evidenceIds.add(o.id);
+    }
+  }
+
+  _cappedClients() {
+    const capped = new Set();
+    for (const s of this.signalsByKind.get('client-cap') ?? []) {
+      const body = signalBody(s);
+      const client = s.key || body.client;
+      if (!client) continue;
+      const untilRaw = body.until || body.capped_until || body.until_at || body.blocked_until;
+      if (untilRaw != null) {
+        const untilDt = parseDt(untilRaw);
+        if (untilDt && this.nowDt && untilDt.getTime() > this.nowDt.getTime()) {
+          capped.add(client);
+        } else if (untilDt && parseDateStr(untilRaw) != null
+          && String(untilRaw).slice(0, 10) >= this.today
+          && String(untilRaw).length <= 10) {
+          capped.add(client);
+        }
+        continue;
+      }
+      if (body.cap != null || body.capped || body.disabled
+        || body.slots === 0 || ['capped', 'full', 'blocked'].includes(signalStateOf(s))) {
+        capped.add(client);
+      }
+    }
+    return capped;
+  }
+
+  sessionSignal(sessionId) {
+    if (!sessionId) return null;
+    const direct = this.sessionSignals.get(sessionId);
+    if (direct) return direct;
+    for (const s of this.signalsByKind.get('session') ?? []) {
+      const body = signalBody(s);
+      if ([body.session, body.id, body.key].includes(sessionId)) return s;
+    }
+    return null;
+  }
+
+  sessionIsMain(sessionId) {
+    const sig = this.sessionSignal(sessionId);
+    if (!sig) return false;
+    const body = signalBody(sig);
+    return Boolean(body.main || body.is_main || body.verified_main
+      || body.is_verified_main || body.role === 'main');
+  }
+
+  sessionConfirmedGone(sessionId) {
+    const sig = this.sessionSignal(sessionId);
+    if (!sig) return false;
+    const body = signalBody(sig);
+    if (body.confirmed_gone || body.gone_confirmed) return true;
+    if (body.gone === true) return true;
+    return GONE_STATES.has(signalStateOf(sig));
+  }
+
+  focusFor(leader) {
+    // The snapshot captures focus for the request leader; the
+    // context reader's leader is that same leader (objectives are
+    // leader-scoped before evaluation). A captured absence is an
+    // empty focus: never reread the repository here, or a focus
+    // written after the snapshot transaction ended could re-tier
+    // and reorder a response that still carries the earlier
+    // captured revision. No focus was captured for any other
+    // leader either, so it likewise reads as empty in this snapshot.
+    if (leader === this.leader && this.focusRec) {
+      return [...(this.focusRec.focus ?? [])];
+    }
+    return [];
+  }
+
+  autoStartRec(leader) {
+    if (leader === this.leader && this.autoStartSetting) return this.autoStartSetting;
+    if (leader === this.leader) return { leader, enabled: true, version: 1 };
+    const rec = this.repo.getSetting('auto_start', leader);
+    return rec ?? { leader, enabled: true, version: 1 };
+  }
+
+  attemptExpired(attempt) {
+    if (!attempt || !['pending', 'uncertain'].includes(attempt.state)) return false;
+    const created = parseDt(attempt.created_at || attempt.updated_at);
+    if (!created || !this.nowDt) return false;
+    return (this.nowDt.getTime() - created.getTime()) / 1000 > ATTEMPT_TTL_SECONDS;
+  }
+
+  unresolvedAttempts(objectiveId) {
+    const out = [];
+    for (const a of this.attemptsByObj.get(objectiveId) ?? []) {
+      if (['pending', 'uncertain'].includes(a.state) && !this.attemptExpired(a)) out.push(a);
+      else if (a.state === 'accepted') out.push(a);
+    }
+    return out;
+  }
+
+  signalFresh(sig) {
+    if (!sig || !this.nowDt) return false;
+    const observed = parseDt(sig.observed_at);
+    if (!observed) return false;
+    const ageSeconds = (this.nowDt.getTime() - observed.getTime()) / 1000;
+    return ageSeconds >= 0 && ageSeconds <= RUN_SIGNAL_TTL_SECONDS;
+  }
+
+  runSignalFresh(sig) {
+    return this.signalFresh(sig);
+  }
+
+  runEnded(run, objective = null) {
+    if (!run) return false;
+    if (objective) {
+      const last = objective.extra?.last_run_end;
+      if (last && typeof last === 'object' && last.run === run) return true;
+    }
+    const sig = this.runSignals.get(run);
+    if (sig) return this.runSignalFresh(sig) && TERMINAL_RUN_STATES.has(signalStateOf(sig));
+    return false;
+  }
+
+  linkedRuns(obj) {
+    const runs = [];
+    for (const a of this.attemptsByObj.get(obj.id) ?? []) {
+      if (a.run && !runs.includes(a.run)) runs.push(a.run);
+    }
+    for (const c of this.claims) {
+      if (c.objective_id === obj.id && c.run && !runs.includes(c.run)) runs.push(c.run);
+    }
+    const extra = obj.extra ?? {};
+    for (const field of ['run', 'last_run', 'current_run']) {
+      if (extra[field] && !runs.includes(extra[field])) runs.push(extra[field]);
+    }
+    return runs;
+  }
+
+  runInflight(obj) {
+    const inflight = [];
+    const unknown = [];
+    for (const run of this.linkedRuns(obj)) {
+      if (this.runEnded(run, obj)) continue;
+      if (!this.runSignalFresh(this.runSignals.get(run))) unknown.push(run);
+      inflight.push(run);
+    }
+    return { inflight, unknown };
+  }
+
+  resultForRun(run) {
+    if (run == null) return null;
+    const rec = this.resultsByRun.get(run);
+    if (rec != null || this.resultsListed) return rec ?? null;
+    try { return this.repo.getResult(run) ?? null; } catch { return null; }
+  }
+
+  static resultMatchesAttempt(rec, attemptId) {
+    if (!attemptId) return false;
+    if (rec.run === attemptId) return true;
+    const extra = rec.extra ?? {};
+    const result = rec.result && typeof rec.result === 'object' ? rec.result : {};
+    return [extra.idempotency_key, extra.attempt_id,
+      result.idempotency_key, result.attempt_id].includes(attemptId);
+  }
+
+  hasCurrentResult(obj) {
+    const attempts = this.attemptsByObj.get(obj.id) ?? [];
+    if (attempts.length > 0) {
+      const latest = attempts[attempts.length - 1];
+      for (const rec of this.resultsByRun.values()) {
+        if (WorkCtx.resultMatchesAttempt(rec, latest.id)) return true;
+      }
+      if (this.resultForRun(latest.run) != null) return true;
+      for (const claim of this.claims) {
+        if (claim.objective_id !== obj.id) continue;
+        if (claim.attempt_id !== latest.id) continue;
+        if (this.resultForRun(claim.run) != null) return true;
+      }
+      return false;
+    }
+    for (const rec of this.resultsByRun.values()) {
+      const result = rec.result;
+      if (!result || typeof result !== 'object') continue;
+      const extra = rec.extra ?? {};
+      if ([result.ledger, result.objective_id, extra.objective_id].includes(obj.id)) return true;
+    }
+    const lastEnd = obj.extra?.last_run_end;
+    if (lastEnd && typeof lastEnd === 'object'
+      && this.resultForRun(lastEnd.run) != null) return true;
+    for (const claim of this.claims) {
+      if (claim.objective_id === obj.id
+        && this.resultForRun(claim.run) != null) return true;
+    }
+    return false;
+  }
+
+  claimActive(claim) {
+    const obj = this.byId.get(claim.objective_id);
+    if (obj && ['done', 'canceled'].includes(obj.status)) return false;
+    const attempt = this.attemptsById.get(claim.attempt_id || '');
+    if (attempt) {
+      if (['failed', 'complete'].includes(attempt.state)) return false;
+      if (['pending', 'uncertain'].includes(attempt.state) && this.attemptExpired(attempt)) return false;
+      const run = claim.run || attempt.run;
+      if (run && this.runEnded(run, obj)) return false;
+      return true;
+    }
+    if (claim.run && this.runEnded(claim.run, obj)) return false;
+    return true;
+  }
+
+  activeClaims() {
+    return this.claims.filter((c) => this.claimActive(c));
+  }
+
+  dealerInfo(obj) {
+    const field = obj.dealer_issue;
+    const matched = [];
+    for (const s of this.signalsByKind.get('dealer-issue') ?? []) {
+      const body = signalBody(s);
+      if (s.key === field || s.key === obj.id
+        || (field && s.key === field)
+        || body.objective_id === obj.id
+        || (field && body.dealer_issue === field)
+        || (field && body.issue === field)) {
+        matched.push(s);
+      }
+    }
+    // Only a fresh terminal dealer signal clears the link. A stale
+    // or unobserved (no observed_at) matched signal stays unknown
+    // and blocks a fresh start exactly like a missing one: an old
+    // stored 'done' must not authorize dispatch (mirrors runEnded).
+    const fresh = matched.filter((s) => this.signalFresh(s));
+    const stale = fresh.length !== matched.length;
+    const states = fresh.map((s) => signalStateOf(s));
+    const dealerTerminal = new Set([...TERMINAL_RUN_STATES,
+      'merged', 'closed', 'done', 'gone', 'confirmed_gone', 'confirmed-gone']);
+    const terminal = matched.length > 0 && !stale
+      && states.every((s) => dealerTerminal.has(s));
+    const live = states.some((s) => s == null || LIVE_RUN_STATES.has(s));
+    const linked = Boolean(field || matched.length > 0);
+    const blocks = linked && (live || matched.length === 0 || stale);
+    const unknown = Boolean(stale || (field && matched.length === 0));
+    return {
+      linked, blocksFresh: Boolean(blocks && !terminal), live, unknown, terminal, signals: matched,
+    };
+  }
+
+  depReasons(obj) {
+    const reasons = [];
+    const visiting = [];
+    const seen = new Set();
+    const visit = (nodeId) => {
+      if (visiting.includes(nodeId)) {
+        reasons.push(`depends_on cycle detected at ${nodeId}`);
+        return;
+      }
+      if (seen.has(nodeId)) return;
+      seen.add(nodeId);
+      visiting.push(nodeId);
+      const node = this.byId.get(nodeId);
+      if (node) {
+        for (const dep of node.depends_on ?? []) visit(dep);
+      }
+      visiting.pop();
+    };
+    for (const dep of obj.depends_on ?? []) visit(dep);
+    for (const depId of obj.depends_on ?? []) {
+      const dep = this.byId.get(depId);
+      if (!dep) reasons.push(`depends_on ${depId} missing`);
+      else if (dep.status === 'canceled') reasons.push(`depends_on ${depId} invalid (canceled)`);
+      else if (dep.status !== 'done') reasons.push(`depends_on ${depId} not done`);
+      else if (!this.evidenceIds.has(depId)) reasons.push(`depends_on ${depId} done without evidence`);
+    }
+    return [...new Set(reasons)];
+  }
+
+  otherOpenKeyHolders(obj) {
+    const holders = [];
+    const myKeys = new Set(obj.keys ?? []);
+    if (myKeys.size === 0) return holders;
+    for (const other of this.objectives) {
+      if (other.id === obj.id) continue;
+      if (['done', 'canceled'].includes(other.status)) continue;
+      const shared = [...myKeys].filter((k) => (other.keys ?? []).includes(k)).sort();
+      for (const k of shared) holders.push([k, other]);
+    }
+    return holders;
+  }
+
+  objectiveEventsFor(objectiveId, kind = null) {
+    return this.objectiveEvents.filter(
+      (e) => e.objective_id === objectiveId && (kind == null || e.kind === kind),
+    );
+  }
+}
+
+function callerOf(ectx, token) {
+  const session = token?.session ?? null;
+  const isAdmin = (token?.scopes ?? []).includes('admin');
+  return {
+    session,
+    isMain: session ? ectx.sessionIsMain(session) : false,
+    adminNoSession: Boolean(session == null && isAdmin),
+    isAdmin,
+  };
+}
+
+function visible(ectx, obj, caller) {
+  if (caller.adminNoSession) return true;
+  const session = caller.session;
+  if (session == null) return false;
+  const target = obj.session;
+  if (target && target === session) return true;
+  if (!target) return caller.isMain;
+  return Boolean(caller.isMain && ectx.sessionConfirmedGone(target));
+}
+
+function isUptime(obj) {
+  for (const k of obj.keys ?? []) {
+    const s = String(k);
+    if (s.startsWith('box:') || s.startsWith('uptime:') || s === 'uptime' || s === 'box') return true;
+  }
+  if ((obj.extra ?? {}).kind === 'uptime' || obj.form === 'uptime') return true;
+  const text = `${obj.title ?? ''} ${obj.label ?? ''}`.toLowerCase();
+  return ['uptime', 'outage', 'incident'].some((w) => text.includes(w));
+}
+
+function tierOf(ectx, obj, focus) {
+  if (obj.status === 'review') return 0;
+  const checkBy = obj.check_by;
+  const waiting = obj.waiting_on != null ? String(obj.waiting_on).trim().toLowerCase() : null;
+  // NOT-1623: a merely overdue ordinary active item keeps its
+  // normal tier; only a due *waiting* item is a tier-0 handle row.
+  if (checkBy && String(checkBy).slice(0, 10) <= ectx.today
+    && waiting != null && waiting !== '' && waiting !== 'none') return 0;
+  if (isUptime(obj)) return 1;
+  if (focus.includes(obj.quest)) return 2;
+  return 3;
+}
+
+function assignedClient(ectx, obj, tier) {
+  if (tier === 0 && obj.status === 'review') return null;
+  const preferred = obj.client;
+  const capped = ectx.cappedClients;
+  let order;
+  if (preferred && preferred !== 'any') {
+    if (!capped.has(preferred)) return preferred;
+    const chains = {
+      codex: ['cursor', 'muse', 'claude'],
+      claude: ['cursor', 'muse', 'codex'],
+      cursor: ['codex', 'muse', 'claude'],
+      muse: ['codex', 'cursor', 'claude'],
+    };
+    order = chains[preferred] ?? FALLBACK_CLIENTS;
+  } else if (preferred === 'any') {
+    order = [...ANY_CLIENT_ORDER, ...FALLBACK_CLIENTS.filter((c) => !ANY_CLIENT_ORDER.includes(c))];
+  } else {
+    order = FALLBACK_CLIENTS;
+  }
+  for (const c of order) {
+    if (!capped.has(c) && c !== preferred) return c;
+  }
+  return null;
+}
+
+function goalFor(ectx, obj) {
+  const quest = ectx.quests.get(obj.quest || '') ?? null;
+  const goalId = obj.goal_id || (quest ? quest.goal_id : null);
+  const goal = goalId ? (ectx.goals.get(goalId) ?? null) : null;
+  return { goal, goalId, quest };
+}
+
+function evaluate(ectx, obj, focus) {
+  const blockers = []; // [code, message]
+  const unknowns = [];
+  const block = (code, msg) => {
+    if (!blockers.some(([c, m]) => c === code && m === msg)) blockers.push([code, msg]);
+  };
+  const status = obj.status;
+  const { goal, goalId, quest } = goalFor(ectx, obj);
+
+  if (status === 'hold') block('on_hold', `${obj.id} is on hold`);
+  if (['done', 'canceled'].includes(status)) {
+    block('validation_failed', `${obj.id} is ${status}`);
+  }
+  if (obj.handed_over && !(obj.extra ?? {}).accepted_at) {
+    block('handed_over', `${obj.id} is handed over`);
+  }
+
+  if (quest && quest.state === 'done') {
+    block('closed_quest', `quest ${quest.id} is closed`);
+  } else if (obj.quest && obj.quest !== 'misc' && !quest) {
+    block('invalid_quest', `quest ${obj.quest} is missing`);
+  }
+  if (goalId) {
+    // A no-goal reason (NOT-1622) never bypasses missing-goal
+    // eligibility; the row stays visible with its reason preserved.
+    if (!goal) block('invalid_quest', `goal ${goalId} is missing`);
+    else if (goal.state !== 'active') block('invalid_quest', `goal ${goalId} is not active`);
+  }
+
+  const tier = tierOf(ectx, obj, focus);
+  const due = Boolean(obj.check_by && String(obj.check_by).slice(0, 10) <= ectx.today);
+  const isReview = status === 'review';
+  const waitingOn = obj.waiting_on;
+  const isWaiting = waitingOn != null && waitingOn !== 'none';
+  const dueHandle = Boolean(due && status === 'active' && isWaiting);
+  const handle = Boolean(isReview || dueHandle);
+
+  if (!isReview) {
+    if (status !== 'active' && !['hold', 'done', 'canceled'].includes(status)) {
+      block('not_auto_startable', `status ${status} is not a fresh start`);
+    }
+    if (isWaiting && !dueHandle) block('not_auto_startable', `waiting_on: ${waitingOn}`);
+  }
+
+  const extra = obj.extra ?? {};
+  let skipToday = Boolean(obj.skip);
+  for (const f of ['skip_date', 'skip_until', 'skip_on']) {
+    if (extra[f] && String(extra[f]).slice(0, 10) >= ectx.today) skipToday = true;
+  }
+  if (skipToday) block('not_auto_startable', 'skipped for today (PT date)');
+
+  for (const reason of ectx.depReasons(obj)) block('blocked_dependency', reason);
+
+  const dealer = ectx.dealerInfo(obj);
+  if (dealer.blocksFresh) block('not_auto_startable', 'dealer-linked: no fresh start');
+  if (dealer.unknown) unknowns.push('dealer-issue');
+
+  const { inflight: inflightRuns, unknown: unknownRuns } = ectx.runInflight(obj);
+  for (const run of inflightRuns) {
+    if (unknownRuns.includes(run)) {
+      block('not_auto_startable', `run ${run} in flight (run signal unknown)`);
+      if (!unknowns.includes('run')) unknowns.push('run');
+    } else {
+      block('not_auto_startable', `run ${run} in flight`);
+    }
+  }
+
+  const unresolved = ectx.unresolvedAttempts(obj.id);
+  for (const a of unresolved) block('attempt_unresolved', `unresolved attempt ${a.id}`);
+
+  for (const [key, holder] of ectx.otherOpenKeyHolders(obj)) {
+    block('key_conflict', `key ${key} held by ${holder.id}`);
+  }
+
+  const myKeys = new Set(obj.keys ?? []);
+  for (const claim of ectx.activeClaims()) {
+    if (myKeys.has(claim.key) && claim.objective_id !== obj.id) {
+      block('key_conflict', `key ${claim.key} claimed by ${claim.objective_id}`);
+    }
+  }
+
+  const autoReasons = [];
+  if (obj.action_class !== 'internal') {
+    if (obj.action_class == null) autoReasons.push('missing action_class');
+    else autoReasons.push(`action_class ${obj.action_class} is not internal`);
+  }
+  if (dealer.linked && !dealer.terminal && !autoReasons.includes('dealer-linked')) {
+    autoReasons.push('dealer-linked');
+  }
+  for (const r of ectx.depReasons(obj)) {
+    if (!autoReasons.includes(r)) autoReasons.push(r);
+  }
+  const autoRec = ectx.autoStartRec(obj.leader);
+  if (!autoRec.enabled) autoReasons.push('auto-start stopped');
+  if (isReview) autoReasons.push('status review is returned to handle');
+  if (dueHandle) autoReasons.push(`waiting_on: ${waitingOn} (due check to handle)`);
+  let assigned = assignedClient(ectx, obj, tier);
+  if (handle) assigned = null;
+  if (assigned == null && !handle) autoReasons.push('no client available');
+
+  let reason;
+  if (tier === 0 && isReview) reason = 'return to handle';
+  else if (tier === 0) reason = 'due check';
+  else if (tier === 1) reason = 'box uptime';
+  else if (tier === 2) reason = 'focused quest';
+  else reason = 'eligible';
+
+  return {
+    blockers, tier, reason,
+    action: handle ? 'handle' : 'start',
+    handle,
+    assignedClient: assigned,
+    auto: autoReasons.length === 0,
+    autoReasons,
+    unknowns,
+    dealer,
+    goal, quest, goalId,
+    unresolved,
+    inflightRuns,
+  };
+}
+
+function sortKeyOf(obj, ev, focus) {
+  const tier = ev.tier;
+  const focusIdx = tier === 2 && focus.includes(obj.quest) ? focus.indexOf(obj.quest) : 0;
+  // Earliest valid date among the objective check and its goal
+  // review: a later check_by must not hide an earlier goal review
+  // (NOT-1666). Missing/invalid dates do not count; undated last.
+  const effDates = [parseDateStr(obj.check_by), parseDateStr(ev.goal?.review_date)]
+    .filter((d) => d != null);
+  const eff = effDates.length ? effDates.reduce((a, b) => (a < b ? a : b)) : '9999-12-31';
+  const idDt = idDate(obj.id) || '9999-12-31';
+  let prio = ev.goal ? ev.goal.priority : null;
+  if (!Number.isInteger(prio) || typeof prio === 'boolean') prio = 9999;
+  return [tier, focusIdx, eff, idDt, prio, obj.id];
+}
+
+function compareKeys(a, b) {
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
+}
+
+function isStale(ectx, obj) {
+  const refs = [];
+  for (const raw of [obj.check_by, obj.asked_at, idDate(obj.id)]) {
+    const d = parseDateStr(raw);
+    if (d) refs.push(d);
+  }
+  if (refs.length === 0) return false;
+  const todayD = parseDateStr(ectx.today);
+  if (!todayD) return false;
+  const min = refs.reduce((a, b) => (a < b ? a : b));
+  const days = (Date.parse(`${todayD}T00:00:00Z`) - Date.parse(`${min}T00:00:00Z`)) / 86400000;
+  return days > 7;
+}
+
+// quest_close rows from captured records (settle.py parity, as in
+// handlers.questCloseRows but over the read snapshot).
+export function questCloseRowsFromSnapshot(quests, objectives, leader, today) {
+  const isStaleRow = (obj) => Boolean(today && obj.check_by && String(obj.check_by) < String(today));
+  const rows = [];
+  for (const quest of quests) {
+    if (quest.leader !== leader) continue;
+    const qid = quest.id;
+    if (!qid || qid === 'misc' || quest.state !== 'active') continue;
+    const inQuest = objectives.filter((o) => o.leader === leader && o.quest === qid);
+    const open = inQuest.filter((o) => !['done', 'canceled'].includes(o.status));
+    let reason;
+    if (open.length === 0) reason = 'no_open';
+    else if (open.every(isStaleRow)) reason = 'stale';
+    else if (open.every((o) => o.status === 'review')) reason = 'verification';
+    else continue;
+    rows.push({
+      id: qid, quest_id: qid, quest: qid, leader,
+      state: quest.state ?? null, reason,
+      done_when: quest.done_when ?? null,
+      objective_ids: inQuest.map((o) => o.id),
+      open_objective_ids: open.map((o) => o.id),
+    });
+  }
+  return rows;
+}
+
+export function answeredAfterAsk(ectx, obj) {
+  const asked = parseDateStr(obj.asked_at || (obj.extra ?? {}).ask_updated);
+  if (asked == null) return false;
+  const answerDates = [];
+  for (const ev of ectx.objectiveEventsFor(obj.id, 'answer')) {
+    const d = parseDateStr(ev.extra?.date || ev.at || ev.created_at);
+    if (d != null) answerDates.push(d);
+  }
+  for (const source of [(obj.extra ?? {}).answers, obj.answers]) {
+    for (const ans of source ?? []) {
+      if (ans && typeof ans === 'object') {
+        const d = parseDateStr(ans.date || ans.at);
+        if (d != null) answerDates.push(d);
+      }
+    }
+  }
+  return answerDates.some((d) => d > asked);
+}
+
+// ----- GET /work (serve) -----
+export function serveGetWork(repo, clock, leader, token) {
+  const snap = captureReadSnapshot(repo, leader);
+  const ectx = new WorkCtx(repo, clock, snap, leader);
+  const caller = callerOf(ectx, token);
+  const focus = ectx.focusFor(leader);
+  const objs = ectx.objectives.filter((o) => o.leader === leader);
+  const visibleObjs = objs.filter((o) => visible(ectx, o, caller));
+
+  const evals = new Map();
+  const candidates = [];
+  const blocked = [];
+  for (const o of visibleObjs) {
+    if (['done', 'canceled'].includes(o.status)) continue;
+    const ev = evaluate(ectx, o, focus);
+    evals.set(o.id, ev);
+    const unknowns = [...ev.unknowns];
+    if (caller.session && !ectx.sessionSignal(caller.session) && !unknowns.includes('session')) {
+      unknowns.push('session');
+    }
+    if (ev.blockers.length > 0) {
+      blocked.push({
+        id: o.id, objective_id: o.id,
+        objective: cleanRecord(o),
+        reason: ev.blockers[0][1],
+        reasons: ev.blockers.map(([, m]) => m),
+        blockers: ev.blockers.map(([c, m]) => ({ code: c, reason: m })),
+        unknowns,
+      });
+    } else {
+      candidates.push([sortKeyOf(o, ev, focus), {
+        id: o.id, objective_id: o.id,
+        objective: cleanRecord(o),
+        tier: ev.tier, reason: ev.reason,
+        action: ev.action,
+        reasons: [ev.reason],
+        assigned_client: ev.assignedClient,
+        client: ev.assignedClient,
+        auto: ev.auto,
+        auto_reasons: [...ev.autoReasons],
+        unknowns,
+        check_by: o.check_by ?? null,
+        session: o.session ?? null,
+      }]);
+    }
+  }
+  candidates.sort(([a], [b]) => compareKeys(a, b));
+  const candidateEntries = candidates.map(([, c]) => c);
+  blocked.sort((a, b) => (a.objective_id < b.objective_id ? -1 : a.objective_id > b.objective_id ? 1 : 0));
+
+  const byRank = (list) => [...list].sort((a, b) => {
+    const ea = evals.get(a.id) ?? evaluate(ectx, a, focus);
+    const eb = evals.get(b.id) ?? evaluate(ectx, b, focus);
+    return compareKeys(sortKeyOf(a, ea, focus), sortKeyOf(b, eb, focus));
+  });
+
+  const openVisible = visibleObjs.filter((o) => !['done', 'canceled'].includes(o.status));
+  // `returned` is narrower than review status: only a review row
+  // whose current attempt has a stored result has returned
+  // (NOT-1624); other review rows stay in candidates/groups.
+  const returned = byRank(openVisible.filter(
+    (o) => o.status === 'review' && ectx.hasCurrentResult(o),
+  )).map(cleanRecord);
+  const dueChecks = byRank(openVisible.filter(
+    (o) => o.check_by && String(o.check_by).slice(0, 10) <= ectx.today,
+  )).map(cleanRecord);
+
+  const byIdSort = (list) => [...list].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const missing = byIdSort(openVisible.filter((o) => o.action_class == null))
+    .map((o) => ({ id: o.id, objective_id: o.id, objective: cleanRecord(o) }));
+  const handovers = byIdSort(openVisible.filter(
+    (o) => o.handed_over && !(o.extra ?? {}).accepted_at,
+  )).map(cleanRecord);
+  const misc = byIdSort(openVisible.filter((o) => o.quest === 'misc')).map(cleanRecord);
+
+  const group = (list) => byIdSort(list).map((o) => ({
+    id: o.id, objective_id: o.id,
+    objective: cleanRecord(o),
+    stale: isStale(ectx, o),
+  }));
+
+  const needsMe = openVisible.filter((o) => o.status === 'review'
+    || o.waiting_on === 'owner'
+    || o.ask
+    || (o.handed_over && !(o.extra ?? {}).accepted_at));
+  const inFlight = openVisible.filter((o) => {
+    const ev = evals.get(o.id) ?? evaluate(ectx, o, focus);
+    return ev.unresolved.length > 0 || ev.inflightRuns.length > 0 || o.waiting_on === 'run';
+  });
+  const groups = {
+    'needs-me': group(needsMe),
+    'in-flight': group(inFlight),
+    // left-to-do is the planned/fresh-work mark: tier-0 handle rows
+    // keep their returned/due/needs-me marks instead.
+    'left-to-do': group(candidateEntries
+      .filter((c) => c.action !== 'handle')
+      .map((c) => ectx.byId.get(c.objective_id))
+      .filter(Boolean)),
+    'needs-verification': group(openVisible.filter((o) => o.status === 'review')),
+  };
+
+  const runUnknown = openVisible.some((o) => ectx.linkedRuns(o).some(
+    (run) => !ectx.runEnded(run, o) && !ectx.runSignalFresh(ectx.runSignals.get(run)),
+  ));
+  const dealerUnknown = openVisible.some(
+    (o) => ectx.dealerInfo(o).unknown,
+  );
+  const sessionUnknown = Boolean(caller.session && !ectx.sessionSignal(caller.session));
+  const clientcapUnknown = !(ectx.signalsByKind.get('client-cap') ?? []).length;
+  const signalStatus = {
+    session: sessionUnknown ? 'unknown' : 'known',
+    run: runUnknown ? 'unknown' : 'known',
+    'dealer-issue': dealerUnknown ? 'unknown' : 'known',
+    'client-cap': clientcapUnknown ? 'unknown' : 'known',
+  };
+  const unknownInputs = Object.entries(signalStatus)
+    .filter(([, v]) => v === 'unknown').map(([k]) => k);
+
+  const autoRec = ectx.autoStartRec(leader);
+  const autoEnabled = Boolean(autoRec.enabled ?? true);
+  const activeClaims = ectx.activeClaims().filter((c) => c.leader === leader);
+
+  const body = {
+    leader,
+    revision: ectx.revision,
+    session: caller.session,
+    main: Boolean(caller.isMain),
+    is_main: Boolean(caller.isMain),
+    objectives: byIdSort(objs).map(cleanRecord),
+    claims: [...activeClaims]
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)).map(cleanRecord),
+    attempts: ectx.attempts.filter((a) => a.leader === leader)
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(cleanRecord),
+    returned,
+    due_checks: dueChecks,
+    candidates: candidateEntries,
+    blocked,
+    missing_action_class: missing,
+    handovers_to_accept: handovers,
+    miscellaneous: misc,
+    quest_close: questCloseRowsFromSnapshot(snap.quests, snap.objectives, leader, ectx.today),
+    quest_closes: [],
+    groups,
+    auto_start: {
+      leader, enabled: autoEnabled, stopped: !autoEnabled,
+      version: autoRec.version ?? 1,
+    },
+    signal_status: signalStatus,
+    signals_unknown: unknownInputs,
+    unknown_inputs: unknownInputs,
+    unknown_signals: [...unknownInputs],
+    capped_clients: [...ectx.cappedClients].sort(),
+  };
+  return [200, body, {}];
+}
+
+// ----- GET /asks (serve) -----
+export function serveGetAsks(repo, clock, leader, token) {
+  const snap = captureReadSnapshot(repo, leader);
+  const ectx = new WorkCtx(repo, clock, snap, leader);
+  const caller = callerOf(ectx, token);
+  const asks = [];
+  for (const o of ectx.objectives) {
+    if (o.leader !== leader) continue;
+    if (['done', 'canceled'].includes(o.status)) continue;
+    // An open ask is an outstanding owner wait with a concrete,
+    // still-unanswered question; stored ask text on none/other
+    // waits (or under a newer answer) is history, not a prompt.
+    if (o.waiting_on !== 'owner') continue;
+    if (!(typeof o.ask === 'string' && o.ask.trim())) continue;
+    if (answeredAfterAsk(ectx, o)) continue;
+    if (!visible(ectx, o, caller)) continue;
+    const reported = Boolean(o.reported);
+    asks.push({
+      id: o.id, objective_id: o.id,
+      label: o.label ?? null,
+      ask: o.ask,
+      asked_at: o.asked_at ?? null,
+      check_by: o.check_by ?? null,
+      reported,
+      not_yet_reported: !reported,
+      unreported: !reported,
+      objective: cleanRecord(o),
+    });
+  }
+  asks.sort((a, b) => {
+    const ka = a.asked_at || '';
+    const kb = b.asked_at || '';
+    if (ka !== kb) return ka < kb ? -1 : 1;
+    return a.objective_id < b.objective_id ? -1 : a.objective_id > b.objective_id ? 1 : 0;
+  });
+  return [200, { leader, revision: ectx.revision, asks }, {}];
+}
+
+// ----- GET objective context (serve) -----
+// Leader-scoped (the boundary the existing serve projection and
+// its contract cases freeze: a cross-leader read is 404, never the
+// other leader's record), carrying the work.py dispatchable
+// verdict, finish line, parent/deps resolution and grades.
+export function serveGetObjectiveContext(repo, clock, leader, oid) {
+  const snap = captureReadSnapshot(repo, leader);
+  const ectx = new WorkCtx(repo, clock, snap, leader);
+  const record = ectx.byId.get(oid) ?? null;
+  if (!record) {
+    // Prior handler wire value for a missing objective (Python
+    // getObjectiveContext / objectiveOr404): names the id.
+    throw new ApiError(404, 'not_found', `objective ${oid} not found`, 'id');
+  }
+  if (leader && record.leader !== leader) {
+    // Cross-leader stays the frozen generic 404 (NOT-1650 contract
+    // case serve-objective-context-cross-leader-404).
+    throw new ApiError(404, 'not_found', 'objective not found', 'id');
+  }
+  const focus = ectx.focusFor(record.leader);
+  const ev = evaluate(ectx, record, focus);
+  const reasons = ev.blockers.map(([, m]) => m);
+  const dispatchable = reasons.length === 0;
+  const parent = record.parent && ectx.byId.has(record.parent)
+    ? cleanRecord(ectx.byId.get(record.parent)) : null;
+  const deps = (record.depends_on ?? [])
+    .filter((d) => ectx.byId.has(d)).map((d) => cleanRecord(ectx.byId.get(d)));
+  const quest = ev.quest;
+  const body = {
+    objective: cleanRecord(record),
+    goal: ev.goal ? cleanRecord(ev.goal) : null,
+    quest: quest ? cleanRecord(quest) : null,
+    finish_line: quest ? (quest.done_when ?? null) : null,
+    deadline: quest ? (quest.by ?? null) : null,
+    done_check: record.done_check ?? null,
+    parent,
+    evidence: ectx.objectiveEventsFor(oid, 'evidence').map(cleanRecord),
+    answers: ectx.objectiveEventsFor(oid, 'answer').map(cleanRecord),
+    grades: ectx.objectiveEventsFor(oid, 'grade').map(cleanRecord),
+    attempts: [...(ectx.attemptsByObj.get(oid) ?? [])]
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(cleanRecord),
+    claims: ectx.activeClaims().filter((c) => c.objective_id === oid).map(cleanRecord),
+    depends_on: deps,
+    dispatchable,
+    dispatchable_reasons: [...reasons],
+    reasons: [...reasons],
+    verdict: { dispatchable, reasons: [...reasons] },
+    auto: ev.auto,
+    auto_reasons: [...ev.autoReasons],
+    tier: ev.tier,
+    unknowns: [...ev.unknowns],
+  };
+  return [200, body, {}];
+}
+
+// ----- GET /claims (serve): active claims only -----
+export function serveListClaims(repo, clock, token, key) {
+  const snap = captureReadSnapshot(repo, null);
+  const ectx = new WorkCtx(repo, clock, snap, null);
+  const leader = (token?.scopes ?? []).includes('admin') ? null : (token?.leader ?? null);
+  const items = ectx.activeClaims()
+    .filter((c) => (leader == null || c.leader === leader) && (key == null || c.key === key))
+    .map(cleanRecord);
+  items.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return [200, { items, revision: ectx.revision }, {}];
+}
+
+// ----- GET /board (serve) -----
+// Port of ServiceHandlers.getBoard: one read transaction over
+// committed state plus stored signals at one revision.
+export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
+  const snap = captureReadSnapshot(repo, leader);
+  const revision = snap.revision;
+  const etag = `"${revision}"`;
+  if (ifNoneMatch === etag) return [304, {}, { ETag: etag }];
+
+  const goals = snap.goals.filter((g) => g.leader === leader);
+  const quests = snap.quests.filter((q) => q.leader === leader);
+  const objectives = snap.objectives.filter((o) => o.leader === leader);
+  const signals = snap.signals.filter((s) => s.leader === leader || s.leader == null);
+  const focusSetting = snap.focusHistoryRec ?? {};
+  const focusRec = snap.focusRec ?? {};
+  const sigBy = new Map(signals.map((s) => [JSON.stringify([s.kind, s.key]), s]));
+  // Board signal states are freshness-aware like the work reads: a
+  // missing, stale or unobserved (no observed_at) signal reports
+  // 'unknown' instead of its stored state, so an old terminal
+  // signal never reads as current on the live board either.
+  const nowDt = parseDt(clock.nowIso());
+  const signalFresh = (sig) => {
+    if (!sig || !nowDt) return false;
+    const observed = parseDt(sig.observed_at);
+    if (!observed) return false;
+    const ageSeconds = (nowDt.getTime() - observed.getTime()) / 1000;
+    return ageSeconds >= 0 && ageSeconds <= RUN_SIGNAL_TTL_SECONDS;
+  };
+
+  const signalState = (kind, key) => {
+    if (!key) return 'unknown';
+    const sig = sigBy.get(JSON.stringify([kind, key]));
+    if (sig == null || !signalFresh(sig)) return 'unknown';
+    const b = sig.body && typeof sig.body === 'object' ? sig.body : {};
+    return String(b.state || b.status || 'known');
+  };
+
+  const objectiveSignal = (obj) => {
+    const run = obj.run || obj.extra?.run;
+    if (run) return signalState('run', run);
+    if (obj.dealer_issue) return signalState('dealer-issue', obj.dealer_issue);
+    return 'unknown';
+  };
+
+  const objectiveEntry = (obj) => {
+    const oe = cleanRecord(obj);
+    if (oe.detail == null) delete oe.detail;
+    oe.signal_state = objectiveSignal(obj);
+    return oe;
+  };
+
+  const doneEntry = (obj) => {
+    const de = { id: obj.id, title: obj.title };
+    if (typeof obj.extra?.done_date === 'string') de.date = obj.extra.done_date;
+    return de;
+  };
+
+  const evidenceByObjective = new Map();
+  for (const ev of snap.objectiveEvents) {
+    if (ev.kind !== 'evidence') continue;
+    const list = evidenceByObjective.get(ev.objective_id) ?? [];
+    list.push(ev);
+    evidenceByObjective.set(ev.objective_id, list);
+  }
+
+  const goalStates = { active: 'active', inactive: 'paused', done: 'done', paused: 'paused' };
+  const boardGoals = [];
+  for (const goal of goals) {
+    const entry = { id: goal.id, title: goal.title };
+    if (typeof goal.why === 'string') entry.why = goal.why;
+    if (Number.isInteger(goal.priority)) entry.priority = goal.priority;
+    const mapped = goalStates[goal.state];
+    if (mapped) entry.state = mapped;
+    if (typeof goal.banner === 'string') entry.banner = goal.banner;
+    if (typeof goal.color === 'string') entry.color = goal.color;
+    const qentries = [];
+    for (const quest of quests) {
+      if (quest.goal_id !== goal.id) continue;
+      const qe = cleanRecord(quest);
+      delete qe.detail;
+      qe.status = quest.state === undefined ? 'active' : quest.state;
+      qe.group = quest.state === 'done' ? 'done' : 'left-to-do';
+      qe.signal_state = signalState('run', quest.id);
+      const evBodies = [];
+      for (const obj of objectives) {
+        if (obj.quest !== quest.id) continue;
+        for (const ev of evidenceByObjective.get(obj.id) ?? []) {
+          if (typeof ev.body === 'string') evBodies.push(ev.body);
+        }
+      }
+      qe.evidence = evBodies.slice(0, 20);
+      qentries.push(qe);
+    }
+    entry.quests = qentries;
+    const oentries = [];
+    const doneEntries = [];
+    for (const obj of objectives) {
+      if (obj.goal_id !== goal.id) continue;
+      oentries.push(objectiveEntry(obj));
+      if (obj.status === 'done') doneEntries.push(doneEntry(obj));
+    }
+    entry.objectives = oentries;
+    entry.done = doneEntries;
+    boardGoals.push(entry);
+  }
+  // Goal-less objectives belong on the board in the snapshot-only
+  // unlinked bucket; appended only when unlinked rows exist, so
+  // every objective id appears exactly once.
+  const goalIds = new Set(goals.map((g) => g.id));
+  const unlinked = objectives.filter((o) => !goalIds.has(o.goal_id));
+  if (unlinked.length > 0) {
+    const bucketId = goalIds.has('none') ? `${leader}/none` : 'none';
+    boardGoals.push({
+      id: bucketId,
+      title: 'No goal',
+      unlinked: true,
+      quests: [],
+      objectives: unlinked.map(objectiveEntry),
+      done: unlinked.filter((o) => o.status === 'done').map(doneEntry),
+    });
+  }
+  const body = {
+    schema: 'quest-board-snapshot/1',
+    generated_at: clock.nowIso(),
+    leader, revision,
+    goals: boardGoals,
+    focus: focusRec.focus ?? [],
+    focus_diagnostics: focusSetting.diagnostics ?? [],
+    signals: [],
+    signal_state: signals.length === 0 || !signals.every(signalFresh) ? 'unknown' : 'known',
+  };
+  for (const sig of signals) {
+    body.signals.push({
+      kind: sig.kind ?? null, key: sig.key ?? null,
+      state: signalState(sig.kind, sig.key),
+      observed_at: sig.observed_at ?? null,
+    });
+  }
+  return [200, body, { ETag: etag }];
+}
