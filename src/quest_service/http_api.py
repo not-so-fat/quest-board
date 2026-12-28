@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import secrets
+import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -714,6 +715,16 @@ IF_MATCH_REQUIRED_OPS = OBJECTIVE_OPS | {
 
 class QuestServer(ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_bind(self):
+        # Skip http.server.HTTPServer.server_bind's socket.getfqdn()
+        # call: a reverse-DNS lookup that can stall startup for tens
+        # of seconds on hosts with slow resolvers. server_name is
+        # informational only; the bound host address is honest.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
     def __init__(self, address, repo, mode, clock):
         self.repo = repo
