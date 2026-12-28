@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Quest service Node runtime — frozen boundary (NOT-1650) + objective lifecycle (NOT-1653)
 
 Node 22, `node:` builtins only, no Python runtime and no Tack
@@ -12,6 +13,21 @@ are **not** ported here; their operations are registered explicitly
 as `501 not_implemented` stubs (`STUB_OPERATIONS`) so the boundary
 stays complete and enumerable and each later port ticket removes
 exactly its stubs. Goal → Quest → Objective → run remains
+=======
+# Quest service Node runtime — frozen boundary (NOT-1650) + board (NOT-1660)
+
+Node 22, `node:` builtins only, no Python runtime and no Tack
+dependency. This directory freezes the *boundary* of the planned
+Node port of the quest service: the operation registry, repository
+and transaction interfaces, the memory adapter, the HTTP boundary
+rules, a test harness, and the local bin layout. Domain lifecycle
+rules are ported ticket by ticket (attempts landed in NOT-1656);
+the not-yet-ported operations (objective transitions, settlement,
+routines, work ranking) are registered explicitly as
+`501 not_implemented` stubs so the boundary is complete and
+enumerable today and each later port ticket replaces exactly one
+stub. Goal → Quest → Objective → run remains
+>>>>>>> origin/main
 service-owned (see `openapi/quest-service.openapi.json`).
 
 Independent of the root npm wrapper (NOT-1645): nothing here reads
@@ -23,10 +39,12 @@ development oracles.
 
 ```
 runtime/
-  package.json          private, type=module, bin: quest / quest-service
+  package.json          private, type=module, bin: quest / quest-service / quest-board
   bin/
     quest.mjs           thin HTTP client CLI (exit 0/1/2 contract)
     quest-service.mjs   serve|fake server commands
+    quest-board         board page server + validator (NOT-1660)
+    quest-board.mjs     same entry point, .mjs spelling
   src/
     registry.mjs        operationId registry over the OpenAPI document
     handlers.mjs        per-operation handlers + explicit stub list
@@ -34,19 +52,26 @@ runtime/
     http.mjs            routing + cross-cutting boundary checks
     fake.mjs            /__fake/* controls, scripted responses, request recording, state loading
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
+    attempt.mjs         admission + attempt transitions (NOT-1656, work.py port)
     sqlite_repository.mjs node:sqlite adapter over the Python store schema (NOT-1651)
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
     validation.mjs      OpenAPI request-schema validator (port of validation.py)
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
+    board-snapshot.mjs  quest-board-snapshot/1 validation, board adapt, scoped fetch
+    board-render.mjs    board page rendering (byte-identical to render.py)
+    board-server.mjs    board HTTP server: live fetch, legacy modes, actions
+    board-cli.mjs       quest-board CLI: --version, serve, validate
     work.mjs            serve-mode read projections (work.py + getBoard)
   test/
     contract.test.mjs   focused boundary/contract scenarios (see below)
+    attempt.test.mjs    13 focused admission/attempt scenarios (NOT-1656)
     work.test.mjs       ported work-view/board scenarios (NOT-1655)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
     state.test.mjs      NOT-1653 lifecycle scenarios (12)
     repository-conformance.test.mjs   ported conformance regression
+    view.test.mjs       board scenarios: ported test_board/test_live_board (NOT-1660)
     store.test.mjs      NOT-1651 node:sqlite store scenarios (10)
     contract-cases.json portable HTTP/CLI cases captured from Python
     suite-map.json      Python suite -> Node entry-point map
@@ -155,6 +180,7 @@ runtime/
   quest-update mutability, readable titles, focus diagnostics and
   history). Fake mode also implements the `FakeHandlers`
   `createObjective`/`updateObjective` ports (token-stamped session,
+<<<<<<< HEAD
   created/updated events, merged-tier check). Serve mode implements
   the `ServiceHandlers` objective lifecycle in `lifecycle.mjs`
   (NOT-1653): `createObjective` in all forms (`new`, `child`,
@@ -174,6 +200,21 @@ runtime/
   (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
   and listed in `STUB_OPERATIONS`; fake mode stubs those plus all
   lifecycle operations except its two objective writes above.
+=======
+  created/updated events, merged-tier check). Serve mode also
+  implements admission and attempt transitions from `attempt.mjs`
+  (NOT-1656, work.py `ServeHandlers`): `claimObjective`,
+  `createAttempt`, `acceptAttempt`, `uncertainAttempt`,
+  `failAttempt`, `completeAttempt`, `reconcileAttempt`, with the
+  shared `preflightCommon` and claim-release primitives
+  (`releaseRunClaims`, `releaseClaimsForAttempt`, `purgeClaims`)
+  exported for the settlement port. The remaining
+  lifecycle operations, `submitResult`, `runEnd`,
+  `recordObjective`, `closeQuest`, and all six routine operations are
+  stubbed with the frozen 501 shape
+  (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
+  and listed in `STUB_OPERATIONS`. Fake mode implements the two objective writes above and stubs attempt operations.
+>>>>>>> origin/main
   Fake-mode `getWork` is the FakeHandlers projection plus
   `quest_close` rows. Serve-mode reads are the `work.py` /
   `service.py` projections in `work.mjs` (NOT-1655): `getWork`
@@ -214,6 +255,46 @@ synthetic test credentials only. The server binds loopback by
 default in both bins and in the test harness; fake controls
 exist only in fake mode.
 
+## Board (NOT-1660)
+
+`bin/quest-board` serves the existing board page directly from
+the live quest service. It is a port of `src/quest_board/`
+(`cli.py`, `snapshot.py`, `render.py`, `server.py`) using the
+existing assets in `src/quest_board/assets/` and the canonical
+`schema/quest-board-snapshot-1.schema.json` — the page, group
+placement, action buttons, and wire values are unchanged.
+
+- **Live mode** (`--quest-url` + `--leader`, exactly one source):
+  every `GET /` and `GET /snapshot.json` performs exactly one
+  scoped `GET /v1/leaders/{leader}/board` fetch against the quest
+  service — no files, no build, no cache, no subprocess. A board
+  change is visible on the next load; `Cache-Control: no-store`
+  and `ETag: "<revision>"` mirror the Python server. Transport
+  failure, timeout (`--quest-timeout`, seconds), non-200,
+  malformed JSON, or a malformed/partial board answers an
+  explicit `502` (`quest board unavailable: ...`) — never a stale
+  or empty success — and the next healthy load recovers. The
+  bearer token (`--quest-token`, `$QUEST_SERVICE_TOKEN`, or
+  `--quest-token-file` / `$QUEST_SERVICE_TOKEN_FILE`) is sent
+  only to the quest service and never rendered or logged.
+- **Legacy mode** (`--snapshot-cmd`, isolated): the pre-cutover
+  command source, run per request as in Python; it can never be
+  combined with `--quest-url`. `validate <path>` checks a
+  snapshot file offline (`ok` / `invalid snapshot: ...`, exit
+  0/1) and `--version` prints the package version.
+- **Actions**: `POST /actions/<name>` keeps the Python envelope
+  (`{action, snapshot_schema, payload}` on the action command's
+  stdin, 10s timeout), refusals (bad name `404`, no command
+  `501`, bad body `400`), and `502` behavior for failing,
+  non-JSON, or timed-out commands. Asset URLs, HTML escaping,
+  and auth boundaries match the Python server and are compared
+  against stub upstreams/commands in `test/view.test.mjs`.
+- The service `fake` mode now also carries the `/__fake/*`
+  control API (`state` PUT/DELETE, `script` POST with documented-
+  status/schema validation, `requests` GET with redacted
+  authorization), ported from `http_api.py`, so
+  `tests/live-board.test.mjs` runs entirely on Node bins.
+
 ## Running
 
 ```sh
@@ -221,7 +302,13 @@ node --test runtime/test/contract.test.mjs
 node --test runtime/test/work.test.mjs
 node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
+<<<<<<< HEAD
 node --test runtime/test/state.test.mjs
+=======
+node --test runtime/test/attempt.test.mjs
+node --test runtime/test/view.test.mjs
+node --test tests/live-board.test.mjs
+>>>>>>> origin/main
 node --test runtime/test/store.test.mjs
 # or: cd runtime && npm test
 
@@ -231,6 +318,10 @@ node runtime/bin/quest-service.mjs backup --db quest-service.db --out backup.db
 node runtime/bin/quest.mjs goals list --leader mara --token qs-fixture-mara-read
 printf '{"schema":"agent-result/1","run":"r1","status":"complete","summary":"ok"}' \
   | node runtime/bin/quest.mjs result submit --check
+
+node runtime/bin/quest-board serve --quest-url http://127.0.0.1:8765 \
+  --leader mara --quest-token qs-fixture-mara-read --port 8766
+node runtime/bin/quest-board validate tests/fixtures/snapshot.json
 ```
 
 `serve` boots over the `node:sqlite` store when `--db` (or
@@ -271,6 +362,28 @@ exported `insertRoutineObjective`). A differential replay of a
 17-step sequence against the Python serve server matched status,
 body, persisted fields and event order exactly.
 
+`attempt.test.mjs` holds 13 focused NOT-1656 scenarios ported from
+`tests/test_work_view.py` admission/attempt cases: automatic and
+manual all-keys claims, foreign-session (incl. title-overlap)
+refusals, dependency/hold/wait refusals with no partial writes,
+auto-start stop and missing-capacity refusals, a concurrent
+cross-leader race on a shared key (one winner holds all its keys,
+the loser holds none and created no attempt), uncertain →
+reconciled run association with replay/conflict checks and no
+double-claim on retry, fail/complete terminal releases of exactly
+their own keys, accepted claims never expiring by time while
+unaccepted attempts expire failed after 3600s, and item-close plus
+the shared `releaseRunClaims` settlement primitive freeing only
+the correct keys, and attempt transitions scoped to the path
+leader (a foreign leader's token gets 404 and cannot fail or
+release another leader's attempt), and automatic admission
+checking a caller-requested `body.key` against live claims,
+declared-only holders, accepted attempts, and non-string keys
+before writing any claim, and the manual claim path refusing
+live-claimed requested/declared keys under string-normalized
+comparison (numeric recorded key vs string request and vice
+versa), re-checked inside the claim's atomic commit.
+
 `work.test.mjs` (NOT-1655) holds the scenarios ported from
 `tests/test_work_view.py` read cases and the `getBoard`
 projection: candidate/auto/client tiers, the blocked matrix,
@@ -282,8 +395,7 @@ unknown so they cannot authorize dispatch), outstanding asks,
 the context verdict, ranking
 with focus/ties/auto-start, groups and stale flags, live
 board ETag/signal/unlinked reads, and single-transaction
-consistency under a mid-read write. Admission-write cases in
-the Python suite stay with the stubbed lifecycle ticket.
+consistency under a mid-read write.
 
 `http.test.mjs` (NOT-1652) holds 12 focused loopback scenarios
 replaying `test_quest_service.py` transport cases: (1) fake
@@ -297,6 +409,22 @@ ETag, (8) scopes and form limits, (9) revoked access,
 state unchanged, (11) idempotency replay/conflict with
 independent-entity commits, (12) serve-mode rejection of fake
 controls.
+
+`view.test.mjs` (NOT-1660) holds 12 focused board scenarios
+porting `tests/test_board.py` and `tests/test_live_board.py`:
+(1) snapshot validation with Python refusal messages,
+(2) rendering/groups/escaping/asset URLs, (3) board adapt
+vocabulary, (4) legacy server incl. exact asset bytes,
+(5) action envelope + refusals, (6) action command failure
+modes vs stub scripts, (7) broken legacy snapshot 502 +
+recovery, (8) live stub: exactly one scoped fetch per load,
+immediate change, token server-side, (9) live timeout /
+malformed / partial / HTTP-error 502s and recovery,
+(10) spawned Node fake + board bins end to end, (11) CLI
+version/validate/serve source rules, (12) spawned legacy bin.
+`tests/live-board.test.mjs` adds the 150-objective timing table
+and revision-agreement checks over the spawned Node bins.
+Current run: view 12 pass; live-board 4 pass.
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is
