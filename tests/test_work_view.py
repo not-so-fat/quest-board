@@ -281,6 +281,70 @@ class TestWorkView(ServeCase):
         self.assertTrue(any("not active" in r for r in self.blocked_reasons(w, "mara/O4")))
         self.assertIn("mara/O5", self.cand_ids(w))
 
+    def test_misc_goal_none_not_candidate_main_and_scoped(self):
+        # NOT-1622: a no-goal reason makes a misc row import-valid, but it
+        # does not establish membership of an active goal, so the row is
+        # never a fresh candidate (active, due, or waiting), for verified
+        # main or an explicitly scoped session, assigned or unassigned.
+        # The row stays readable and keeps its reason.
+        reason = "No goal: one-off fixture chore"
+        self.signal("session", MAIN, {"state": "live", "main": True})
+        self.add_goal()  # mara/G1, active
+        self.add_obj("mara/O1", goal_id="none", quest="misc",
+                     no_goal_reason=reason, title="Misc active")
+        self.add_obj("mara/O2", goal_id="none", quest="misc",
+                     no_goal_reason=reason, check_by="2026-01-19",
+                     title="Misc due")
+        self.add_obj("mara/O6", goal_id="none", quest="misc",
+                     no_goal_reason=reason, check_by="2026-01-19",
+                     waiting_on="owner", title="Misc due waiting")
+        self.add_obj("mara/O3", goal_id="none", quest="misc",
+                     no_goal_reason=reason, session=None, raised_in=None,
+                     title="Misc unassigned")
+        self.add_obj("mara/O4", goal_id="none", quest="misc",
+                     no_goal_reason=reason, session=SIDE, raised_in=SIDE,
+                     title="Misc side scoped")
+        # control: misc quest with a confirmed active goal stays actionable
+        self.add_obj("mara/O5", goal_id="mara/G1", quest="misc",
+                     no_goal_reason=None, title="Misc with goal")
+
+        w = self.work(token=MAIN_WRITE)
+        for oid in ("mara/O1", "mara/O2", "mara/O6", "mara/O3"):
+            self.assertNotIn(oid, self.cand_ids(w), oid)
+            self.assertIn("goal none is missing",
+                          self.blocked_reasons(w, oid), oid)
+        self.assertIn("mara/O5", self.cand_ids(w))
+        blk = next(b for b in w["blocked"] if b["objective_id"] == "mara/O1")
+        self.assertIn("invalid_quest", [b["code"] for b in blk["blockers"]])
+        self.assertEqual(reason, blk["objective"]["no_goal_reason"])
+        # misc rows stay readable for main, including the reason; the
+        # side-scoped row is out of scope for main (unknown liveness)
+        misc_main = {o["id"]: o for o in w["miscellaneous"]}
+        for oid in ("mara/O1", "mara/O2", "mara/O6", "mara/O3"):
+            self.assertEqual(reason, misc_main[oid]["no_goal_reason"], oid)
+        self.assertNotIn("mara/O4", misc_main)
+        self.assertNotIn("mara/O4", self.cand_ids(w))
+        self.assertEqual([], self.blocked_reasons(w, "mara/O4"))
+        self.assertIn("mara/O2", [o["id"] for o in w["due_checks"]])
+        # automatic admission follows the same candidate gate
+        st, body = self.create_attempt("mara/O1")
+        self.assertEqual((422, "invalid_quest"), (st, body.get("code")), body)
+        st, body = self.create_attempt("mara/O5")
+        self.assertEqual(201, st, body)
+
+        # explicitly scoped session: its own misc-none row is blocked, not
+        # a candidate; main's and unassigned rows stay out of scope
+        w_side = self.work(token=SIDE_WRITE)
+        self.assertNotIn("mara/O4", self.cand_ids(w_side))
+        self.assertIn("goal none is missing",
+                      self.blocked_reasons(w_side, "mara/O4"))
+        misc_side = {o["id"]: o for o in w_side["miscellaneous"]}
+        self.assertEqual(reason, misc_side["mara/O4"]["no_goal_reason"])
+        for oid in ("mara/O1", "mara/O3", "mara/O5"):
+            self.assertNotIn(oid, self.cand_ids(w_side), oid)
+            self.assertNotIn(oid, misc_side, oid)
+            self.assertEqual([], self.blocked_reasons(w_side, oid), oid)
+
     def test_closed_quest_blocks(self):
         self.add_goal()
         self.add_quest(state="done", done="2026-01-10")
