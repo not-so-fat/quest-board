@@ -782,3 +782,72 @@ test('15 create_hash matches Python for integral floats (wire 1.0) and ints (wir
     );
   } finally { await svc.close(); }
 });
+
+test('16 duplicate JSON keys are last-wins; unsafe integers keep distinct wire identity', async () => {
+  const { svc, repo } = await serve();
+  try {
+    // Python json.loads keeps the last duplicate key: a float marker
+    // from an earlier occurrence must not survive a later int (and
+    // vice versa), at any depth.
+    assert.equal(canonicalJson({ effort: 1 }, floatPathsFromJsonText('{"effort":1.0,"effort":1}')), '{"effort": 1}');
+    assert.equal(canonicalJson({ effort: 1 }, floatPathsFromJsonText('{"effort":1,"effort":1.0}')), '{"effort": 1.0}');
+    assert.equal(canonicalJson({ meta: { score: 2 } }, floatPathsFromJsonText('{"meta":{"score":2.0},"meta":{"score":2}}')), '{"meta": {"score": 2}}');
+    assert.equal(canonicalJson({ meta: { score: 2 } }, floatPathsFromJsonText('{"meta":{"score":2},"meta":{"score":2.0}}')), '{"meta": {"score": 2.0}}');
+    assert.equal(canonicalJson({ meta: 1 }, floatPathsFromJsonText('{"meta":{"score":2.0},"meta":1}')), '{"meta": 1}');
+    // Integers beyond Number.MAX_SAFE_INTEGER collapse under
+    // JSON.parse; the wire lexeme keeps the Python payloads apart.
+    assert.equal(
+      canonicalJson({ effort: JSON.parse('9007199254740993') }, floatPathsFromJsonText('{"effort":9007199254740993}')),
+      '{"effort": 9007199254740993}');
+    assert.equal(
+      canonicalJson({ effort: JSON.parse('9007199254740992') }, floatPathsFromJsonText('{"effort":9007199254740992}')),
+      '{"effort": 9007199254740992}');
+    assert.equal(
+      canonicalJson({ meta: [JSON.parse('-9007199254740993')] }, floatPathsFromJsonText('{"meta":[-9007199254740993]}')),
+      '{"meta": [-9007199254740993]}');
+
+    const rawPost = async (raw, key) => {
+      const res = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json', Authorization: `Bearer ${REQUEST}`,
+          'Idempotency-Key': key,
+        },
+        body: raw,
+      });
+      return { status: res.status, body: await res.json() };
+    };
+
+    // Float-created, then a duplicate-key body whose final effort is
+    // the int 1: Python hashes the int and conflicts, by create hash
+    // under a fresh key and by cached response under the same key.
+    const dupBase = '"id":"mara/RF11","form":"request","title":"Duplicate key request","quest":"misc"';
+    const created = await rawPost(`{${dupBase},"effort":1.0}`, 'rf11');
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const rev = repo.revision;
+    assertRefused(await rawPost(`{${dupBase},"effort":1.0,"effort":1}`, 'rf11-dup'), 409, 'payload_conflict', 'id');
+    assert.equal(repo.revision, rev);
+    assertRefused(await rawPost(`{${dupBase},"effort":1.0,"effort":1}`, 'rf11'), 409, 'payload_conflict', 'Idempotency-Key');
+    assert.equal(repo.revision, rev);
+    // The exact float payload still replays.
+    const replay = await rawPost(`{${dupBase},"effort":1.0}`, 'rf11-replay');
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(repo.revision, rev);
+
+    // Large integers that collapse to one JS Number are distinct
+    // Python payloads: the neighbour value conflicts both ways.
+    const bigBase = '"id":"mara/RF12","form":"request","title":"Big int request","quest":"misc"';
+    const bigCreated = await rawPost(`{${bigBase},"effort":9007199254740992}`, 'rf12');
+    assert.equal(bigCreated.status, 201, JSON.stringify(bigCreated.body));
+    assert.equal(repo.getObjective('mara/RF12').extra.create_hash,
+      sha256Hex('{"effort": 9007199254740992, "form": "request", "id": "mara/RF12", "quest": "misc", "title": "Big int request"}'));
+    const revBig = repo.revision;
+    assertRefused(await rawPost(`{${bigBase},"effort":9007199254740993}`, 'rf12-next'), 409, 'payload_conflict', 'id');
+    assert.equal(repo.revision, revBig);
+    assertRefused(await rawPost(`{${bigBase},"effort":9007199254740993}`, 'rf12'), 409, 'payload_conflict', 'Idempotency-Key');
+    assert.equal(repo.revision, revBig);
+    const bigReplay = await rawPost(`{${bigBase},"effort":9007199254740992}`, 'rf12-replay');
+    assert.equal(bigReplay.status, 200, JSON.stringify(bigReplay.body));
+    assert.equal(repo.revision, revBig);
+  } finally { await svc.close(); }
+});

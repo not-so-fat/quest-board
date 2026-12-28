@@ -140,8 +140,26 @@ export function pyFloatRepr(v) {
 // json keeps int and float apart (1 vs 1.0 hash differently);
 // a JS number cannot, so the HTTP boundary records which paths
 // arrived as floats and the create_hash stamp follows the wire.
+// Duplicate keys are last-wins, as in Python json.loads: a later
+// occurrence replaces the recorded wire type of its whole subtree.
+// The returned set also carries `intLexemes` (path -> lexeme) for
+// integer values: JSON.parse collapses integers beyond
+// Number.MAX_SAFE_INTEGER to one Number, but Python keeps them
+// distinct, so canonicalJson renders the recorded lexeme and
+// neighbour payloads (9007199254740992 vs ...93) never replay.
 export function floatPathsFromJsonText(text) {
   const paths = new Set();
+  const intLexemes = new Map();
+  const isPrefix = (prefix, arr) =>
+    prefix.length <= arr.length && prefix.every((v, idx) => v === arr[idx]);
+  function clearAt(path) {
+    for (const p of [...paths]) {
+      if (isPrefix(path, JSON.parse(p))) paths.delete(p);
+    }
+    for (const p of [...intLexemes.keys()]) {
+      if (isPrefix(path, JSON.parse(p))) intLexemes.delete(p);
+    }
+  }
   let i = 0;
   const skipWs = () => { while (i < text.length && ' \t\n\r'.includes(text[i])) i += 1; };
   function parseString() {
@@ -178,6 +196,7 @@ export function floatPathsFromJsonText(text) {
         const key = parseString();
         skipWs();
         i += 1; // ':'
+        clearAt([...path, key]);
         parseValue([...path, key]);
         skipWs();
         if (text[i] === ',') { i += 1; continue; }
@@ -201,12 +220,15 @@ export function floatPathsFromJsonText(text) {
     if (ch === '-' || (ch >= '0' && ch <= '9')) {
       const start = i;
       while (i < text.length && /[-+0-9.eE]/.test(text[i])) i += 1;
-      if (/[.eE]/.test(text.slice(start, i))) paths.add(JSON.stringify(path));
+      const lexeme = text.slice(start, i);
+      if (/[.eE]/.test(lexeme)) paths.add(JSON.stringify(path));
+      else intLexemes.set(JSON.stringify(path), lexeme === '-0' ? '0' : lexeme);
       return;
     }
     while (i < text.length && /[a-z]/.test(text[i])) i += 1;
   }
   try { parseValue([]); } catch { /* keep what was collected */ }
+  paths.intLexemes = intLexemes;
   return paths;
 }
 
@@ -221,11 +243,17 @@ export function floatPathsFromJsonText(text) {
 export function canonicalJson(value, floatPaths = null, path = []) {
   if (value === null || value === undefined) return 'null';
   if (typeof value === 'string') return pyJsonString(value);
+  if (typeof value === 'bigint') return value.toString();
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) return pyFloatRepr(value);
+    const pathKey = JSON.stringify(path);
+    // A recorded wire integer lexeme wins over the parsed Number,
+    // which may have rounded an unsafe integer to its neighbour.
+    const lexeme = floatPaths?.intLexemes?.get?.(pathKey);
+    if (lexeme !== undefined) return lexeme;
     const isFloat = floatPaths === null
       ? !Number.isInteger(value)
-      : floatPaths.has(JSON.stringify(path));
+      : floatPaths.has(pathKey);
     return isFloat ? pyFloatRepr(value) : JSON.stringify(value);
   }
   if (typeof value === 'boolean') return value ? 'true' : 'false';
