@@ -3,10 +3,13 @@
 #
 # docs/SECURITY-REVIEW.md records the reviewed commit (reviewed-sha),
 # how many commits are reachable from it (reviewed-commit-count, as
-# printed by `git rev-list --count <sha>`), and how many of those
+# printed by `git rev-list --count <sha>`), how many of those
 # commits carry a local-network or tailnet hostname as an author or
 # committer email domain (metadata-host-commits, categories only; no
-# address values are printed). This script re-derives all three from
+# address values are printed), and how many carry a structural
+# pattern (such as a tailnet hostname) in a Co-authored-by identity
+# trailer in the commit message (message-host-commits, same
+# category-only rule). This script re-derives all of them from
 # the repository at the reviewed SHA and also extends every other
 # check through HEAD: it re-scans the diff content of the full
 # history reachable from HEAD, every commit message reachable from
@@ -14,7 +17,13 @@
 # commit reachable from HEAD (whose host-mail count must still match
 # the recorded metadata-host-commits; commits added after the
 # reviewed SHA must be re-reviewed and the scope re-recorded if that
-# count changes). It also pattern-scans the author/committer names
+# count changes). Co-authored-by identity trailer lines are excluded
+# from the prose message scan only because they are counted
+# categorically instead (message-host-commits): the count through
+# HEAD must still match the recorded count, so a tip commit adding
+# a new host-like co-author trailer fails the gate until the merged
+# history is re-reviewed and the scope re-recorded, exactly like a
+# new host-mail author domain. It also pattern-scans the author/committer names
 # and emails of every commit after the reviewed SHA through HEAD,
 # so a sensitive value in a tip commit's author name or email
 # local-part -- not just its mail domain -- cannot leave the gate
@@ -71,6 +80,29 @@ metadata_host_count() {
     END { print n + 0 }'
 }
 
+message_host_count() {
+  # $1 = revspec (a ref or range), $2 = repo dir (default ".");
+  # prints the number of commits in the revspec whose message
+  # carries a structural pattern in a Co-authored-by identity
+  # trailer line (category only; no values are printed). Such a
+  # trailer is commit-identity metadata attached to the message,
+  # the same category as a host-like author/committer mail domain:
+  # already present on some merged mainline commits, never in file
+  # content or the npm tarball, and a reason the history carrying
+  # them must not be published as-is. Counting it (and requiring
+  # the count through HEAD to match the recorded count) keeps a
+  # tip commit from smuggling a new host-like identity trailer
+  # past the gate.
+  local spec="$1" dir="${2:-.}" h lines n=0
+  for h in $(git -C "$dir" rev-list "$spec" 2>/dev/null); do
+    lines="$(git -C "$dir" log -1 --format='%B' "$h" 2>/dev/null | grep -i -E '^Co-authored-by:' || true)"
+    if [ -n "$lines" ] && printf '%s\n' "$lines" | grep -q -E "$STRUCT_RE"; then
+      n=$((n + 1))
+    fi
+  done
+  echo "$n"
+}
+
 messages_dirty() {
   # $1 = ref, $2 = repo dir (default "."); returns 0 when any commit
   # message reachable from $1 carries a structural or
@@ -79,15 +111,22 @@ messages_dirty() {
   # clean). Messages go through a temp file
   # (not a `grep -q` pipe): with pipefail set, grep's early exit
   # would SIGPIPE a large `git log` stream and mask a match.
-  local ref="$1" dir="${2:-.}" tmp rc
+  local ref="$1" dir="${2:-.}" tmp filtered rc
   tmp="$(mktemp "${TMPDIR:-/tmp}/security-review-messages.XXXXXX")" || return 2
   git -C "$dir" log --format='%s%n%b' "$ref" > "$tmp" 2>/dev/null || {
     rm -f "$tmp"
     return 2
   }
-  grep -q -E "$STRUCT_RE|$CRED_RE" "$tmp"
+  # Co-authored-by identity trailer lines are not prose: they are
+  # counted categorically by message_host_count above, whose
+  # through-HEAD count must match the recorded count. Every other
+  # message line (subject and body) is scanned here, so a sensitive
+  # value in a tip commit's subject or body still fails the gate.
+  filtered="$tmp.filtered"
+  grep -v -i -E '^Co-authored-by:' "$tmp" > "$filtered" || true
+  grep -q -E "$STRUCT_RE|$CRED_RE" "$filtered"
   rc=$?
-  rm -f "$tmp"
+  rm -f "$tmp" "$filtered"
   # grep exits 1 on no match (clean); anything else above 1 is an error.
   if [ "$rc" -gt 1 ]; then
     return 2
@@ -123,10 +162,11 @@ metadata_dirty() {
 # Returns nonzero (with FAIL lines) when the doc's recorded scope
 # does not match the repository history it names.
 check_doc() {
-  local file="$1" sha count meta actual meta_actual
+  local file="$1" sha count meta mhost actual meta_actual mhost_actual
   sha="$(doc_field reviewed-sha "$file")"
   count="$(doc_field reviewed-commit-count "$file")"
   meta="$(doc_field metadata-host-commits "$file")"
+  mhost="$(doc_field message-host-commits "$file")"
   if ! printf '%s' "$sha" | grep -q -E '^[0-9a-f]{40}$'; then
     fail "reviewed-sha missing or malformed in $file"
     return 1
@@ -137,6 +177,10 @@ check_doc() {
   fi
   if ! printf '%s' "$meta" | grep -q -E '^[0-9]+$'; then
     fail "metadata-host-commits missing or malformed in $file"
+    return 1
+  fi
+  if ! printf '%s' "$mhost" | grep -q -E '^[0-9]+$'; then
+    fail "message-host-commits missing or malformed in $file"
     return 1
   fi
   if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
@@ -155,6 +199,11 @@ check_doc() {
   meta_actual="$(metadata_host_count "$sha")"
   if [ "$meta_actual" != "$meta" ]; then
     fail "metadata-host-commits is $meta but $meta_actual commits at the reviewed SHA carry a local/tailnet mail domain"
+    return 1
+  fi
+  mhost_actual="$(message_host_count "$sha")"
+  if [ "$mhost_actual" != "$mhost" ]; then
+    fail "message-host-commits is $mhost but $mhost_actual commits at the reviewed SHA carry a structural pattern in a Co-authored-by trailer"
     return 1
   fi
   return 0
@@ -184,6 +233,27 @@ if printf '%s' "$META_RECORDED" | grep -q -E '^[0-9]+$' &&
   fi
 else
   fail "cannot check metadata through HEAD: recorded count or HEAD unavailable"
+fi
+
+# Message-trailer through HEAD: the Co-authored-by structural-pattern
+# count over every commit reachable from HEAD must still match the
+# count recorded at the reviewed SHA, for the same reason as the
+# host-mail count above. A commit added after the reviewed SHA --
+# including the tip commit carrying this very check -- therefore
+# cannot add a host-like co-author identity trailer unnoticed; if
+# it does, the merged history must be re-reviewed and the scope
+# re-recorded in a follow-up.
+MHOST_RECORDED="$(doc_field message-host-commits "$DOC")"
+if printf '%s' "$MHOST_RECORDED" | grep -q -E '^[0-9]+$' &&
+  git cat-file -e 'HEAD^{commit}' 2>/dev/null; then
+  MHOST_HEAD="$(message_host_count HEAD)"
+  if [ "$MHOST_HEAD" != "$MHOST_RECORDED" ]; then
+    fail "message-host-commits through HEAD is $MHOST_HEAD but recorded $MHOST_RECORDED at reviewed SHA; commits after reviewed SHA must be re-reviewed and scope re-recorded"
+  else
+    ok "co-author trailer messages through HEAD match recorded categories ($MHOST_HEAD host-trailer commit(s) through HEAD)"
+  fi
+else
+  fail "cannot check co-author trailer messages through HEAD: recorded count or HEAD unavailable"
 fi
 
 # Metadata pattern scan through HEAD: author/committer names and
@@ -230,6 +300,15 @@ else
   ok "self-test: corrupted metadata-host-commits is caught"
 fi
 
+# Self-test: a corrupted message-host count in a copy must be caught.
+cp "$DOC" "$WORK/corrupt-mhost.md"
+sed -i -E 's/^message-host-commits: .*/message-host-commits: 999999/' "$WORK/corrupt-mhost.md" 2>/dev/null || true
+if (check_doc "$WORK/corrupt-mhost.md") >/dev/null 2>&1; then
+  fail "self-test: corrupted message-host-commits was not caught"
+else
+  ok "self-test: corrupted message-host-commits is caught"
+fi
+
 # Self-test: message and metadata scans reach commits beyond an
 # older ref. A synthetic repository gets two clean commits, then a
 # commit whose message carries a structural pattern, a commit
@@ -238,7 +317,10 @@ fi
 # whose author email local-part carries one; scanning only the
 # clean ancestors must pass while scanning through the tip
 # must catch the message pattern, the domain-category change,
-# and the full name/email metadata patterns.
+# and the full name/email metadata patterns. A final tip commit
+# whose only pattern is a host-like Co-authored-by trailer must
+# rise in the categorical trailer count while its prose message
+# scan stays clean.
 TIPREPO="$WORK/tiprepo"
 mkdir -p "$TIPREPO"
 git -C "$TIPREPO" init -q -b main 2>/dev/null || git -C "$TIPREPO" init -q
@@ -264,6 +346,18 @@ metadata_dirty "$tip_clean0..$tip_clean1" "$TIPREPO"; tip_meta_range_clean_rc=$?
 metadata_dirty "$tip_clean1..$tip_hostmail" "$TIPREPO"; tip_meta_host_rc=$?
 metadata_dirty "$tip_hostmail..$tip_badname" "$TIPREPO"; tip_meta_name_rc=$?
 metadata_dirty "$tip_badname..HEAD" "$TIPREPO"; tip_meta_email_rc=$?
+# A further tip commit whose only structural pattern is a host-like
+# Co-authored-by identity trailer: the prose message scan must stay
+# clean for that commit alone (the trailer line is filtered), while
+# the categorical trailer count must rise -- which is what makes a
+# new such trailer fail the through-HEAD equality check in the real
+# repository until the history is re-reviewed.
+tip_bademail="$(git -C "$TIPREPO" rev-parse HEAD)"
+bad_coauthor_mail="$(printf 'probe@host.%s.net' ts)"
+git -C "$TIPREPO" commit -q --allow-empty -m "clean message host coauthor" -m "Co-authored-by: probe <$bad_coauthor_mail>"
+tip_msg_host_clean="$(message_host_count "$tip_clean1" "$TIPREPO")"
+tip_msg_host_head="$(message_host_count HEAD "$TIPREPO")"
+messages_dirty "$tip_bademail..HEAD" "$TIPREPO"; tip_msg_coauthor_rc=$?
 if [ "$tip_msg_clean_rc" -ne 1 ]; then
   fail "self-test: clean ancestor messages were flagged or unscannable (rc=$tip_msg_clean_rc)"
 elif [ "$tip_msg_head_rc" -ne 0 ]; then
@@ -278,8 +372,12 @@ elif [ "$tip_meta_name_rc" -ne 0 ]; then
   fail "self-test: bad author-name metadata beyond older ref was not caught (rc=$tip_meta_name_rc)"
 elif [ "$tip_meta_email_rc" -ne 0 ]; then
   fail "self-test: bad author-email metadata beyond older ref was not caught (rc=$tip_meta_email_rc)"
+elif [ "$tip_msg_host_head" -le "$tip_msg_host_clean" ]; then
+  fail "self-test: host co-author trailer through HEAD was not counted"
+elif [ "$tip_msg_coauthor_rc" -ne 1 ]; then
+  fail "self-test: co-author-trailer-only message was flagged or unscannable (rc=$tip_msg_coauthor_rc)"
 else
-  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught"
+  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, and host co-author trailers are counted categorically"
 fi
 
 # Diff-content scan over the full history reachable from HEAD

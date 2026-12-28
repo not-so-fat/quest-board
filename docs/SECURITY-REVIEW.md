@@ -35,23 +35,33 @@ tree being published, stop: do not publish that tree.
 Reviewed at `package.json` version `0.1.1` against the full
 repository history reachable from the reviewed commit:
 
-reviewed-sha: afb8a889d9165d34c73ad1b5060cb1a8bbf1f87b
-reviewed-commit-count: 28
+reviewed-sha: 106c67db8de7cd7001cb5d4d15b9f4be2ed28e2d
+reviewed-commit-count: 36
 metadata-host-commits: 9
+message-host-commits: 5
 
 `reviewed-commit-count` is `git rev-list --count <reviewed-sha>`
 (re-verified in repair round 5; an earlier draft of this review
 stated a smaller count, which was wrong). `metadata-host-commits`
-is the number of those 28 commits whose author or committer email
+is the number of those 36 commits whose author or committer email
 domain is a local-network or tailnet hostname (category only; no
-address values are recorded). Commits after the reviewed SHA are
+address values are recorded). `message-host-commits` is the
+number of those 36 commits whose message carries a structural
+pattern in a `Co-authored-by:` identity trailer (same category
+only rule; re-recorded in this round after the mainline merge
+brought in five such commits -- see "Commit metadata"). Commits after the reviewed SHA are
 documentation-and-test-only corrections; more commits than the
-28 at the reviewed SHA are reachable from the final PR head, and
+36 at the reviewed SHA are reachable from the final PR head, and
 `tests/security-review-scan.sh` scans that head's full diff
 content, every commit message reachable from HEAD, and the
 author/committer mail-domain categories of every commit reachable
 from HEAD (requiring the host-mail count through HEAD to still
-match the recorded count), and additionally pattern-scans the
+match the recorded count, and likewise requiring the
+co-author-trailer count through HEAD to still match
+`message-host-commits` -- that identity-trailer category is
+counted rather than prose-scanned, so a new host-like trailer on
+a tip commit still fails the gate until re-reviewed), and
+additionally pattern-scans the
 author/committer names and full emails of every commit after the
 reviewed SHA through HEAD -- so a sensitive value in a tip
 commit's message, author name, or email local-part cannot leave
@@ -70,7 +80,7 @@ that commit.
   literals), personal home paths, vault-style paths, tailnet-range
   addresses, room identifiers and concrete tailnet hostnames.
 - Full Git history, diff content: the same greps over the
-  added/removed lines of `git log -p` for all 28 commits reachable
+  added/removed lines of `git log -p` for all 36 commits reachable
   from the reviewed SHA, plus the correction commits' diffs
   through the final head. No concrete tailnet-range address, room identifier,
   tailnet hostname, or personal home path appears in any file
@@ -78,27 +88,35 @@ that commit.
   content: none (see Findings for the invented fixture-token and
   generated-secret-code exceptions, neither of which is a real
   credential). Commit messages reachable from HEAD carry none of
-  these patterns either, and no filename ever used in history is a
+  these patterns in subject or body prose either (five counted
+  `Co-authored-by:` identity trailers, categorized below, are
+  the only exception), and no filename ever used in history is a
   credential, vault, or key-file path.
 - Full Git history, commit metadata: checked separately (below),
   because author/committer lines are not file content and never
-  reach the npm tarball. Nine of the 28 commits at the reviewed
+  reach the npm tarball. Nine of the 36 commits at the reviewed
   SHA carry a local-network or tailnet hostname as an email
-  domain; the rest carry ordinary personal-mail or noreply
-  addresses. No credentials or tokens appear in commit metadata.
+  domain, and five carry a host-like mail domain in a
+  `Co-authored-by:` trailer in the message body (identity
+  metadata of the same category, brought in by the mainline
+  merge and re-reviewed in this round); the rest carry ordinary
+  personal-mail or noreply addresses. No credentials or tokens appear in commit metadata.
   Author/committer names and full emails of commits after the
   reviewed SHA are additionally pattern-scanned through HEAD.
   Values are described by category only in this document.
 - Re-derivation: `bash tests/security-review-scan.sh` re-checks
-  the reviewed-sha / reviewed-commit-count / metadata-host-commits
-  record above against `git rev-list --count`, re-scans diff
-  content, commit messages through HEAD, metadata domain
+  the reviewed-sha / reviewed-commit-count / metadata-host-commits /
+  message-host-commits record above against `git rev-list --count`
+  and the history, re-scans diff content, commit messages through
+  HEAD (co-author identity trailers counted categorically, all
+  other message lines prose-scanned), metadata domain
   categories through HEAD, and author/committer names and emails
   for commits after the reviewed SHA through HEAD, and self-tests
-  by corrupting the count and the
-  metadata count in copies of the record and by proving tip
-  commits beyond an older ref are caught (message, mail domain,
-  author name, and email local-part). It runs as part of
+  by corrupting the count, the
+  metadata count and the message-trailer count in copies of the
+  record and by proving tip commits beyond an older ref are caught
+  (message, mail domain, author name, email local-part, and a
+  categorically counted host-like co-author trailer). It runs as part of
   `tests/run.sh`.
 - Packed artifact: `npm pack --dry-run --json` from the repository
   root — 13 files: `LICENSE`, `README.md`, `package.json`,
@@ -137,19 +155,26 @@ that commit.
 ### Commit metadata (history only, never in the tarball)
 
 - Commit author/committer email domains were scanned by category
-  for all 28 commits reachable from the reviewed SHA and through
-  HEAD, and author/committer names and full emails of commits
-  after the reviewed SHA are pattern-scanned through HEAD. Nine
-  commits carry a local-network or tailnet hostname as the mail
-  domain; the remaining commits carry ordinary personal-mail or
-  noreply addresses. These values appear only in `.git` commit
-  metadata: not in any tracked file, not in the packed tarball
-  (which has no `.git` directory), and not in a form the
-  published package can leak. They are owner-identifying
-  metadata, however, so the history carrying them must not be
-  published or mirrored publicly as-is; see "Operator handoff".
-  No credential, token, or secret value appears in commit
-  metadata or commit messages.
+  for all 36 commits reachable from the reviewed SHA and through
+  HEAD, author/committer names and full emails of commits after
+  the reviewed SHA are pattern-scanned through HEAD, and
+  `Co-authored-by:` identity trailers in commit messages are
+  counted by the same category. Nine commits carry a
+  local-network or tailnet hostname as the author/committer mail
+  domain, and five (mainline commits brought in by the merge
+  recorded as the reviewed SHA) carry a host-like mail domain in
+  a co-author trailer in the message body; the remaining commits
+  carry ordinary personal-mail or noreply addresses. These
+  values appear only in `.git` commit metadata (author/committer
+  lines and message trailers): not in any tracked file, not in
+  the packed tarball (which has no `.git` directory), and not in
+  a form the published package can leak. They are
+  owner-identifying metadata, however, so the history carrying
+  them must not be published or mirrored publicly as-is; see
+  "Operator handoff". No credential, token, or secret value
+  appears in commit metadata or commit messages, and no
+  structural pattern appears in any message line other than
+  those counted co-author identity trailers.
 
 ### Authentication and admin secrets
 
@@ -274,19 +299,21 @@ that commit.
   validates and renders, default bind is loopback.
   CI additionally runs the same script on Ubuntu 24.04 and macOS.
 - Full-history diff-content and commit-message greps as described
-  under "Scope and method" (28 commits at the reviewed SHA, diff
+  under "Scope and method" (36 commits at the reviewed SHA, diff
   content, messages and metadata through HEAD), plus
-  the commit-metadata category scan (9 of 28 with a local-network
-  or tailnet mail domain).
+  the commit-metadata category scans (9 of 36 with a local-network
+  or tailnet author/committer mail domain, and 5 of 36 with a
+  host-like co-author trailer).
 - `bash tests/security-review-scan.sh` — passed: re-derives the
-  reviewed-sha count (28) and metadata categories from history,
+  reviewed-sha count (36) and metadata categories from history,
   re-scans diff content and commit messages through HEAD and
   metadata (domain categories, plus author/committer names and
   emails after the reviewed SHA) through HEAD, catches
-  deliberately corrupted count and
-  metadata values in its self-tests, and proves tip commits beyond
-  an older ref are caught (message, mail domain, author name,
-  and email local-part).
+  deliberately corrupted count,
+  metadata and message-trailer values in its self-tests, and
+  proves tip commits beyond an older ref are caught (message,
+  mail domain, author name, email local-part, and a categorically
+  counted host-like co-author trailer).
 
 ## Operator handoff (before and at publication)
 
@@ -303,9 +330,10 @@ that commit.
    through the existing release process, with fresh install and
    upgrade evidence on Ubuntu 24.04 and macOS.
 2. History hygiene: the file contents in this repository's history
-   are clean (scan above), but commit metadata on 9 of the 28
+   are clean (scan above), but commit metadata on 9 of the 36
    reviewed commits carries local-network or tailnet hostname
-   mail domains. Do not publish or mirror this Git history
+   author/committer mail domains, and 5 further reviewed commits
+   carry a host-like mail domain in a co-author message trailer. Do not publish or mirror this Git history
    publicly as-is. The cleared release is npm-only: publish the
    freshly packed tarball (no `.git`, no commit metadata) from a
    clean tree. If this repository is ever to be made public, cut
@@ -331,5 +359,6 @@ fake server's fixture tokens are public knowledge by design. The
 README states the loopback default and the prerequisites; the
 npm package adds no new exposure beyond the existing Python
 renderer. Separately, publishing this Git history publicly would
-expose the commit-metadata mail domains described above, which
-is why the release path cleared here is the npm tarball only.
+expose the commit-metadata mail domains and co-author trailer domains
+described above, which is why the release path cleared here is
+the npm tarball only.
