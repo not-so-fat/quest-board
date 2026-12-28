@@ -35,22 +35,26 @@ tree being published, stop: do not publish that tree.
 Reviewed at `package.json` version `0.1.1` against the full
 repository history reachable from the reviewed commit:
 
-reviewed-sha: 0c63ae7dc052185588ee8761f90f83d83b2a8822
-reviewed-commit-count: 25
+reviewed-sha: 4bad12e138435770e2fa087d477cc62fa5286c5a
+reviewed-commit-count: 26
 metadata-host-commits: 9
 
 `reviewed-commit-count` is `git rev-list --count <reviewed-sha>`
-(re-verified in repair round 3; an earlier draft of this review
+(re-verified in repair round 4; an earlier draft of this review
 stated a smaller count, which was wrong). `metadata-host-commits`
-is the number of those 25 commits whose author or committer email
+is the number of those 26 commits whose author or committer email
 domain is a local-network or tailnet hostname (category only; no
 address values are recorded). The fix that added this paragraph is
 a documentation-and-test-only commit on top of the reviewed SHA:
-26 commits are reachable from the final PR head, and
-`tests/security-review-scan.sh` scans that head's full diff content
-as well as re-deriving the count and metadata categories at the
-reviewed SHA, so the record cannot drift from the history again
-without a test failure.
+27 commits are reachable from the final PR head, and
+`tests/security-review-scan.sh` scans that head's full diff
+content, every commit message reachable from HEAD, and the
+author/committer mail-domain categories of every commit reachable
+from HEAD (requiring the host-mail count through HEAD to still
+match the recorded count), as well as re-deriving the count and
+metadata categories at the reviewed SHA, so the record cannot
+drift from the history -- including at the tip -- without a test
+failure.
 
 - Working tree: `bash tests/owner-free.sh` (structural owner-data
   patterns plus the invented-owner denylist) — passed, including
@@ -59,19 +63,19 @@ without a test failure.
   literals), personal home paths, vault-style paths, tailnet-range
   addresses, room identifiers and concrete tailnet hostnames.
 - Full Git history, diff content: the same greps over the
-  added/removed lines of `git log -p` for all 25 commits reachable
+  added/removed lines of `git log -p` for all 26 commits reachable
   from the reviewed SHA, plus the correction commit's diff at the
   final head. No concrete tailnet-range address, room identifier,
   tailnet hostname, or personal home path appears in any file
   content in history. Credential-shaped pattern hits in diff
   content: none (see Findings for the invented fixture-token and
   generated-secret-code exceptions, neither of which is a real
-  credential). Commit messages at the reviewed SHA carry none of
+  credential). Commit messages reachable from HEAD carry none of
   these patterns either, and no filename ever used in history is a
   credential, vault, or key-file path.
 - Full Git history, commit metadata: checked separately (below),
   because author/committer lines are not file content and never
-  reach the npm tarball. Nine of the 25 commits at the reviewed
+  reach the npm tarball. Nine of the 26 commits at the reviewed
   SHA carry a local-network or tailnet hostname as an email
   domain; the rest carry ordinary personal-mail or noreply
   addresses. No credentials or tokens appear in commit metadata.
@@ -79,8 +83,10 @@ without a test failure.
 - Re-derivation: `bash tests/security-review-scan.sh` re-checks
   the reviewed-sha / reviewed-commit-count / metadata-host-commits
   record above against `git rev-list --count`, re-scans diff
-  content and commit messages, and self-tests by corrupting the
-  count in a copy of the record. It runs as part of
+  content, commit messages through HEAD and metadata categories
+  through HEAD, and self-tests by corrupting the count and the
+  metadata count in copies of the record and by proving tip
+  commits beyond an older ref are caught. It runs as part of
   `tests/run.sh`.
 - Packed artifact: `npm pack --dry-run --json` from the repository
   root — 13 files: `LICENSE`, `README.md`, `package.json`,
@@ -119,7 +125,8 @@ without a test failure.
 ### Commit metadata (history only, never in the tarball)
 
 - Commit author/committer email domains were scanned by category
-  for all 25 commits reachable from the reviewed SHA. Nine
+  for all 26 commits reachable from the reviewed SHA and through
+  HEAD. Nine
   commits carry a local-network or tailnet hostname as the mail
   domain; the remaining commits carry ordinary personal-mail or
   noreply addresses. These values appear only in `.git` commit
@@ -254,13 +261,16 @@ without a test failure.
   validates and renders, default bind is loopback.
   CI additionally runs the same script on Ubuntu 24.04 and macOS.
 - Full-history diff-content and commit-message greps as described
-  under "Scope and method" (25 commits at the reviewed SHA), plus
-  the commit-metadata category scan (9 of 25 with a local-network
+  under "Scope and method" (26 commits at the reviewed SHA, diff
+  content, messages and metadata through HEAD), plus
+  the commit-metadata category scan (9 of 26 with a local-network
   or tailnet mail domain).
 - `bash tests/security-review-scan.sh` — passed: re-derives the
-  reviewed-sha count (25) and metadata categories from history,
-  re-scans diff content and commit messages, and catches a
-  deliberately corrupted count in its self-test.
+  reviewed-sha count (26) and metadata categories from history,
+  re-scans diff content and commit messages through HEAD and
+  metadata through HEAD, catches deliberately corrupted count and
+  metadata values in its self-tests, and proves tip commits beyond
+  an older ref are caught.
 
 ## Operator handoff (before and at publication)
 
@@ -277,7 +287,7 @@ without a test failure.
    through the existing release process, with fresh install and
    upgrade evidence on Ubuntu 24.04 and macOS.
 2. History hygiene: the file contents in this repository's history
-   are clean (scan above), but commit metadata on 9 of the 25
+   are clean (scan above), but commit metadata on 9 of the 26
    reviewed commits carries local-network or tailnet hostname
    mail domains. Do not publish or mirror this Git history
    publicly as-is. The cleared release is npm-only: publish the
