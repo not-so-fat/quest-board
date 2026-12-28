@@ -19,6 +19,8 @@ dynamic = ["version"]
 
 [project.scripts]
 quest-board = "quest_board.cli:main"
+quest = "quest_service.cli:main_quest"
+quest-service = "quest_service.cli:main_service"
 
 [project.urls]
 Repository = "https://github.com/not-so-fat/quest-board"
@@ -32,3 +34,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 quest_board = ["assets/*.css", "assets/*.js"]
+quest_service = ["data/*.json", "data/fake-fixtures/*.json"]
