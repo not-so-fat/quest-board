@@ -12,7 +12,9 @@
 // Prerequisites: Node >= 18 (to run this shim) and Python >= 3.10 on
 // PATH. Set QUEST_BOARD_PYTHON to a specific interpreter to override
 // discovery (for example a uv-created venv python). The uv/pip Python
-// install documented in the README keeps working unchanged.
+// install documented in the README keeps working unchanged. The
+// bundled src tree is put first on sys.path by the bootstrap below
+// (never via PYTHONPATH, which the caller's directory would beat).
 const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -62,18 +64,31 @@ if (!fs.existsSync(path.join(bundledSrc, "quest_board", "cli.py"))) {
   process.exit(1);
 }
 
-const existing = process.env.PYTHONPATH;
-const env = {
-  ...process.env,
-  PYTHONPATH: existing ? bundledSrc + path.delimiter + existing : bundledSrc,
-};
+// Run the bundled renderer independently of the caller's directory.
+// `python -m` puts the current directory ("" in sys.path) ahead of
+// PYTHONPATH, so a `quest_board` package in the caller's directory
+// would shadow the pinned bundled renderer this shim claims to run.
+// The bootstrap below drops ""/cwd entries from sys.path, puts the
+// bundled src tree first, and only then loads the module by name, so
+// no caller-directory or PYTHONPATH entry can win. No shell: the
+// interpreter, bootstrap and bundled path are fixed here, and every
+// user argument passes through untouched after them.
+const bootstrap = [
+  "import os, runpy, sys",
+  "src = sys.argv[1]",
+  "cwd = os.path.abspath(os.getcwd())",
+  "sys.path = [p for p in sys.path",
+  "            if p not in ('', '.') and os.path.abspath(p) != cwd]",
+  "sys.path.insert(0, src)",
+  "sys.argv = ['quest-board'] + sys.argv[2:]",
+  "runpy.run_module('quest_board', run_name='__main__', alter_sys=True)",
+].join("\n");
 
-// No shell: the interpreter and module are fixed here, and every
-// argument passes through untouched.
-const child = spawn(python, ["-m", "quest_board", ...process.argv.slice(2)], {
-  stdio: "inherit",
-  env,
-});
+const child = spawn(
+  python,
+  ["-c", bootstrap, bundledSrc, ...process.argv.slice(2)],
+  { stdio: "inherit" },
+);
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
