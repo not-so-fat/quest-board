@@ -51,11 +51,8 @@ runtime/
     work.test.mjs       ported work-view/board scenarios (NOT-1655)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
     repository-conformance.test.mjs   ported conformance regression
-<<<<<<< HEAD
     cli.test.mjs        NOT-1659 CLI/client replay (12 scenarios, fixture transport)
-=======
     view.test.mjs       board scenarios: ported test_board/test_live_board (NOT-1660)
->>>>>>> origin/main
     store.test.mjs      NOT-1651 node:sqlite store scenarios (10)
     contract-cases.json portable HTTP/CLI cases captured from Python
     suite-map.json      Python suite -> Node entry-point map
@@ -272,12 +269,9 @@ node --test runtime/test/contract.test.mjs
 node --test runtime/test/work.test.mjs
 node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
-<<<<<<< HEAD
 node --test runtime/test/cli.test.mjs
-=======
 node --test runtime/test/view.test.mjs
 node --test tests/live-board.test.mjs
->>>>>>> origin/main
 node --test runtime/test/store.test.mjs
 # or: cd runtime && npm test
 
@@ -347,7 +341,6 @@ state unchanged, (11) idempotency replay/conflict with
 independent-entity commits, (12) serve-mode rejection of fake
 controls.
 
-<<<<<<< HEAD
 `cli.test.mjs` (NOT-1659) replays the `test_quest_service.py` CLI
 matrix through a fixture transport: it records the exact requests
 (method, path, headers, body) the Node CLI/client emits for recorded
@@ -359,7 +352,7 @@ stdin/`--input`, imports/events/claims — and compares stdout,
 stderr and exit codes for success, invalid flags, field refusals
 and unavailable service (no credentials or store warnings in
 output). Current run: 12 tests pass.
-=======
+
 `view.test.mjs` (NOT-1660) holds 12 focused board scenarios
 porting `tests/test_board.py` and `tests/test_live_board.py`:
 (1) snapshot validation with Python refusal messages,
@@ -375,7 +368,6 @@ version/validate/serve source rules, (12) spawned legacy bin.
 `tests/live-board.test.mjs` adds the 150-objective timing table
 and revision-agreement checks over the spawned Node bins.
 Current run: view 12 pass; live-board 4 pass.
->>>>>>> origin/main
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is
