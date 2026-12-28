@@ -29,7 +29,9 @@ runtime/
     registry.mjs        operationId registry over the OpenAPI document
     handlers.mjs        per-operation handlers + explicit stub list
     http.mjs            routing + cross-cutting boundary checks
+    fake.mjs            /__fake/* controls, scripted responses, request recording, state loading
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
+    sqlite_repository.mjs node:sqlite adapter over the Python store schema (NOT-1651)
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
     validation.mjs      OpenAPI request-schema validator (port of validation.py)
@@ -37,9 +39,15 @@ runtime/
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
     work.mjs            serve-mode read projections (work.py + getBoard)
   test/
+<<<<<<< HEAD
     contract.test.mjs   10 focused scenarios (see below)
     work.test.mjs       13 ported work-view/board scenarios (NOT-1655)
+=======
+    contract.test.mjs   focused boundary/contract scenarios (see below)
+    http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
+>>>>>>> origin/main
     repository-conformance.test.mjs   ported conformance regression
+    store.test.mjs      NOT-1651 node:sqlite store scenarios (10)
     contract-cases.json portable HTTP/CLI cases captured from Python
     suite-map.json      Python suite -> Node entry-point map
 ```
@@ -63,7 +71,9 @@ runtime/
   `409 payload_conflict` on different body → entity If-Match
   `412 version_conflict` → serve-mode request aliases → OpenAPI
   request-schema validation `422 validation_failed` (path in the
-  message and `field`) → handler → OpenAPI response-schema
+  message and `field`) → fake-mode scripted response if one is
+  queued for the route (consumed once; a scripted success is
+  stored for idempotency replay) → handler → OpenAPI response-schema
   validation (`503 store_unavailable` with the schema path when a
   handler-returned body is invalid; `304` exempt) → store
   idempotency record on `<400`. Unknown route `404 not_found`;
@@ -71,6 +81,22 @@ runtime/
   `503 store_unavailable`. JSON responses always
   `Content-Type: application/json`; board ETag is the quoted
   global revision and honors `If-None-Match` with `304`.
+- **Fake controls** (`fake.mjs`, NOT-1652): `PUT /__fake/state`
+  schema-validates against `FakeStateRequest` (invalid state is
+  `400 validation_failed` and leaves the repo untouched), then
+  loads write-for-write; `DELETE /__fake/state` clears repo,
+  scripts and recordings; `POST /__fake/script` queues a scripted
+  response by route string, `{method,path}`, or `{match:{...}}`,
+  validating the documented status and response body at queue
+  time (`400` with `/match`, `/match/path` or `/respond/status`);
+  `GET /__fake/requests` returns the recording. In fake mode every
+  dispatched request is recorded (method, path, first-value query,
+  redacted authorization + idempotency/if-match headers, body,
+  status, operation_id); successful control calls are not
+  recorded. Serve mode rejects every `/__fake/*` call with
+  `404 not_found` "fake control API is disabled" and records
+  nothing. Fake state is a separate module so domain handler
+  modules stay independently registerable in the registry.
 - **Repository** (`repository.mjs`): the `REPOSITORY_METHODS`
   interface mirrors `src/quest_service/repository.py`, including
   the additive claim-delete and routine methods.
@@ -80,6 +106,33 @@ runtime/
   `mergeObjectiveFields`, and `atomic(fn)` transactions that roll
   back all writes, events, and the revision on any exception or
   on the injected `failNextCommit` failure. Synchronous API.
+- **SQLite repository** (`sqlite_repository.mjs`, NOT-1651): the
+  `node:sqlite` adapter behind the same interface. It opens
+  existing quest databases written by
+  `src/quest_service/sqlite_repository.py` in place — same tables,
+  same record JSON, same ordered migrations (`schema_migrations`
+  1–3, applied in place on older files). New writes follow the
+  memory adapter's revision allocation (one per write); pre-port
+  rows are read back verbatim, and event `seq` is guarded by
+  `max(seq)+1` so the old writer's grouped-atomic events (seq
+  ahead of the meta revision) never collide. One known divergence
+  from memory, inherited from the Python pair: `putResult` stamps
+  `revision` but no synthesized `version` (the `results` table has
+  no version column). An applied migration version outside 1–3 (or
+  a non-contiguous set, or quest tables without the ledger) is
+  refused with `UnsupportedSchemaError` before any write, leaving
+  rows and revision untouched. `backup(dest)` is an online
+  consistent copy via `VACUUM INTO` (reads committed WAL state;
+  `node:sqlite` exposes no backup API in Node 22.14), returns the
+  copy's revision, and refuses to overwrite the source file — by
+  file identity (device+inode/realpath), so symlink, hardlink and
+  symlinked-directory aliases of the source are refused too. The
+  copy is built and verified at a temporary path in the destination
+  directory and renamed into place only on success, so a failed
+  backup leaves the previous backup at the destination intact.
+  `close()` makes every access throw `StoreUnavailable` (the HTTP
+  layer surfaces it as `503 store_unavailable`); `reopen()` recovers
+  the same revision.
 - **Clock**: injected `PTClock` (system time in
   America/Los_Angeles) or `FixedClock` for deterministic tests;
   `nowIso()`/`todayIso()` mirror `clock.py` formats.
@@ -141,27 +194,37 @@ Bearer secrets are stored only as `_secret` and stripped from
 every response record (`clean()`), token lookup rejects revoked
 tokens, write tokens without a session cannot drive objective
 transitions, and body-supplied `session`/`raised_in` are refused
-before dispatch. Seeded fixture tokens are synthetic test
-credentials only. The server binds loopback by default in both
-bins and in the test harness.
+before dispatch. Fake request recording stores
+`Bearer <redacted>`, never a secret. Seeded fixture tokens are
+synthetic test credentials only. The server binds loopback by
+default in both bins and in the test harness; fake controls
+exist only in fake mode.
 
 ## Running
 
 ```sh
 node --test runtime/test/contract.test.mjs
+<<<<<<< HEAD
 node --test runtime/test/work.test.mjs
+=======
+node --test runtime/test/http.test.mjs
+>>>>>>> origin/main
 node --test runtime/test/repository-conformance.test.mjs
+node --test runtime/test/store.test.mjs
 # or: cd runtime && npm test
 
 node runtime/bin/quest-service.mjs fake --port 8765   # seeds two-leaders
+node runtime/bin/quest-service.mjs serve --db quest-service.db --port 1913
+node runtime/bin/quest-service.mjs backup --db quest-service.db --out backup.db
 node runtime/bin/quest.mjs goals list --leader mara --token qs-fixture-mara-read
 printf '{"schema":"agent-result/1","run":"r1","status":"complete","summary":"ok"}' \
   | node runtime/bin/quest.mjs result submit --check
 ```
 
-`serve` currently boots over the memory adapter; `--db` is parsed
-for CLI compatibility and noted on stderr until the `node:sqlite`
-adapter lands. Routine ticking is likewise a follow-up.
+`serve` boots over the `node:sqlite` store when `--db` (or
+`QUEST_SERVICE_DB`) is given and over memory otherwise; `fake`
+always boots over seeded memory, as in Python. Routine ticking
+is likewise a follow-up.
 
 ## Tests and evidence
 
@@ -183,6 +246,7 @@ Python serve handlers seeded the same way); HTTP cases compare
 status, headers, and exact JSON, CLI cases compare exit codes and
 exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
+<<<<<<< HEAD
 from the Python baseline arrays. Baseline run before this
 ticket: 14 tests pass (13 contract scenarios, incl.
 serve-projection and response-validation regressions, +
@@ -199,7 +263,36 @@ with focus/ties/auto-start, groups and stale flags, live
 board ETag/signal/unlinked reads, and single-transaction
 consistency under a mid-read write. Admission-write cases in
 the Python suite stay with the stubbed lifecycle ticket.
+=======
+from the Python baseline arrays.
+
+`http.test.mjs` (NOT-1652) holds 12 focused loopback scenarios
+replaying `test_quest_service.py` transport cases: (1) fake
+state load + schema-invalid refusal, (2) scripted responses
+across template/concrete/result/sub-action routes, consumed
+once, scripted success replayed from the idempotency store,
+(3) script queue validation, (4) request recording, (5) unknown
+routes, (6) malformed bodies, (7) pagination/filtering + board
+ETag, (8) scopes and form limits, (9) revoked access,
+(10) session/immutable-field/stale-version refusals leaving
+state unchanged, (11) idempotency replay/conflict with
+independent-entity commits, (12) serve-mode rejection of fake
+controls. Current run: 26 tests pass (13 contract scenarios +
+12 HTTP transport scenarios + 1 ported conformance suite).
+>>>>>>> origin/main
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is
-asserted by scenario 10.
+asserted by scenario 10. The store suite is now `ported` to
+`store.test.mjs` (NOT-1651, 10 scenarios): a synthetic pre-port
+database is generated with the Python writer in the test only and
+read back verbatim in Node (all tables, closed rows, event
+cursors); Node writes survive restart and a Python reopen; the
+conformance op script matches memory (results `version`
+normalized, as documented above); mid-transaction and injected
+commit failures roll back with single-commit retries; a future
+schema version and a non-database file are refused without
+touching rows; a v1-only file migrates in place; an online
+backup taken over uncheckpointed WAL writes restores the same
+revision; the real `serve --db` / `backup` CLI round-trips; and a
+closed store surfaces `503 store_unavailable` until `reopen()`.
