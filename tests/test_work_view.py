@@ -381,7 +381,106 @@ class TestWorkView(ServeCase):
         self.assertEqual(0, self.cand(w, "mara/O1")["tier"])
         self.assertIsNone(self.cand(w, "mara/O1")["assigned_client"],
                           "a handle row takes no client")
-        self.assertEqual(0, self.cand(w, "mara/O2")["tier"])
+        # NOT-1623: an overdue but otherwise ordinary active item keeps
+        # its normal (unfocused) tier; it stays visible in due_checks.
+        self.assertEqual(3, self.cand(w, "mara/O2")["tier"])
+
+    def test_due_waiting_objectives_are_due_checks_not_fresh_candidates(self):
+        # NOT-1621: a past check date makes a waiting objective a due
+        # follow-up, not fresh work.  The tier-0 due exception must not
+        # bypass the status gate (status "waiting", even with an explicit
+        # waiting_on "none") or the waiting gate (waiting_on "other").
+        self.add_goal(extra={"confirmed": "2026-01-01"},
+                      review_date="2026-02-01")
+        self.add_quest()  # mara/G1/Q1, active under the confirmed goal
+        under_quest = {"goal_id": "mara/G1", "quest": "mara/G1/Q1",
+                       "action_class": "internal"}
+        self.add_obj("mara/Owait-none", status="waiting", waiting_on="none",
+                     check_by="2026-01-19", title="Waiting on nobody",
+                     **under_quest)
+        self.add_obj("mara/Owait-other", status="waiting", waiting_on="other",
+                     check_by="2026-01-18", title="Waiting on another party",
+                     **under_quest)
+        # An active other-wait whose check is due is a handle row, still
+        # not fresh work (parity R18/R31): no auto start, no client, and
+        # no planned/left-to-do mark.
+        self.add_obj("mara/Odue-other", status="active", waiting_on="other",
+                     check_by="2026-01-18", title="Due other wait",
+                     **under_quest)
+        # Controls: a future check is not due, eligible active work is a
+        # fresh candidate, and review stays a returned handle row.
+        self.add_obj("mara/Ofuture-wait", status="waiting",
+                     waiting_on="other", check_by="2026-02-01",
+                     title="Not yet due", **under_quest)
+        self.add_obj("mara/Oeligible", status="active", waiting_on="none",
+                     check_by=None, title="Fresh eligible work",
+                     **under_quest)
+        self.add_obj("mara/Oreview", status="review", waiting_on="owner",
+                     ask="Please verify the fixture outcome",
+                     check_by="2026-01-19", title="Returned for review",
+                     **under_quest)
+        self.add_attempt("mara/Oreview", "mara/Oreview/A1", "due-review-run")
+        self.signal("run", "due-review-run", {"state": "complete"})
+        self.add_result("due-review-run")
+
+        w = self.work()
+        due_ids = [o["id"] for o in w["due_checks"]]
+        cand_ids = self.cand_ids(w)
+        left_to_do = [e["objective_id"] for e in w["groups"]["left-to-do"]]
+        # A candidate-based board reader infers planned/fresh work from
+        # fresh candidates (left-to-do); due follow-ups must not be there.
+        planned_ids = set(left_to_do) | {
+            c["objective_id"] for c in w["candidates"]
+            if c.get("action") == "start"}
+
+        for oid in ("mara/Owait-none", "mara/Owait-other", "mara/Odue-other"):
+            self.assertIn(oid, due_ids, f"{oid} due follow-up must stay visible")
+            self.assertNotIn(oid, planned_ids,
+                             f"{oid} must not be inferred planned/fresh")
+            self.assertNotIn(oid, left_to_do)
+        for oid in ("mara/Owait-none", "mara/Owait-other"):
+            self.assertNotIn(oid, cand_ids,
+                             f"{oid} status waiting must not be a candidate")
+        self.assertTrue(any("status waiting is not a fresh start" in r
+                            for r in self.blocked_reasons(w, "mara/Owait-none")),
+                        self.blocked_reasons(w, "mara/Owait-none"))
+        self.assertTrue(any("waiting_on: other" in r
+                            for r in self.blocked_reasons(w, "mara/Owait-other")),
+                        self.blocked_reasons(w, "mara/Owait-other"))
+        due_other = self.cand(w, "mara/Odue-other")
+        if due_other is not None:  # tier-0 handle row, never fresh work
+            self.assertEqual(0, due_other["tier"])
+            self.assertEqual("handle", due_other.get("action"))
+            self.assertFalse(due_other["auto"], due_other)
+            self.assertIsNone(due_other["assigned_client"], due_other)
+
+        # Controls.
+        self.assertNotIn("mara/Ofuture-wait", due_ids)
+        self.assertNotIn("mara/Ofuture-wait", cand_ids)
+        eligible = self.cand(w, "mara/Oeligible")
+        self.assertIsNotNone(eligible)
+        self.assertTrue(eligible["auto"], eligible)
+        self.assertIn("mara/Oeligible", left_to_do)
+        self.assertIn("mara/Oreview", [o["id"] for o in w["returned"]])
+        review = self.cand(w, "mara/Oreview")
+        self.assertIsNotNone(review)
+        self.assertEqual(0, review["tier"])
+        self.assertFalse(review["auto"], review)
+        self.assertNotIn("mara/Oreview", left_to_do)
+
+        # Fresh (automatic) dispatch cannot bypass a wait.
+        for oid in ("mara/Owait-none", "mara/Owait-other", "mara/Odue-other",
+                    "mara/Ofuture-wait"):
+            st, body = self.create_attempt(oid)
+            self.assertEqual(422, st, (oid, body))
+            self.assertEqual("not_auto_startable", body.get("code"), (oid, body))
+        st, body = self.create_attempt("mara/Oeligible")
+        self.assertEqual(201, st, body)
+
+        # No due follow-up disappears after the refused dispatches.
+        w_after = self.work()
+        for oid in ("mara/Owait-none", "mara/Owait-other", "mara/Odue-other"):
+            self.assertIn(oid, [o["id"] for o in w_after["due_checks"]])
 
     def test_review_without_result_then_current_result_returned_once(self):
         self.add_obj("mara/O1", status="review", waiting_on="owner",
@@ -778,19 +877,86 @@ class TestWorkView(ServeCase):
                      client="codex", title="Early id", **unfocused)
         w = self.work()
         order = self.cand_ids(w)
-        # within tier 0 the documented date order applies: the due check
-        # (2026-01-19) precedes the return (goal review date 2026-03-01)
+        # NOT-1623: the overdue ordinary active item (waiting_on none)
+        # keeps its normal tier 3 instead of jumping to tier 0, so the
+        # return leads, then uptime, then focused quests in focus order,
+        # then the tier-3 rest in date order (Odue's 2026-01-19 first).
         self.assertEqual(
-            ["mara/Odue", "mara/Orev", "mara/Oup", "mara/Of2", "mara/Of1",
+            ["mara/Orev", "mara/Oup", "mara/Of2", "mara/Of1", "mara/Odue",
              "mara/2026-01-02-aearly", "mara/2026-01-05-zlate"], order, order)
         tiers = {c["objective_id"]: c["tier"] for c in w["candidates"]}
-        self.assertEqual([0, 0, 1, 2, 2, 3, 3],
+        self.assertEqual([0, 1, 2, 2, 3, 3, 3],
                          [tiers[i] for i in order])
         # capped codex: specific codex falls back to cursor; any -> claude
         self.assertEqual("cursor", self.cand(w, "mara/2026-01-02-aearly")["assigned_client"])
         self.assertEqual("claude", self.cand(w, "mara/2026-01-05-zlate")["assigned_client"])
         for _ in range(9):  # ten identical reads in total
             self.assertEqual(order, self.cand_ids(self.work()))
+
+    def test_overdue_active_items_keep_normal_tier_review_first(self):
+        # NOT-1623, fixed clock NOW=2026-01-20: a review precedes a
+        # focused active item with an old check, which precedes an
+        # unfocused active item with an even earlier check — matching
+        # the files ranking (R31), not a blanket past-check promotion.
+        self.add_goal("mara/G1", priority=1, review_date="2026-03-01")
+        self.add_quest("mara/G1/Qf")
+        self.add_quest("mara/G1/Qu")
+        self.repo.set_focus("mara", ["mara/G1/Qf"])
+        focused = {"goal_id": "mara/G1", "quest": "mara/G1/Qf"}
+        unfocused = {"goal_id": "mara/G1", "quest": "mara/G1/Qu"}
+        self.add_obj("mara/Orev", status="review", waiting_on="owner",
+                     title="Returned", **unfocused)
+        self.add_attempt("mara/Orev", "mara/Orev/A1", "tier-review-run")
+        self.signal("run", "tier-review-run", {"state": "complete"})
+        self.add_result("tier-review-run")
+        self.add_obj("mara/Ofocused-old", check_by="2026-01-10",
+                     title="Focused overdue", **focused)
+        self.add_obj("mara/Ounfocused-old", check_by="2026-01-05",
+                     title="Unfocused overdue", **unfocused)
+        # non-due controls: future checks stay in their normal tiers too
+        self.add_obj("mara/Ofocused-future", check_by="2026-02-01",
+                     title="Focused not due", **focused)
+        self.add_obj("mara/Ounfocused-future", check_by="2026-02-01",
+                     title="Unfocused not due", **unfocused)
+        # stable tie pair: same tier and check_by; oldest ID date wins
+        self.add_obj("mara/2026-01-09-ztie", check_by="2026-02-10",
+                     title="Tie late id", **unfocused)
+        self.add_obj("mara/2026-01-02-atie", check_by="2026-02-10",
+                     title="Tie early id", **unfocused)
+        w = self.work()
+        order = self.cand_ids(w)
+        self.assertEqual(
+            ["mara/Orev", "mara/Ofocused-old", "mara/Ofocused-future",
+             "mara/Ounfocused-old", "mara/Ounfocused-future",
+             "mara/2026-01-02-atie", "mara/2026-01-09-ztie"], order, order)
+        tiers = {c["objective_id"]: c["tier"] for c in w["candidates"]}
+        self.assertEqual([0, 2, 2, 3, 3, 3, 3], [tiers[i] for i in order])
+        # overdue checks are still visible as due checks (and only those)
+        due_ids = [o["id"] for o in w["due_checks"]]
+        self.assertIn("mara/Ofocused-old", due_ids)
+        self.assertIn("mara/Ounfocused-old", due_ids)
+        self.assertNotIn("mara/Ofocused-future", due_ids)
+        self.assertNotIn("mara/Ounfocused-future", due_ids)
+        self.assertIn("mara/Orev", [o["id"] for o in w["returned"]])
+        # repeating GET /work preserves the order as served, no resorting
+        for _ in range(3):
+            self.assertEqual(order, self.cand_ids(self.work()))
+
+    def test_due_wait_keeps_tier0_handle_future_wait_blocked(self):
+        # Files R18/R31 control: a due *waiting* item is a tier-0 handle
+        # row; the same wait with a future check is not due and blocks.
+        self.add_obj("mara/Odue-wait", waiting_on="other",
+                     check_by="2026-01-20", title="Due wait")
+        self.add_obj("mara/Ofuture-wait", waiting_on="other",
+                     check_by="2026-01-21", title="Future wait")
+        self.add_obj("mara/Ofresh", title="Fresh work")
+        w = self.work()
+        self.assertEqual(0, self.cand(w, "mara/Odue-wait")["tier"])
+        self.assertIn("mara/Odue-wait", [o["id"] for o in w["due_checks"]])
+        self.assertNotIn("mara/Ofuture-wait", self.cand_ids(w))
+        self.assertTrue(any("other" in r
+                            for r in self.blocked_reasons(w, "mara/Ofuture-wait")))
+        self.assertIn("mara/Ofresh", self.cand_ids(w))
 
     def test_work_view_shape_no_quarantine_quest_close_empty(self):
         self.add_obj("mara/O1")

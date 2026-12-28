@@ -559,7 +559,16 @@ class ServeHandlers:
         if obj.get("status") == "review":
             return 0
         check_by = obj.get("check_by")
-        if check_by and str(check_by)[:10] <= ctx.today:
+        waiting_on = obj.get("waiting_on")
+        waiting = str(waiting_on).strip().lower() if waiting_on is not None else None
+        # NOT-1623: a merely overdue ordinary active item (waiting_on
+        # none) keeps its normal ranking tier below (uptime/focused/
+        # rest); a past check alone does not promote it to tier 0.  It
+        # remains visible in due_checks, which is computed separately.
+        # Only a due *waiting* item becomes a tier-0 handle row (files
+        # R18/R31: due other-wait with no live run), as does a return.
+        if check_by and str(check_by)[:10] <= ctx.today \
+                and waiting not in (None, "", "none"):
             return 0
         if self._is_uptime(obj):
             return 1
@@ -638,15 +647,26 @@ class ServeHandlers:
         tier = self._tier(ctx, obj, focus)
         due = bool(obj.get("check_by") and str(obj.get("check_by"))[:10] <= ctx.today)
         is_review = status == "review"
+        waiting_on = obj.get("waiting_on")
+        is_waiting = waiting_on not in (None, "none")
+        # A due active other-wait is a tier-0 follow-up to handle (parity
+        # R18/R31), not fresh work: it may stay a ranked handle row, but
+        # below it takes no client, never auto-starts, and getWork keeps
+        # it out of the planned left-to-do group.  Due-ness never turns a
+        # non-active (e.g. status "waiting") objective into a candidate:
+        # the status gate applies to due items exactly as to future ones,
+        # even when waiting_on is explicitly "none".  Only review keeps
+        # the return-to-handle bypass of both gates.
+        due_handle = bool(due and status == "active" and is_waiting)
+        handle = bool(is_review or due_handle)
 
-        if not (tier == 0 and (is_review or due)):
+        if not is_review:
             if status != "active":
                 if status not in ("hold", "done", "canceled"):
                     block("not_auto_startable",
                           f"status {status} is not a fresh start")
-            if obj.get("waiting_on") not in (None, "none"):
-                block("not_auto_startable",
-                      f"waiting_on: {obj.get('waiting_on')}")
+            if is_waiting and not due_handle:
+                block("not_auto_startable", f"waiting_on: {waiting_on}")
 
         # skip for today's PT date: bool skip, or dated skip facts in extra
         extra = obj.get("extra") or {}
@@ -711,8 +731,12 @@ class ServeHandlers:
             auto_reasons.append("auto-start stopped")
         if is_review:
             auto_reasons.append("status review is returned to handle")
+        if due_handle:
+            auto_reasons.append(f"waiting_on: {waiting_on} (due check to handle)")
         assigned = self._assigned_client(ctx, obj, tier)
-        if assigned is None and not (tier == 0 and is_review):
+        if handle:
+            assigned = None
+        if assigned is None and not handle:
             auto_reasons.append("no client available")
 
         if tier == 0 and is_review:
@@ -730,6 +754,8 @@ class ServeHandlers:
             "blockers": blockers,
             "tier": tier,
             "reason": reason,
+            "action": "handle" if handle else "start",
+            "handle": handle,
             "assigned_client": assigned,
             "auto": not auto_reasons,
             "auto_reasons": auto_reasons,
@@ -866,6 +892,7 @@ class ServeHandlers:
                     "id": o["id"], "objective_id": o["id"],
                     "objective": _clean(o),
                     "tier": ev["tier"], "reason": ev["reason"],
+                    "action": ev.get("action", "start"),
                     "reasons": [ev["reason"]],
                     "assigned_client": ev["assigned_client"],
                     "client": ev["assigned_client"],
@@ -927,7 +954,13 @@ class ServeHandlers:
         groups = {
             "needs-me": group(needs_me),
             "in-flight": group(in_flight),
-            "left-to-do": group([ectx.by_id[c["objective_id"]] for c in candidate_entries]),
+            # left-to-do is the planned/fresh-work mark: tier-0 handle
+            # rows (review returns and due waiting follow-ups) keep their
+            # returned/due_checks/needs-me marks instead of being
+            # presented as planned fresh work.
+            "left-to-do": group([ectx.by_id[c["objective_id"]]
+                                 for c in candidate_entries
+                                 if c.get("action") != "handle"]),
             "needs-verification": group(
                 [o for o in open_visible if o.get("status") == "review"]),
         }
