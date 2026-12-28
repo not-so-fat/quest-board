@@ -692,6 +692,18 @@ function createAttemptRecord(repo, clock, obj, kind, run, extra = null) {
 }
 
 function takeClaims(repo, clock, obj, attempt, keys, extra = null) {
+  // Write-site guard (defense in depth behind the admission checks):
+  // never upsert-replace another objective's live claim. Automatic
+  // admission passes no override, so a requested body.key naming a
+  // foreign live key is refused here even if a caller-side check is
+  // bypassed; the manual path's explicit override_reason remains the
+  // only escape (work.py parity). String-normalized via
+  // findClaimConflict, so a numeric stored key cannot be replaced by
+  // a string request (or vice versa) at the store layer.
+  if (!extra?.override_reason) {
+    const conflict = findClaimConflict(repo, clock, obj, keys);
+    if (conflict) throwKeyConflict(conflict);
+  }
   const out = [];
   for (const k of keys) {
     out.push(repo.upsertClaim({

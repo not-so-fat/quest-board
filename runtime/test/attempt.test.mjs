@@ -29,8 +29,10 @@ function objective(oid, over = {}) {
   };
 }
 
-async function setup() {
-  const svc = await startService({ mode: 'serve', clock: new FixedClock(NOW) });
+async function setup(repoArg = null) {
+  const svc = await startService({
+    mode: 'serve', clock: new FixedClock(NOW), ...(repoArg ? { repo: repoArg } : {}),
+  });
   const { repo } = svc;
   const token = (id, secret, leader, scopes, session) => repo.putToken({
     id, leader, label: id, scopes, session, run: null, revoked: false,
@@ -583,4 +585,77 @@ test('12 attempt transitions are scoped to the path leader: a foreign leader can
     assert.equal(ok.body.state, 'failed');
     assert.equal(h.repo.getClaim('k-jin'), null);
   } finally { await h.svc.close(); }
+});
+
+test('13 automatic requested key cannot replace a live foreign claim (numeric key, SQLite store)', async () => {
+  // Memory adapter, string-vs-numeric: Jin holds key 789 (number) via
+  // his declared keys; Mara's automatic request for the string '789'
+  // must be refused before any write, whatever the stored key type.
+  const h = await setup();
+  try {
+    h.addObj('jin/O1', {
+      session: JIN_SESS, raised_in: JIN_SESS, keys: [789], title: 'Jin numeric work',
+    });
+    // Note: no status assert on Jin's numeric-key claim itself — the
+    // manual response carries the numeric key, which response-schema
+    // validation surfaces as 503 after the write (existing behavior,
+    // cf. test 11's jin/O6); the recorded claim is what matters here.
+    const jinClaim = await h.claim('jin/O1', { leader: 'jin', token: 't-jin-write' });
+    void jinClaim;
+    const jinAttemptId = h.repo.listClaims()
+      .find((c) => String(c.key) === '789' && c.objective_id === 'jin/O1')?.attempt_id;
+    assert.ok(jinAttemptId, 'Jin numeric claim recorded with attempt');
+    assert.ok(
+      h.repo.listClaims().some((c) => String(c.key) === '789' && c.objective_id === 'jin/O1'),
+      'Jin numeric claim recorded',
+    );
+    h.addObj('mara/O1', { keys: [], title: 'Mara no-key work' });
+    const res = await h.createAttempt('mara/O1', { body: { key: '789' } });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+    assert.equal(res.body.code, 'key_conflict');
+    assert.ok(res.body.message.includes('jin/O1'), res.body.message);
+    const held = h.repo.listClaims().find((c) => String(c.key) === '789');
+    assert.equal(held.objective_id, 'jin/O1', 'live numeric claim not replaced');
+    assert.equal(held.attempt_id, jinAttemptId, 'live numeric claim attempt not replaced');
+    assert.equal(h.repo.getAttempt(jinAttemptId).state, 'pending', 'Jin attempt still pending');
+    assert.equal(h.repo.listAttempts('mara/O1').length, 0, 'refused admission created no attempt');
+    assert.equal(
+      h.repo.listClaims().filter((c) => c.objective_id === 'mara/O1').length, 0,
+      'refused admission wrote no claims',
+    );
+  } finally { await h.svc.close(); }
+
+  // SQLite adapter (TEXT primary key): the reviewer's exact scenario —
+  // Mara submits body.key='shared' for a keyless objective while Jin's
+  // manual pending attempt holds 'shared'. The upsert at the store
+  // layer must never replace Jin's claim.
+  const { SqliteRepository } = await import('../src/sqlite_repository.mjs');
+  const sqliteRepo = new SqliteRepository(':memory:');
+  const hs = await setup(sqliteRepo);
+  try {
+    hs.addObj('jin/O1', {
+      session: JIN_SESS, raised_in: JIN_SESS, keys: ['shared'], title: 'Jin shared work',
+    });
+    const jinClaim = await hs.claim('jin/O1', { leader: 'jin', token: 't-jin-write' });
+    assert.equal(jinClaim.status, 200, JSON.stringify(jinClaim.body));
+    const jinAttemptId = jinClaim.body.attempt_id;
+    assert.equal(hs.repo.getClaim('shared').attempt_id, jinAttemptId);
+    hs.addObj('mara/O1', { keys: [], title: 'Mara no-key work' });
+    const res = await hs.createAttempt('mara/O1', { body: { key: 'shared' } });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+    assert.equal(res.body.code, 'key_conflict');
+    assert.ok(res.body.message.includes('shared'), res.body.message);
+    const held = hs.repo.getClaim('shared');
+    assert.equal(held.objective_id, 'jin/O1', 'SQLite live claim not replaced');
+    assert.equal(held.attempt_id, jinAttemptId, 'SQLite live claim attempt not replaced');
+    assert.equal(hs.repo.getAttempt(jinAttemptId).state, 'pending', 'Jin attempt still pending');
+    assert.equal(hs.repo.listAttempts('mara/O1').length, 0, 'refused admission created no attempt');
+    assert.equal(
+      hs.repo.listClaims().filter((c) => c.objective_id === 'mara/O1').length, 0,
+      'refused admission wrote no claims',
+    );
+  } finally {
+    await hs.svc.close();
+    sqliteRepo.close();
+  }
 });
