@@ -285,6 +285,100 @@ class TestWorkView(ServeCase):
                           "a handle row takes no client")
         self.assertEqual(0, self.cand(w, "mara/O2")["tier"])
 
+    def test_due_waiting_objectives_are_due_checks_not_fresh_candidates(self):
+        # NOT-1621: a past check date makes a waiting objective a due
+        # follow-up, not fresh work.  The tier-0 due exception must not
+        # bypass the status gate (status "waiting", even with an explicit
+        # waiting_on "none") or the waiting gate (waiting_on "other").
+        self.add_goal(extra={"confirmed": "2026-01-01"},
+                      review_date="2026-02-01")
+        self.add_quest()  # mara/G1/Q1, active under the confirmed goal
+        under_quest = {"goal_id": "mara/G1", "quest": "mara/G1/Q1",
+                       "action_class": "internal"}
+        self.add_obj("mara/Owait-none", status="waiting", waiting_on="none",
+                     check_by="2026-01-19", title="Waiting on nobody",
+                     **under_quest)
+        self.add_obj("mara/Owait-other", status="waiting", waiting_on="other",
+                     check_by="2026-01-18", title="Waiting on another party",
+                     **under_quest)
+        # An active other-wait whose check is due is a handle row, still
+        # not fresh work (parity R18/R31): no auto start, no client, and
+        # no planned/left-to-do mark.
+        self.add_obj("mara/Odue-other", status="active", waiting_on="other",
+                     check_by="2026-01-18", title="Due other wait",
+                     **under_quest)
+        # Controls: a future check is not due, eligible active work is a
+        # fresh candidate, and review stays a returned handle row.
+        self.add_obj("mara/Ofuture-wait", status="waiting",
+                     waiting_on="other", check_by="2026-02-01",
+                     title="Not yet due", **under_quest)
+        self.add_obj("mara/Oeligible", status="active", waiting_on="none",
+                     check_by=None, title="Fresh eligible work",
+                     **under_quest)
+        self.add_obj("mara/Oreview", status="review", waiting_on="owner",
+                     ask="Please verify the fixture outcome",
+                     check_by="2026-01-19", title="Returned for review",
+                     **under_quest)
+
+        w = self.work()
+        due_ids = [o["id"] for o in w["due_checks"]]
+        cand_ids = self.cand_ids(w)
+        left_to_do = [e["objective_id"] for e in w["groups"]["left-to-do"]]
+        # A candidate-based board reader infers planned/fresh work from
+        # fresh candidates (left-to-do); due follow-ups must not be there.
+        planned_ids = set(left_to_do) | {
+            c["objective_id"] for c in w["candidates"]
+            if c.get("action") == "start"}
+
+        for oid in ("mara/Owait-none", "mara/Owait-other", "mara/Odue-other"):
+            self.assertIn(oid, due_ids, f"{oid} due follow-up must stay visible")
+            self.assertNotIn(oid, planned_ids,
+                             f"{oid} must not be inferred planned/fresh")
+            self.assertNotIn(oid, left_to_do)
+        for oid in ("mara/Owait-none", "mara/Owait-other"):
+            self.assertNotIn(oid, cand_ids,
+                             f"{oid} status waiting must not be a candidate")
+        self.assertTrue(any("status waiting is not a fresh start" in r
+                            for r in self.blocked_reasons(w, "mara/Owait-none")),
+                        self.blocked_reasons(w, "mara/Owait-none"))
+        self.assertTrue(any("waiting_on: other" in r
+                            for r in self.blocked_reasons(w, "mara/Owait-other")),
+                        self.blocked_reasons(w, "mara/Owait-other"))
+        due_other = self.cand(w, "mara/Odue-other")
+        if due_other is not None:  # tier-0 handle row, never fresh work
+            self.assertEqual(0, due_other["tier"])
+            self.assertEqual("handle", due_other.get("action"))
+            self.assertFalse(due_other["auto"], due_other)
+            self.assertIsNone(due_other["assigned_client"], due_other)
+
+        # Controls.
+        self.assertNotIn("mara/Ofuture-wait", due_ids)
+        self.assertNotIn("mara/Ofuture-wait", cand_ids)
+        eligible = self.cand(w, "mara/Oeligible")
+        self.assertIsNotNone(eligible)
+        self.assertTrue(eligible["auto"], eligible)
+        self.assertIn("mara/Oeligible", left_to_do)
+        self.assertIn("mara/Oreview", [o["id"] for o in w["returned"]])
+        review = self.cand(w, "mara/Oreview")
+        self.assertIsNotNone(review)
+        self.assertEqual(0, review["tier"])
+        self.assertFalse(review["auto"], review)
+        self.assertNotIn("mara/Oreview", left_to_do)
+
+        # Fresh (automatic) dispatch cannot bypass a wait.
+        for oid in ("mara/Owait-none", "mara/Owait-other", "mara/Odue-other",
+                    "mara/Ofuture-wait"):
+            st, body = self.create_attempt(oid)
+            self.assertEqual(422, st, (oid, body))
+            self.assertEqual("not_auto_startable", body.get("code"), (oid, body))
+        st, body = self.create_attempt("mara/Oeligible")
+        self.assertEqual(201, st, body)
+
+        # No due follow-up disappears after the refused dispatches.
+        w_after = self.work()
+        for oid in ("mara/Owait-none", "mara/Owait-other", "mara/Odue-other"):
+            self.assertIn(oid, [o["id"] for o in w_after["due_checks"]])
+
     def test_session_scope_unknown_never_released_blank_main_only(self):
         self.signal("session", MAIN, {"state": "live", "main": True})
         self.add_obj("mara/O1", session=SIDE, title="Side session work")
