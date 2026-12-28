@@ -37,6 +37,13 @@ else
   fail "owner-free scan"
 fi
 
+echo "== security-review history scan =="
+if bash tests/security-review-scan.sh; then
+  ok "security-review scan: recorded scope matches full history"
+else
+  fail "security-review history scan"
+fi
+
 echo "== CI reuse guard fixtures =="
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/run-tests.XXXXXX")" || exit 2
 trap 'rm -rf "$WORK"' EXIT
