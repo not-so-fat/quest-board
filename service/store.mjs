@@ -730,13 +730,10 @@ export class QuestStore {
         merged.flagged = false;
         merged.closed_at = now;
       }
-      merged.grade_count = this._gradeCount(leader, targetQuestId) + g.graded
-        - (this._gradeCount(leader, targetQuestId) > 0 && g.graded > 0 ? 0 : 0);
-      // grade_count recomputed after grading inserts below; fix post-insert:
       const updated = this._update(leader, "quest", merged, now);
       merged.grade_count = this._gradeCount(leader, targetQuestId);
       updated.grade_count = merged.grade_count;
-      // persist corrected grade_count without version bump semantics mattering
+      // persist the post-grading count in the same transaction
       this.db.prepare("UPDATE entities SET data_json=? WHERE leader=? AND kind='quest' AND id=?")
         .run(JSON.stringify({ ...JSON.parse(this._row(leader, "quest", targetQuestId).data_json), grade_count: merged.grade_count }), leader, targetQuestId);
       updated.evidence = merged.evidence;

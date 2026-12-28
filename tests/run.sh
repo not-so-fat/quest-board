@@ -19,6 +19,17 @@ else
   fail "unit tests"
 fi
 
+echo "== quest-service tests =="
+if command -v node >/dev/null 2>&1; then
+  if node --test tests/service.test.mjs; then
+    ok "quest-service tests"
+  else
+    fail "quest-service tests"
+  fi
+else
+  echo "note: node not found; skipping quest-service tests (CI pins Node via .node-version)"
+fi
+
 echo "== owner-free scan =="
 if bash tests/owner-free.sh; then
   ok "owner-free scan"

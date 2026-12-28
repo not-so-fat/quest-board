@@ -66,10 +66,63 @@ optional `title` and `owner`, and `goals`. Each goal has `id`,
 `done`) and a `done` list. See the schema file and
 `tests/fixtures/snapshot.json` for the full shape.
 
+## Quest service (loopback API)
+
+The quest-service is the single owner of goal, quest, objective,
+check, result, ask and answer state. It runs on loopback only
+(`127.0.0.1:1913` by default) using Node 22.23.5+ (`node:http`,
+`node:sqlite` behind a version-pinned experimental binding) with
+WAL, ordered migrations, indexed relations, an audit log, backups
+and transactional board rows: every write commits state, audit,
+idempotency record, leader revision and the materialized board row
+in one SQLite transaction, so a committed record survives restart
+and immediately changes the scoped board. There is no request-time
+leader analysis and no periodic snapshot fallback.
+
+```sh
+# Tokens: JSON mapping token -> "leader:read,write" or
+# {"leader": "...", "scopes": ["read", "write"]} (admin adds "admin").
+export QUEST_SERVICE_TOKENS='{"token1":"alice:read,write","admin1":{"leader":"*","scopes":["admin"]}}'
+node service/cli.mjs serve --host 127.0.0.1 --port 1913 --db quest-service.db
+node service/cli.mjs backup --db quest-service.db --to backup.db --journal journal.json
+node service/cli.mjs restore --from backup.db --journal journal.json
+```
+
+- `GET /v1/leaders/{leader}/board` emits `quest-board-snapshot/1`
+  (see `schema/quest-board-snapshot-1.schema.json`, preserved
+  including details, ranks, evidence and unknown signals) with a
+  revision `ETag`; `If-None-Match` answers `304`.
+- `GET` list/detail, `POST` create and `PATCH` by ID exist for all
+  seven kinds (`goals`, `quests`, `objectives`, `checks`, `results`,
+  `asks`, `answers`) under `/v1/leaders/{leader}/`. Every write —
+  direct or via `POST /v1/leaders/{leader}/transitions/{admit,update,record,answer}`
+  — goes through the same rules: blocked `depends_on`, protected
+  auto-start, invalid parent, empty owner ask, direct close and
+  invalid source/outcome are rejected without mutation.
+- Bearer tokens are scoped per leader (`read`/`write`); missing
+  token answers `401`, wrong scope or leader `403`. Writes require
+  `Idempotency-Key` (retries return the stored result once);
+  `PATCH` and existing-entity transitions require `If-Match` with
+  the leader revision (stale answers `412`). An unavailable store
+  answers `503`.
+- Admin-only imports: `POST /v1/imports` stages a complete
+  multi-leader manifest invisibly (original request bytes are kept
+  opaquely and hashed on inspect; partial and duplicate manifests
+  are rejected), `PUT /v1/imports/{id}` replaces the staged
+  manifest, `GET /v1/imports/{id}` inspects it (including history
+  and deletions), `POST /v1/imports/{id}/activate` activates the
+  whole batch atomically and replays safely, and
+  `POST /v1/imports/{id}/abort` discards it without changes.
+- The API contract is published at
+  `openapi/quest-service.openapi.json` (also served at
+  `/v1/openapi.json`) and portable fixtures live in
+  `tests/fixtures/service/`.
+
 ## Tests
 
 ```sh
-bash tests/run.sh
+bash tests/run.sh          # Python board suite + owner-free scan + (when node is present) the quest-service tests
+node --test tests/service.test.mjs   # quest-service tests only (Node 22.23.5+)
 ```
 
 Runs the unit tests on an invented-owner fixture snapshot, the
