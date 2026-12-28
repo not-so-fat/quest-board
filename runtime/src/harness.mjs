@@ -69,16 +69,14 @@ export async function startService(options = {}) {
       const res = await fetch(`${baseUrl}${path}`, {
         method,
         headers: h,
-<<<<<<< HEAD
         // A string body is sent verbatim (raw wire JSON), so tests can
         // put literals like 1.0 on the wire that a JS object cannot
         // distinguish from 1. Object bodies serialize PythonFloat /
         // BigInt values with their Python types intact (1.0, -0.0,
         // exact big ints) instead of collapsing them via JSON.stringify.
-        body: body == null ? undefined : typeof body === 'string' ? body : stringifyPreservingPythonFloats(body),
-=======
-        body: rawBody ?? (body == null ? undefined : JSON.stringify(body)),
->>>>>>> origin/main
+        // rawBody (NOT-1652 transport tests) is sent verbatim and
+        // takes precedence over both.
+        body: rawBody ?? (body == null ? undefined : typeof body === 'string' ? body : stringifyPreservingPythonFloats(body)),
       });
       const text = await res.text();
       let json = null;

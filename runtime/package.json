@@ -12,10 +12,6 @@
     "quest-service": "./bin/quest-service.mjs"
   },
   "scripts": {
-<<<<<<< HEAD
-    "test": "node --test test/contract.test.mjs test/repository-conformance.test.mjs test/import.test.mjs test/store.test.mjs"
-=======
-    "test": "node --test test/contract.test.mjs test/http.test.mjs test/repository-conformance.test.mjs test/store.test.mjs"
->>>>>>> origin/main
+    "test": "node --test test/contract.test.mjs test/http.test.mjs test/repository-conformance.test.mjs test/import.test.mjs test/store.test.mjs"
   }
 }

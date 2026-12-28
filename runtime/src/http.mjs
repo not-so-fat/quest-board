@@ -12,11 +12,8 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
-<<<<<<< HEAD
 import { parsePythonJson, pythonFloatRepr, stringifyPreservingPythonFloats } from './python-json.mjs';
-=======
 import { createFakeControl } from './fake.mjs';
->>>>>>> origin/main
 import { SchemaValidator } from './validation.mjs';
 
 export const OBJECTIVE_OPS = new Set([
@@ -269,9 +266,6 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
-<<<<<<< HEAD
-    const ctx = { params, query, body, typedBody, rawBody, token, headers, mode };
-=======
     // Fake-mode scripted responses: taken after idempotency,
     // If-Match and request validation, before the handler, exactly
     // as in Python. A scripted success is stored for idempotency
@@ -289,8 +283,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
-    const ctx = { params, query, body, token, headers, mode };
->>>>>>> origin/main
+    const ctx = { params, query, body, typedBody, rawBody, token, headers, mode };
     let result;
     try {
       result = handler(ctx);
@@ -352,43 +345,6 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       let body = {};
       let opid = null;
       try {
-<<<<<<< HEAD
-        const url = new URL(req.url, 'http://127.0.0.1');
-        const pathname = url.pathname;
-        const query = Object.fromEntries(
-          [...url.searchParams.entries()].map(([k, v]) => [k, [v]]),
-        );
-        const headers = {};
-        for (const [k, v] of Object.entries(req.headers)) headers[k.toLowerCase()] = v;
-        const method = req.method.toUpperCase();
-
-        let body = {};
-        let typedBody = body;
-        const rawBody = Buffer.concat(chunks).toString('utf8');
-        const hasBody = rawBody.length > 0;
-        if (method !== 'GET' || hasBody) {
-          if (hasBody) {
-            try {
-              const parsed = JSON.parse(rawBody);
-              body = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
-            } catch {
-              throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
-            }
-            // Typed shadow parse: identical grammar, but float
-            // literals stay Python floats (1.0, -0.0, 1e2) instead
-            // of collapsing to JS numbers, and big ints stay exact
-            // as BigInt. Handlers read the plain body; the typed
-            // body drives import staging (so staged values keep
-            // their wire types beyond original_bytes) and the
-            // idempotency hash. If the typed parser ever disagrees
-            // with JSON.parse the plain body is the fallback,
-            // never a new refusal.
-            typedBody = body;
-            try {
-              const typed = parsePythonJson(rawBody);
-              typedBody = (typed && typeof typed === 'object' && !Array.isArray(typed)) ? typed : { _value: typed };
-            } catch { /* typedBody stays the plain body */ }
-=======
         const rawBody = Buffer.concat(chunks).toString('utf8');
         const hasBody = rawBody.length > 0;
         const parseBody = () => {
@@ -398,8 +354,24 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
             return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
           } catch {
             throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
->>>>>>> origin/main
           }
+        };
+        // Typed shadow parse: identical grammar, but float
+        // literals stay Python floats (1.0, -0.0, 1e2) instead
+        // of collapsing to JS numbers, and big ints stay exact
+        // as BigInt. Handlers read the plain body; the typed
+        // body drives import staging (so staged values keep
+        // their wire types beyond original_bytes) and the
+        // idempotency hash. If the typed parser ever disagrees
+        // with JSON.parse the plain body is the fallback,
+        // never a new refusal.
+        let typedBody = body;
+        const parseTypedBody = () => {
+          if (!hasBody) return body;
+          try {
+            const typed = parsePythonJson(rawBody);
+            return (typed && typeof typed === 'object' && !Array.isArray(typed)) ? typed : { _value: typed };
+          } catch { return body; }
         };
 
         // Fake controls: dispatched before routing/auth, and a
@@ -418,6 +390,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
         if (method !== 'GET' || hasBody) {
           body = parseBody();
+          typedBody = parseTypedBody();
         }
 
         let route = null;
@@ -434,10 +407,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         for (const k of Object.keys(params)) {
           try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
         }
-<<<<<<< HEAD
         const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname, typedBody, rawBody);
-=======
-        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname);
         // Python _dispatch records the response body for a
         // successful GET and the (original) request body otherwise
         // (`body if command == "GET" else _last_body`); refusals
@@ -447,7 +417,6 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
           body: method === 'GET' ? respBody : body,
           status, operationId: opid,
         });
->>>>>>> origin/main
         send(status, status === 304 ? null : respBody, outHeaders);
       } catch (err) {
         if (err instanceof ApiError) {
