@@ -23,6 +23,7 @@ development oracles.
 runtime/
   package.json          private, type=module, bin: quest / quest-service
   bin/
+    quest                     symlink to quest.mjs (the `quest` command)
     quest.mjs           thin HTTP client CLI (exit 0/1/2 contract)
     quest-service.mjs   serve|fake server commands
   src/
@@ -33,11 +34,13 @@ runtime/
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
     validation.mjs      OpenAPI request-schema validator (port of validation.py)
+    client.mjs          QuestClient port of client.py (one method per operation)
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
   test/
     contract.test.mjs   10 focused scenarios (see below)
     repository-conformance.test.mjs   ported conformance regression
+    cli.test.mjs        NOT-1659 CLI/client replay (10 scenarios, fixture transport)
     contract-cases.json portable HTTP/CLI cases captured from Python
     suite-map.json      Python suite -> Node entry-point map
 ```
@@ -117,11 +120,25 @@ runtime/
   goal state, quest `status`/`group`/`signal_state`/`evidence`,
   objective `signal_state`, `done` summaries and the unlinked
   bucket for goal-less objectives.
-- **CLI** (`cli.mjs`): exit `0` ok (JSON on stdout), `1` refused
-  (service error JSON `{code,message,field}` on stdout), `2`
-  transport/usage/input errors (diagnostics on stderr).
-  `quest result submit --check` validates stdin/file input
-  offline against `schema/agent-result-1.schema.json`.
+- **CLI** (`cli.mjs` + `client.mjs`, NOT-1659 port of `client.py` /
+  `cli.py`): argparse-shaped scopes — globals (`--base-url`,
+  `--token`, `--token-file`, `--json`) before the group, common and
+  leaf-scoped flags after `group action`, unique-prefix abbreviations
+  and `--flag=value` supported; wire-identical requests through
+  `QuestClient` (raw slash-containing ids, Python query encoding,
+  uuid-hex auto Idempotency-Key, If-Match only where cli.py passes an
+  expected version, no body on token revoke). Token sources in
+  Python order: `--token` / `$QUEST_SERVICE_TOKEN`, overridden by a
+  plain-text `--token-file` / `$QUEST_SERVICE_TOKEN_FILE` (stripped);
+  base URL from `--base-url` / `$QUEST_SERVICE_URL` with its path
+  prefix and the Python default port 8765. Exit `0` ok (JSON on
+  stdout), `1` refused (service error JSON `{code,message,field}` on
+  stdout), `2` transport/usage/input errors (diagnostics on stderr,
+  never echoing credential values).
+  `quest result submit --check` validates stdin/file input offline
+  against `schema/agent-result-1.schema.json` with `validation.py`
+  messages; non-`--check` submission reads stdin (or `--input`) and
+  posts to `/v1/runs/{run}/result`.
 
 ## Security constraints carried to Node
 
@@ -138,6 +155,7 @@ bins and in the test harness.
 ```sh
 node --test runtime/test/contract.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
+node --test runtime/test/cli.test.mjs
 # or: cd runtime && npm test
 
 node runtime/bin/quest-service.mjs fake --port 8765   # seeds two-leaders
@@ -172,6 +190,18 @@ exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
 from the Python baseline arrays. Current run:
 12 tests pass (11 contract scenarios + ported conformance).
+
+`cli.test.mjs` (NOT-1659) replays the `test_quest_service.py` CLI
+matrix through a fixture transport: it records the exact requests
+(method, path, headers, body) the Node CLI/client emits for recorded
+responses and compares them with the Python wire shape — raw
+slash ids, query encoding, explicit/auto retry (Idempotency-Key)
+values, If-Match suppression where cli.py passes none, token
+sources, `--set`/flag body collection, result submission from
+stdin/`--input`, imports/events/claims — and compares stdout,
+stderr and exit codes for success, invalid flags, field refusals
+and unavailable service (no credentials or store warnings in
+output). Current run: 10 tests pass.
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is

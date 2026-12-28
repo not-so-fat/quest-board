@@ -8,6 +8,12 @@
       "covers": "OpenAPI walk + handler enumeration (TestOpenAPIWalk), HTTP layer auth/scope/session/idempotency/If-Match (TestHttpLayer), CLI result --check + exit codes (TestResultCheckOffline), drift enumeration (TestDrift, registry half). Fake-server scripting (TestFakeServer) is a boundary stub: scripted-response control API is not part of this slice."
     },
     {
+      "python": "tests/test_quest_service.py (CLI/client matrix)",
+      "node": "runtime/test/cli.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1659 replay of the Python CLI matrix through a fixture transport: argv scopes and invalid flags, raw-slash paths and query encoding, headers incl. retry/Idempotency-Key and If-Match rules, bodies incl. --set and special run-end/token/auto-start shapes, token sources (flag/env/plain-text token-file), result submit stdin/--check/--input, imports/events/claims, stdout/stderr/exit codes for success, field refusals and unavailable service, plus the QuestClient method-per-operation drift check."
+    },
+    {
       "python": "src/quest_service/conformance.py via tests/test_quest_service.py::TestRepository",
       "node": "runtime/test/repository-conformance.test.mjs",
       "status": "ported",

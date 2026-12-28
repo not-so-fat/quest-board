@@ -12,6 +12,6 @@
     "quest-service": "./bin/quest-service.mjs"
   },
   "scripts": {
-    "test": "node --test test/contract.test.mjs test/repository-conformance.test.mjs"
+    "test": "node --test test/contract.test.mjs test/repository-conformance.test.mjs test/cli.test.mjs"
   }
 }

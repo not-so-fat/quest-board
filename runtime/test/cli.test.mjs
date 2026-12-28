@@ -1,0 +1,454 @@
+// NOT-1659: Node `quest` client/CLI compatibility replay.
+// Replays the test_quest_service.py CLI matrix (objectives accept
+// refusal, result --check trio, transport exit 2) plus the client.py
+// wire contract through a fixture transport that records argv-level
+// requests (method, path, headers, body) and returns recorded
+// responses. Run: node --test runtime/test/cli.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runQuest } from '../src/cli.mjs';
+import { OPENAPI_PATH, compareCliResult, runCli, seedTwoLeaders, startService } from '../src/harness.mjs';
+import { loadOpenApi } from '../src/registry.mjs';
+
+const SECRET = 'supersecret-token-value';
+
+function fixtureTransport(responder) {
+  const requests = [];
+  const fetchImpl = async (url, init = {}) => {
+    const rec = {
+      url: String(url),
+      method: init.method ?? 'GET',
+      headers: { ...(init.headers ?? {}) },
+      body: init.body ?? null,
+    };
+    requests.push(rec);
+    const r = typeof responder === 'function' ? responder(rec, requests.length - 1) : responder;
+    if (r instanceof Error) throw r;
+    if (r && typeof r === 'object' && 'throw' in r) throw r.throw;
+    const status = r?.status ?? 200;
+    const text = r?.text !== undefined ? r.text : (r?.body == null ? '' : JSON.stringify(r.body));
+    return new Response(status === 204 || status === 304 ? null : text, {
+      status,
+      headers: r?.headers ?? { 'Content-Type': 'application/json' },
+    });
+  };
+  return { fetchImpl, requests };
+}
+
+async function runFixture(argv, responder, { stdinText = '', env = {} } = {}) {
+  const cap = fixtureTransport(responder);
+  let stdout = '';
+  let stderr = '';
+  const code = await runQuest(argv, {
+    stdinText,
+    fetchImpl: cap.fetchImpl,
+    env,
+    writeStdout: (s) => { stdout += s; },
+    writeStderr: (s) => { stderr += s; },
+  });
+  return { code, stdout, stderr, requests: cap.requests };
+}
+
+function pathOf(req) {
+  const u = new URL(req.url);
+  return `${u.pathname}${u.search}`;
+}
+
+function bodyOf(req) {
+  return req.body == null ? null : JSON.parse(req.body);
+}
+
+test('1 replay: objectives accept refusal carries argv, raw slash path, headers and exit 1', async () => {
+  // test_quest_service.py::TestFakeServer.test_quest_command_against_fake
+  const argv = ['--base-url', 'http://127.0.0.1:8765', '--token', 'qs-write', '--json',
+    'objectives', 'accept', '--leader', 'mara', '--id', 'mara/O1',
+    '--if-match', '1', '--idempotency-key', 'cli-accept-1'];
+  const recorded = { status: 422, body: { code: 'not_handed_over', message: 'no', field: 'handed_over' } };
+  const first = await runFixture(argv, recorded);
+  assert.equal(first.code, 1);
+  assert.equal(first.stdout, '{"code":"not_handed_over","message":"no","field":"handed_over"}\n');
+  assert.equal(first.stderr, '');
+  assert.equal(first.requests.length, 1);
+  assert.equal(first.requests[0].method, 'POST');
+  // Python client interpolates ids raw: slashes are path separators, not %2F.
+  assert.equal(pathOf(first.requests[0]), '/v1/leaders/mara/objectives/mara/O1/accept');
+  assert.deepEqual(first.requests[0].headers, {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer qs-write',
+    'Idempotency-Key': 'cli-accept-1',
+    'If-Match': '1',
+  });
+  assert.deepEqual(bodyOf(first.requests[0]), {});
+  // Retry with the same key: identical recorded request.
+  const retry = await runFixture(argv, recorded);
+  assert.deepEqual(retry.requests, first.requests);
+});
+
+test('2 result submission: stdin, --check fields, --input, --run override', async () => {
+  const valid = { schema: 'agent-result/1', run: 'r1', status: 'complete', summary: 'ok' };
+  const check = async (payload) => runFixture(
+    ['result', 'submit', '--check'], { status: 200, body: {} },
+    { stdinText: typeof payload === 'string' ? payload : JSON.stringify(payload) });
+  assert.deepEqual(await check(valid), { code: 0, stdout: '', stderr: '', requests: [] });
+  const missingRun = await check({ schema: 'agent-result/1', status: 'complete', summary: 'ok' });
+  assert.equal(missingRun.code, 1);
+  assert.equal(missingRun.stderr, 'invalid agent-result/1 at /run: required field missing\n');
+  const badStatus = await check({ ...valid, status: 'banana' });
+  assert.equal(badStatus.code, 1);
+  assert.equal(badStatus.stderr, "invalid agent-result/1 at /status: 'banana' not in ['complete', 'failed', 'uncertain']\n");
+  const badSchema = await check({ ...valid, schema: 'agent-result/9' });
+  assert.equal(badSchema.code, 1);
+  assert.equal(badSchema.stderr, "invalid agent-result/1 at /schema: must equal 'agent-result/1'\n");
+  const nonObject = await check('123');
+  assert.equal(nonObject.code, 1);
+  assert.equal(nonObject.stderr, 'invalid agent-result/1 at /: expected type object, got int\n');
+  const notJson = await check('not json');
+  assert.equal(notJson.code, 2);
+  assert.equal(notJson.stderr, 'invalid agent-result/1 at /: input is not valid JSON\n');
+  const nested = await check({ ...valid, verified: [{ claim: 'did a thing' }] });
+  assert.equal(nested.code, 1);
+  assert.match(nested.stderr, /at \/verified\/0\/failed_first: required field missing/);
+  assert.match(nested.stderr, /at \/verified\/0\/passes_now: required field missing/);
+
+  // Submission from stdin records the exact payload body and retry key.
+  const submitted = await runFixture(
+    ['--token', 'qs-run', 'result', 'submit', '--idempotency-key', 'res-1'],
+    { status: 201, body: { run: 'r1', status: 'complete' } },
+    { stdinText: JSON.stringify(valid) });
+  assert.equal(submitted.code, 0, submitted.stderr);
+  assert.equal(submitted.stdout, '{"run":"r1","status":"complete"}\n');
+  assert.equal(submitted.requests[0].method, 'POST');
+  assert.equal(pathOf(submitted.requests[0]), '/v1/runs/r1/result');
+  assert.deepEqual(bodyOf(submitted.requests[0]), valid);
+  assert.deepEqual(submitted.requests[0].headers, {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer qs-run',
+    'Idempotency-Key': 'res-1',
+  });
+  // --run overrides body.run for the path only.
+  const overridden = await runFixture(
+    ['--token', 'qs-run', 'result', 'submit', '--run', 'r-other'],
+    { status: 201, body: { run: 'r-other' } },
+    { stdinText: JSON.stringify(valid) });
+  assert.equal(pathOf(overridden.requests[0]), '/v1/runs/r-other/result');
+  assert.deepEqual(bodyOf(overridden.requests[0]), valid);
+  // Missing run anywhere: exit 2, no request.
+  const noRun = await runFixture(
+    ['result', 'submit'], { status: 201, body: {} },
+    { stdinText: '{"schema":"agent-result/1","status":"complete","summary":"ok"}' });
+  assert.equal(noRun.code, 2);
+  assert.equal(noRun.stderr, 'invalid agent-result/1 at /run: run required (--run or body.run)\n');
+  assert.equal(noRun.requests.length, 0);
+  // --input reads the payload from a file instead of stdin.
+  const dir = mkdtempSync(join(tmpdir(), 'quest-cli-'));
+  const inputPath = join(dir, 'result.json');
+  writeFileSync(inputPath, JSON.stringify(valid));
+  const fromFile = await runFixture(
+    ['--token', 'qs-run', 'result', 'submit', '--input', inputPath],
+    { status: 201, body: { run: 'r1' } });
+  assert.equal(fromFile.code, 0, fromFile.stderr);
+  assert.deepEqual(bodyOf(fromFile.requests[0]), valid);
+  // A field refusal on submit is exit 1 with the error JSON on stdout.
+  const refused = await runFixture(
+    ['--token', 'qs-run', 'result', 'submit'],
+    { status: 409, body: { code: 'result_locked', message: 'locked', field: 'run' } },
+    { stdinText: JSON.stringify(valid) });
+  assert.equal(refused.code, 1);
+  assert.equal(refused.stdout, '{"code":"result_locked","message":"locked","field":"run"}\n');
+  assert.equal(refused.stderr, '');
+});
+
+test('3 imports, events, claims and objective queries: methods, paths, encoding', async () => {
+  const seq = [
+    { status: 201, body: { id: 'imp-1' } },
+    { status: 200, body: { id: 'imp-1' } },
+    { status: 200, body: { id: 'imp-1' } },
+    { status: 200, body: { id: 'imp-1', state: 'active' } },
+    { status: 200, body: { id: 'imp-1', state: 'aborted' } },
+    { status: 200, body: { items: [] } },
+    { status: 200, body: { items: [] } },
+    { status: 200, body: { items: [] } },
+    { status: 200, body: { items: [] } },
+  ];
+  const results = [];
+  const run = async (argv) => {
+    const r = await runFixture(argv, () => seq[results.length]);
+    results.push(r);
+    return r;
+  };
+  const tok = ['--token', 'qs-admin'];
+  await run([...tok, 'imports', 'create', '--set', 'leader=mara', '--set', 'source="long paste"', '--idempotency-key', 'imp-1']);
+  await run([...tok, 'imports', 'get', '--id', 'imp-1']);
+  await run([...tok, 'imports', 'update', '--id', 'imp-1', '--if-match', '2', '--set', 'state="paused"', '--idempotency-key', 'imp-2']);
+  await run([...tok, 'imports', 'activate', '--id', 'imp-1', '--idempotency-key', 'imp-3']);
+  await run([...tok, 'imports', 'abort', '--id', 'imp-1', '--idempotency-key', 'imp-4']);
+  await run([...tok, 'events', 'list', '--after', '41']);
+  await run([...tok, 'events', 'list']);
+  await run([...tok, 'claims', 'list', '--key', 'a b/c&d']);
+  await run([...tok, 'objectives', 'list', '--leader', 'mara', '--status', 'in progress', '--quest', 'q/x y']);
+
+  const seen = results.map((r) => [r.requests[0].method, pathOf(r.requests[0])]);
+  assert.deepEqual(seen, [
+    ['POST', '/v1/imports'],
+    ['GET', '/v1/imports/imp-1'],
+    ['PUT', '/v1/imports/imp-1'],
+    ['POST', '/v1/imports/imp-1/activate'],
+    ['POST', '/v1/imports/imp-1/abort'],
+    ['GET', '/v1/events?after=41'],
+    ['GET', '/v1/events'],
+    // Python urllib.parse.quote (safe='/'): space -> %20, slash kept.
+    ['GET', '/v1/claims?key=a%20b/c%26d'],
+    // Python urllib.parse.urlencode (quote_plus): space -> +, slash -> %2F.
+    ['GET', '/v1/leaders/mara/objectives?status=in+progress&quest=q%2Fx+y'],
+  ]);
+  assert.deepEqual(bodyOf(results[0].requests[0]), { leader: 'mara', source: 'long paste' });
+  assert.deepEqual(bodyOf(results[2].requests[0]), { state: 'paused' });
+  assert.equal(results[2].requests[0].headers['If-Match'], '2');
+  // GETs carry no Idempotency-Key even though they are recorded.
+  for (const i of [1, 5, 6, 7, 8]) {
+    assert.equal(results[i].requests[0].headers['Idempotency-Key'], undefined, `case ${i}`);
+    assert.equal(results[i].requests[0].body, null, `case ${i}`);
+  }
+  for (const r of results) assert.equal(r.code, 0, r.stderr);
+});
+
+test('4 token sources: --token, env token, plain-text token file; file wins', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'quest-cli-'));
+  const tokenPath = join(dir, 'token');
+  writeFileSync(tokenPath, '  filetok\n');
+  const authOf = async (argv, env) => {
+    const r = await runFixture(argv, { status: 200, body: { items: [] } }, { env });
+    assert.equal(r.code, 0, r.stderr);
+    return r.requests[0].headers.Authorization;
+  };
+  const list = ['goals', 'list', '--leader', 'mara'];
+  assert.equal(await authOf(['--token', 'flagtok', ...list], {}), 'Bearer flagtok');
+  assert.equal(await authOf(list, { QUEST_SERVICE_TOKEN: 'envtok' }), 'Bearer envtok');
+  assert.equal(await authOf(['--token', 'flagtok', ...list], { QUEST_SERVICE_TOKEN: 'envtok' }), 'Bearer flagtok');
+  // client.py token_file: plain text, stripped — not JSON.
+  assert.equal(await authOf(['--token-file', tokenPath, ...list], {}), 'Bearer filetok');
+  assert.equal(await authOf(list, { QUEST_SERVICE_TOKEN_FILE: tokenPath }), 'Bearer filetok');
+  // Python QuestClient overwrites token with the token-file content.
+  assert.equal(
+    await authOf(['--token', 'flagtok', '--token-file', tokenPath, ...list], { QUEST_SERVICE_TOKEN: 'envtok' }),
+    'Bearer filetok',
+  );
+  // Env base URL with a path prefix lands before /v1 (client prefix).
+  const prefixed = await runFixture(list, { status: 200, body: { items: [] } },
+    { env: { QUEST_SERVICE_URL: 'http://127.0.0.1:9999/prefix/', QUEST_SERVICE_TOKEN: 'envtok' } });
+  assert.equal(new URL(prefixed.requests[0].url).port, '9999');
+  assert.equal(pathOf(prefixed.requests[0]), '/prefix/v1/leaders/mara/goals');
+  // No credential material in command output on a refusal.
+  const refused = await runFixture(
+    ['--token', SECRET, ...list],
+    { status: 401, body: { code: 'unauthorized', message: 'missing or revoked token', field: 'Authorization' } });
+  assert.equal(refused.code, 1);
+  assert.ok(!refused.stdout.includes(SECRET) && !refused.stderr.includes(SECRET));
+  assert.ok(!`${refused.stdout}${refused.stderr}`.includes('Bearer'));
+});
+
+test('5 body collection: flag mapping, --set parsing, special bodies', async () => {
+  const bodies = [];
+  const run = async (argv) => {
+    const r = await runFixture(argv, { status: 200, body: { ok: true } });
+    assert.equal(r.code, 0, `${argv.join(' ')}: ${r.stderr}`);
+    bodies.push(r);
+    return r.requests[0];
+  };
+  const tok = ['--token', 'qs-write'];
+  let req = await run([...tok, 'goals', 'create', '--leader', 'mara', '--title', 'T', '--body', 'b text',
+    '--priority', '3', '--review-date', '2026-03-01',
+    '--set', 'extra={"x":1}', '--set', 'flag=true', '--set', 'plain=mara', '--set', 'novalue']);
+  assert.deepEqual(bodyOf(req), {
+    title: 'T', body: 'b text', priority: 3, review_date: '2026-03-01',
+    extra: { x: 1 }, flag: true, plain: 'mara', novalue: '',
+  });
+  req = await run([...tok, 'quests', 'create', '--leader', 'mara', '--goal', 'mara/G1',
+    '--title', 'Q', '--done-when', 'when done', '--check-by', '2026-01-01']);
+  assert.deepEqual(bodyOf(req), { goal_id: 'mara/G1', title: 'Q', done_when: 'when done', check_by: '2026-01-01' });
+  req = await run([...tok, 'objectives', 'update', '--leader', 'mara', '--id', 'mara/O1',
+    '--title', 'Orig', '--set', 'title=Override']);
+  assert.deepEqual(bodyOf(req), { title: 'Override' });
+  // cli.py run-end always stamps run/state keys (null when absent).
+  req = await run([...tok, 'objectives', 'run-end', '--leader', 'mara', '--id', 'mara/O1']);
+  assert.equal(pathOf(req), '/v1/leaders/mara/objectives/mara/O1/run-end');
+  assert.deepEqual(bodyOf(req), { run: null, state: null });
+  req = await run([...tok, 'objectives', 'run-end', '--leader', 'mara', '--id', 'mara/O1',
+    '--run', 'r9', '--state', 'complete']);
+  assert.deepEqual(bodyOf(req), { run: 'r9', state: 'complete' });
+  req = await run([...tok, 'tokens', 'create', '--label', 'L', '--token-run', 'run-9',
+    '--scope', 'read:mara', '--scope', 'write:mara', '--set', 'leader=mara', '--if-match', '7']);
+  assert.deepEqual(bodyOf(req), { label: 'L', run: 'run-9', scopes: ['read:mara', 'write:mara'], leader: 'mara' });
+  assert.equal(req.headers['If-Match'], undefined);
+  req = await run([...tok, 'auto-start', 'put', '--leader', 'mara', '--enabled', '--if-match', '7']);
+  assert.equal(req.method, 'PUT');
+  assert.equal(pathOf(req), '/v1/auto-start');
+  assert.deepEqual(bodyOf(req), { leader: 'mara', enabled: true });
+  assert.equal(req.headers['If-Match'], undefined);
+  req = await run([...tok, 'routines', 'create', '--leader', 'mara', '--id', 'nightly',
+    '--schedule', '0 9 * * *', '--hosted-scheduler']);
+  assert.deepEqual(bodyOf(req), { hosted_scheduler: true, schedule: '0 9 * * *', id: 'nightly' });
+  req = await run([...tok, 'focus', 'set', '--leader', 'mara', '--focus', 'q1', '--focus', 'q2']);
+  assert.equal(req.method, 'PUT');
+  assert.deepEqual(bodyOf(req), { focus: ['q1', 'q2'] });
+});
+
+test('6 retry keys and If-Match: passthrough, auto-generation, GET/token suppression', async () => {
+  const ok = { status: 200, body: { ok: true } };
+  const create = ['--token', 'qs-write', 'quests', 'create', '--leader', 'mara', '--goal', 'mara/G1', '--title', 'Q'];
+  const auto = await runFixture(create, ok);
+  assert.match(auto.requests[0].headers['Idempotency-Key'], /^[0-9a-f]{32}$/);
+  const a = await runFixture([...create, '--idempotency-key', 'retry-1'], ok);
+  const b = await runFixture([...create, '--idempotency-key', 'retry-1'], ok);
+  assert.equal(a.requests[0].headers['Idempotency-Key'], 'retry-1');
+  assert.deepEqual(b.requests, a.requests);
+  // GETs never carry Idempotency-Key/If-Match, even when flags are present.
+  const get = await runFixture(
+    ['--token', 'qs-read', 'goals', 'list', '--leader', 'mara', '--idempotency-key', 'k1', '--if-match', '3'], ok);
+  assert.equal(get.requests[0].headers['Idempotency-Key'], undefined);
+  assert.equal(get.requests[0].headers['If-Match'], undefined);
+  // Token revoke: DELETE, no body bytes, no If-Match (client.deleteToken).
+  const revoke = await runFixture(
+    ['--token', 'qs-admin', 'tokens', 'revoke', '--id', 'tok-1', '--idempotency-key', 'del-1', '--if-match', '9'], ok);
+  assert.equal(revoke.requests[0].method, 'DELETE');
+  assert.equal(pathOf(revoke.requests[0]), '/v1/tokens/tok-1');
+  assert.equal(revoke.requests[0].body, null);
+  assert.equal(revoke.requests[0].headers['Idempotency-Key'], 'del-1');
+  assert.equal(revoke.requests[0].headers['If-Match'], undefined);
+  // Signals PUT passes body, key and If-Match through.
+  const signal = await runFixture(
+    ['--token', 'qs-write', 'signals', 'put', '--signal-kind', 'deploy', '--key', 'svc1',
+      '--set', 'ready=true', '--if-match', '4', '--idempotency-key', 'sig-1'], ok);
+  assert.equal(signal.requests[0].method, 'PUT');
+  assert.equal(pathOf(signal.requests[0]), '/v1/signals/deploy/svc1');
+  assert.deepEqual(bodyOf(signal.requests[0]), { key: 'svc1', ready: true });
+  assert.equal(signal.requests[0].headers['If-Match'], '4');
+});
+
+test('7 invalid flags and usage errors exit 2 with clean stderr and no request', async () => {
+  const cases = [
+    [[], 'usage: quest'],
+    [['bogus', 'list'], 'bogus'],
+    [['goals', 'bogus'], 'bogus'],
+    [['goals'], 'action'],
+    [['--bogus'], '--bogus'],
+    [['goals', 'list', '--bogus', '--leader', 'mara'], '--bogus'],
+    [['goals', 'list', '--leader', 'mara', '--token', SECRET], '--token'],
+    [['goals', 'create', '--leader', 'mara', '--priority', 'banana'], '--priority'],
+    [['goals', 'create', '--leader', 'mara', '--if-match', '1.5'], '--if-match'],
+    [['events', 'list', '--after', 'soon'], '--after'],
+    [['goals', 'list', '--leader'], '--leader'],
+    [['tokens', 'revoke', '--id', 'tok-1', '--scope', 'read:mara'], '--scope'],
+    [['goals', 'create', '--leader', 'mara', '--after', '3'], '--after'],
+    [['result', 'submit', '--leader', 'mara', '--check'], '--leader'],
+    [['goals', 'list', '--leader', 'mara', 'extra-positional'], 'extra-positional'],
+    [['--token-file', '/tmp/definitely-no-token-file-quest', 'goals', 'list', '--leader', 'mara'], '--token-file'],
+  ];
+  for (const [argv, needle] of cases) {
+    const r = await runFixture(argv, { status: 200, body: { ok: true } });
+    assert.equal(r.code, 2, `${JSON.stringify(argv)} -> ${r.code} ${r.stdout} ${r.stderr}`);
+    assert.equal(r.stdout, '', JSON.stringify(argv));
+    assert.ok(r.stderr.includes(needle), `${JSON.stringify(argv)} stderr missing ${needle}: ${r.stderr}`);
+    assert.ok(!r.stderr.includes(SECRET), `${JSON.stringify(argv)} leaked token`);
+    assert.equal(r.requests.length, 0, JSON.stringify(argv));
+  }
+});
+
+test('8 unavailable service exits 2 without credentials; refusal exits 1', async () => {
+  const down = await runFixture(
+    ['--base-url', 'http://127.0.0.1:1', '--token', SECRET, 'goals', 'list', '--leader', 'mara'],
+    { throw: new Error('connect ECONNREFUSED 127.0.0.1:1') });
+  assert.equal(down.code, 2);
+  assert.equal(down.stdout, '');
+  assert.match(down.stderr, /^quest: .*ECONNREFUSED/);
+  assert.ok(!down.stderr.includes(SECRET));
+  // Real bin against a dead port (test_cli_error_exit_2 replay).
+  const proc = await runCli('bin/quest.mjs',
+    ['--base-url', 'http://127.0.0.1:1', '--token', 'qs-nope', 'goals', 'list', '--leader', 'mara']);
+  assert.equal(proc.status, 2, proc.stdout + proc.stderr);
+  assert.equal(proc.stdout, '');
+  assert.ok(proc.stderr.includes('quest:'));
+  assert.ok(!proc.stderr.includes('qs-nope'));
+  assert.ok(!/ExperimentalWarning|sqlite/i.test(proc.stderr), proc.stderr);
+});
+
+test('9 bin subprocess against the Node fake service: success and field refusals', async () => {
+  const svc = await startService();
+  seedTwoLeaders(svc.repo);
+  try {
+    for (const bin of ['bin/quest.mjs', 'bin/quest']) {
+      const ok = await runCli(bin,
+        ['--base-url', svc.baseUrl, '--token', 'qs-fixture-mara-read', 'goals', 'list', '--leader', 'mara']);
+      assert.equal(ok.status, 0, `${bin}: ${ok.stdout} ${ok.stderr}`);
+      assert.equal(ok.stderr, '');
+      compareCliResult(`${bin} goals-list`, ok, {
+        exit: 0, stderr: '',
+        stdoutJsonPick: { 'items[].id': ['mara/G1', 'mara/G2'], leader: 'mara' },
+      });
+      const ctx = await runCli(bin,
+        ['--base-url', svc.baseUrl, '--token', 'qs-fixture-mara-read',
+          'objectives', 'context', '--leader', 'mara', '--id', 'mara/O1']);
+      assert.equal(ctx.status, 0, `${bin}: ${ctx.stdout} ${ctx.stderr}`);
+      assert.ok(ctx.stdout.includes('"id":"mara/O1"'), ctx.stdout);
+    }
+    // Field refusal: objective create without a title parses as a
+    // documented 422 and lands on stdout with exit 1, stderr empty.
+    const refused = await runCli('bin/quest.mjs',
+      ['--base-url', svc.baseUrl, '--token', 'qs-fixture-mara-write',
+        'objectives', 'create', '--leader', 'mara', '--form', 'new', '--idempotency-key', 'cli-field-1']);
+    assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+    assert.equal(refused.stderr, '');
+    assert.ok(refused.stdout.includes('"validation_failed"'), refused.stdout);
+    assert.ok(refused.stdout.includes('"/title"'), refused.stdout);
+    assert.ok(!/ExperimentalWarning|sqlite/i.test(refused.stdout + refused.stderr));
+    // Stale version refusal keeps the 412 wire shape on stdout.
+    const stale = await runCli('bin/quest.mjs',
+      ['--base-url', svc.baseUrl, '--token', 'qs-fixture-mara-write',
+        'objectives', 'update', '--leader', 'mara', '--id', 'mara/O1',
+        '--title', 'Stale', '--if-match', '99', '--idempotency-key', 'cli-stale-1']);
+    assert.equal(stale.status, 1, stale.stdout + stale.stderr);
+    assert.ok(stale.stdout.includes('"version_conflict"'), stale.stdout);
+  } finally {
+    await svc.close();
+  }
+});
+
+test('10 QuestClient drift: one method per OpenAPI operation, Python wire defaults', async () => {
+  const { QuestClient, QuestApiError } = await import('../src/client.mjs');
+  const doc = loadOpenApi(OPENAPI_PATH);
+  const ops = [];
+  for (const methods of Object.values(doc.paths)) {
+    for (const op of Object.values(methods)) ops.push(op.operationId);
+  }
+  const cap = fixtureTransport({ status: 200, body: { ok: true } });
+  const client = new QuestClient('http://127.0.0.1', { fetchImpl: cap.fetchImpl });
+  for (const op of ops) assert.equal(typeof client[op], 'function', op);
+  assert.equal(typeof client.list_goals, 'function');
+  assert.equal(typeof client.submit_result, 'function');
+  // Python: urlparse port absent -> 8765.
+  await client.listGoals('mara');
+  assert.equal(cap.requests[0].url, 'http://127.0.0.1:8765/v1/leaders/mara/goals');
+  // Python: base path prefix preserved, trailing slash stripped.
+  const prefixed = new QuestClient('http://127.0.0.1:9999/api/', { fetchImpl: cap.fetchImpl });
+  await prefixed.listClaims();
+  assert.equal(pathOf(cap.requests[1]), '/api/v1/claims');
+  // Board conditional read: If-None-Match passthrough, 304 -> null.
+  const boardCap = fixtureTransport(() => ({ status: 304, text: '' }));
+  const boardClient = new QuestClient('http://127.0.0.1:8765', { fetchImpl: boardCap.fetchImpl });
+  assert.equal(await boardClient.getBoard('mara', '"29"'), null);
+  assert.equal(boardCap.requests[0].headers['If-None-Match'], '"29"');
+  assert.equal(boardCap.requests[0].headers['Idempotency-Key'], undefined);
+  // Non-JSON error body: code falls back to 'unknown', message is raw text.
+  const errCap = fixtureTransport({ status: 500, text: 'boom' });
+  const errClient = new QuestClient('http://127.0.0.1:8765', { fetchImpl: errCap.fetchImpl });
+  await assert.rejects(
+    errClient.listGoals('mara'),
+    (err) => err instanceof QuestApiError && err.status === 500 && err.code === 'unknown' && err.message === 'boom',
+  );
+  // The packaged schema used by --check is the canonical one.
+  const schema = JSON.parse(readFileSync(new URL('../../schema/agent-result-1.schema.json', import.meta.url), 'utf8'));
+  assert.deepEqual(schema.required, ['schema', 'run', 'status', 'summary']);
+});
