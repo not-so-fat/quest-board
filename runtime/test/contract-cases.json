@@ -1809,6 +1809,419 @@
           }
         }
       ]
+    },
+    {
+      "name": "serve-work-ranking-nearer-goal-review",
+      "mode": "serve",
+      "seedWorkRanking": {
+        "clock": "2026-12-01T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-ranking-read",
+            "secret": "qs-ranking-read",
+            "leader": "mara",
+            "scopes": [
+              "read:mara",
+              "write:mara"
+            ],
+            "session": "claude:main-1"
+          }
+        ],
+        "goals": [
+          {
+            "id": "mara/GA",
+            "title": "Goal A",
+            "priority": 1,
+            "review_date": "2026-12-09"
+          },
+          {
+            "id": "mara/GB",
+            "title": "Goal B",
+            "priority": 1,
+            "review_date": "2026-12-09"
+          }
+        ],
+        "objectives": [
+          {
+            "id": "mara/2026-12-06-older",
+            "title": "Older pair work",
+            "check_by": "2026-12-18",
+            "goal_id": "mara/GA"
+          },
+          {
+            "id": "mara/2026-12-08-newer",
+            "title": "Newer pair work",
+            "check_by": "2026-12-17",
+            "goal_id": "mara/GB"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-ranking-read"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [
+                "mara/2026-12-06-older",
+                "mara/2026-12-08-newer"
+              ],
+              "candidates[].tier": [
+                3,
+                3
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-ranking-read"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [
+                "mara/2026-12-06-older",
+                "mara/2026-12-08-newer"
+              ],
+              "candidates[].tier": [
+                3,
+                3
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "serve-work-ranking-reviews-removed-reverses-pair",
+      "mode": "serve",
+      "seedWorkRanking": {
+        "clock": "2026-12-01T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-ranking-read",
+            "secret": "qs-ranking-read",
+            "leader": "mara",
+            "scopes": [
+              "read:mara",
+              "write:mara"
+            ],
+            "session": "claude:main-1"
+          }
+        ],
+        "goals": [
+          {
+            "id": "mara/GA",
+            "title": "Goal A",
+            "priority": 1,
+            "review_date": null
+          },
+          {
+            "id": "mara/GB",
+            "title": "Goal B",
+            "priority": 1,
+            "review_date": null
+          }
+        ],
+        "objectives": [
+          {
+            "id": "mara/2026-12-06-older",
+            "title": "Older pair work",
+            "check_by": "2026-12-18",
+            "goal_id": "mara/GA"
+          },
+          {
+            "id": "mara/2026-12-08-newer",
+            "title": "Newer pair work",
+            "check_by": "2026-12-17",
+            "goal_id": "mara/GB"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-ranking-read"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [
+                "mara/2026-12-08-newer",
+                "mara/2026-12-06-older"
+              ],
+              "candidates[].tier": [
+                3,
+                3
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-ranking-read"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [
+                "mara/2026-12-08-newer",
+                "mara/2026-12-06-older"
+              ],
+              "candidates[].tier": [
+                3,
+                3
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "serve-work-ranking-mixed-dates-tiers-focus",
+      "mode": "serve",
+      "seedWorkRanking": {
+        "clock": "2026-12-01T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-ranking-read",
+            "secret": "qs-ranking-read",
+            "leader": "mara",
+            "scopes": [
+              "read:mara",
+              "write:mara"
+            ],
+            "session": "claude:main-1"
+          }
+        ],
+        "focus": [
+          "mara/GA/QF2",
+          "mara/GA/QF1"
+        ],
+        "goals": [
+          {
+            "id": "mara/GA",
+            "title": "Goal A",
+            "priority": 2,
+            "review_date": "2026-12-20"
+          },
+          {
+            "id": "mara/GB",
+            "title": "Goal B",
+            "priority": 1,
+            "review_date": null
+          },
+          {
+            "id": "mara/GC",
+            "title": "Goal C",
+            "priority": 1,
+            "review_date": "2026-12-05"
+          },
+          {
+            "id": "mara/GD",
+            "title": "Goal D",
+            "priority": 3,
+            "review_date": "2026-12-28"
+          }
+        ],
+        "quests": [
+          {
+            "id": "mara/GA/QF1",
+            "title": "Focus second quest",
+            "goal_id": "mara/GA"
+          },
+          {
+            "id": "mara/GA/QF2",
+            "title": "Focus first quest",
+            "goal_id": "mara/GA"
+          },
+          {
+            "id": "mara/GA/QN",
+            "title": "Normal quest",
+            "goal_id": "mara/GA"
+          }
+        ],
+        "objectives": [
+          {
+            "id": "mara/2026-11-25-due",
+            "title": "Due handle work",
+            "status": "active",
+            "waiting_on": "other",
+            "check_by": "2026-11-30",
+            "goal_id": "mara/GB"
+          },
+          {
+            "id": "mara/2026-11-20-ret",
+            "title": "Return handle work",
+            "status": "review",
+            "waiting_on": "owner",
+            "goal_id": "mara/GA"
+          },
+          {
+            "id": "mara/2026-12-08-focus-first",
+            "title": "Focused first work",
+            "check_by": "2026-12-25",
+            "goal_id": "mara/GA",
+            "quest": "mara/GA/QF2"
+          },
+          {
+            "id": "mara/2026-12-01-focus-second",
+            "title": "Focused second work",
+            "check_by": "2026-12-10",
+            "goal_id": "mara/GA",
+            "quest": "mara/GA/QF1"
+          },
+          {
+            "id": "mara/2026-12-07-earlyeff",
+            "title": "Early review work",
+            "check_by": "2026-12-30",
+            "goal_id": "mara/GC"
+          },
+          {
+            "id": "mara/2026-12-02-age-older",
+            "title": "Age older work",
+            "check_by": "2026-12-15",
+            "goal_id": "mara/GB"
+          },
+          {
+            "id": "mara/2026-12-06-age-younger",
+            "title": "Age younger work",
+            "check_by": "2026-12-15",
+            "goal_id": "mara/GB"
+          },
+          {
+            "id": "mara/zzz-prio1",
+            "title": "Priority one work",
+            "check_by": "2026-12-15",
+            "goal_id": "mara/GB"
+          },
+          {
+            "id": "mara/aaa-prio2",
+            "title": "Priority two work",
+            "check_by": "2026-12-15",
+            "goal_id": "mara/GA"
+          },
+          {
+            "id": "mara/aaa-stable",
+            "title": "Stable a work",
+            "check_by": "2026-12-16",
+            "goal_id": "mara/GB"
+          },
+          {
+            "id": "mara/bbb-stable",
+            "title": "Stable b work",
+            "check_by": "2026-12-16",
+            "goal_id": "mara/GB"
+          },
+          {
+            "id": "mara/2026-12-03-reviewonly",
+            "title": "Review only work",
+            "goal_id": "mara/GD"
+          },
+          {
+            "id": "mara/undated",
+            "title": "Undated work",
+            "goal_id": "mara/GB"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-ranking-read"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [
+                "mara/2026-11-25-due",
+                "mara/2026-11-20-ret",
+                "mara/2026-12-08-focus-first",
+                "mara/2026-12-01-focus-second",
+                "mara/2026-12-07-earlyeff",
+                "mara/2026-12-02-age-older",
+                "mara/2026-12-06-age-younger",
+                "mara/zzz-prio1",
+                "mara/aaa-prio2",
+                "mara/aaa-stable",
+                "mara/bbb-stable",
+                "mara/2026-12-03-reviewonly",
+                "mara/undated"
+              ],
+              "candidates[].tier": [
+                0,
+                0,
+                2,
+                2,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-ranking-read"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [
+                "mara/2026-11-25-due",
+                "mara/2026-11-20-ret",
+                "mara/2026-12-08-focus-first",
+                "mara/2026-12-01-focus-second",
+                "mara/2026-12-07-earlyeff",
+                "mara/2026-12-02-age-older",
+                "mara/2026-12-06-age-younger",
+                "mara/zzz-prio1",
+                "mara/aaa-prio2",
+                "mara/aaa-stable",
+                "mara/bbb-stable",
+                "mara/2026-12-03-reviewonly",
+                "mara/undated"
+              ],
+              "candidates[].tier": [
+                0,
+                0,
+                2,
+                2,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3,
+                3
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
