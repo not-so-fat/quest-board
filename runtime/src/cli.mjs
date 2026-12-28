@@ -8,6 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RESULT_SCHEMA_PATH = resolve(here, '../../schema/agent-result-1.schema.json');
@@ -77,7 +78,10 @@ function collectBody(flags, group, action) {
     const eq = item.indexOf('=');
     const key = item.slice(0, eq);
     const raw = item.slice(eq + 1);
-    try { body[key] = JSON.parse(raw); } catch { body[key] = raw; }
+    // Typed parse: a --set value of 1.0 / -0.0 / 1e2 stays a Python
+    // float so it reaches the service with its wire type intact
+    // (stringifyPreservingPythonFloats on send), as in Python.
+    try { body[key] = parsePythonJson(raw); } catch { body[key] = raw; }
   }
   if (flags['if-match'] != null) body._ifMatch = flags['if-match'];
   return body;
@@ -150,7 +154,7 @@ async function callApi({ baseUrl, token, method, path, body, flags, fetchImpl })
   let res;
   try {
     res = await fetchImpl(`${baseUrl}${path}`, {
-      method, headers, body: body == null ? undefined : JSON.stringify(body),
+      method, headers, body: body == null ? undefined : stringifyPreservingPythonFloats(body),
     });
   } catch (err) {
     const wrapped = new Error(err?.cause?.message ?? err?.message ?? String(err));

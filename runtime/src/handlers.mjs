@@ -761,6 +761,11 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       }
       const leader = body.leader ?? null;
       const payload = body.payload ?? {};
+      // original_bytes renders the payload as parsed from the wire,
+      // float literals included (ctx.typedBody); direct callers who
+      // hand PythonFloat values in their payload get the same forms.
+      const originalPayload = ctx.typedBody && 'payload' in ctx.typedBody
+        ? ctx.typedBody.payload : payload;
       return repo.atomic(() => {
         const { normalized, report, invalid, counts } = stageImport(
           repo, payload, leader, { actionClasses },
@@ -768,7 +773,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         const rec = {
           id: iid, leader, state: 'draft', payload: normalized, counts, version: 1,
           extra: {
-            original_bytes: pythonJsonDumpsSorted(payload),
+            original_bytes: pythonJsonDumpsSorted(originalPayload ?? {}),
             report, invalid_ids: invalid,
             leaders: Object.keys(normalized.leaders ?? {}).sort(),
             history: [{ event: 'created', at: clock.nowIso() }],
@@ -803,7 +808,11 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
           );
           rec.payload = normalized;
           rec.counts = counts;
-          extra.original_bytes = pythonJsonDumpsSorted(body.payload);
+          // As on create: render the typed wire payload so float
+          // literals (1.0, -0.0, 1e2) keep their Python types.
+          extra.original_bytes = pythonJsonDumpsSorted(
+            ctx.typedBody && 'payload' in ctx.typedBody ? ctx.typedBody.payload : body.payload,
+          );
           extra.report = report;
           extra.invalid_ids = invalid;
           extra.leaders = Object.keys(normalized.leaders ?? {}).sort();

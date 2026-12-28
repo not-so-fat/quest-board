@@ -11,6 +11,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
+import { parsePythonJson } from './python-json.mjs';
 import { SchemaValidator } from './validation.mjs';
 
 export const OBJECTIVE_OPS = new Set([
@@ -125,7 +126,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   const routes = buildRoutes(doc);
   const validator = new SchemaValidator(doc);
 
-  function serveRoute(route, params, query, headers, body, method, pathname) {
+  function serveRoute(route, params, query, headers, body, method, pathname, typedBody = body) {
     const auth = headers.authorization ?? '';
     const secret = /^bearer\s+/i.test(auth) ? auth.replace(/^bearer\s+/i, '').trim() : null;
     const token = secret ? repo.getTokenBySecret(secret) : null;
@@ -234,7 +235,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
-    const ctx = { params, query, body, token, headers, mode };
+    const ctx = { params, query, body, typedBody, token, headers, mode };
     let result;
     try {
       result = handler(ctx);
@@ -292,6 +293,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         const method = req.method.toUpperCase();
 
         let body = {};
+        let typedBody = body;
         const rawBody = Buffer.concat(chunks).toString('utf8');
         const hasBody = rawBody.length > 0;
         if (method !== 'GET' || hasBody) {
@@ -302,6 +304,18 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
             } catch {
               throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
             }
+            // Typed shadow parse: identical grammar, but float
+            // literals stay Python floats (1.0, -0.0, 1e2) instead
+            // of collapsing to JS numbers. Handlers read the plain
+            // body; import handlers use typedBody only to render
+            // original_bytes with the types the wire carried. If
+            // the typed parser ever disagrees with JSON.parse the
+            // plain body is the fallback, never a new refusal.
+            typedBody = body;
+            try {
+              const typed = parsePythonJson(rawBody);
+              typedBody = (typed && typeof typed === 'object' && !Array.isArray(typed)) ? typed : { _value: typed };
+            } catch { /* typedBody stays the plain body */ }
           }
         }
 
@@ -318,7 +332,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         for (const k of Object.keys(params)) {
           try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
         }
-        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname);
+        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname, typedBody);
         send(status, status === 304 ? null : respBody, outHeaders);
       } catch (err) {
         if (err instanceof ApiError) {

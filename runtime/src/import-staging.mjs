@@ -17,6 +17,7 @@
 // handlers.mjs.
 
 import { ApiError } from './errors.mjs';
+import { PythonFloat, pythonFloatRepr } from './python-json.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
 
 const err = (status, code, message, field = null) => new ApiError(status, code, message, field);
@@ -88,40 +89,21 @@ export function setOwn(obj, key, value) {
   return obj;
 }
 
-// Python number formatting for json.dumps. JS has a single number
-// type, so the int/float distinction of the Python payload is only
-// recoverable by magnitude: integral values below 1e16 take the
+// Python number formatting for json.dumps. Plain JS numbers carry
+// no int/float distinction, so integral values below 1e16 take the
 // Python int form (manifest ints — counts, priorities, versions —
 // are all in this range; rendering them via BigInt also avoids
 // JSON.stringify's exponent switch), while larger magnitudes that
-// are integer-valued doubles take Python's float repr below, since
-// no manifest int reaches them and Python floats there use exponent
-// form. Non-integers always take Python's float repr: the shortest
-// round-trip digit string (the same digits JS toExponential
-// produces), in fixed notation unless the decimal point lies at
-// decpt <= -4 or decpt > 16, where it uses exponent form with a
-// signed, at-least-two-digit exponent (1e-6 -> "1e-06", never JS's
-// "0.000001").
+// are integer-valued doubles and all non-integers take Python's
+// float repr (pythonFloatRepr), since no manifest int reaches
+// them and Python floats there use exponent form. Values parsed
+// through parsePythonJson keep the distinction the wire carried:
+// a PythonFloat is always a Python float, however integral its
+// value (1.0 -> "1.0", -0.0 -> "-0.0", 1e2 -> "100.0").
 function pythonNumber(value) {
   if (!Number.isFinite(value)) return 'null';
   if (Number.isInteger(value) && Math.abs(value) < 1e16) return BigInt(value).toString();
-  const neg = value < 0;
-  const m = /^(\d)(?:\.(\d+))?e([+-]?\d+)$/.exec(Math.abs(value).toExponential());
-  const digits = m[1] + (m[2] ?? '');
-  const decpt = Number(m[3]) + 1;
-  let body;
-  if (decpt <= -4 || decpt > 16) {
-    const exp = decpt - 1;
-    const mant = digits.length === 1 ? digits : `${digits[0]}.${digits.slice(1)}`;
-    body = `${mant}e${exp >= 0 ? '+' : '-'}${String(Math.abs(exp)).padStart(2, '0')}`;
-  } else if (decpt <= 0) {
-    body = `0.${'0'.repeat(-decpt)}${digits}`;
-  } else if (decpt >= digits.length) {
-    body = `${digits}${'0'.repeat(decpt - digits.length)}.0`;
-  } else {
-    body = `${digits.slice(0, decpt)}.${digits.slice(decpt)}`;
-  }
-  return neg ? `-${body}` : body;
+  return pythonFloatRepr(value);
 }
 
 // Python json.dumps(value, sort_keys=True, default=str) for the
@@ -130,6 +112,11 @@ function pythonNumber(value) {
 export function pythonJsonDumpsSorted(value) {
   if (value === null) return 'null';
   if (typeof value === 'string') return pythonJsonString(value);
+  // A PythonFloat (or any Number object carrying one) keeps the
+  // float type the wire literal had, however integral its value.
+  if (value instanceof PythonFloat || value instanceof Number) {
+    return pythonFloatRepr(value.valueOf());
+  }
   if (typeof value === 'number') return pythonNumber(value);
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (Array.isArray(value)) return `[${value.map(pythonJsonDumpsSorted).join(', ')}]`;
