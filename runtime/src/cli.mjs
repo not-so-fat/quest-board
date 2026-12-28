@@ -13,21 +13,25 @@ const here = dirname(fileURLToPath(import.meta.url));
 export const RESULT_SCHEMA_PATH = resolve(here, '../../schema/agent-result-1.schema.json');
 
 const BODY_ATTRS = {
-  form: 'form', title: 'title', ask: 'ask', body_text: 'body', to: 'to',
+  form: 'form', title: 'title', ask: 'ask', body: 'body', body_text: 'body', to: 'to',
   source: 'source', state: 'state', goal: 'goal_id', summary: 'summary',
-  done_when: 'done_when', by: 'by', label: 'label', why: 'why',
-  priority: 'priority', review_date: 'review_date', banner: 'banner',
+  done_when: 'done_when', 'done-when': 'done_when', by: 'by', label: 'label', why: 'why',
+  priority: 'priority', review_date: 'review_date', 'review-date': 'review_date', banner: 'banner',
   color: 'color', session: 'session', run: 'run', key: 'key', kind: 'kind',
-  quest: 'quest', check_by: 'check_by', status: 'status',
+  quest: 'quest', check_by: 'check_by', 'check-by': 'check_by', status: 'status',
   schedule: 'schedule', timezone: 'timezone', instructions: 'instructions',
 };
 
 const VALUE_FLAGS = new Set([
   'base-url', 'token', 'token-file', 'leader', 'id', 'aid', 'run',
   'if-match', 'idempotency-key', 'status', 'quest', 'key', 'after',
-  'signal-kind', 'input', 'host', 'port', 'fixtures', 'db', 'out',
+  'signal-kind', 'input', 'host', 'port', 'fixtures', 'db', 'out', 'token-run',
   ...Object.keys(BODY_ATTRS),
 ]);
+// Python parser types these flags int (cli.py: --priority, --if-match
+// in _add_common, --after on events list); values must reach the
+// service as JSON numbers, and a non-integer is a usage error (2).
+const INT_FLAGS = new Set(['priority', 'if-match', 'after']);
 const BOOL_FLAGS = new Set(['json', 'check', 'enabled', 'hosted-scheduler', 'wake', 'skip']);
 const LIST_FLAGS = new Set(['focus', 'scope', 'set']);
 
@@ -43,7 +47,11 @@ function parseArgs(argv) {
       const value = argv[i + 1];
       if (value == null || value.startsWith('--')) throw new Error(`argument --${name}: expected one argument`);
       i += 1;
-      if (LIST_FLAGS.has(name)) (flags[name] ??= []).push(value);
+      if (INT_FLAGS.has(name)) {
+        const num = Number(value);
+        if (!Number.isInteger(num)) throw new Error(`argument --${name}: invalid int value: '${value}'`);
+        flags[name] = num;
+      } else if (LIST_FLAGS.has(name)) (flags[name] ??= []).push(value);
       else flags[name] = value;
       continue;
     }
@@ -60,6 +68,9 @@ function collectBody(flags, group, action) {
   if (flags.enabled) body.enabled = true;
   if (flags['hosted-scheduler']) body.hosted_scheduler = true;
   if (group === 'routines' && action === 'create' && flags.id) body.id = flags.id;
+  // tokens create --token-run names the run the token binds to
+  // (cli.py: body["run"] = args.token_run for tokens create).
+  if (group === 'tokens' && action === 'create' && flags['token-run']) body.run = flags['token-run'];
   if (flags.focus?.length) body.focus = [...flags.focus];
   for (const scope of flags.scope ?? []) (body.scopes ??= []).push(scope);
   for (const item of flags.set ?? []) {

@@ -1623,6 +1623,161 @@
         "stdout": "",
         "stderr": "quest: cannot read --input /tmp/quest-no-such-input.json: ENOENT: no such file or directory, open '/tmp/quest-no-such-input.json'\n"
       }
+    },
+    {
+      "name": "cli-goal-create-body-priority-review-date",
+      "server": true,
+      "argv": [
+        "--base-url",
+        "{{baseUrl}}",
+        "--token",
+        "qs-fixture-mara-write",
+        "goals",
+        "create",
+        "--leader",
+        "mara",
+        "--title",
+        "Flag goal",
+        "--body",
+        "flag body",
+        "--priority",
+        "3",
+        "--review-date",
+        "2026-03-01",
+        "--idempotency-key",
+        "cli-flag-goal-1"
+      ],
+      "stdin": "",
+      "expect": {
+        "exit": 0,
+        "stderr": "",
+        "stdoutJsonPick": {
+          "id": "mara/G3",
+          "title": "Flag goal",
+          "priority": 3,
+          "review_date": "2026-03-01",
+          "extra.body": "flag body",
+          "revision": 30
+        }
+      }
+    },
+    {
+      "name": "cli-quest-create-done-when",
+      "server": true,
+      "argv": [
+        "--base-url",
+        "{{baseUrl}}",
+        "--token",
+        "qs-fixture-mara-write",
+        "quests",
+        "create",
+        "--leader",
+        "mara",
+        "--goal",
+        "mara/G1",
+        "--title",
+        "Flag quest",
+        "--done-when",
+        "when done",
+        "--idempotency-key",
+        "cli-flag-quest-1"
+      ],
+      "stdin": "",
+      "expect": {
+        "exit": 0,
+        "stderr": "",
+        "stdoutJsonPick": {
+          "id": "mara/G1/Q3",
+          "done_when": "when done"
+        }
+      }
+    },
+    {
+      "name": "cli-objective-create-check-by",
+      "server": true,
+      "argv": [
+        "--base-url",
+        "{{baseUrl}}",
+        "--token",
+        "qs-fixture-mara-write",
+        "objectives",
+        "create",
+        "--leader",
+        "mara",
+        "--form",
+        "new",
+        "--title",
+        "Flag objective",
+        "--check-by",
+        "2026-02-20",
+        "--idempotency-key",
+        "cli-flag-objective-1"
+      ],
+      "stdin": "",
+      "expect": {
+        "exit": 0,
+        "stderr": "",
+        "stdoutJsonPick": {
+          "id": "mara/O3",
+          "check_by": "2026-02-20"
+        }
+      }
+    },
+    {
+      "name": "cli-token-create-token-run",
+      "server": true,
+      "argv": [
+        "--base-url",
+        "{{baseUrl}}",
+        "--token",
+        "qs-fixture-jin-admin",
+        "tokens",
+        "create",
+        "--label",
+        "flagtok",
+        "--token-run",
+        "run-fixture-1",
+        "--scope",
+        "read:mara",
+        "--set",
+        "leader=mara",
+        "--idempotency-key",
+        "cli-flag-token-1"
+      ],
+      "stdin": "",
+      "expect": {
+        "exit": 0,
+        "stderr": "",
+        "stdoutJsonPick": {
+          "token.label": "flagtok",
+          "token.run": "run-fixture-1",
+          "token.scopes": [
+            "read:mara"
+          ],
+          "token.leader": "mara"
+        }
+      }
+    },
+    {
+      "name": "cli-priority-non-integer-exit-2",
+      "argv": [
+        "goals",
+        "create",
+        "--leader",
+        "mara",
+        "--title",
+        "Bad priority",
+        "--priority",
+        "banana"
+      ],
+      "stdin": "",
+      "expect": {
+        "exit": 2,
+        "stdout": "",
+        "stderrContains": [
+          "--priority"
+        ]
+      }
     }
   ],
   "nodeOnly": [
