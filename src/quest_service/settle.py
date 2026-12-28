@@ -651,12 +651,28 @@ class ServiceHandlers:
                 rec["updated_at"] = clock.now_iso()
                 repo.upsert_attempt(rec)
             flagged = body.get("scratch_flagged") or []
+            # NOT-1601 intent: record the run-end signal fact so the work
+            # view knows the run ended even without the objective extra.
+            existing_sig = repo.get_signal("run", run) if run else None
+            sig_body = dict(existing_sig.get("body") or {}) if existing_sig else {}
+            sig_body["state"] = state
+            if existing_sig:
+                sig_rec = copy.deepcopy(existing_sig)
+                sig_rec["body"] = sig_body
+                sig_rec["observed_at"] = clock.now_iso()
+                repo.put_signal(sig_rec)
+            elif run:
+                repo.put_signal({
+                    "kind": "run", "key": run, "leader": obj.get("leader"),
+                    "body": sig_body, "observed_at": clock.now_iso(),
+                    "version": 1, "extra": {}})
             extra = _extra(obj)
             pending = list(extra.get("pending_scratch") or [])
             pending.append({"run": run, "paths": list(flagged)})
             extra["pending_scratch"] = pending
             extra["last_run_end"] = {"run": run, "state": state,
-                                     "scratch_flagged": list(flagged)}
+                                     "scratch_flagged": list(flagged),
+                                     "at": clock.now_iso()}
             new = copy.deepcopy(obj)
             new["status"] = "review"
             new["waiting_on"] = "none"

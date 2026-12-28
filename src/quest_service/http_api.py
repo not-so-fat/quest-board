@@ -699,13 +699,11 @@ class QuestServer(ThreadingHTTPServer):
         self.mode = mode
         self.clock = clock
         self.handlers = FakeHandlers(repo, clock)
-<<<<<<< HEAD
         # NOT-1602 serve-mode handlers (settle/record/grading/quest
-        # close/result submission); other tickets add theirs here.
+        # close/result submission) and NOT-1601 serve handlers (work
+        # view/claims/admission); serve dispatch picks the owner per op.
         self.service_handlers = ServiceHandlers(repo, clock)
-=======
         self.serve_handlers = ServeHandlers(repo, clock)
->>>>>>> origin/main
         self.fake_requests = []
         self.fake_scripts = []
         super().__init__(address, QuestHandler)
@@ -885,27 +883,23 @@ class QuestHandler(BaseHTTPRequestHandler):
         # fake mode uses FakeHandlers (which delegate to the same
         # service handlers for the NOT-1602 operations).
         if self.server.mode == "serve":
-<<<<<<< HEAD
-            handler = getattr(self.server.service_handlers, route.opid, None)
-            if handler is None:
-                raise ApiError(501, "not_implemented",
-                               f"{route.opid} is not implemented in this skeleton", None)
-        else:
-            scripted = self._take_script(route, params)
-            if scripted is not None:
-                status, resp_body = scripted
-                if status < 400 and idem_scope:
-                    repo.put_idempotency(idem_scope, {"hash": body_hash, "status": status, "body": resp_body})
-                return status, resp_body, {}
-            handler = getattr(self.server.handlers, route.opid, None)
-            if handler is None:
-                raise ApiError(501, "not_implemented", f"no fake handler for {route.opid}", None)
-=======
-            serve_handler = getattr(self.server.serve_handlers, route.opid, None)
+            # NOT-1602 owns runEnd/recordObjective/closeQuest/
+            # submitResult/getRunResult/updateObjective (ServiceHandlers);
+            # NOT-1601 owns the rest (ServeHandlers). getWork is NOT-1601's
+            # rich view, enriched here with the NOT-1602 quest_close rows.
+            if route.opid == "getWork":
+                serve_handler = getattr(self.server.serve_handlers, route.opid, None)
+            else:
+                serve_handler = (getattr(self.server.service_handlers, route.opid, None)
+                                 or getattr(self.server.serve_handlers, route.opid, None))
             if serve_handler is None:
                 raise ApiError(501, "not_implemented",
                                f"{route.opid} is not implemented yet", None)
             status, resp_body, out_headers = serve_handler(ctx)
+            if route.opid == "getWork" and status == 200:
+                resp_body = dict(resp_body)
+                resp_body["quest_close"] = quest_close_rows(
+                    repo, params.get("l"), clock.today_iso())
             op_responses = route.op.get("responses", {})
             resp_schema = (op_responses.get(str(status), {}).get("content", {})
                            .get("application/json", {}).get("schema"))
@@ -927,7 +921,6 @@ class QuestHandler(BaseHTTPRequestHandler):
         handler = getattr(self.server.handlers, route.opid, None)
         if handler is None:
             raise ApiError(501, "not_implemented", f"no fake handler for {route.opid}", None)
->>>>>>> origin/main
         status, resp_body, out_headers = handler(ctx)
         # response validation (fake validates every response against the document)
         op_responses = route.op.get("responses", {})

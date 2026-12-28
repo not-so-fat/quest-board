@@ -179,11 +179,7 @@ class TestOpenAPIWalk(ServerCase):
         for path, methods in sorted(doc["paths"].items()):
             for method, operation in methods.items():
                 opid = operation["operationId"]
-<<<<<<< HEAD
-                if opid in implemented:
-=======
-                if opid in self.IMPLEMENTED_IN_SERVE:
->>>>>>> origin/main
+                if opid in implemented or opid in self.IMPLEMENTED_IN_SERVE:
                     continue
                 concrete = (path.replace("{l}", "mara").replace("{id}", "mara/O1")
                             .replace("{aid}", "mara/O1/A1").replace("{run}", "run-x")
