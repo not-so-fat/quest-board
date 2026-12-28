@@ -10,11 +10,14 @@
 // its fixes and rejected rows, leave every read unchanged on abort,
 // and expose the valid batch atomically on activation.
 //
-// Budget: 9 focused scenarios. Run:
+// Budget: 9 focused scenarios, plus 2 repair-round regressions
+// (tests 10-11: a `__proto__` leader key and Python float formatting
+// in original_bytes). Run:
 //   node --test runtime/test/import.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { OPENAPI_PATH, seedTwoLeaders, startService } from '../src/harness.mjs';
+import { pythonJsonDumpsSorted } from '../src/import-staging.mjs';
 import { loadOpenApi } from '../src/registry.mjs';
 
 const ADMIN = 'qs-fixture-jin-admin';
@@ -655,6 +658,86 @@ test('9 mixed legacy fixture with active attempts and claims activates atomicall
     });
     assert.equal(abortActive.status, 409, JSON.stringify(abortActive.body));
     assert.equal(abortActive.body.field, 'state');
+  } finally {
+    await svc.close();
+  }
+});
+
+test('10 a __proto__ leader key survives staging, counts and activation (repair)', async () => {
+  const svc = await serveSeeded();
+  try {
+    // JSON.parse (not an object literal) so `__proto__` is an own
+    // key, exactly as a wire manifest carries it; Python dicts
+    // preserve the key, an assignment on a plain JS object would
+    // silently retarget its prototype and drop the whole section.
+    const payload = JSON.parse('{"leaders":{"__proto__":{'
+      + '"goals":[{"id":"__proto__/G1","title":"Proto goal","state":"active"}],'
+      + '"quests":[{"id":"__proto__/G1/Q1","goal_id":"__proto__/G1","title":"Proto quest","state":"active"}],'
+      + '"objectives":[{"id":"__proto__/O1","leader":"__proto__","title":"Proto objective",'
+      + '"owner":"leader:__proto__","goal_id":"__proto__/G1","quest":"__proto__/G1/Q1"}]}}}');
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload }, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.ok(Object.hasOwn(created.body.counts, '__proto__'), JSON.stringify(created.body.counts));
+    assert.deepEqual(created.body.counts['__proto__'], { goals: 1, quests: 1, objectives: 1 });
+    assert.deepEqual(created.body.extra.leaders, ['__proto__']);
+    assert.ok(Object.hasOwn(created.body.payload.leaders, '__proto__'));
+    assert.equal(created.body.payload.leaders['__proto__'].objectives[0].id, '__proto__/O1');
+    // No prototype pollution leaked out of staging.
+    assert.equal({}.objectives, undefined);
+    assert.equal(Object.getPrototypeOf(created.body.payload.leaders), Object.prototype);
+
+    const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(activated.status, 200, JSON.stringify(activated.body));
+    assert.equal(svc.repo.getGoal('__proto__/G1')?.leader, '__proto__');
+    assert.equal(svc.repo.getQuest('__proto__/G1/Q1')?.leader, '__proto__');
+    const obj = svc.repo.getObjective('__proto__/O1');
+    assert.ok(obj, 'staged __proto__ objective was not activated');
+    assert.equal(obj.leader, '__proto__');
+    assert.equal(obj.title, 'Proto objective');
+  } finally {
+    await svc.close();
+  }
+});
+
+test('11 original_bytes matches Python json.dumps number formatting (repair)', async () => {
+  // Python float repr: exponent form below 1e-4 (decpt <= -4) with a
+  // signed, at-least-two-digit exponent; JS JSON.stringify switches
+  // at different thresholds (1e-6 -> "0.000001", 1e-7 -> "1e-7").
+  // Integers keep Python int formatting (JS has no int/float split,
+  // and integer manifest fields are ints in the Python oracle).
+  const cases = [
+    [1e-6, '1e-06'], [1e-5, '1e-05'], [2.5e-10, '2.5e-10'], [-1e-6, '-1e-06'],
+    [0.0001, '0.0001'], [0.000123, '0.000123'], [0.0000123, '1.23e-05'],
+    [1.5, '1.5'], [123.456, '123.456'], [0.1, '0.1'], [1 / 3, '0.3333333333333333'],
+    [1234567890123456.8, '1234567890123456.8'],
+    [5e-324, '5e-324'], [1.7976931348623157e308, '1.7976931348623157e+308'],
+    [3, '3'], [100, '100'], [0, '0'],
+  ];
+  for (const [value, expected] of cases) {
+    assert.equal(pythonJsonDumpsSorted({ v: value }), `{"v": ${expected}}`, `pythonJsonDumpsSorted(${value})`);
+  }
+
+  // End to end: an accepted legacy numeric field is recorded in
+  // original_bytes exactly as Python json.dumps(payload,
+  // sort_keys=True) recorded it.
+  const svc = await serveSeeded();
+  try {
+    const payload = actionClassManifest([
+      actionClassObj('mara/O60', { legacy_score: 1e-6, seq: 3, ratio: 1.5 }),
+    ]);
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload }, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const originalBytes = created.body.extra.original_bytes;
+    assert.ok(originalBytes.includes('"legacy_score": 1e-06'), originalBytes);
+    assert.ok(originalBytes.includes('"ratio": 1.5'), originalBytes);
+    assert.ok(originalBytes.includes('"seq": 3'), originalBytes);
+    assert.equal(originalBytes.includes('0.000001'), false, originalBytes);
   } finally {
     await svc.close();
   }
