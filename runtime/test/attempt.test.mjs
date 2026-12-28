@@ -1,0 +1,378 @@
+// NOT-1656 focused scenarios (budget: 10) for admission and
+// cross-leader attempt claims, ported from tests/test_work_view.py
+// (ServeCase over serve mode). Run:
+//   node --test runtime/test/attempt.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { startService } from '../src/harness.mjs';
+import { FixedClock } from '../src/clock.mjs';
+import { releaseRunClaims } from '../src/attempt.mjs';
+
+const NOW = '2026-01-20T12:00:00-08:00';
+const OLD = '2026-01-20T09:00:00-08:00'; // 3h before NOW: past the 3600s TTL
+const MAIN = 'claude:main-1';
+const SIDE = 'claude:side-1';
+const JIN_SESS = 'codex:jin-1';
+
+function objective(oid, over = {}) {
+  const leader = oid.split('/')[0];
+  return {
+    id: oid, leader, title: oid, label: null, owner: `leader:${leader}`,
+    session: MAIN, raised_in: MAIN, status: 'active', waiting_on: 'none',
+    check_by: null, goal_id: null, quest: 'misc',
+    no_goal_reason: 'misc fixture', parent: null, depends_on: [], keys: [],
+    skip: false, action_class: 'internal', done_tier: null, done_check: null,
+    client: null, wake: false, handed_over: false, reported: false,
+    ask: null, asked_at: null, proposal_ids: [], recommendations: null,
+    dealer_issue: null, routine_id: null, routine_firing_id: null,
+    form: 'new', version: 1, extra: {}, ...over,
+  };
+}
+
+async function setup() {
+  const svc = await startService({ mode: 'serve', clock: new FixedClock(NOW) });
+  const { repo } = svc;
+  const token = (id, secret, leader, scopes, session) => repo.putToken({
+    id, leader, label: id, scopes, session, run: null, revoked: false,
+    _secret: secret, created_at: NOW, version: 1,
+  });
+  token('tok-main-write', 't-main-write', 'mara', ['write:mara', 'read:mara'], MAIN);
+  token('tok-side-write', 't-side-write', 'mara', ['write:mara', 'read:mara'], SIDE);
+  token('tok-jin-write', 't-jin-write', 'jin', ['write:jin', 'read:jin'], JIN_SESS);
+  token('tok-signals', 't-signals', null, ['signals'], null);
+  let n = 0;
+  const key = (tag) => `${tag}-${++n}`;
+  const addObj = (oid, over) => repo.upsertObjective(objective(oid, over));
+  const signal = (kind, k, body, leader = 'mara') => repo.putSignal({
+    kind, key: k, leader, body, observed_at: NOW, version: 1, extra: {},
+  });
+  const evidence = (oid) => repo.putObjectiveEvent({
+    id: `${oid}/E1`, objective_id: oid, leader: 'mara', kind: 'evidence',
+    body: 'proof', at: NOW,
+  });
+  const claim = (oid, { leader = 'mara', token: tok = 't-main-write', body = {} } = {}) => {
+    const o = repo.getObjective(oid);
+    return svc.request('POST', `/v1/leaders/${leader}/objectives/${oid}/claim`, {
+      body, token: tok,
+      headers: { 'Idempotency-Key': key('claim'), 'If-Match': String(o?.version ?? 1) },
+    });
+  };
+  const createAttempt = (oid, { leader = 'mara', token: tok = 't-main-write', body = {} } = {}) => {
+    const o = repo.getObjective(oid);
+    return svc.request('POST', `/v1/leaders/${leader}/objectives/${oid}/attempts`, {
+      body, token: tok,
+      headers: { 'Idempotency-Key': key('att'), 'If-Match': String(o?.version ?? 1) },
+    });
+  };
+  const transition = (action, oid, aid, { token: tok = 't-main-write', body = {}, leader = 'mara' } = {}) => {
+    const a = repo.getAttempt(aid);
+    return svc.request('POST', `/v1/leaders/${leader}/objectives/${oid}/attempts/${aid}/${action}`, {
+      body, token: tok,
+      headers: { 'Idempotency-Key': key(action), 'If-Match': String(a?.version ?? 1) },
+    });
+  };
+  return { svc, repo, addObj, signal, evidence, claim, createAttempt, transition };
+}
+
+test('1 automatic admission claims all keys with attempt id as idempotency key', async () => {
+  const h = await setup();
+  try {
+    h.addObj('mara/O1', { keys: ['k1', 'k2'], title: 'Plain eligible work' });
+    const res = await h.createAttempt('mara/O1');
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.equal(res.body.kind, 'automatic');
+    assert.equal(res.body.state, 'pending');
+    assert.equal(res.body.extra.idempotency_key, res.body.id);
+    for (const k of ['k1', 'k2']) {
+      const c = h.repo.getClaim(k);
+      assert.equal(c.objective_id, 'mara/O1', k);
+      assert.equal(c.attempt_id, res.body.id, k);
+    }
+    // Manual claim likewise opens a manual attempt taking every key.
+    h.addObj('mara/O2', { keys: ['k3', 'k4'] });
+    const manual = await h.claim('mara/O2');
+    assert.equal(manual.status, 200, JSON.stringify(manual.body));
+    assert.equal(manual.body.key, 'k3');
+    assert.equal(manual.body.claims.length, 2);
+    assert.equal(h.repo.getAttempt(manual.body.attempt_id).kind, 'manual');
+    assert.equal(h.repo.getClaim('k4').objective_id, 'mara/O2');
+  } finally { await h.svc.close(); }
+});
+
+test('2 foreign session refused for admission and manual claim without override', async () => {
+  const h = await setup();
+  try {
+    h.addObj('mara/O1', { session: SIDE, raised_in: SIDE, keys: ['k1'] });
+    const att = await h.createAttempt('mara/O1');
+    assert.equal(att.status, 409);
+    assert.equal(att.body.code, 'other_session');
+    const cl = await h.claim('mara/O1');
+    assert.equal(cl.status, 409);
+    assert.equal(cl.body.code, 'other_session');
+    assert.equal(h.repo.listAttempts('mara/O1').length, 0);
+    const ok = await h.claim('mara/O1', { body: { session_override: 'side session handed over' } });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(
+      h.repo.getAttempt(ok.body.attempt_id).extra.session_override,
+      'side session handed over',
+    );
+    // Title overlap with another live session is also a foreign-session refusal.
+    h.signal('session', SIDE, { state: 'live' });
+    h.addObj('mara/O2', { session: SIDE, raised_in: SIDE, title: 'Fix the paint colour picker' });
+    h.addObj('mara/O3', { session: MAIN, keys: ['k9'], title: 'Fix the paint colour picker now' });
+    const overlap = await h.claim('mara/O3');
+    assert.equal(overlap.status, 409);
+    assert.equal(overlap.body.code, 'other_session');
+    const coordinated = await h.claim('mara/O3', { body: { session_override: 'coordinated with side' } });
+    assert.equal(coordinated.status, 200, JSON.stringify(coordinated.body));
+  } finally { await h.svc.close(); }
+});
+
+test('3 unmet dependency, hold and wait refuse admission atomically', async () => {
+  const h = await setup();
+  try {
+    h.addObj('mara/O0', { status: 'active' });
+    h.addObj('mara/O1', { depends_on: ['mara/O0'], keys: ['k1'] });
+    for (const tryIt of [h.createAttempt, h.claim]) {
+      const res = await tryIt('mara/O1');
+      assert.equal(res.status, 422, JSON.stringify(res.body));
+      assert.equal(res.body.code, 'blocked_dependency');
+    }
+    assert.equal(h.repo.getClaim('k1'), null, 'no partial claim on refusal');
+    assert.equal(h.repo.listAttempts('mara/O1').length, 0);
+    // Dependency satisfied by done + evidence admits.
+    const done = h.addObj('mara/Odone', { status: 'done' });
+    void done;
+    h.evidence('mara/Odone');
+    h.addObj('mara/O2', { depends_on: ['mara/Odone'], keys: ['k2'] });
+    assert.equal((await h.createAttempt('mara/O2')).status, 201);
+    // Hold refuses both paths even with both overrides.
+    h.addObj('mara/O3', { status: 'hold', keys: ['k3'] });
+    const held = await h.claim('mara/O3', {
+      body: { override_reason: 'try anyway', session_override: 'try anyway' },
+    });
+    assert.equal(held.status, 422);
+    assert.equal(held.body.code, 'on_hold');
+    assert.equal((await h.createAttempt('mara/O3')).body.code, 'on_hold');
+    // Wait refuses automatic admission (manual claim has no wait gate in Python).
+    h.addObj('mara/O4', { waiting_on: 'owner', keys: ['k4'] });
+    const waited = await h.createAttempt('mara/O4');
+    assert.equal(waited.status, 422);
+    assert.equal(waited.body.code, 'not_auto_startable');
+    assert.match(waited.body.message, /waiting_on: owner/);
+    assert.equal(h.repo.listAttempts('mara/O4').length, 0);
+  } finally { await h.svc.close(); }
+});
+
+test('4 stop switch and missing client capacity refuse automatic admission', async () => {
+  const h = await setup();
+  try {
+    h.addObj('mara/O1', { keys: ['k1'] });
+    h.repo.putSetting('auto_start', 'mara', { leader: 'mara', enabled: false, version: 1 });
+    const stopped = await h.createAttempt('mara/O1');
+    assert.equal(stopped.status, 409);
+    assert.equal(stopped.body.code, 'auto_start_stopped');
+    h.repo.putSetting('auto_start', 'mara', { leader: 'mara', enabled: true, version: 1 });
+    // Cap every fallback client: no capacity remains.
+    for (const c of ['codex', 'cursor', 'muse', 'claude']) {
+      h.signal('client-cap', c, { until: '2026-01-21T00:00:00-08:00' });
+    }
+    const capped = await h.createAttempt('mara/O1');
+    assert.equal(capped.status, 422, JSON.stringify(capped.body));
+    assert.equal(capped.body.code, 'not_auto_startable');
+    assert.match(capped.body.message, /no client available/);
+    assert.equal(h.repo.listAttempts('mara/O1').length, 0);
+    assert.equal(h.repo.getClaim('k1'), null);
+    // Manual claim is not capacity-gated (Python parity).
+    assert.equal((await h.claim('mara/O1')).status, 200);
+  } finally { await h.svc.close(); }
+});
+
+test('5 cross-leader race on a shared key: one winner holds all keys, loser none', async () => {
+  const h = await setup();
+  try {
+    h.addObj('mara/O1', { keys: ['shared-key', 'mara-only'], title: 'Mara shared' });
+    h.addObj('jin/O1', {
+      session: JIN_SESS, raised_in: JIN_SESS, keys: ['shared-key', 'jin-only'], title: 'Jin shared',
+    });
+    const [mara, jin] = await Promise.all([
+      h.claim('mara/O1'),
+      h.claim('jin/O1', { leader: 'jin', token: 't-jin-write' }),
+    ]);
+    const results = { mara, jin };
+    assert.deepEqual([mara.status, jin.status].sort(), [200, 409], JSON.stringify(results));
+    const loserName = mara.status === 409 ? 'mara' : 'jin';
+    const winnerOid = loserName === 'mara' ? 'jin/O1' : 'mara/O1';
+    const loser = results[loserName];
+    assert.equal(loser.body.code, 'key_conflict');
+    assert.ok(loser.body.message.includes(winnerOid), loser.body.message);
+    const loserOid = loserName === 'mara' ? 'mara/O1' : 'jin/O1';
+    const winnerKeys = winnerOid === 'mara/O1' ? ['shared-key', 'mara-only'] : ['shared-key', 'jin-only'];
+    const loserKeys = loserName === 'mara' ? ['shared-key', 'mara-only'] : ['shared-key', 'jin-only'];
+    for (const k of winnerKeys) {
+      assert.equal(h.repo.getClaim(k).objective_id, winnerOid, `winner holds ${k}`);
+    }
+    for (const k of loserKeys) {
+      assert.notEqual(h.repo.getClaim(k)?.objective_id, loserOid, `loser holds none (${k})`);
+    }
+    assert.equal(h.repo.listAttempts(loserOid).length, 0, 'loser created no attempt');
+    assert.equal(h.repo.listClaims().filter((c) => c.objective_id === loserOid).length, 0);
+    assert.equal(h.repo.listAttempts(winnerOid).length, 1);
+  } finally { await h.svc.close(); }
+});
+
+test('6 uncertain keeps claims, reconcile attaches the run once, retry cannot double-claim', async () => {
+  const h = await setup();
+  try {
+    h.addObj('mara/O1', { keys: ['k1'] });
+    const att = await h.createAttempt('mara/O1');
+    assert.equal(att.status, 201, JSON.stringify(att.body));
+    const aid = att.body.id;
+    const unc = await h.transition('uncertain', 'mara/O1', aid);
+    assert.equal(unc.status, 200, JSON.stringify(unc.body));
+    assert.equal(unc.body.state, 'uncertain');
+    assert.equal(h.repo.getClaim('k1').attempt_id, aid, 'uncertain keeps claims');
+    // A second admission while unresolved is refused: no double-claim.
+    const retry = await h.createAttempt('mara/O1');
+    assert.equal(retry.status, 409);
+    assert.equal(retry.body.code, 'attempt_unresolved');
+    const recNone = await h.transition('reconcile', 'mara/O1', aid);
+    assert.equal(recNone.body.state, 'uncertain', 'no Runner row: stays uncertain');
+    h.repo.putResult({
+      run: 'runner-9', leader: 'mara',
+      result: { schema: 'agent-result/1', run: 'runner-9', status: 'complete', summary: 'did it' },
+      received_at: NOW, extra: { idempotency_key: aid },
+    });
+    const rec = await h.transition('reconcile', 'mara/O1', aid);
+    assert.equal(rec.status, 200, JSON.stringify(rec.body));
+    assert.deepEqual([rec.body.state, rec.body.run], ['accepted', 'runner-9']);
+    assert.equal(h.repo.getClaim('k1').run, 'runner-9', 'claim run association stamped');
+    const replay = await h.transition('reconcile', 'mara/O1', aid);
+    assert.equal(replay.body.version, rec.body.version, 'reconcile replay returns stored attempt');
+    const accReplay = await h.transition('accept', 'mara/O1', aid, { body: { run: 'runner-9' } });
+    assert.equal(accReplay.status, 200);
+    assert.equal(accReplay.body.version, rec.body.version);
+    const conflict = await h.transition('accept', 'mara/O1', aid, { body: { run: 'runner-10' } });
+    assert.equal(conflict.status, 422);
+    assert.equal(conflict.body.code, 'validation_failed');
+    assert.equal(h.repo.listAttempts('mara/O1').length, 1, 'exactly one attempt ever claimed');
+  } finally { await h.svc.close(); }
+});
+
+test('7 fail is a terminal release of exactly its own keys, replay-safe', async () => {
+  const h = await setup();
+  try {
+    h.addObj('mara/O1', { keys: ['k1'] });
+    h.addObj('mara/O2', { keys: ['k2'] });
+    const a1 = (await h.createAttempt('mara/O1')).body;
+    const a2 = (await h.createAttempt('mara/O2')).body;
+    const failed = await h.transition('fail', 'mara/O1', a1.id);
+    assert.equal(failed.body.state, 'failed');
+    assert.equal(h.repo.getClaim('k1'), null, 'failed attempt frees its key');
+    assert.equal(h.repo.getClaim('k2').objective_id, 'mara/O2', 'other keys untouched');
+    const replay = await h.transition('fail', 'mara/O1', a1.id);
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.version, failed.body.version, 'fail replay is stored-result');
+    // The freed key can now be claimed by a third objective.
+    h.addObj('mara/O3', { keys: ['k1'] });
+    assert.equal((await h.claim('mara/O3')).status, 200);
+    assert.equal(h.repo.getClaim('k1').objective_id, 'mara/O3');
+    assert.equal(h.repo.getClaim('k2').objective_id, 'mara/O2', 'still held by O2');
+    void a2;
+  } finally { await h.svc.close(); }
+});
+
+test('8 complete requires an accepted run and releases claims terminally', async () => {
+  const h = await setup();
+  try {
+    h.addObj('mara/O1', { keys: ['k1', 'k2'] });
+    const cl = await h.claim('mara/O1');
+    assert.equal(cl.status, 200, JSON.stringify(cl.body));
+    const premature = await h.transition('complete', 'mara/O1', cl.body.attempt_id);
+    assert.equal(premature.status, 422);
+    assert.equal(premature.body.code, 'attempt_not_accepted');
+    assert.equal(h.repo.getClaim('k1').objective_id, 'mara/O1', 'refusal keeps claims');
+    const acc = await h.transition('accept', 'mara/O1', cl.body.attempt_id, { body: { run: 'run-c' } });
+    assert.equal(acc.body.state, 'accepted');
+    assert.equal(h.repo.getClaim('k1').run, 'run-c');
+    assert.equal(h.repo.getClaim('k2').run, 'run-c', 'accept stamps run on every claim');
+    const done = await h.transition('complete', 'mara/O1', cl.body.attempt_id);
+    assert.equal(done.body.state, 'complete');
+    assert.equal(h.repo.getClaim('k1'), null, 'complete frees all its keys');
+    assert.equal(h.repo.getClaim('k2'), null);
+    const replay = await h.transition('complete', 'mara/O1', cl.body.attempt_id);
+    assert.equal(replay.body.version, done.body.version);
+    const failAfter = await h.transition('fail', 'mara/O1', cl.body.attempt_id);
+    assert.equal(failAfter.status, 422);
+    assert.equal(failAfter.body.code, 'validation_failed');
+  } finally { await h.svc.close(); }
+});
+
+test('9 accepted/live claims never time-expire; unaccepted attempts expire failed', async () => {
+  const h = await setup();
+  try {
+    // Accepted + live run: ancient creation still holds the key (no claim TTL).
+    h.addObj('mara/O1', { keys: ['k1'] });
+    h.addObj('mara/O2', { keys: ['k1'] });
+    const cl = await h.claim('mara/O1');
+    await h.transition('accept', 'mara/O1', cl.body.attempt_id, { body: { run: 'run-live' } });
+    const att = h.repo.getAttempt(cl.body.attempt_id);
+    h.repo.upsertAttempt({ ...att, created_at: '2026-01-01T00:00:00-08:00' });
+    h.signal('run', 'run-live', { state: 'running' });
+    const refused = await h.claim('mara/O2');
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.code, 'key_conflict');
+    assert.ok(refused.body.message.includes('mara/O1'));
+    // Pending unaccepted past 3600s: accept is refused as expired and claims drop.
+    h.addObj('mara/O3', { keys: ['k3'] });
+    const a3 = (await h.createAttempt('mara/O3')).body;
+    h.repo.upsertAttempt({ ...h.repo.getAttempt(a3.id), created_at: OLD, updated_at: OLD });
+    const late = await h.transition('accept', 'mara/O3', a3.id, { body: { run: 'run-late' } });
+    assert.equal(late.status, 422);
+    assert.equal(late.body.code, 'attempt_expired');
+    assert.equal(h.repo.getAttempt(a3.id).state, 'failed');
+    assert.equal(h.repo.getAttempt(a3.id).extra.expired, true);
+    assert.equal(h.repo.getClaim('k3'), null);
+    // And an expired pending holder frees its key to the next claimant via purge.
+    h.addObj('mara/O4', { keys: ['k4'] });
+    h.addObj('mara/O5', { keys: ['k4'] });
+    h.repo.upsertAttempt({
+      id: 'mara/O4/A1', objective_id: 'mara/O4', leader: 'mara', kind: 'manual',
+      state: 'pending', run: null, version: 1, created_at: OLD, updated_at: OLD, extra: {},
+    });
+    h.repo.upsertClaim({
+      key: 'k4', leader: 'mara', objective_id: 'mara/O4', attempt_id: 'mara/O4/A1',
+      run: null, version: 1, created_at: OLD, extra: {},
+    });
+    assert.equal((await h.claim('mara/O5')).status, 200);
+    assert.equal(h.repo.getAttempt('mara/O4/A1').state, 'failed');
+    assert.equal(h.repo.getAttempt('mara/O4/A1').extra.expired, true);
+  } finally { await h.svc.close(); }
+});
+
+test('10 terminal item close and shared releaseRunClaims free only the correct keys', async () => {
+  const h = await setup();
+  try {
+    // Item closes (done): purge on next admission drops its claims.
+    h.addObj('mara/O1', { keys: ['k1'] });
+    h.addObj('mara/O2', { keys: ['k1'] });
+    assert.equal((await h.claim('mara/O1')).status, 200);
+    const rec = h.repo.getObjective('mara/O1');
+    h.repo.upsertObjective({ ...rec, status: 'done' });
+    assert.equal((await h.claim('mara/O2')).status, 200);
+    assert.equal(h.repo.getClaim('k1').objective_id, 'mara/O2');
+
+    // Shared settlement helper: release by run frees only that run's claims
+    // for that objective (settle.release_run_claims parity).
+    h.addObj('mara/O3', { keys: ['k3'] });
+    h.addObj('mara/O4', { keys: ['k4'] });
+    const a3 = (await h.claim('mara/O3')).body;
+    await h.transition('accept', 'mara/O3', a3.attempt_id, { body: { run: 'run-3' } });
+    const a4 = (await h.claim('mara/O4')).body;
+    await h.transition('accept', 'mara/O4', a4.attempt_id, { body: { run: 'run-4' } });
+    releaseRunClaims(h.repo, { objectiveId: 'mara/O3', run: 'run-3' });
+    assert.equal(h.repo.getClaim('k3'), null, 'matching run claim released');
+    assert.equal(h.repo.getClaim('k4').objective_id, 'mara/O4', 'other run untouched');
+    assert.equal(h.repo.getClaim('k1').objective_id, 'mara/O2', 'other objective untouched');
+  } finally { await h.svc.close(); }
+});

@@ -27,9 +27,9 @@
     },
     {
       "python": "tests/test_work_view.py",
-      "node": "runtime/test/contract.test.mjs",
-      "status": "boundary",
-      "covers": "getWork projection handler registered; tier/ranking rules port with the work-view ticket."
+      "node": "runtime/test/attempt.test.mjs",
+      "status": "ported",
+      "covers": "Admission (claimObjective/createAttempt) and attempt transitions (accept/uncertain/fail/complete/reconcile) ported from work.py ServeHandlers: foreign-session, dependency, hold, wait, stop and capacity refusals, cross-leader shared-key race (winner holds all keys, loser none), accepted/uncertain/reconciled/failed/completed run associations and terminal claim release. getWork ranking/tier rules remain with their own port ticket."
     },
     {
       "python": "tests/test_routine_scheduler.py",
