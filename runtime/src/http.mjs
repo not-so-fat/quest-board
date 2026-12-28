@@ -420,6 +420,10 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
           fake.record({ method, path: pathname, query, headers, body, status: err.status, operationId: opid });
           send(err.status, err.body());
         } else {
+          // An unhandled failure is still a dispatched request:
+          // record it (503) before answering, as the Python fake's
+          // error path does.
+          fake.record({ method, path: pathname, query, headers, body, status: 503, operationId: opid });
           if (process.env.QUEST_SERVICE_DEBUG) console.error(err);
           send(503, { code: 'store_unavailable', message: String(err?.message ?? err), field: null });
         }
@@ -433,7 +437,9 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   server.registry = registry;
   server.fakeControl = fake;
   server.fakeRequests = fake.requests;
+  server.fake_requests = fake.requests;
   server.fakeScripts = fake.scripts;
+  server.fake_scripts = fake.scripts;
   server.serveHandler = (opid) => registry.handler(opid);
   return server;
 }
