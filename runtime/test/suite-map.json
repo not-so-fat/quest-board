@@ -15,9 +15,9 @@
     },
     {
       "python": "tests/test_quest_service_store.py",
-      "node": "runtime/test/contract.test.mjs",
-      "status": "boundary",
-      "covers": "Atomic commit / injected-failure / ordered-events scenario over the memory adapter. The node:sqlite store port is a follow-up ticket; its suite maps there."
+      "node": "runtime/test/store.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1651 store scenarios (10): pre-port Python DB read-back of every table, Node write/restart compare, conformance op script vs memory, mid-transaction + injected-commit rollback with single-commit retry, unsupported-schema refusal, v1->v3 migration, online WAL backup, CLI serve --db/backup restart, closed-store 503/reopen. Service-lifecycle halves of that suite remain boundary until their domain port lands."
     },
     {
       "python": "tests/test_quest_service_settle.py",

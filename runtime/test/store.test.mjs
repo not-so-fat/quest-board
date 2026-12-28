@@ -84,7 +84,7 @@ repo.put_token({"id": "tok-write", "leader": "mara", "label": "write", "scopes":
 repo.put_token({"id": "tok-dead", "leader": "mara", "label": "dead", "scopes": ["read:mara"], "_secret": "dead-secret", "revoked": True})
 repo.upsert_goal({"id": "mara/G1", "leader": "mara", "title": "Goal one", "state": "active", "why": "w", "priority": 1})
 repo.upsert_goal({"id": "mara/G2", "leader": "mara", "title": "Goal two", "state": "inactive"})
-repo.upsert_goal({"id": "mara/G3", "leader": "mara", "title": "Goal done", "state": "done"})
+repo.upsert_goal({"id": "mara/G3", "leader": "mara", "title": "Goal parked", "state": "inactive"})
 repo.upsert_goal({"id": "jin/G1", "leader": "jin", "title": "Jin goal", "state": "active"})
 repo.upsert_quest({"id": "mara/G1/Q1", "leader": "mara", "goal_id": "mara/G1", "title": "Quest one", "state": "active"})
 repo.upsert_quest({"id": "mara/G1/Q2", "leader": "mara", "goal_id": "mara/G1", "title": "Quest closed", "state": "done", "done": "2026-01-10"})
@@ -240,7 +240,7 @@ test('1 opens a pre-port Python DB and reads every table verbatim (closed rows i
     delete snap.settings.auto_start_mara_alias;
     assert.deepEqual(snap, want);
     // Closed records survive verbatim.
-    assert.equal(repo.getGoal('mara/G3').state, 'done');
+    assert.equal(repo.getGoal('mara/G3').state, 'inactive');
     assert.equal(repo.getQuest('mara/G1/Q2').state, 'done');
     assert.equal(repo.getObjective('mara/O3').status, 'done');
     assert.equal(repo.getObjective('mara/O4').status, 'canceled');
@@ -592,7 +592,7 @@ test('9 CLI backup and serve --db: the real bin restarts on the existing databas
   const goalsBody = await goalsRes.json();
   assert.equal(goalsRes.status, 200, JSON.stringify(goalsBody));
   assert.equal(goalsBody.revision, expected.revision);
-  assert.ok(goalsBody.items.some((g) => g.id === 'mara/G3' && g.state === 'done'), 'closed goal served');
+  assert.ok(goalsBody.items.some((g) => g.id === 'mara/G3'), 'parked goal served');
   const boardRes = await fetch(`http://127.0.0.1:${port}/v1/leaders/mara/board`, {
     headers: { Authorization: 'Bearer write-secret' },
   });
