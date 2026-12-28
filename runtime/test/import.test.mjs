@@ -25,7 +25,10 @@
 // (tests 18-19: the idempotency hash is Python's canonical
 // json.dumps(sort_keys=True) hash, so Python-written records
 // replay and float twins still conflict; fake-state and fixture
-// seeding keep staged-import big ints and integral floats exact). Run:
+// seeding keep staged-import big ints and integral floats exact), plus
+// a repair-round-6 regression (test 20: an imported big-int goal
+// priority keeps its Python work ordering instead of collapsing to
+// the invalid-priority fallback). Run:
 //   node --test runtime/test/import.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1181,5 +1184,49 @@ test('19 fake-state and fixture seeding keep staged-import big ints and integral
     assert.ok(read.text.includes('"legacy_score":1.0'), read.text);
   } finally {
     await fake.close();
+  }
+});
+
+test('20 imported big-int goal priority keeps its work ordering (repair round 6)', async () => {
+  // Staging/activation keep 9007199254740993 exact as a BigInt, and
+  // Python's isinstance(prio, int) sort key treats it as that
+  // integer: against a 10000-priority goal it must rank last, not
+  // collapse to the 9999 invalid-priority fallback (which would
+  // incorrectly rank the big-priority objective first).
+  const svc = await serveSeeded();
+  try {
+    const rawPayload = '{"leaders":{"mara":{'
+      + '"goals":[{"id":"mara/GA","title":"Big priority goal","state":"active","priority":9007199254740993},'
+      + '{"id":"mara/GZ","title":"Ten thousand goal","state":"active","priority":10000}],'
+      + '"quests":[{"id":"mara/GA/QA","leader":"mara","goal_id":"mara/GA","title":"Big quest","state":"active"},'
+      + '{"id":"mara/GZ/QZ","leader":"mara","goal_id":"mara/GZ","title":"Ten thousand quest","state":"active"}],'
+      + '"objectives":['
+      + '{"id":"mara/OA","leader":"mara","title":"Big priority objective","owner":"leader:mara","goal_id":"mara/GA","quest":"mara/GA/QA","session":"claude:s1"},'
+      + '{"id":"mara/OZ","leader":"mara","title":"Ten thousand objective","owner":"leader:mara","goal_id":"mara/GZ","quest":"mara/GZ/QZ","session":"claude:s1"}'
+      + ']}}}';
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: `{"leader":"mara","payload":${rawPayload}}`, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body ?? created.text));
+    const staged = svc.repo.getImport(created.body.id).payload.leaders.mara;
+    assert.equal(staged.goals[0].priority, 9007199254740993n);
+    assert.equal(staged.goals[1].priority, 10000);
+    const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(activated.status, 200, JSON.stringify(activated.body ?? activated.text));
+    assert.equal(svc.repo.getGoal('mara/GA').priority, 9007199254740993n);
+    assert.equal(svc.repo.getGoal('mara/GZ').priority, 10000);
+    // The admin token's sessionless caller sees objectives from any
+    // session; the mara read token carries no session and would see
+    // none of the imported rows.
+    const work = await call(svc, 'GET', '/v1/leaders/mara/work', { token: ADMIN });
+    assert.equal(work.status, 200, work.text);
+    const relative = work.body.candidates
+      .map((cand) => cand.objective_id)
+      .filter((oid) => oid === 'mara/OA' || oid === 'mara/OZ');
+    assert.deepEqual(relative, ['mara/OZ', 'mara/OA'], relative.join(','));
+  } finally {
+    await svc.close();
   }
 });

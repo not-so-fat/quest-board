@@ -678,7 +678,13 @@ function sortKeyOf(obj, ev, focus) {
   const eff = effDates.length ? effDates.reduce((a, b) => (a < b ? a : b)) : '9999-12-31';
   const idDt = idDate(obj.id) || '9999-12-31';
   let prio = ev.goal ? ev.goal.priority : null;
-  if (!Number.isInteger(prio) || typeof prio === 'boolean') prio = 9999;
+  // Python: isinstance(prio, int) and not bool. A staged/imported
+  // arbitrary-precision int arrives as BigInt and is an integer for
+  // ordering purposes; only number priorities need the integer
+  // check. Mixed BigInt/number keys compare numerically in JS
+  // relational operators, so no conversion (which would round) is
+  // needed.
+  if (typeof prio !== 'bigint' && (!Number.isInteger(prio) || typeof prio === 'boolean')) prio = 9999;
   return [tier, focusIdx, eff, idDt, prio, obj.id];
 }
 
