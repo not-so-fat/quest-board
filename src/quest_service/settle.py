@@ -17,8 +17,6 @@ cleanup children at record time; claims end with their run.
 import copy
 import json
 import re
-import threading
-from contextlib import contextmanager
 from pathlib import Path
 
 from .errors import ApiError
@@ -110,70 +108,7 @@ def _extra(obj):
     return extra
 
 
-# ---------- atomicity / locking over the in-memory repository ----------
-
-_STORE_ATTRS = ("_goals", "_quests", "_objectives", "_focus", "_events",
-                "_objective_events", "_claims", "_attempts", "_signals",
-                "_results", "_tokens", "_idempotency", "_imports", "_settings")
-
-
-def _snapshot(repo):
-    snap = {}
-    for attr in _STORE_ATTRS:
-        if hasattr(repo, attr):
-            snap[attr] = copy.deepcopy(getattr(repo, attr))
-    snap["revision"] = getattr(repo, "revision", 0)
-    return snap
-
-
-def _restore(repo, snap):
-    for attr, value in snap.items():
-        if attr == "revision":
-            try:
-                repo.revision = value
-            except Exception:
-                pass
-        else:
-            setattr(repo, attr, copy.deepcopy(value))
-
-
-@contextmanager
-def locked_atomic(repo):
-    """Serialize writers and roll the in-memory store back on failure.
-
-    Pre-validation in the handlers means ordinary refusals write
-    nothing; the snapshot covers a store failure raised after some
-    writes (for example after child creation, before the parent).
-    """
-    lock = getattr(repo, "_lock", None)
-    if lock is not None:
-        lock.acquire()
-    snap = _snapshot(repo)
-    try:
-        yield
-    except Exception:
-        if snap:
-            _restore(repo, snap)
-        raise
-    finally:
-        if lock is not None:
-            lock.release()
-
-
 # ---------- claims ----------
-
-def _delete_claim(repo, key):
-    delete = getattr(repo, "delete_claim", None)
-    if callable(delete):
-        try:
-            delete(key)
-            return
-        except Exception:
-            pass
-    store = getattr(repo, "_claims", None)
-    if isinstance(store, dict):
-        store.pop(key, None)
-
 
 def release_run_claims(repo, objective_id=None, run=None):
     """Release claims held by a run (all of an objective's claims when
@@ -188,7 +123,7 @@ def release_run_claims(repo, objective_id=None, run=None):
                 matched = bool(att and att.get("run") == run)
             if not matched:
                 continue
-        _delete_claim(repo, claim["key"])
+        repo.delete_claim(claim["key"])
 
 
 # ---------- dealer link / merge evidence ----------
@@ -596,7 +531,7 @@ class ServiceHandlers:
         repo, clock = self.repo, self.clock
         run = ctx["params"]["run"]
         body = ctx["body"] or {}
-        with locked_atomic(repo):
+        with repo.atomic():
             if _result_locked(repo, run):
                 raise ApiError(409, "result_locked",
                                "a verdict has been recorded for this run; its result is locked", "run")
@@ -629,7 +564,7 @@ class ServiceHandlers:
     # -- run-end settle (R44) --
     def runEnd(self, ctx):
         repo, clock = self.repo, self.clock
-        with locked_atomic(repo):
+        with repo.atomic():
             obj = _objective_or_404(repo, ctx["params"]["id"])
             body = ctx["body"] or {}
             run, state = body.get("run"), body.get("state")
@@ -692,7 +627,7 @@ class ServiceHandlers:
     def recordObjective(self, ctx):
         repo, clock = self.repo, self.clock
         token = ctx.get("token") or {}
-        with locked_atomic(repo):
+        with repo.atomic():
             obj = _objective_or_404(repo, ctx["params"]["id"])
             body = ctx["body"] or {}
             source = body.get("source")
@@ -805,7 +740,7 @@ class ServiceHandlers:
             if final_status == "done":
                 grade = grade_done_check(repo, obj, effective_result, probes, source)
 
-            # ---- write phase (atomic via locked_atomic snapshot) ----
+            # ---- write phase (inside the repository transaction) ----
             created_ids = []
             for cid, title, form in plan:
                 if repo.get_objective(cid) is None:
@@ -883,7 +818,7 @@ class ServiceHandlers:
     # -- quest close (R36) --
     def closeQuest(self, ctx):
         repo, clock = self.repo, self.clock
-        with locked_atomic(repo):
+        with repo.atomic():
             quest = repo.get_quest(ctx["params"]["id"])
             if quest is None:
                 raise ApiError(404, "not_found", "quest not found", "id")
@@ -937,7 +872,7 @@ class ServiceHandlers:
     # -- merged-tier validation half of /update (R50) --
     def updateObjective(self, ctx):
         repo, clock = self.repo, self.clock
-        with locked_atomic(repo):
+        with repo.atomic():
             obj = _objective_or_404(repo, ctx["params"]["id"])
             merged = merge_objective_fields(obj, ctx["body"] or {})
             merged["session"] = obj.get("session")

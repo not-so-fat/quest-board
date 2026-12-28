@@ -1,10 +1,21 @@
 """HTTP server: serves the board page, its assets, and action proxying.
 
-The server renders whatever its snapshot command prints. Actions are
-proxied to an action command: POST /actions/<name> with a JSON body
-runs `<action-cmd> <name>` with that JSON on stdin and returns the
-command's JSON stdout. Commands are split with shlex and run without
-a shell. The server binds loopback by default.
+Two snapshot sources, exactly one per server:
+
+- live: ``quest_url`` + ``leader`` -- every page request performs one
+  scoped ``GET /v1/leaders/<leader>/board`` against the quest service
+  (see ``snapshot.fetch_board_snapshot``). Nothing is cached and no
+  fallback copy is kept, so the first load after a service commit
+  already shows it, and an unavailable service answers an explicit
+  502 instead of a stale page.
+- pre-cutover: ``snapshot_cmd`` -- a command (no shell) whose stdout
+  is the snapshot document, run on every page request.
+
+Actions are proxied to an action command in both modes:
+POST /actions/<name> with a JSON body runs `<action-cmd> <name>` with
+that JSON on stdin and returns the command's JSON stdout. Commands
+are split with shlex and run without a shell. The server binds
+loopback by default.
 """
 import json
 import re
@@ -15,7 +26,12 @@ from importlib.resources import files
 
 from . import __version__
 from .render import render_page
-from .snapshot import SNAPSHOT_SCHEMA, SnapshotError, run_snapshot_cmd
+from .snapshot import (
+    SNAPSHOT_SCHEMA,
+    SnapshotError,
+    fetch_board_snapshot,
+    run_snapshot_cmd,
+)
 
 ACTION_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 ASSETS = {"board.css": "text/css; charset=utf-8", "board.js": "text/javascript; charset=utf-8"}
@@ -24,6 +40,10 @@ ASSETS = {"board.css": "text/css; charset=utf-8", "board.js": "text/javascript; 
 class BoardHandler(BaseHTTPRequestHandler):
     server_version = f"quest-board/{__version__}"
     snapshot_cmd = ""
+    quest_url = ""
+    leader = ""
+    quest_token = None
+    quest_timeout = 5
     action_cmd = ""
     quiet = True
 
@@ -31,16 +51,23 @@ class BoardHandler(BaseHTTPRequestHandler):
         if not self.quiet:
             super().log_message(fmt, *args)
 
-    def _send(self, status, body, content_type="text/plain; charset=utf-8"):
+    def _send(self, status, body, content_type="text/plain; charset=utf-8",
+              extra_headers=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
     def _snapshot(self):
+        if self.quest_url:
+            return fetch_board_snapshot(
+                self.quest_url, self.leader,
+                token=self.quest_token, timeout=self.quest_timeout)
         return run_snapshot_cmd(self.snapshot_cmd)
 
     def do_GET(self):
@@ -60,12 +87,21 @@ class BoardHandler(BaseHTTPRequestHandler):
             try:
                 snapshot = self._snapshot()
             except SnapshotError as exc:
-                self._send(502, f"snapshot unavailable: {exc}")
+                label = "quest board unavailable" if self.quest_url \
+                    else "snapshot unavailable"
+                self._send(502, f"{label}: {exc}")
                 return
+            headers = {}
+            revision = snapshot.get("revision")
+            if isinstance(revision, int) and not isinstance(revision, bool):
+                headers["ETag"] = f'"{revision}"'
+            if self.quest_url:
+                headers["Cache-Control"] = "no-store"
             if path == "/snapshot.json":
-                self._send(200, json.dumps(snapshot), "application/json")
+                self._send(200, json.dumps(snapshot), "application/json", headers)
             else:
-                self._send(200, render_page(snapshot), "text/html; charset=utf-8")
+                self._send(200, render_page(snapshot),
+                           "text/html; charset=utf-8", headers)
             return
         self._send(404, "not found")
 
@@ -121,10 +157,26 @@ class BoardHandler(BaseHTTPRequestHandler):
         self._send(200, json.dumps(result), "application/json")
 
 
-def make_server(snapshot_cmd, action_cmd="", host="127.0.0.1", port=8765):
+def make_server(snapshot_cmd="", action_cmd="", host="127.0.0.1", port=8765, *,
+                quest_url="", leader="", quest_token=None, quest_timeout=5):
+    if quest_url and snapshot_cmd:
+        raise ValueError("pass only one of snapshot_cmd and quest_url")
+    if quest_url and not leader:
+        raise ValueError("leader is required when quest_url is given")
+    if leader and not quest_url:
+        raise ValueError("leader requires quest_url")
+    if not quest_url and not snapshot_cmd:
+        raise ValueError("one of snapshot_cmd and quest_url is required")
+    if quest_timeout is None or quest_timeout <= 0:
+        raise ValueError("quest_timeout must be positive")
+
     class Handler(BoardHandler):
         pass
 
-    Handler.snapshot_cmd = snapshot_cmd
+    Handler.snapshot_cmd = snapshot_cmd or ""
+    Handler.quest_url = quest_url or ""
+    Handler.leader = leader or ""
+    Handler.quest_token = quest_token
+    Handler.quest_timeout = quest_timeout
     Handler.action_cmd = action_cmd or ""
     return ThreadingHTTPServer((host, port), Handler)

@@ -3,11 +3,9 @@
 Routing table is generated from openapi/quest-service.openapi.json.
 Cross-cutting rules (bearer auth + scopes, write session requirement,
 Idempotency-Key, per-entity If-Match, error rendering, injectable PT
-clock) live here. In serve mode every rule-bearing route answers
-501 not_implemented; the three service tickets replace the handlers.
-Fake mode serves the same layer over the in-memory repository with no
-business rules: it stores what it is given, validates requests and
-responses against the document, and exposes /__fake/* control APIs.
+clock) live here. Serve mode dispatches to lifecycle, work and settle
+handlers. Fake mode shares settlement rules, supports scripted responses
+and exposes /__fake/* control APIs over the in-memory repository.
 """
 import copy
 import hashlib
@@ -22,7 +20,7 @@ from .clock import PTClock
 from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
 from .errors import ApiError
 from .repository import InMemoryRepository, merge_objective_fields
-from .settle import ServiceHandlers, quest_close_rows, validate_merged_check
+from .settle import ServiceHandlers as SettleHandlers, quest_close_rows, validate_merged_check
 from .validation import Validator
 from .work import ServeHandlers
 
@@ -165,7 +163,7 @@ class FakeHandlers:
         self.clock = clock
         # NOT-1602: settle/record/grading/quest-close rules are shared
         # with serve mode; the fake delegates for those operations.
-        self.service = ServiceHandlers(repo, clock)
+        self.settle = SettleHandlers(repo, clock)
 
     # reads
     def listGoals(self, ctx):
@@ -444,14 +442,14 @@ class FakeHandlers:
     def reconcileAttempt(self, ctx): return self._attempt_transition(ctx, None)
 
     def runEnd(self, ctx):
-        return self.service.runEnd(ctx)
+        return self.settle.runEnd(ctx)
 
     def recordObjective(self, ctx):
-        return self.service.recordObjective(ctx)
+        return self.settle.recordObjective(ctx)
 
     # results
     def submitResult(self, ctx):
-        return self.service.submitResult(ctx)
+        return self.settle.submitResult(ctx)
 
     # goals / quests / focus
     def createQuest(self, ctx):
@@ -483,7 +481,7 @@ class FakeHandlers:
         return 200, _clean_record(self.repo.upsert_quest(rec)), {}
 
     def closeQuest(self, ctx):
-        return self.service.closeQuest(ctx)
+        return self.settle.closeQuest(ctx)
 
     def createGoal(self, ctx):
         leader, body = ctx["params"]["l"], ctx["body"] or {}
@@ -699,14 +697,26 @@ class QuestServer(ThreadingHTTPServer):
         self.mode = mode
         self.clock = clock
         self.handlers = FakeHandlers(repo, clock)
-        # NOT-1602 serve-mode handlers (settle/record/grading/quest
-        # close/result submission) and NOT-1601 serve handlers (work
-        # view/claims/admission); serve dispatch picks the owner per op.
-        self.service_handlers = ServiceHandlers(repo, clock)
         self.serve_handlers = ServeHandlers(repo, clock)
+        from .service import ServiceHandlers
+        self.service_handlers = ServiceHandlers(repo, clock)
         self.fake_requests = []
         self.fake_scripts = []
         super().__init__(address, QuestHandler)
+
+    def serve_handler(self, opid):
+        # Settle owns run-end, including the signal consumed by the work view.
+        if opid in {"runEnd", "recordObjective", "submitResult", "getRunResult", "closeQuest"}:
+            return getattr(self.handlers.settle, opid)
+        if opid in ServeHandlers.__dict__:
+            return getattr(self.serve_handlers, opid)
+        # Lifecycle updates enforce field and merged-tier checks. Only these
+        # inherited reads may fall through to the shared fake implementation.
+        if opid in type(self.service_handlers).__dict__ or opid in {
+            "listGoals", "listQuests", "listObjectives", "getObjective", "listEvents"
+        }:
+            return getattr(self.service_handlers, opid)
+        return None
 
 
 class QuestHandler(BaseHTTPRequestHandler):
@@ -844,7 +854,12 @@ class QuestHandler(BaseHTTPRequestHandler):
                         raise ApiError(422, "immutable_field",
                                        f"{bad} is stamped by the service from the caller's token", bad)
         ctx = {"params": params, "query": query, "body": body, "token": token, "headers": headers}
-        # idempotency (fake layer; serve stores nothing because handlers 501)
+        handler = (self.server.serve_handler(route.opid) if self.server.mode == "serve"
+                   else getattr(self.server.handlers, route.opid, None))
+        if handler is None:
+            raise ApiError(501, "not_implemented",
+                           f"{route.opid} is not implemented yet", None)
+        # Idempotency
         is_write = self.command not in ("GET",)
         idem_key = headers.get("idempotency-key")
         canonical = json.dumps(body or {}, sort_keys=True)
@@ -869,6 +884,23 @@ class QuestHandler(BaseHTTPRequestHandler):
                 if given is None or given != current:
                     raise ApiError(412, "version_conflict",
                                    f"expected If-Match {current}", "If-Match")
+        # serve-mode request aliases resolved before schema validation:
+        # a readable label may stand in for title on create, and answer
+        # text may be sent as {text} instead of {body}.
+        if self.server.mode == "serve" and isinstance(body, dict):
+            if route.opid == "createObjective":
+                def _readable(v):
+                    return isinstance(v, str) and bool(v.strip())
+                if not _readable(body.get("title")) and not _readable(body.get("label")):
+                    raise ApiError(422, "title_required",
+                                   "a readable label or title is required", "title")
+                if not _readable(body.get("title")):
+                    body = dict(body)
+                    body["title"] = body["label"]
+            if route.opid == "answerObjective" and "body" not in body and "text" in body:
+                body = dict(body)
+                body["body"] = body["text"]
+            ctx["body"] = body
         # request validation against the document
         req_schema = ((route.op.get("requestBody") or {}).get("content", {})
                       .get("application/json", {}).get("schema"))
@@ -878,50 +910,16 @@ class QuestHandler(BaseHTTPRequestHandler):
                 e = errors[0]
                 raise ApiError(422, "validation_failed",
                                f"invalid request at {e.path}: {e.message}", e.path)
-        # handler: serve mode uses the real service handlers where a
-        # ticket has implemented them (others still answer 501);
-        # fake mode uses FakeHandlers (which delegate to the same
-        # service handlers for the NOT-1602 operations).
-        if self.server.mode == "serve":
-            # NOT-1602 owns runEnd/recordObjective/closeQuest/
-            # submitResult/getRunResult/updateObjective (ServiceHandlers);
-            # NOT-1601 owns the rest (ServeHandlers). getWork is NOT-1601's
-            # rich view, enriched here with the NOT-1602 quest_close rows.
-            if route.opid == "getWork":
-                serve_handler = getattr(self.server.serve_handlers, route.opid, None)
-            else:
-                serve_handler = (getattr(self.server.service_handlers, route.opid, None)
-                                 or getattr(self.server.serve_handlers, route.opid, None))
-            if serve_handler is None:
-                raise ApiError(501, "not_implemented",
-                               f"{route.opid} is not implemented yet", None)
-            status, resp_body, out_headers = serve_handler(ctx)
-            if route.opid == "getWork" and status == 200:
-                resp_body = dict(resp_body)
-                resp_body["quest_close"] = quest_close_rows(
-                    repo, params.get("l"), clock.today_iso())
-            op_responses = route.op.get("responses", {})
-            resp_schema = (op_responses.get(str(status), {}).get("content", {})
-                           .get("application/json", {}).get("schema"))
-            if resp_schema is not None and status != 304:
-                errors = VALIDATOR.validate(resp_body, resp_schema)
-                if errors:
-                    e = errors[0]
-                    raise ApiError(503, "store_unavailable",
-                                   f"serve produced invalid response at {e.path}: {e.message}", e.path)
-            if status < 400 and idem_scope:
-                repo.put_idempotency(idem_scope, {"hash": body_hash, "status": status, "body": copy.deepcopy(resp_body)})
-            return status, resp_body, out_headers
-        scripted = self._take_script(route, params)
+        scripted = self._take_script(route, params) if self.server.mode == "fake" else None
         if scripted is not None:
             status, resp_body = scripted
             if status < 400 and idem_scope:
                 repo.put_idempotency(idem_scope, {"hash": body_hash, "status": status, "body": resp_body})
             return status, resp_body, {}
-        handler = getattr(self.server.handlers, route.opid, None)
-        if handler is None:
-            raise ApiError(501, "not_implemented", f"no fake handler for {route.opid}", None)
         status, resp_body, out_headers = handler(ctx)
+        if self.server.mode == "serve" and route.opid == "getWork" and status == 200:
+            resp_body = dict(resp_body)
+            resp_body["quest_close"] = quest_close_rows(repo, params["l"], clock.today_iso())
         # response validation (fake validates every response against the document)
         op_responses = route.op.get("responses", {})
         resp_schema = (op_responses.get(str(status), {}).get("content", {})
@@ -931,7 +929,7 @@ class QuestHandler(BaseHTTPRequestHandler):
             if errors:
                 e = errors[0]
                 raise ApiError(503, "store_unavailable",
-                               f"fake produced invalid response at {e.path}: {e.message}", e.path)
+                               f"{self.server.mode} produced invalid response at {e.path}: {e.message}", e.path)
         if status < 400 and idem_scope:
             repo.put_idempotency(idem_scope, {"hash": body_hash, "status": status, "body": copy.deepcopy(resp_body)})
         return status, resp_body, out_headers

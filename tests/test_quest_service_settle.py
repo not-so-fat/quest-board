@@ -115,7 +115,7 @@ def seed_tokens(repo):
                     "_secret": RUNTok1, "created_at": None, "version": 1})
 
 
-class FailOnceRepo(InMemoryRepository):
+class FailOnceMixin:
     """Raises once on the parent-objective write when armed."""
     armed = False
     target_id = None
@@ -125,6 +125,10 @@ class FailOnceRepo(InMemoryRepository):
             self.armed = False
             raise RuntimeError("injected failure after child creation")
         return super().upsert_objective(record)
+
+
+class FailOnceRepo(FailOnceMixin, InMemoryRepository):
+    pass
 
 
 class ServeCase(unittest.TestCase):
@@ -771,6 +775,8 @@ class TestAtomicity(ServeCase):
         self.repo.upsert_attempt(attempt())
         self.store_result(agent_result(leftovers=[{"title": "Leftover one"}]))
         before_version = self.repo.get_objective("mara/O1")["version"]
+        before_events = self.repo.list_events()
+        before_revision = self.repo.revision
         self.repo.armed = True
         self.repo.target_id = "mara/O1"
         st, body = self.post_obj("record", {"source": "run-1",
@@ -781,12 +787,30 @@ class TestAtomicity(ServeCase):
         obj = self.repo.get_objective("mara/O1")
         self.assertEqual("active", obj["status"])
         self.assertEqual(before_version, obj["version"])
+        self.assertEqual(before_events, self.repo.list_events())
+        self.assertEqual(before_revision, self.repo.revision)
         # retry commits everything once
         st, body = self.post_obj("record", {"source": "run-1",
                                             "probes": [{"file_exists": True}]})
         self.assertEqual(200, st, body)
         self.assertEqual(1, len(self.children()))
         self.assertEqual(1, len([l for l in self.evidence() if "automated run-1:" in l]))
+        events = self.repo.list_events()[len(before_events):]
+        self.assertGreaterEqual(len(events), 2)
+        self.assertEqual(events[1:], self.repo.list_events(after=events[0]["seq"]))
+
+
+class TestSQLiteAtomicity(TestAtomicity):
+    @classmethod
+    def repo_factory(cls):
+        from quest_service.sqlite_repository import SQLiteRepository
+
+        class FailOnceSQLite(FailOnceMixin, SQLiteRepository):
+            pass
+
+        repo = FailOnceSQLite(":memory:")
+        cls.addClassCleanup(repo.close)
+        return repo
 
 
 class TestClaimsEndWithRunFake(ServeCase):

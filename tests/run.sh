@@ -19,6 +19,17 @@ else
   fail "unit tests"
 fi
 
+echo "== live board tests (node) =="
+if command -v node >/dev/null 2>&1; then
+  if node --test tests/live-board.test.mjs; then
+    ok "live board node tests"
+  else
+    fail "live board node tests"
+  fi
+else
+  fail "live board node tests (node not found)"
+fi
+
 echo "== owner-free scan =="
 if bash tests/owner-free.sh; then
   ok "owner-free scan"
@@ -161,6 +172,43 @@ PY
     fail "installed quest-service fake smoke"
     cat "$WORK/fake.err" || true
   fi
+  LIVE_PORT="$("$WORK/venv/bin/python" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  "$WORK/venv/bin/quest-board" serve \
+    --quest-url "http://127.0.0.1:$FAKE_PORT" --leader mara \
+    --quest-token qs-fixture-mara-read \
+    --host 127.0.0.1 --port "$LIVE_PORT" > "$WORK/live.out" 2> "$WORK/live.err" &
+  LIVE_PID=$!
+  if "$WORK/venv/bin/python" - "$LIVE_PORT" "$FAKE_PORT" <<'PY'
+import json, sys, time, urllib.request
+live_port, fake_port = sys.argv[1], sys.argv[2]
+deadline = time.time() + 15
+body = None
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{live_port}/", timeout=2) as r:
+            body = r.read().decode("utf-8")
+        break
+    except Exception:
+        time.sleep(0.2)
+assert body and "Assemble the fixture chassis" in body, "live fixture page did not answer"
+req = urllib.request.Request(
+    f"http://127.0.0.1:{fake_port}/v1/leaders/mara/board",
+    headers={"Authorization": "Bearer qs-fixture-mara-read"})
+with urllib.request.urlopen(req, timeout=5) as r:
+    upstream = json.loads(r.read().decode())
+with urllib.request.urlopen(f"http://127.0.0.1:{live_port}/snapshot.json", timeout=5) as r:
+    page = json.loads(r.read().decode())
+assert page.get("revision") == upstream.get("revision"), (page.get("revision"), upstream.get("revision"))
+print("live serve smoke ok")
+PY
+  then
+    ok "installed quest-board serve --quest-url answers live fixture board"
+  else
+    fail "installed live serve smoke"
+    cat "$WORK/live.err" || true
+  fi
+  kill "$LIVE_PID" 2>/dev/null || true
+  wait "$LIVE_PID" 2>/dev/null || true
   kill "$FAKE_PID" 2>/dev/null || true
   wait "$FAKE_PID" 2>/dev/null || true
 else

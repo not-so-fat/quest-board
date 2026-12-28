@@ -25,6 +25,32 @@ beyond the standard library.
 
 ## Serve
 
+Live mode reads the board from the quest service on every request:
+
+```sh
+quest-board serve \
+  --quest-url http://127.0.0.1:8766 --leader mara \
+  --quest-token-file ~/.config/quest-board/token \
+  --action-cmd "./my-action-command" \
+  --host 127.0.0.1 --port 8765
+```
+
+- Every `GET /` and `GET /snapshot.json` performs one scoped
+  `GET /v1/leaders/<leader>/board` (bearer token from
+  `--quest-token`, `--quest-token-file`, `$QUEST_SERVICE_TOKEN`, or
+  `$QUEST_SERVICE_TOKEN_FILE`; `--quest-timeout` seconds per read,
+  default 5). Nothing is cached and no stale copy is ever served as
+  a fallback: the first load after a service commit already shows
+  it, and the response `ETag` is the board's revision, matching the
+  `revision` in `/snapshot.json`. A timeout, an unreachable service,
+  or a malformed/partial board answers an explicit
+  `502 quest board unavailable: ...`; the next healthy request
+  recovers on its own.
+- Exactly one source per server: `--quest-url` (with `--leader`)
+  xor the pre-cutover `--snapshot-cmd` below.
+
+Pre-cutover snapshot-command mode:
+
 ```sh
 quest-board serve \
   --snapshot-cmd "./my-snapshot-command" \
@@ -79,12 +105,10 @@ and client (`quest_service.domain`, `quest_service.client`), the
 `agent-result/1` object from stdin and `--check` validates it
 offline), and `quest-service serve|fake` sharing one HTTP layer
 (bearer scopes, `Idempotency-Key`, per-entity `If-Match`, injectable
-Pacific Time clock) over a `Repository` interface with an in-memory
-implementation. `serve` implements the run-end settle, record,
-grading, quest-close and result-submission rules over that
-repository (other rule-bearing routes still answer 501
-`not_implemented` until their tickets land); `fake` stores what it
-is given,
+Pacific Time clock) over in-memory and SQLite repositories.
+`serve` handles the objective lifecycle, board, work view, claims,
+admission, run settlement, recording, grading, quest closure and result
+submission. The in-memory `fake` shares the settlement rules,
 validates every request and response against the OpenAPI document,
 and exposes a test control API: `PUT /__fake/state`,
 `POST /__fake/script`, `GET /__fake/requests`.
@@ -109,10 +133,18 @@ violations with the schema path.
 ## Tests
 
 ```sh
-bash tests/run.sh
+bash tests/run.sh          # unit + live-board (python and node) + smokes
+node --test tests/live-board.test.mjs
 ```
 
 Runs the unit tests on an invented-owner fixture snapshot, the
+live-board tests (a temporary `quest-service fake` seeded with
+>=150 objectives: ten timed full page loads, revision agreement
+between HTML, JSON and the upstream board after the fake's state
+moves to a record and an answer, explicit 502s for scripted-503,
+malformed, partial, timed-out and unreachable boards with recovery,
+and an audit that live mode runs no snapshot command and calls no
+upstream endpoint but the scoped board read), the
 owner-free scan, the CI reuse-guard fixtures, and a clean-environment
 install smoke: when the tree is clean it clones the repo, tags the
 clone, installs from the tagged commit into a fresh venv, and checks

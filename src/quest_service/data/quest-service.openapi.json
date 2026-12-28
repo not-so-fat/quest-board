@@ -1797,6 +1797,20 @@
           "body": {
             "type": "string",
             "minLength": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "deferred": {
+            "type": "boolean"
+          },
+          "correction": {
+            "type": [
+              "string",
+              "boolean",
+              "null"
+            ]
           }
         }
       },
@@ -2204,6 +2218,14 @@
               "type": "string"
             },
             "maxItems": 3
+          },
+          "owner_quote": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1
           }
         }
       },

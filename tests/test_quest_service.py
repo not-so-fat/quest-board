@@ -123,16 +123,7 @@ class TestOpenAPIWalk(ServerCase):
                 self.assertNotRegex(path, r"/(quests|goals)(/\{id\})?$", path)
         self.assertGreaterEqual(len(ops), 40)
 
-    # NOT-1601 implements these in serve mode (see tests/test_work_view.py);
-    # every other route still answers 501 until NOT-1602/NOT-1608 land.
-    IMPLEMENTED_IN_SERVE = {
-        "getWork", "getObjectiveContext", "getAsks", "listClaims",
-        "claimObjective", "createAttempt", "acceptAttempt",
-        "uncertainAttempt", "failAttempt", "completeAttempt",
-        "reconcileAttempt", "runEnd", "putSignal", "putAutoStart",
-    }
-
-    def test_every_route_answers_501_in_serve(self):
+    def test_all_serve_routes_have_handlers(self):
         # seed a serve repository token + fixture entities directly
         from quest_service.http_api import seed_token
         seed_token(self.repo, secret="qs-serve-write", leader="mara",
@@ -172,15 +163,10 @@ class TestOpenAPIWalk(ServerCase):
                 return {"to": "leader:mara"}
             return {}
         failures = []
-        # NOT-1602 implemented these serve-mode handlers; the rest of
-        # the skeleton still answers 501 until their tickets land.
-        implemented = {"runEnd", "recordObjective", "closeQuest",
-                       "submitResult", "getRunResult", "getWork", "updateObjective"}
         for path, methods in sorted(doc["paths"].items()):
             for method, operation in methods.items():
                 opid = operation["operationId"]
-                if opid in implemented or opid in self.IMPLEMENTED_IN_SERVE:
-                    continue
+                self.assertTrue(callable(self.server.serve_handler(opid)), opid)
                 concrete = (path.replace("{l}", "mara").replace("{id}", "mara/O1")
                             .replace("{aid}", "mara/O1/A1").replace("{run}", "run-x")
                             .replace("{kind}", "run").replace("{key}", "run-x"))
@@ -192,8 +178,8 @@ class TestOpenAPIWalk(ServerCase):
                 status, body, _ = req(self.port, method.upper(), concrete,
                                       body_for(opid) if method.upper() != "GET" else None,
                                       token=token, headers=headers)
-                if status != 501 or body.get("code") != "not_implemented":
-                    failures.append(f"{method.upper()} {path} ({opid}) -> {status} {body}")
+                if status == 501:
+                    failures.append(f"{method.upper()} {path} ({opid}) unexpectedly 501 {body}")
         self.assertEqual([], failures)
 
 
