@@ -1,0 +1,656 @@
+// NOT-1654: scoped tokens and staged quest imports (serve-mode port
+// of service.py against the memory repository).
+//
+// Replays the token and import scenarios from
+// tests/test_quest_service_store.py (TestTokens, TestImports,
+// including the NOT-1615 action_class cases) over real loopback
+// HTTP, plus the mixed-legacy-fixture criterion: a staged batch
+// carrying legacy spellings, an active-attempt/claim seed from the
+// two-leaders fixture, and an unsupported action class must report
+// its fixes and rejected rows, leave every read unchanged on abort,
+// and expose the valid batch atomically on activation.
+//
+// Budget: 9 focused scenarios. Run:
+//   node --test runtime/test/import.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { OPENAPI_PATH, seedTwoLeaders, startService } from '../src/harness.mjs';
+import { loadOpenApi } from '../src/registry.mjs';
+
+const ADMIN = 'qs-fixture-jin-admin';
+const READ = 'qs-fixture-mara-read';
+const WRITE = 'qs-fixture-mara-write';
+const JINREAD = 'qs-fixture-jin-read';
+const doc = loadOpenApi(OPENAPI_PATH);
+
+let keySeq = 0;
+function call(svc, method, path, { body = null, token = null, version = null } = {}) {
+  const headers = {};
+  if (method !== 'GET') headers['Idempotency-Key'] = `imp-test-${++keySeq}`;
+  if (version != null) headers['If-Match'] = String(version);
+  return svc.request(method, path, { body, token, headers });
+}
+
+async function serveSeeded() {
+  const svc = await startService({ mode: 'serve' });
+  seedTwoLeaders(svc.repo);
+  return svc;
+}
+
+// Python manifest from TestImports._manifest (legacy spellings on
+// the mara objective; canonical spellings on the jin objective).
+function manifest() {
+  return {
+    leaders: {
+      mara: {
+        goals: [{ id: 'mara/G5', title: 'Imported goal', state: 'active' }],
+        quests: [{ id: 'mara/G5/Q1', leader: 'mara', goal_id: 'mara/G5', title: 'Imported quest', state: 'active' }],
+        objectives: [{
+          id: 'mara/O50', leader: 'mara', title: 'Imported objective', owner: 'leader:mara',
+          goal: 'mara/G5', quest_id: 'mara/G5/Q1', waitingOn: 'none', status: 'in-progress',
+        }],
+      },
+      jin: {
+        goals: [{ id: 'jin/G5', title: 'Jin imported goal', state: 'active' }],
+        quests: [{ id: 'jin/G5/Q1', leader: 'jin', goal_id: 'jin/G5', title: 'Jin imported quest', state: 'active' }],
+        objectives: [{
+          id: 'jin/O50', leader: 'jin', title: 'Jin imported objective', owner: 'leader:jin',
+          goal_id: 'jin/G5', quest: 'jin/G5/Q1',
+        }],
+      },
+    },
+  };
+}
+
+function actionClassManifest(objectives) {
+  return {
+    leaders: {
+      mara: {
+        goals: [{ id: 'mara/G5', title: 'Imported goal', state: 'active' }],
+        quests: [{ id: 'mara/G5/Q1', leader: 'mara', goal_id: 'mara/G5', title: 'Imported quest', state: 'active' }],
+        objectives,
+      },
+    },
+  };
+}
+
+function actionClassObj(oid, over = {}) {
+  return {
+    id: oid, leader: 'mara', title: `Title for ${oid}`, owner: 'leader:mara',
+    goal_id: 'mara/G5', quest: 'mara/G5/Q1', session: 'claude:s1', ...over,
+  };
+}
+
+// Python json.dumps(payload, sort_keys=True) for ASCII payloads:
+// sorted keys, ", " / ": " separators.
+function pyDumps(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(pyDumps).join(', ')}]`;
+  const parts = Object.keys(value).sort().map((k) => `${JSON.stringify(k)}: ${pyDumps(value[k])}`);
+  return `{${parts.join(', ')}}`;
+}
+
+test('1 token creation returns the secret once, cleaned token object, and refuses wrong scope', async () => {
+  const svc = await serveSeeded();
+  try {
+    // Wrong scope: a read token and a write token cannot mint tokens.
+    for (const tok of [READ, WRITE]) {
+      const refused = await call(svc, 'POST', '/v1/tokens', {
+        body: { leader: 'mara', label: 'nope', scopes: ['read:mara'] }, token: tok,
+      });
+      assert.equal(refused.status, 403, JSON.stringify(refused.body));
+      assert.deepEqual(refused.body, {
+        code: 'forbidden', message: "token lacks required scope ['admin']", field: 'Authorization',
+      });
+    }
+    const noToken = await call(svc, 'POST', '/v1/tokens', {
+      body: { leader: 'mara', label: 'nope', scopes: ['read:mara'] },
+    });
+    assert.equal(noToken.status, 401);
+
+    const created = await call(svc, 'POST', '/v1/tokens', {
+      body: { leader: 'mara', label: 'bound', scopes: ['write:mara'], session: 'claude:s9' },
+      token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const { secret, token } = created.body;
+    assert.match(secret, /^qs_[0-9a-f]{32}$/);
+    assert.equal(token.label, 'bound');
+    assert.deepEqual(token.scopes, ['write:mara']);
+    assert.equal(token.session, 'claude:s9');
+    assert.equal(token.revoked, false);
+    // Secrecy: the token object carries no secret material, and the
+    // secret appears exactly once in the whole response text.
+    assert.equal('_secret' in token, false);
+    assert.equal('secret' in token, false);
+    assert.equal(created.text.split(secret).length - 1, 1);
+    // Stored record keeps the secret only under _secret.
+    const stored = svc.repo.getToken(token.id);
+    assert.equal(stored._secret, secret);
+    assert.equal('secret' in stored, false);
+    // The new token works with its own scopes only.
+    const goals = await call(svc, 'GET', '/v1/leaders/mara/goals', { token: secret });
+    assert.equal(goals.status, 403, JSON.stringify(goals.body)); // write-only cannot read
+    const crossLeader = await call(svc, 'GET', '/v1/leaders/jin/goals', { token: WRITE });
+    assert.equal(crossLeader.status, 403, JSON.stringify(crossLeader.body));
+    assert.equal(crossLeader.body.code, 'forbidden');
+  } finally {
+    await svc.close();
+  }
+});
+
+test('2 token revocation kills the secret everywhere, including captured logs', async () => {
+  const svc = await serveSeeded();
+  const logs = [];
+  const origError = console.error;
+  const origLog = console.log;
+  console.error = (...args) => logs.push(args.map(String).join(' '));
+  console.log = (...args) => logs.push(args.map(String).join(' '));
+  try {
+    const created = await call(svc, 'POST', '/v1/tokens', {
+      body: { leader: 'mara', label: 'ephemeral', scopes: ['read:mara'] }, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const secret = created.body.secret;
+    const tid = created.body.token.id;
+
+    const usable = await call(svc, 'GET', '/v1/leaders/mara/goals', { token: secret });
+    assert.equal(usable.status, 200);
+    assert.equal(usable.text.includes(secret), false);
+
+    // Wrong scope cannot revoke.
+    const refused = await call(svc, 'DELETE', `/v1/tokens/${tid}`, { token: secret });
+    assert.equal(refused.status, 403, JSON.stringify(refused.body));
+
+    const missing = await call(svc, 'DELETE', '/v1/tokens/tok-nope', { token: ADMIN });
+    assert.equal(missing.status, 404);
+    assert.deepEqual(missing.body, { code: 'not_found', message: 'token not found', field: 'id' });
+
+    const deleted = await call(svc, 'DELETE', `/v1/tokens/${tid}`, { token: ADMIN });
+    assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+    assert.deepEqual(deleted.body, { id: tid, revoked: true });
+    assert.equal(deleted.text.includes(secret), false);
+
+    const refusedAfter = await call(svc, 'GET', '/v1/leaders/mara/goals', { token: secret });
+    assert.equal(refusedAfter.status, 401);
+    assert.deepEqual(refusedAfter.body, {
+      code: 'unauthorized', message: 'missing or revoked token', field: 'Authorization',
+    });
+    assert.equal(refusedAfter.text.includes(secret), false);
+
+    // Events and every later response stay secret-free.
+    const events = await call(svc, 'GET', '/v1/events', { token: ADMIN });
+    assert.equal(events.status, 200);
+    assert.equal(events.text.includes(secret), false);
+    assert.equal(JSON.stringify(svc.repo.listEvents(0)).includes(secret), false);
+    // Re-revoking is a clean 200 (Python deleteToken parity), still clean.
+    const again = await call(svc, 'DELETE', `/v1/tokens/${tid}`, { token: ADMIN });
+    assert.equal(again.status, 200);
+    assert.equal(again.text.includes(secret), false);
+  } finally {
+    console.error = origError;
+    console.log = origLog;
+    await svc.close();
+  }
+  assert.equal(logs.join('\n').includes('qs_'), false, `secret leaked to logs: ${logs.join('\n')}`);
+});
+
+test('3 session-bound, request and routine tokens stamp and restrict objective creation (fake-mode replay)', async () => {
+  // Serve objective lifecycle lands with its own port ticket; the
+  // fake-mode createObjective port is the frozen surface that
+  // stamps the token session (NOT-1650), so the TestTokens stamp /
+  // form-restriction replay runs there.
+  const svc = await startService({ mode: 'fake' });
+  seedTwoLeaders(svc.repo);
+  try {
+    const created = await call(svc, 'POST', '/v1/tokens', {
+      body: { leader: 'mara', label: 'bound', scopes: ['write:mara'], session: 'claude:s9' },
+      token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const secret = created.body.secret;
+    const obj = await call(svc, 'POST', '/v1/leaders/mara/objectives', {
+      body: { form: 'new', title: 'Stamped by bound token' }, token: secret,
+    });
+    assert.equal(obj.status, 201, JSON.stringify(obj.body));
+    assert.equal(obj.body.session, 'claude:s9');
+    assert.equal(obj.body.raised_in, 'claude:s9');
+    assert.equal(obj.text.includes(secret), false);
+
+    const wrongForm = await call(svc, 'POST', '/v1/leaders/mara/objectives', {
+      body: { form: 'new', title: 'Wrong form title' }, token: 'qs-fixture-mara-request',
+    });
+    assert.equal(wrongForm.status, 403, JSON.stringify(wrongForm.body));
+    assert.equal(wrongForm.body.message, 'request tokens may only create form=request');
+
+    const request = await call(svc, 'POST', '/v1/leaders/mara/objectives', {
+      body: { form: 'request', title: 'A request' }, token: 'qs-fixture-mara-request',
+    });
+    assert.equal(request.status, 201, JSON.stringify(request.body));
+    assert.equal(request.body.session, 'claude:session-mara-2');
+
+    const wrongRoutine = await call(svc, 'POST', '/v1/leaders/mara/objectives', {
+      body: { form: 'request', title: 'Wrong routine' }, token: 'qs-fixture-mara-routine',
+    });
+    assert.equal(wrongRoutine.status, 403, JSON.stringify(wrongRoutine.body));
+    assert.equal(wrongRoutine.body.message, 'routine tokens may only create form=routine');
+  } finally {
+    await svc.close();
+  }
+});
+
+test('4 staging normalizes legacy spellings, reports every fix, keeps original bytes and stays invisible', async () => {
+  const svc = await serveSeeded();
+  try {
+    const payload = manifest();
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload }, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const imp = created.body;
+    assert.equal(imp.state, 'draft');
+    assert.deepEqual(imp.counts, {
+      mara: { goals: 1, quests: 1, objectives: 1 },
+      jin: { goals: 1, quests: 1, objectives: 1 },
+    });
+    assert.equal(imp.extra.original_bytes, pyDumps(payload));
+    assert.deepEqual(imp.extra.leaders, ['jin', 'mara']);
+    assert.deepEqual(imp.extra.invalid_ids, []);
+    assert.deepEqual(imp.extra.history.map((h) => h.event), ['created']);
+    assert.equal(imp.extra.history[0].at, '2026-01-15T12:00:00-08:00');
+
+    const report = imp.extra.report;
+    const fixes = new Set(report.map((r) => `${r.field}->${r.to}`));
+    for (const fix of ['goal->goal_id', 'quest_id->quest', 'waitingOn->waiting_on', 'status->status']) {
+      assert.ok(fixes.has(fix), `missing report fix ${fix}: ${JSON.stringify(report)}`);
+    }
+    const statusFix = report.find((r) => r.field === 'status');
+    assert.equal(statusFix.id, 'mara/O50');
+    assert.equal(statusFix.from, 'in-progress');
+    assert.equal(statusFix.to_value, 'active');
+    // Normalized payload carries canonical keys only for those fields.
+    const staged = imp.payload.leaders.mara.objectives[0];
+    assert.equal(staged.goal_id, 'mara/G5');
+    assert.equal(staged.quest, 'mara/G5/Q1');
+    assert.equal(staged.waiting_on, 'none');
+    assert.equal(staged.status, 'active');
+    assert.equal('goal' in staged, false);
+    assert.equal('quest_id' in staged, false);
+
+    // Invisible before activation on every read surface.
+    for (const [path, token] of [
+      ['/v1/leaders/mara/objectives', READ],
+      ['/v1/leaders/jin/objectives', JINREAD],
+      ['/v1/leaders/mara/goals', READ],
+      ['/v1/leaders/mara/board', READ],
+    ]) {
+      const res = await call(svc, 'GET', path, { token });
+      assert.equal(res.status, 200, `${path}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.text.includes('mara/O50'), false, path);
+      assert.equal(res.text.includes('jin/O50'), false, path);
+    }
+    assert.equal(svc.repo.getObjective('mara/O50'), null);
+    assert.equal(svc.repo.getGoal('mara/G5'), null);
+    // The import.created event is recorded with leaders + invalid ids.
+    const createdEvent = svc.repo.listEvents(0).at(-1);
+    assert.equal(createdEvent.type, 'import.created');
+    assert.deepEqual(createdEvent.body.leaders, ['jin', 'mara']);
+    assert.deepEqual(createdEvent.body.invalid_ids, []);
+  } finally {
+    await svc.close();
+  }
+});
+
+test('5 unsupported action_class is reported, blocks activation atomically, and the camelCase-alias fix promotes as deploy', async () => {
+  const svc = await serveSeeded();
+  try {
+    const payload = actionClassManifest([
+      actionClassObj('mara/O51', { action_class: 'internal' }),
+      actionClassObj('mara/O52', { action_class: 'legacy-x' }),
+    ]);
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload }, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.deepEqual(created.body.extra.invalid_ids, ['mara/O52']);
+
+    const rev = svc.repo.revision;
+    const blocked = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(blocked.status, 422, JSON.stringify(blocked.body));
+    assert.equal(blocked.body.code, 'validation_failed');
+    assert.equal(blocked.body.field, 'invalid_ids');
+    assert.ok(blocked.body.message.includes('mara/O52'));
+    assert.equal(svc.repo.revision, rev);
+    assert.equal(svc.repo.getObjective('mara/O51'), null);
+    assert.equal(svc.repo.getObjective('mara/O52'), null);
+
+    // Replacement payload via the camelCase alias gets the same check.
+    const badAlias = actionClassManifest([
+      actionClassObj('mara/O51', { action_class: 'internal' }),
+      actionClassObj('mara/O52', { actionClass: 'legacy-x' }),
+    ]);
+    const updated = await call(svc, 'PUT', `/v1/imports/${created.body.id}`, {
+      body: { payload: badAlias }, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    assert.deepEqual(updated.body.extra.invalid_ids, ['mara/O52']);
+    assert.ok(updated.body.extra.report.some(
+      (r) => r.id === 'mara/O52' && r.field === 'actionClass' && r.to === 'action_class' && r.to_value === 'legacy-x',
+    ), JSON.stringify(updated.body.extra.report));
+
+    // Correcting the alias to the documented deploy class promotes.
+    const fixed = actionClassManifest([
+      actionClassObj('mara/O51', { action_class: 'internal' }),
+      actionClassObj('mara/O52', { actionClass: 'deploy' }),
+    ]);
+    const corrected = await call(svc, 'PUT', `/v1/imports/${created.body.id}`, {
+      body: { payload: fixed }, token: ADMIN, version: updated.body.version,
+    });
+    assert.equal(corrected.status, 200, JSON.stringify(corrected.body));
+    assert.deepEqual(corrected.body.extra.invalid_ids, []);
+
+    const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: corrected.body.version,
+    });
+    assert.equal(activated.status, 200, JSON.stringify(activated.body));
+    assert.equal(activated.body.state, 'active');
+    assert.equal(svc.repo.getObjective('mara/O52').action_class, 'deploy');
+    // Reads stay schema-valid (an unsupported class would 503 them).
+    const board = await call(svc, 'GET', '/v1/leaders/mara/board', { token: READ });
+    assert.equal(board.status, 200, JSON.stringify(board.body));
+    const boardObjs = board.body.goals.flatMap((g) => g.objectives ?? []);
+    assert.equal(boardObjs.find((o) => o.id === 'mara/O52')?.action_class, 'deploy');
+  } finally {
+    await svc.close();
+  }
+});
+
+test('6 action_class absent, null and every documented enum value stage and activate', async () => {
+  const svc = await serveSeeded();
+  try {
+    const enumValues = doc.components.schemas.Objective.properties.action_class.enum.filter((v) => v !== null);
+    assert.ok(enumValues.includes('deploy'));
+    const objectives = [
+      actionClassObj('mara/OC-absent'),
+      actionClassObj('mara/OC-null', { action_class: null }),
+    ];
+    const expected = { 'mara/OC-absent': null, 'mara/OC-null': null };
+    enumValues.forEach((value, i) => {
+      const oid = `mara/OC${i}`;
+      objectives.push(actionClassObj(oid, { action_class: value }));
+      expected[oid] = value;
+    });
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload: actionClassManifest(objectives) }, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.deepEqual(created.body.extra.invalid_ids, []);
+    const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(activated.status, 200, JSON.stringify(activated.body));
+    for (const [oid, value] of Object.entries(expected)) {
+      const stored = svc.repo.getObjective(oid);
+      assert.ok(stored, oid);
+      assert.equal(stored.action_class, value, oid);
+    }
+  } finally {
+    await svc.close();
+  }
+});
+
+test('7 partial, duplicate and empty manifests are refused; an invalid row is listed and blocks activation', async () => {
+  const svc = await serveSeeded();
+  try {
+    const partial = manifest();
+    partial.counts = { objectives: 99 };
+    const partialRes = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload: partial }, token: ADMIN,
+    });
+    assert.equal(partialRes.status, 422, JSON.stringify(partialRes.body));
+    assert.equal(partialRes.body.field, 'counts');
+
+    const dup = manifest();
+    dup.leaders.mara.objectives.push({ ...dup.leaders.mara.objectives[0] });
+    const dupRes = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload: dup }, token: ADMIN,
+    });
+    assert.equal(dupRes.status, 409, JSON.stringify(dupRes.body));
+    assert.equal(dupRes.body.code, 'payload_conflict');
+    assert.equal(dupRes.body.field, 'id');
+
+    const emptyRes = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload: {} }, token: ADMIN,
+    });
+    assert.equal(emptyRes.status, 422, JSON.stringify(emptyRes.body));
+    assert.equal(emptyRes.body.field, 'payload');
+
+    const invalidPayload = manifest();
+    invalidPayload.leaders.mara.objectives = [{
+      id: 'mara/O99', leader: 'mara', owner: 'leader:mara',
+      goal_id: 'mara/G5', quest: 'mara/G5/Q1',
+    }]; // no title/label
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload: invalidPayload }, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.deepEqual(created.body.extra.invalid_ids, ['mara/O99']);
+    const rev = svc.repo.revision;
+    const blocked = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(blocked.status, 422, JSON.stringify(blocked.body));
+    assert.ok(blocked.body.message.includes('mara/O99'));
+    assert.equal(svc.repo.revision, rev);
+    assert.equal(svc.repo.getObjective('mara/O99'), null);
+    assert.equal(svc.repo.getGoal('mara/G5'), null);
+  } finally {
+    await svc.close();
+  }
+});
+
+test('8 abort leaves every read unchanged; state guards refuse update/activate/abort out of order', async () => {
+  const svc = await serveSeeded();
+  try {
+    // Snapshot every read the staged batch could touch, including
+    // the seeded active attempt and claim on mara/O1.
+    const snapshot = async () => {
+      const reads = {};
+      for (const [name, method, path, token] of [
+        ['maraObjectives', 'GET', '/v1/leaders/mara/objectives', READ],
+        ['jinObjectives', 'GET', '/v1/leaders/jin/objectives', JINREAD],
+        ['maraGoals', 'GET', '/v1/leaders/mara/goals', READ],
+        ['maraBoard', 'GET', '/v1/leaders/mara/board', READ],
+        ['maraClaims', 'GET', '/v1/claims', READ],
+        ['maraContext', 'GET', '/v1/leaders/mara/objectives/mara/O1/context', READ],
+      ]) {
+        const res = await call(svc, method, path, { token });
+        assert.equal(res.status, 200, `${name}: ${JSON.stringify(res.body)}`);
+        reads[name] = res.body;
+      }
+      reads.attempts = svc.repo.listAttempts();
+      reads.claims = svc.repo.listClaims();
+      reads.objectivesRepo = svc.repo.listObjectives();
+      return reads;
+    };
+    const before = await snapshot();
+    assert.deepEqual(before.attempts.map((a) => [a.id, a.state]), [['mara/O1/A1', 'pending']]);
+    assert.deepEqual(before.claims.map((c) => c.key), ['fixture-key-1']);
+
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload: manifest() }, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+
+    // A non-admin cannot abort (wrong scope).
+    const refused = await call(svc, 'POST', `/v1/imports/${created.body.id}/abort`, {
+      body: {}, token: WRITE, version: created.body.version,
+    });
+    assert.equal(refused.status, 403, JSON.stringify(refused.body));
+
+    // State cannot be smuggled through updateImport.
+    const smuggled = await call(svc, 'PUT', `/v1/imports/${created.body.id}`, {
+      body: { state: 'active' }, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(smuggled.status, 422, JSON.stringify(smuggled.body));
+    assert.equal(smuggled.body.field, 'state');
+
+    const aborted = await call(svc, 'POST', `/v1/imports/${created.body.id}/abort`, {
+      body: {}, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(aborted.status, 200, JSON.stringify(aborted.body));
+    assert.equal(aborted.body.state, 'aborted');
+    assert.deepEqual(aborted.body.extra.history.map((h) => h.event), ['created', 'aborted']);
+
+    // Reads are byte-identical apart from the import record/event.
+    const after = await snapshot();
+    assert.deepEqual(after, before);
+    assert.equal(svc.repo.getObjective('mara/O50'), null);
+    assert.equal(svc.repo.getObjective('jin/O50'), null);
+
+    // Aborted cannot activate or be updated; re-abort is idempotent.
+    const reAbort = await call(svc, 'POST', `/v1/imports/${created.body.id}/abort`, {
+      body: {}, token: ADMIN, version: aborted.body.version,
+    });
+    assert.equal(reAbort.status, 200, JSON.stringify(reAbort.body));
+    assert.equal(reAbort.body.state, 'aborted');
+    assert.equal(reAbort.body.version, aborted.body.version);
+    const activateAborted = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: reAbort.body.version,
+    });
+    assert.equal(activateAborted.status, 409, JSON.stringify(activateAborted.body));
+    assert.equal(activateAborted.body.field, 'state');
+    const updateAborted = await call(svc, 'PUT', `/v1/imports/${created.body.id}`, {
+      body: { payload: manifest() }, token: ADMIN, version: reAbort.body.version,
+    });
+    assert.equal(updateAborted.status, 409, JSON.stringify(updateAborted.body));
+    assert.equal(updateAborted.body.field, 'state');
+  } finally {
+    await svc.close();
+  }
+});
+
+test('9 mixed legacy fixture with active attempts and claims activates atomically, idempotently, with focus diagnostics', async () => {
+  const svc = await serveSeeded();
+  try {
+    const attemptsBefore = svc.repo.listAttempts();
+    const claimsBefore = svc.repo.listClaims();
+    assert.deepEqual(attemptsBefore.map((a) => a.id), ['mara/O1/A1']);
+    assert.deepEqual(claimsBefore.map((c) => c.key), ['fixture-key-1']);
+
+    // Legacy spellings everywhere: name->title, status synonyms,
+    // doneTier/parent_id/dependsOn/checkBy aliases, an owner left
+    // for staging to fill, keys carried on the objective, and a
+    // focus list naming a cross-leader quest that must be diagnosed
+    // rather than adopted.
+    const payload = {
+      leaders: {
+        mara: {
+          goals: [{ id: 'mara/G9', name: 'Legacy mixed goal', status: 'paused' }],
+          quests: [{
+            id: 'mara/G9/Q1', name: 'Legacy mixed quest', goal: 'mara/G9',
+            status: 'active', doneWhen: 'legacy quest done when',
+          }],
+          objectives: [{
+            id: 'mara/O90', name: 'Legacy mixed objective', goal: 'mara/G9',
+            quest_id: 'mara/G9/Q1', waitingOn: 'run', checkBy: '2026-02-01',
+            status: 'pending', session: 'claude:s7', keys: ['import-key-1'],
+            doneTier: 'file', doneCheck: 'legacy jig record',
+            dependsOn: ['mara/O1'], actionClass: 'internal',
+          }],
+          focus: ['mara/G9/Q1', 'jin/G1/Q1'],
+        },
+      },
+    };
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: { leader: 'mara', payload }, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.deepEqual(created.body.extra.invalid_ids, [], JSON.stringify(created.body.extra));
+    const report = created.body.extra.report;
+    const hasFix = (field, to, toValue) => report.some(
+      (r) => r.field === field && r.to === to && (toValue === undefined || r.to_value === toValue),
+    );
+    assert.ok(hasFix('name', 'title'), JSON.stringify(report));
+    assert.ok(hasFix('goal', 'goal_id'));
+    assert.ok(hasFix('quest_id', 'quest'));
+    assert.ok(hasFix('waitingOn', 'waiting_on'));
+    assert.ok(hasFix('checkBy', 'check_by'));
+    assert.ok(hasFix('doneTier', 'done_tier'));
+    assert.ok(hasFix('dependsOn', 'depends_on'));
+    assert.ok(hasFix('actionClass', 'action_class', 'internal'));
+    assert.ok(hasFix('status', 'status', 'active')); // pending -> active
+    assert.ok(hasFix('state', 'state', 'inactive')); // goal paused -> inactive
+    assert.ok(hasFix('owner', 'owner', 'leader:mara')); // filled by staging
+
+    const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(activated.status, 200, JSON.stringify(activated.body));
+    assert.equal(activated.body.state, 'active');
+    assert.deepEqual(activated.body.extra.history.map((h) => h.event), ['created', 'activated']);
+    assert.equal(activated.body.extra.original_bytes, pyDumps(payload));
+
+    // The whole batch is exposed at once...
+    const goal = svc.repo.getGoal('mara/G9');
+    assert.equal(goal.title, 'Legacy mixed goal');
+    assert.equal(goal.state, 'inactive');
+    const quest = svc.repo.getQuest('mara/G9/Q1');
+    assert.equal(quest.goal_id, 'mara/G9');
+    assert.equal(quest.done_when, 'legacy quest done when');
+    const obj = svc.repo.getObjective('mara/O90');
+    assert.equal(obj.title, 'Legacy mixed objective');
+    assert.equal(obj.goal_id, 'mara/G9');
+    assert.equal(obj.quest, 'mara/G9/Q1');
+    assert.equal(obj.waiting_on, 'run');
+    assert.equal(obj.check_by, '2026-02-01');
+    assert.equal(obj.status, 'active');
+    assert.equal(obj.session, 'claude:s7');
+    assert.equal(obj.raised_in, 'claude:s7');
+    assert.equal(obj.form, 'import');
+    assert.equal(obj.owner, 'leader:mara');
+    assert.deepEqual(obj.keys, ['import-key-1']);
+    assert.deepEqual(obj.depends_on, ['mara/O1']);
+    assert.equal(obj.action_class, 'internal');
+    assert.equal(obj.version, 1);
+
+    // ...through the same reads a leader uses, while the seeded
+    // active attempt and claim on mara/O1 are untouched.
+    const list = await call(svc, 'GET', '/v1/leaders/mara/objectives?quest=mara/G9/Q1', { token: READ });
+    assert.equal(list.status, 200, JSON.stringify(list.body));
+    assert.deepEqual(list.body.items.map((o) => o.id), ['mara/O90']);
+    const context = await call(svc, 'GET', '/v1/leaders/mara/objectives/mara/O1/context', { token: READ });
+    assert.equal(context.status, 200, JSON.stringify(context.body));
+    assert.deepEqual(context.body.attempts.map((a) => a.id), ['mara/O1/A1']);
+    assert.deepEqual(context.body.claims.map((c) => c.key), ['fixture-key-1']);
+    assert.deepEqual(svc.repo.listAttempts(), attemptsBefore);
+    assert.deepEqual(svc.repo.listClaims(), claimsBefore);
+
+    // Focus adopted only the leader's own quest; the cross-leader
+    // entry is a diagnostic, not a silent adoption.
+    assert.deepEqual(svc.repo.getFocus('mara').focus, ['mara/G9/Q1']);
+    const focusHistory = svc.repo.getSetting('focus_history', 'mara');
+    assert.deepEqual(focusHistory.diagnostics, [
+      { quest: 'jin/G1/Q1', code: 'invalid_quest', message: 'not a quest of this leader' },
+    ]);
+
+    // Safe retry: fresh version, same state, rows not re-applied.
+    const again = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: activated.body.version,
+    });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.state, 'active');
+    assert.equal(svc.repo.getObjective('mara/O90').version, 1);
+
+    // An active import cannot be aborted.
+    const abortActive = await call(svc, 'POST', `/v1/imports/${created.body.id}/abort`, {
+      body: {}, token: ADMIN, version: again.body.version,
+    });
+    assert.equal(abortActive.status, 409, JSON.stringify(abortActive.body));
+    assert.equal(abortActive.body.field, 'state');
+  } finally {
+    await svc.close();
+  }
+});
