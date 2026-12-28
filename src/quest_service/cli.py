@@ -205,6 +205,8 @@ def _dispatch(client, args):
     if group == "routines":
         if action == "list": return client.listRoutines(L)
         if action == "create":
+            if I and "id" not in body:
+                body["id"] = I
             if getattr(args, "disabled", False):
                 body["enabled"] = False
             elif getattr(args, "enabled", False):
