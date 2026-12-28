@@ -426,24 +426,32 @@ class TestGrading(ServeCase):
         self.assertIn("ungraded (file):", lines[0])
 
     def test_url_tier(self):
+        # status asserted before indexing the grade so that at the issue
+        # base this fails by assertion (501 != 200), not by KeyError
         (st, body), _ = self._done_record("mara/O24", tier="url",
                                           probes=[{"url_status": 200}])
+        self.assertEqual(200, st, body)
         self.assertEqual("pass", body["done_check_grade"]["state"], body)
         (st, body), _ = self._done_record("mara/O25", tier="url",
                                           probes=[{"url_status": 404}])
+        self.assertEqual(200, st, body)
         self.assertEqual("unmet", body["done_check_grade"]["state"], body)
         (st, body), _ = self._done_record("mara/O26", tier="url")
+        self.assertEqual(200, st, body)
         self.assertEqual("ungraded", body["done_check_grade"]["state"], body)
         (st, body), _ = self._done_record("mara/O27", tier="url",
                                           probes=[{"url_status": "banana"}])
+        self.assertEqual(200, st, body)
         self.assertEqual("invalid", body["done_check_grade"]["state"], body)
 
     def test_verified_tier(self):
         good = {"verified": [{"claim": "tests pass", "failed_first": "red build",
                               "passes_now": "green build"}]}
         (st, body), _ = self._done_record("mara/O28", tier="verified", result_over=good)
+        self.assertEqual(200, st, body)
         self.assertEqual("pass", body["done_check_grade"]["state"], body)
         (st, body), _ = self._done_record("mara/O29", tier="verified")
+        self.assertEqual(200, st, body)
         self.assertEqual("unmet", body["done_check_grade"]["state"], body)
 
     def test_owner_tier_reads_newest_answer(self):
@@ -453,8 +461,10 @@ class TestGrading(ServeCase):
                  "kind": "answer", "body": "Owner said ship it",
                  "at": "2026-01-15T12:00:00-08:00"})
         (st, body), _ = self._done_record("mara/O30", tier="owner", extra_seed=seed_answer)
+        self.assertEqual(200, st, body)
         self.assertEqual("pass", body["done_check_grade"]["state"], body)
         (st, body), _ = self._done_record("mara/O31", tier="owner")
+        self.assertEqual(200, st, body)
         self.assertEqual("unmet", body["done_check_grade"]["state"], body)
 
     def test_merged_tier_reads_merge_evidence(self):
@@ -465,9 +475,11 @@ class TestGrading(ServeCase):
                  "at": "2026-01-15T12:00:00-08:00"})
         (st, body), _ = self._done_record("mara/O32", tier="merged",
                                           check="NOT-1600 merged", extra_seed=seed_merge)
+        self.assertEqual(200, st, body)
         self.assertEqual("pass", body["done_check_grade"]["state"], body)
         (st, body), _ = self._done_record("mara/O33", tier="merged",
                                           check="NOT-1601 merged")
+        self.assertEqual(200, st, body)
         self.assertEqual("unmet", body["done_check_grade"]["state"], body)
 
     def test_missing_tier_grades_missing(self):
