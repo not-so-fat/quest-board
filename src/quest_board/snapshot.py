@@ -71,6 +71,10 @@ def _validate_goal(goal, where):
         raise SnapshotError(f"{where}: must be an object")
     _require_str(goal, "id", where)
     _require_str(goal, "title", where)
+    # Snapshot-only unlinked bucket ("none" / "No goal"): present only
+    # when the leader has objectives without a goal; not a stored goal.
+    if "unlinked" in goal and not isinstance(goal["unlinked"], bool):
+        raise SnapshotError(f"{where}: unlinked must be a boolean")
     state = goal.get("state")
     if state is not None and state not in GOAL_STATES:
         raise SnapshotError(f"{where}: state must be one of {GOAL_STATES}, got {state!r}")

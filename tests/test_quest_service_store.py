@@ -828,6 +828,115 @@ class TestBoard(ServeCase):
         self.assertTrue(any(o.get("signal_state") == "unknown"
                             for g in jboard["goals"] for o in g["objectives"]))
 
+    def test_board_exposes_unlinked_objectives_once_without_fabricating_goal(self):
+        # Fabricated fixtures only, on this test's isolated store at the
+        # fixed clock (see ServeCase.setUp).
+        from quest_board.render import render_page
+        from quest_board.snapshot import adapt_board, validate_snapshot
+
+        repo = self.repo
+        st, before, _ = self.call("GET", "/v1/leaders/mara/board", token=READ)
+        self.assertEqual(200, st, before)
+        linked_counts_before = {
+            g["id"]: len(g["objectives"]) for g in before["goals"]
+        }
+        real_goal_ids_before = [g["id"] for g in before["goals"]]
+        self.assertEqual(["mara/G1", "mara/G2"], real_goal_ids_before)
+
+        staged = [
+            # null goal reference, active
+            full_objective("mara/OU1", goal_id=None, quest="misc",
+                           no_goal_reason=None, status="active",
+                           waiting_on="none"),
+            # literal "none" goal reference (valid reason required and
+            # given), waiting on owner with an intact ask
+            full_objective("mara/OU2", goal_id="none", quest="misc",
+                           no_goal_reason="one-off fixture chore",
+                           status="waiting", waiting_on="owner",
+                           ask="Approve the fixture chore?",
+                           asked_at=CLOCK_ISO, check_by="2026-01-20"),
+            # literal "none", done
+            full_objective("mara/OU3", goal_id="none", quest="misc",
+                           no_goal_reason="one-off fixture chore",
+                           status="done", waiting_on="none",
+                           extra={"done_date": "2026-01-14"}),
+            # null, canceled
+            full_objective("mara/OU4", goal_id=None, quest="misc",
+                           no_goal_reason=None, status="canceled",
+                           waiting_on="none"),
+        ]
+        for rec in staged:
+            repo.upsert_objective(rec)
+        # another leader's unlinked row must never leak into mara's board
+        repo.upsert_objective(full_objective(
+            "jin/OU1", leader="jin", goal_id="none", quest="misc",
+            no_goal_reason="one-off fixture chore", status="active",
+            waiting_on="none"))
+
+        st, board, _ = self.call("GET", "/v1/leaders/mara/board", token=READ)
+        self.assertEqual(200, st, board)
+
+        schema = json.loads((ROOT / "schema" / "quest-board-snapshot-1.schema.json").read_text())
+        self.assertEqual([], [str(e) for e in Validator(schema).validate(board, schema)])
+
+        # every objective id exactly once across the whole snapshot
+        seen = [o["id"] for g in board["goals"] for o in g["objectives"]]
+        self.assertEqual(len(seen), len(set(seen)), seen)
+        by_id = {o["id"]: o for g in board["goals"] for o in g["objectives"]}
+
+        # linked control (seeded mara/O1..O4 under mara/G1) intact, and
+        # no cross-leader disclosure
+        self.assertEqual("mara/G1/Q1", by_id["mara/O1"]["quest"])
+        self.assertEqual("Which colour?", by_id["mara/O2"]["ask"])
+        self.assertEqual("waiting", by_id["mara/O2"]["status"])
+        self.assertNotIn("jin/OU1", by_id)
+        self.assertNotIn("jin/O1", by_id)
+
+        # real-goal entries and their objective counts are unaltered
+        for gid, count in linked_counts_before.items():
+            entry = next(g for g in board["goals"] if g["id"] == gid)
+            self.assertEqual(count, len(entry["objectives"]), gid)
+            self.assertNotEqual("none", gid)
+
+        # the staged rows appear once, under the marked snapshot-only
+        # unlinked bucket, with quest/status/ask intact
+        buckets = [g for g in board["goals"] if g.get("unlinked")]
+        self.assertEqual(1, len(buckets))
+        bucket = buckets[0]
+        self.assertEqual("none", bucket["id"])
+        self.assertEqual({r["id"] for r in staged},
+                         {o["id"] for o in bucket["objectives"]})
+        for rec in staged:
+            got = by_id[rec["id"]]
+            self.assertEqual(rec["quest"], got["quest"], rec["id"])
+            self.assertEqual(rec["status"], got["status"], rec["id"])
+            self.assertEqual(rec["ask"], got["ask"], rec["id"])
+
+        # no real goal was fabricated to hold them
+        self.assertIsNone(repo.get_goal("none"))
+        self.assertEqual(sorted(real_goal_ids_before),
+                         sorted(g["id"] for g in repo.list_goals("mara")))
+
+        # the existing snapshot consumer validates the board document
+        # and can enumerate the unlinked rows from it
+        adapted = validate_snapshot(adapt_board(copy.deepcopy(board)))
+        unlinked = [o for g in adapted["goals"] if g.get("unlinked")
+                    for o in g["objectives"]]
+        self.assertEqual(sorted(r["id"] for r in staged),
+                         sorted(o["id"] for o in unlinked))
+        page = render_page(adapted)
+        for rec in staged:
+            self.assertIn(rec["title"], page)
+
+        # jin's board carries jin's unlinked row, none of mara's
+        st, jboard, _ = self.call("GET", "/v1/leaders/jin/board", token=JINREAD)
+        self.assertEqual(200, st, jboard)
+        jin_seen = [o["id"] for g in jboard["goals"] for o in g["objectives"]]
+        self.assertEqual(len(jin_seen), len(set(jin_seen)), jin_seen)
+        self.assertIn("jin/OU1", jin_seen)
+        for rec in staged:
+            self.assertNotIn(rec["id"], jin_seen)
+
 
 class TestTokens(ServeCase):
     repo_kind = "sqlite"

@@ -721,6 +721,19 @@ class ServiceHandlers(FakeHandlers):
                     return signal_state("dealer-issue", obj["dealer_issue"])
                 return "unknown"
 
+            def objective_entry(obj):
+                oe = _clean_record(obj)
+                if oe.get("detail") is None:
+                    oe.pop("detail", None)
+                oe["signal_state"] = objective_signal(obj)
+                return oe
+
+            def done_entry(obj):
+                de = {"id": obj["id"], "title": obj["title"]}
+                if isinstance((obj.get("extra") or {}).get("done_date"), str):
+                    de["date"] = obj["extra"]["done_date"]
+                return de
+
             goal_states = {"active": "active", "inactive": "paused", "done": "done", "paused": "paused"}
             board_goals = []
             for goal in goals:
@@ -759,21 +772,35 @@ class ServiceHandlers(FakeHandlers):
                 for obj in objectives:
                     if obj.get("goal_id") != goal["id"]:
                         continue
-                    oe = _clean_record(obj)
-                    if oe.get("detail") is None:
-                        oe.pop("detail", None)
-                    oe["signal_state"] = objective_signal(obj)
-                    oentries.append(oe)
+                    oentries.append(objective_entry(obj))
                     if obj.get("status") == "done":
-                        de = {"id": obj["id"], "title": obj["title"]}
-                        if isinstance((obj.get("extra") or {}).get("done_date"), str):
-                            de["date"] = obj["extra"]["done_date"]
-                        done_entries.append(de)
+                        done_entries.append(done_entry(obj))
                 entry["objectives"] = oentries
                 entry["done"] = done_entries
                 board_goals.append(entry)
-            # objectives without a goal still belong on the board, never hidden
-            orphan_goals = [g for g in board_goals]
+            # Objectives without a goal (goal_id null or literal "none",
+            # or naming no goal of this leader) still belong on the
+            # board, never hidden. They are exposed in a snapshot-only
+            # bucket marked `unlinked: true` (id "none", title "No
+            # goal"): no such goal exists in the store, and board
+            # readers enumerate it like any other entry's objectives.
+            # The bucket is appended only when unlinked rows exist, so
+            # real goals, their counts and their quests are unaltered,
+            # and every objective id appears exactly once.
+            goal_ids = {goal["id"] for goal in goals}
+            unlinked = [obj for obj in objectives
+                        if obj.get("goal_id") not in goal_ids]
+            if unlinked:
+                bucket_id = "none" if "none" not in goal_ids else f"{leader}/none"
+                board_goals.append({
+                    "id": bucket_id,
+                    "title": "No goal",
+                    "unlinked": True,
+                    "quests": [],
+                    "objectives": [objective_entry(obj) for obj in unlinked],
+                    "done": [done_entry(obj) for obj in unlinked
+                             if obj.get("status") == "done"],
+                })
             body = {
                 "schema": "quest-board-snapshot/1",
                 "generated_at": self.clock.now_iso(),
@@ -789,9 +816,6 @@ class ServiceHandlers(FakeHandlers):
                     "state": signal_state(sig.get("kind"), sig.get("key")),
                     "observed_at": sig.get("observed_at"),
                 })
-            if not any(o.get("goal_id") in (None, "none") for o in objectives):
-                pass
-            del orphan_goals
             return 200, body, {"ETag": etag}
 
     # ---------- tokens (persisted via repository) ----------

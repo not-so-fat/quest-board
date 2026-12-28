@@ -1247,6 +1247,10 @@
           "title": {
             "type": "string"
           },
+          "unlinked": {
+            "type": "boolean",
+            "description": "True only on the snapshot-only 'none'/'No goal' bucket holding objectives without a goal; no such goal exists in the store."
+          },
           "why": {
             "type": [
               "string",
