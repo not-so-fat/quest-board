@@ -123,7 +123,7 @@ class TestOpenAPIWalk(ServerCase):
                 self.assertNotRegex(path, r"/(quests|goals)(/\{id\})?$", path)
         self.assertGreaterEqual(len(ops), 40)
 
-    def test_every_route_answers_501_in_serve(self):
+    def test_serve_routes_implemented_or_501_in_serve(self):
         # seed a serve repository token + fixture entities directly
         from quest_service.http_api import seed_token
         seed_token(self.repo, secret="qs-serve-write", leader="mara",
@@ -162,6 +162,15 @@ class TestOpenAPIWalk(ServerCase):
             if opid == "handoverObjective":
                 return {"to": "leader:mara"}
             return {}
+        # NOT-1608 implements lifecycle/reads/board/tokens/imports in serve
+        # mode; NOT-1601/NOT-1602 routes keep the 501 answer.
+        out_of_scope = {
+            "getWork", "listClaims", "getRunResult", "submitResult",
+            "claimObjective", "createAttempt", "acceptAttempt",
+            "uncertainAttempt", "failAttempt", "completeAttempt",
+            "reconcileAttempt", "runEnd", "recordObjective", "closeQuest",
+            "putSignal", "putAutoStart",
+        }
         failures = []
         for path, methods in sorted(doc["paths"].items()):
             for method, operation in methods.items():
@@ -177,8 +186,11 @@ class TestOpenAPIWalk(ServerCase):
                 status, body, _ = req(self.port, method.upper(), concrete,
                                       body_for(opid) if method.upper() != "GET" else None,
                                       token=token, headers=headers)
-                if status != 501 or body.get("code") != "not_implemented":
-                    failures.append(f"{method.upper()} {path} ({opid}) -> {status} {body}")
+                if opid in out_of_scope:
+                    if status != 501 or body.get("code") != "not_implemented":
+                        failures.append(f"{method.upper()} {path} ({opid}) -> {status} {body}")
+                elif status == 501:
+                    failures.append(f"{method.upper()} {path} ({opid}) unexpectedly 501 {body}")
         self.assertEqual([], failures)
 
 

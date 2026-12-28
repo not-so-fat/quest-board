@@ -296,15 +296,35 @@ def main_service(argv=None):
     for name in ("serve", "fake"):
         p = sub.add_parser(name)
         p.add_argument("--host", default="127.0.0.1")
-        p.add_argument("--port", type=int, default=8765)
+        p.add_argument("--port", type=int, default=1913 if name == "serve" else 8765)
         p.add_argument("--fixtures", help="fake only: state file or directory of state JSON")
         p.add_argument("--token-file", help="JSON list of token records (with secret) to seed")
+        if name == "serve":
+            p.add_argument("--db", default=os.environ.get("QUEST_SERVICE_DB", "quest-service.db"),
+                           help="SQLite store path (serve only)")
+    bp = sub.add_parser("backup", help="daily backup of the SQLite store to a copy file")
+    bp.add_argument("--db", required=True, help="SQLite store path")
+    bp.add_argument("--out", required=True, help="backup destination path")
     args = parser.parse_args(argv)
+
+    if args.command == "backup":
+        from .sqlite_repository import SQLiteRepository
+        repo = SQLiteRepository(args.db)
+        try:
+            revision = repo.backup(args.out)
+        finally:
+            repo.close()
+        print(json.dumps({"out": args.out, "revision": revision}))
+        return 0
 
     from .http_api import load_fixtures_dir, make_server
     from .repository import InMemoryRepository
 
-    repo = InMemoryRepository()
+    if args.command == "serve":
+        from .sqlite_repository import SQLiteRepository
+        repo = SQLiteRepository(args.db)
+    else:
+        repo = InMemoryRepository()
     if args.token_file:
         _seed_tokens_from_file(repo, args.token_file)
     server = make_server(args.host, args.port, repo, mode=args.command)

@@ -713,7 +713,11 @@ class QuestServer(ThreadingHTTPServer):
         self.repo = repo
         self.mode = mode
         self.clock = clock
-        self.handlers = FakeHandlers(repo, clock)
+        if mode == "serve":
+            from .service import ServiceHandlers
+            self.handlers = ServiceHandlers(repo, clock)
+        else:
+            self.handlers = FakeHandlers(repo, clock)
         self.fake_requests = []
         self.fake_scripts = []
         super().__init__(address, QuestHandler)
@@ -854,6 +858,15 @@ class QuestHandler(BaseHTTPRequestHandler):
                         raise ApiError(422, "immutable_field",
                                        f"{bad} is stamped by the service from the caller's token", bad)
         ctx = {"params": params, "query": query, "body": body, "token": token, "headers": headers}
+        # serve: routes the real service does not define yet (NOT-1601/1602)
+        # answer 501 before idempotency/version checks can mask that.
+        if self.server.mode == "serve":
+            from .service import ServiceHandlers as _SH
+            _reads = {"listGoals", "listQuests", "listObjectives",
+                      "getObjective", "getAsks", "listEvents"}
+            if route.opid not in _SH.__dict__ and route.opid not in _reads:
+                raise ApiError(501, "not_implemented",
+                               f"{route.opid} is not implemented yet", None)
         # idempotency (fake layer; serve stores nothing because handlers 501)
         is_write = self.command not in ("GET",)
         idem_key = headers.get("idempotency-key")
@@ -879,6 +892,23 @@ class QuestHandler(BaseHTTPRequestHandler):
                 if given is None or given != current:
                     raise ApiError(412, "version_conflict",
                                    f"expected If-Match {current}", "If-Match")
+        # serve-mode request aliases resolved before schema validation:
+        # a readable label may stand in for title on create, and answer
+        # text may be sent as {text} instead of {body}.
+        if self.server.mode == "serve" and isinstance(body, dict):
+            if route.opid == "createObjective":
+                def _readable(v):
+                    return isinstance(v, str) and bool(v.strip())
+                if not _readable(body.get("title")) and not _readable(body.get("label")):
+                    raise ApiError(422, "title_required",
+                                   "a readable label or title is required", "title")
+                if not _readable(body.get("title")):
+                    body = dict(body)
+                    body["title"] = body["label"]
+            if route.opid == "answerObjective" and "body" not in body and "text" in body:
+                body = dict(body)
+                body["body"] = body["text"]
+            ctx["body"] = body
         # request validation against the document
         req_schema = ((route.op.get("requestBody") or {}).get("content", {})
                       .get("application/json", {}).get("schema"))
@@ -888,17 +918,24 @@ class QuestHandler(BaseHTTPRequestHandler):
                 e = errors[0]
                 raise ApiError(422, "validation_failed",
                                f"invalid request at {e.path}: {e.message}", e.path)
-        # handler
+        # handler: serve mode uses the real service handlers; routes they
+        # do not define (NOT-1601/NOT-1602) keep the 501 answer.
+        handler = getattr(self.server.handlers, route.opid, None)
         if self.server.mode == "serve":
+            from .service import ServiceHandlers
+            inherited_reads = {"listGoals", "listQuests", "listObjectives",
+                               "getObjective", "getAsks", "listEvents"}
+            if route.opid not in ServiceHandlers.__dict__ and route.opid not in inherited_reads:
+                handler = None
+        if self.server.mode == "serve" and handler is None:
             raise ApiError(501, "not_implemented",
-                           f"{route.opid} is not implemented in this skeleton", None)
-        scripted = self._take_script(route, params)
+                           f"{route.opid} is not implemented yet", None)
+        scripted = self._take_script(route, params) if self.server.mode == "fake" else None
         if scripted is not None:
             status, resp_body = scripted
             if status < 400 and idem_scope:
                 repo.put_idempotency(idem_scope, {"hash": body_hash, "status": status, "body": resp_body})
             return status, resp_body, {}
-        handler = getattr(self.server.handlers, route.opid, None)
         if handler is None:
             raise ApiError(501, "not_implemented", f"no fake handler for {route.opid}", None)
         status, resp_body, out_headers = handler(ctx)
