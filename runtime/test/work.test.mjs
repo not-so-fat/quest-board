@@ -445,6 +445,49 @@ test('7 signals: missing/stale stays unknown and blocks dispatch; fresh signal c
     assert.ok(!blk2.unknowns.includes('run'));
     assert.equal(w.signal_status.run, 'known');
 
+    // A stale terminal run signal stays unknown: it must not clear
+    // the in-flight blocker or authorize dispatch, on work or on
+    // the objective context. Only a fresh terminal signal does.
+    c.addObj('mara/O-stale', { title: 'Stale terminal signal' });
+    c.repo.upsertAttempt({
+      id: 'mara/O-stale/A1', objective_id: 'mara/O-stale', leader: 'mara', kind: 'manual',
+      state: 'accepted', run: 'run-stale', version: 1, created_at: NOW, updated_at: NOW, extra: {},
+    });
+    c.repo.putSignal({
+      kind: 'run', key: 'run-stale', leader: 'mara', body: { state: 'complete' },
+      observed_at: '2026-01-01T12:00:00-08:00', version: 1, extra: {},
+    });
+    w = await c.work();
+    assert.ok(!c.candIds(w).includes('mara/O-stale'), 'stale complete signal cannot authorize dispatch');
+    const staleBlk = w.blocked.find((b) => b.objective_id === 'mara/O-stale');
+    assert.ok(staleBlk.reasons.some((r) => r.includes('run-stale in flight') && r.includes('unknown')), staleBlk.reasons);
+    assert.ok(staleBlk.unknowns.includes('run'), 'stale run signal stays unknown');
+    assert.equal(w.signal_status.run, 'unknown');
+    let staleCtx = await c.context('mara/O-stale');
+    assert.equal(staleCtx.dispatchable, false, 'stale terminal signal cannot make context dispatchable');
+    assert.ok(staleCtx.unknowns.includes('run'));
+    // A run signal with no observed_at is likewise unproven, never fresh.
+    c.addObj('mara/O-noobs', { title: 'Unobserved terminal signal' });
+    c.repo.upsertAttempt({
+      id: 'mara/O-noobs/A1', objective_id: 'mara/O-noobs', leader: 'mara', kind: 'manual',
+      state: 'accepted', run: 'run-noobs', version: 1, created_at: NOW, updated_at: NOW, extra: {},
+    });
+    c.repo.putSignal({
+      kind: 'run', key: 'run-noobs', leader: 'mara', body: { state: 'complete' },
+      version: 1, extra: {},
+    });
+    const noobsCtx = await c.context('mara/O-noobs');
+    assert.equal(noobsCtx.dispatchable, false, 'terminal signal without observed_at cannot authorize dispatch');
+    assert.ok(noobsCtx.unknowns.includes('run'));
+    // A fresh terminal signal changes the next read: no longer unknown.
+    await c.putSignalApi('run', 'run-stale', { state: 'complete' });
+    w = await c.work();
+    const freshBlk = w.blocked.find((b) => b.objective_id === 'mara/O-stale');
+    assert.ok(freshBlk, 'unresolved accepted attempt still blocks');
+    assert.ok(!freshBlk.unknowns.includes('run'), 'fresh terminal signal clears the unknown');
+    staleCtx = await c.context('mara/O-stale');
+    assert.ok(!staleCtx.unknowns.includes('run'));
+
     // Stale client-cap (past until) is ignored; fresh caps fall back.
     c.signal('client-cap', 'cursor', { until: '2026-01-19T00:00:00-08:00' });
     c.addObj('mara/O2', { client: 'cursor', title: 'Wants cursor' });
@@ -784,19 +827,46 @@ test('13 one read transaction: a write landing mid-read cannot mix revisions; cl
       c.putSignalApi('run', 'run-live', { state: 'complete' }),
       c.work(),
     ]);
-    const workBodies = responses.filter((r) => r && r.candidates).concat(
-      responses.filter((r) => r && r.groups) ,
-    );
+    const workBodies = responses.filter((r) => r && r.candidates);
+    assert.equal(workBodies.length, 4, 'every concurrent work read is checked');
     for (const body of workBodies) {
       assert.ok(body.objectives.every((o) => (o.revision ?? 0) <= body.revision));
     }
-    const boards = responses.filter((r) => r && r.goals);
+    // c.board() resolves to the response wrapper; the projection is
+    // its body. Unwrap it (and prove one board was really collected,
+    // so this loop can never pass vacuously again).
+    const boards = responses.filter((r) => r && r.body && r.body.goals).map((r) => r.body);
+    assert.equal(boards.length, 1, 'the concurrent board read is actually checked');
     for (const body of boards) {
+      assert.ok(Number.isInteger(body.revision), 'board body carries its revision');
       for (const goal of body.goals) {
         for (const o of goal.objectives) {
-          assert.ok((o.revision ?? 0) <= body.revision);
+          assert.ok((o.revision ?? 0) <= body.revision,
+            `board objective ${o.id} revision ${o.revision} past board revision ${body.revision}`);
         }
       }
     }
+  } finally { await c.svc.close(); }
+});
+
+test('14 missing objective context keeps the prior wire message naming the id', async () => {
+  const c = await makeCase();
+  try {
+    const missing = await c.svc.request(
+      'GET', '/v1/leaders/mara/objectives/mara/NOPE/context', { token: MAIN_READ },
+    );
+    assert.equal(missing.status, 404, JSON.stringify(missing.body));
+    assert.equal(missing.body.code, 'not_found');
+    assert.equal(missing.body.message, 'objective mara/NOPE not found');
+    assert.equal(missing.body.field, 'id');
+    // Cross-leader reads stay the frozen generic 404 (NOT-1650 case
+    // serve-objective-context-cross-leader-404): existence of another
+    // leader's objective is not disclosed by the message.
+    c.addObj('jin/O1', { title: "Another leader's work" });
+    const cross = await c.svc.request(
+      'GET', '/v1/leaders/mara/objectives/jin/O1/context', { token: MAIN_READ },
+    );
+    assert.equal(cross.status, 404, JSON.stringify(cross.body));
+    assert.equal(cross.body.message, 'objective not found');
   } finally { await c.svc.close(); }
 });
