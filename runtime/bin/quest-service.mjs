@@ -53,7 +53,11 @@ if (flags.db) {
 }
 
 const clock = new PTClock();
-const { server, registry } = makeService({ repo, clock });
+// serve enforces the serve-mode scoped rules (ServiceHandlers);
+// fake keeps the FakeHandlers surface plus the two fake objective
+// writes. The handlers are mode-selected, never shared blindly.
+const mode = command === 'serve' ? 'serve' : 'fake';
+const { server, registry } = makeService({ repo, clock, mode });
 registry.assertComplete();
 const host = String(flags.host ?? '127.0.0.1');
 const port = Number(flags.port ?? (command === 'serve' ? 1913 : 8765));

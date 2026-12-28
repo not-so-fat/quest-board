@@ -32,6 +32,7 @@ runtime/
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
+    validation.mjs      OpenAPI request-schema validator (port of validation.py)
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
   test/
@@ -58,7 +59,9 @@ runtime/
   `422 immutable_field` → handler presence `501` → write
   Idempotency-Key required `422`, replay of same key+body,
   `409 payload_conflict` on different body → entity If-Match
-  `412 version_conflict` → handler → store idempotency record on
+  `412 version_conflict` → serve-mode request aliases → OpenAPI
+  request-schema validation `422 validation_failed` (path in the
+  message and `field`) → handler → store idempotency record on
   `<400`. Unknown route `404 not_found`; unhandled errors
   `503 store_unavailable`. JSON responses always
   `Content-Type: application/json`; board ETag is the quoted
@@ -75,22 +78,34 @@ runtime/
 - **Clock**: injected `PTClock` (system time in
   America/Los_Angeles) or `FixedClock` for deterministic tests;
   `nowIso()`/`todayIso()` mirror `clock.py` formats.
-- **Handlers** (`handlers.mjs`): implemented are the repository
-  projection reads (`listGoals`, `listQuests`, `listObjectives`,
-  `getObjective`, `getObjectiveContext`, `getAsks`, `getBoard`,
-  `listClaims`, `getRunResult`, `listEvents`, `getWork`
-  projection) and the rule-free writes ported from `FakeHandlers`
-  (`createGoal`, `changeGoal`, `createQuest`, `updateQuest`,
+- **Handlers** (`handlers.mjs`): mode-selected by `createHandlers(repo,
+  clock, {mode})` — the `fake` bin registers the FakeHandlers surface,
+  the `serve` bin the serve-mode scoped rules; they are never shared
+  blindly. Implemented in both modes: the repository projection reads
+  (`listGoals`, `listQuests`, `listObjectives`, `getObjective`,
+  `getObjectiveContext`, `getAsks`, `getBoard`, `listClaims`,
+  `getRunResult`, `listEvents`, `getWork` projection) and the simple
+  writes (`createGoal`, `changeGoal`, `createQuest`, `updateQuest`,
   `setFocus`, `putSignal`, `putAutoStart`, `createToken`,
   `deleteToken`, `createImport`, `updateImport`, `getImport`,
-  `activateImport`, `abortImport`). Stubbed with the frozen 501
-  shape (`{code: not_implemented, message: "<op> is not
-  implemented yet", field: null}`) and listed in
-  `STUB_OPERATIONS`: all objective lifecycle/attempt operations,
-  `submitResult`, `runEnd`, `recordObjective`, `closeQuest`, and
-  all six routine operations. `getWork` here is the fake-mode
-  projection; the serve work-view ranking/tier rules land with
-  their port ticket.
+  `activateImport`, `abortImport`). Leader ownership is a boundary
+  rule in both modes: a quest's `goal_id`, a changed/updated goal or
+  quest, and focus entries must belong to the leader in the path
+  (cross-leader: `422 invalid_quest` / `404 not_found`, focus entries
+  diagnosed in serve mode). Serve mode additionally enforces the
+  `ServiceHandlers` goal/quest/focus rules (owner quote required,
+  quest-update mutability, readable titles, focus diagnostics and
+  history). Fake mode also implements the `FakeHandlers`
+  `createObjective`/`updateObjective` ports (token-stamped session,
+  created/updated events, merged-tier check). The remaining
+  lifecycle/attempt operations, `submitResult`, `runEnd`,
+  `recordObjective`, `closeQuest`, and all six routine operations are
+  stubbed with the frozen 501 shape
+  (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
+  and listed in `STUB_OPERATIONS` (serve mode stubs the full list;
+  fake mode stubs all but the two objective writes above).
+  `getWork` here is the fake-mode projection; the serve work-view
+  ranking/tier rules land with their port ticket.
 - **CLI** (`cli.mjs`): exit `0` ok (JSON on stdout), `1` refused
   (service error JSON `{code,message,field}` on stdout), `2`
   transport/usage/input errors (diagnostics on stderr).
@@ -126,21 +141,26 @@ adapter lands. Routine ticking is likewise a follow-up.
 
 ## Tests and evidence
 
-`contract.test.mjs` holds 10 focused scenarios: (1) registry
+`contract.test.mjs` holds 10 focused scenarios plus ported
+regressions: (1) registry
 enumeration/duplicate rejection, (2) two-leader fixture into
 memory at seed revision 29 with leader isolation, (3) atomic
 commit exposing one revision increment and ordered events,
 (4) injected commit failure exposing neither writes nor events
 nor revision, (5) OpenAPI walk + drift regression, (6) HTTP
 contract cases vs the Python baseline, (7) CLI contract cases
-(streams + exit codes), (8) comparator mutation sensitivity,
+(exact streams + exit codes), (8) comparator mutation sensitivity,
 (9) every operation callable + stub 501 shape and boundary
-ordering, (10) suite map + bin layout. `contract-cases.json`
+ordering, (10) suite map + bin layout, (11) revoked-token flow and
+leader-bound admin claims regressions. `contract-cases.json`
 was captured from the Python fake server under
-`FixedClock(2026-01-15T12:00:00-08:00)`; HTTP cases compare
-status, selected headers, and exact JSON or picked projections,
-so a mutated status or a missing operation fails. Current run:
-11 tests pass (10 contract scenarios + ported conformance).
+`FixedClock(2026-01-15T12:00:00-08:00)` (serve-mode cases from the
+Python serve handlers seeded the same way); HTTP cases compare
+status, headers, and exact JSON, CLI cases compare exit codes and
+exact stdout/stderr, so a mutated status or a missing operation
+fails. Node-only stub expectations live under `nodeOnly`, separate
+from the Python baseline arrays. Current run:
+12 tests pass (11 contract scenarios + ported conformance).
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is

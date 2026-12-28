@@ -9,6 +9,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
+import { SchemaValidator } from './validation.mjs';
 
 export const OBJECTIVE_OPS = new Set([
   'createObjective', 'updateObjective', 'addEvidence', 'askObjective',
@@ -115,8 +116,12 @@ function stableStringify(value) {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
 }
 
-export function createServiceServer({ repo, clock, registry, doc }) {
+export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' }) {
+  if (!['fake', 'serve'].includes(mode)) {
+    throw new Error(`createServiceServer: unknown mode ${mode} (expected fake|serve)`);
+  }
   const routes = buildRoutes(doc);
+  const validator = new SchemaValidator(doc);
 
   function serveRoute(route, params, query, headers, body, method, pathname) {
     const auth = headers.authorization ?? '';
@@ -199,7 +204,35 @@ export function createServiceServer({ repo, clock, registry, doc }) {
       }
     }
 
-    const ctx = { params, query, body, token, headers };
+    // Serve-mode request aliases resolved before schema validation
+    // (as in Python): a readable label may stand in for title on
+    // create, and answer text may be sent as {text} instead of {body}.
+    if (mode === 'serve' && body && typeof body === 'object') {
+      if (route.opid === 'createObjective') {
+        const readable = (v) => typeof v === 'string' && v.trim().length > 0;
+        if (!readable(body.title) && !readable(body.label)) {
+          throw new ApiError(422, 'title_required', 'a readable label or title is required', 'title');
+        }
+        if (!readable(body.title)) {
+          body = { ...body, title: body.label };
+        }
+      }
+      if (route.opid === 'answerObjective' && !('body' in body) && 'text' in body) {
+        body = { ...body, body: body.text };
+      }
+    }
+    // Request validation against the OpenAPI document, after
+    // idempotency/If-Match and before the handler, as in Python.
+    const reqSchema = route.operation.requestBody?.content?.['application/json']?.schema;
+    if (reqSchema !== undefined && isWrite) {
+      const errors = validator.validate(body ?? {}, reqSchema);
+      if (errors.length) {
+        const e = errors[0];
+        throw new ApiError(422, 'validation_failed', `invalid request at ${e.path}: ${e.message}`, e.path);
+      }
+    }
+
+    const ctx = { params, query, body, token, headers, mode };
     let result;
     try {
       result = handler(ctx);
@@ -282,6 +315,7 @@ export function createServiceServer({ repo, clock, registry, doc }) {
 
   server.repo = repo;
   server.clock = clock;
+  server.mode = mode;
   server.registry = registry;
   server.serveHandler = (opid) => registry.handler(opid);
   return server;

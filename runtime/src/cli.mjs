@@ -79,7 +79,7 @@ export function validateAgentResult(payload, schema) {
   const errors = [];
   const check = (value, sch, path) => {
     if (sch.const !== undefined && value !== sch.const) {
-      errors.push({ path, message: `'${value}' not in ['${sch.const}']` });
+      errors.push({ path, message: `must equal '${sch.const}'` });
       return;
     }
     if (sch.enum && !sch.enum.includes(value)) {
@@ -87,12 +87,17 @@ export function validateAgentResult(payload, schema) {
       return;
     }
     if (sch.type === 'string') {
-      if (typeof value !== 'string') errors.push({ path, message: 'expected string' });
-      else if (sch.minLength && value.length < sch.minLength) errors.push({ path, message: 'string too short' });
+      if (typeof value !== 'string') {
+        const got = value === null ? 'NoneType' : Array.isArray(value) ? 'list'
+          : typeof value === 'number' ? (Number.isInteger(value) ? 'int' : 'float')
+          : typeof value === 'boolean' ? 'bool' : 'dict';
+        errors.push({ path, message: `expected type string, got ${got}` });
+      }
+      else if (sch.minLength && value.length < sch.minLength) errors.push({ path, message: 'shorter than minLength' });
       return;
     }
     if (sch.type === 'array' && Array.isArray(value)) {
-      if (sch.minLength && value.length < sch.minLength) errors.push({ path, message: 'array too short' });
+      if (sch.minItems && value.length < sch.minItems) errors.push({ path, message: 'array too short' });
       if (sch.items) value.forEach((item, i) => check(item, sch.items, `${path}/${i}`));
       return;
     }
@@ -283,7 +288,13 @@ export async function runQuest(argv, {
   }
 
   if (group === 'result') {
-    const raw = flags.input ? readFileSync(flags.input, 'utf8') : stdinText;
+    let raw;
+    try {
+      raw = flags.input ? readFileSync(flags.input, 'utf8') : stdinText;
+    } catch (err) {
+      writeStderr(`quest: cannot read --input ${flags.input}: ${err.message}\n`);
+      return 2;
+    }
     let payload;
     try {
       payload = JSON.parse(raw);

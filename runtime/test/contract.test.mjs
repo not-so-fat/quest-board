@@ -11,7 +11,7 @@ import {
   runCli, seedTwoLeaders, startService,
 } from '../src/harness.mjs';
 import { HandlerRegistry, loadOpenApi } from '../src/registry.mjs';
-import { STUB_OPERATIONS, createHandlers } from '../src/handlers.mjs';
+import { FAKE_STUB_OPERATIONS, STUB_OPERATIONS, createHandlers } from '../src/handlers.mjs';
 import { FixedClock } from '../src/clock.mjs';
 import { MemoryRepository, mergeObjectiveFields, OBJECTIVE_FIELDS, REPOSITORY_METHODS } from '../src/repository.mjs';
 
@@ -178,10 +178,15 @@ test('5 OpenAPI walk regression: scopes, error codes, success and 401/403 per op
 
 test('6 HTTP contract cases match the frozen Python baseline exactly', async () => {
   assert.ok(cases.http.length >= 10);
-  for (const c of cases.http) {
-    const svc = await startService();
+  const runCase = async (c) => {
+    const svc = await startService({ mode: c.mode ?? 'fake' });
     try {
       if (c.seed === 'two-leaders') seedTwoLeaders(svc.repo);
+      if (c.seed === 'two-leaders-revoked') {
+        seedTwoLeaders(svc.repo);
+        const tok = svc.repo.getToken('tok-mara-read');
+        svc.repo.putToken({ ...tok, revoked: true });
+      }
       for (const [i, step] of c.steps.entries()) {
         const observed = await svc.request(step.request.method, step.request.path, {
           body: step.request.body ?? null,
@@ -193,7 +198,11 @@ test('6 HTTP contract cases match the frozen Python baseline exactly', async () 
     } finally {
       await svc.close();
     }
-  }
+  };
+  for (const c of cases.http) await runCase(c);
+  // Node-only boundary expectations (stubbed lifecycle ports) are
+  // kept separate from the Python baseline cases above.
+  for (const c of cases.nodeOnly ?? []) await runCase(c);
 });
 
 test('7 CLI contract cases match streams and exit codes', async () => {
@@ -239,12 +248,22 @@ test('9 every operation has a callable handler; lifecycle stubs keep the 501 sha
     }
     assert.deepEqual(svc.registry.handlerIds(), svc.registry.operationIds().slice().sort());
     seedTwoLeaders(svc.repo);
-    for (const opid of STUB_OPERATIONS) {
+    for (const opid of FAKE_STUB_OPERATIONS) {
       const handler = svc.registry.handler(opid);
       assert.throws(
         () => handler({ params: {}, query: {}, body: {}, token: {}, headers: {} }),
         (err) => err.apiStatus === 501 && err.apiCode === 'not_implemented' && err.message === `${opid} is not implemented yet`,
         opid,
+      );
+    }
+    // Serve mode stubs the full lifecycle list, including the two
+    // objective writes that fake mode implements.
+    const serveSvc = makeService({ mode: 'serve' });
+    for (const opid of STUB_OPERATIONS) {
+      assert.throws(
+        () => serveSvc.registry.handler(opid)({ params: {}, query: {}, body: {}, token: {}, headers: {} }),
+        (err) => err.apiStatus === 501 && err.message === `${opid} is not implemented yet`,
+        `serve ${opid}`,
       );
     }
     // Over HTTP a stubbed lifecycle op passes boundary checks first:
@@ -276,4 +295,50 @@ test('10 suite map and bin layout: every Python suite maps to an existing Node e
   assert.ok(!existsSync(resolve(RUNTIME_ROOT, 'node_modules')), 'no installed dependencies');
   // Independent entry point: the root npm wrapper is untouched.
   assert.ok(!existsSync(resolve(REPO_ROOT, 'runtime/node_modules')));
+});
+
+test('11 ported regressions: revoked-token flow and leader-bound admin claims', async () => {
+  const svc = await startService();
+  seedTwoLeaders(svc.repo);
+  try {
+    // Python test_revoked_token_401: create -> use -> revoke -> 401.
+    const created = await svc.request('POST', '/v1/tokens', {
+      body: { leader: 'mara', label: 'ephemeral', scopes: ['read:mara'] },
+      token: 'qs-fixture-jin-admin',
+      headers: { 'Idempotency-Key': 'tok-create-1' },
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const secret = created.body.secret;
+    const tid = created.body.token.id;
+    assert.equal(tid, 'tok-1');
+    const usable = await svc.request('GET', '/v1/leaders/mara/goals', { token: secret });
+    assert.equal(usable.status, 200);
+    const deleted = await svc.request('DELETE', `/v1/tokens/${tid}`, {
+      token: 'qs-fixture-jin-admin',
+      headers: { 'Idempotency-Key': 'tok-del-1' },
+    });
+    assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+    assert.deepEqual(deleted.body, { id: 'tok-1', revoked: true });
+    const refused = await svc.request('GET', '/v1/leaders/mara/goals', { token: secret });
+    assert.equal(refused.status, 401);
+    assert.deepEqual(refused.body, {
+      code: 'unauthorized', message: 'missing or revoked token', field: 'Authorization',
+    });
+    // A leader-bound admin token sees the full claim list (Python
+    // listClaims: admin scope lifts the leader filter entirely).
+    svc.repo.putToken({
+      id: 'tok-jin-bound-admin', leader: 'jin', label: 'bound admin',
+      scopes: ['admin', 'read:jin'], session: null, run: null, revoked: false,
+      _secret: 'qs-probe-bound-admin', created_at: '2026-01-15T12:00:00-08:00', version: 1,
+    });
+    const claims = await svc.request('GET', '/v1/claims?key=fixture-key-1', {
+      token: 'qs-probe-bound-admin',
+    });
+    assert.equal(claims.status, 200, JSON.stringify(claims.body));
+    assert.deepEqual(claims.body.items.map((c) => [c.key, c.leader, c.objective_id]), [
+      ['fixture-key-1', 'mara', 'mara/O1'],
+    ]);
+  } finally {
+    await svc.close();
+  }
 });

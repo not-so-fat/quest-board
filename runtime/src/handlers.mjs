@@ -3,17 +3,25 @@
 // Implemented here (frozen boundary, NOT-1650): the repository
 // projection reads and the simple goal/quest/token/import/signal
 // writes, ported from FakeHandlers in http_api.py — these carry no
-// lifecycle rules. Objective lifecycle transitions, attempts,
-// settlement (submitResult/runEnd/record/closeQuest), routines and
-// the serve work view are registered explicitly as
-// notImplementedHandler stubs (the frozen 501 shape) until their
-// domain ports land; they are enumerated, never silently missing.
-// Cross-cutting checks (auth, scopes, session, idempotency,
-// If-Match) live in http.mjs, before dispatch, as in Python.
+// lifecycle rules. Fake-mode objective create/update are the
+// FakeHandlers ports (they stamp the token session and emit the
+// created/updated event); in serve mode they stay explicit
+// notImplementedHandler stubs until the serve lifecycle port lands,
+// as do the remaining objective transitions, attempts, settlement
+// (submitResult/runEnd/record/closeQuest) and routines — enumerated
+// stubs (the frozen 501 shape), never silently missing.
+// Serve mode additionally enforces the ServiceHandlers scoped rules
+// for goals, quests and focus (leader ownership of the named goal /
+// quest / focus entries, quest-update mutability, and the owner
+// quote requirement); the leader-ownership checks are boundary
+// rules in both modes. Cross-cutting checks (auth, scopes, session,
+// idempotency, If-Match, request validation) live in http.mjs,
+// before dispatch, as in Python.
 
 import { randomBytes } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 import { notImplementedHandler } from './registry.mjs';
+import { mergeObjectiveFields } from './repository.mjs';
 
 export const STUB_OPERATIONS = Object.freeze([
   'acceptAttempt', 'acceptObjective', 'addEvidence', 'answerObjective',
@@ -23,6 +31,13 @@ export const STUB_OPERATIONS = Object.freeze([
   'pauseRoutine', 'recordObjective', 'reconcileAttempt', 'reportObjective',
   'resumeObjective', 'resumeRoutine', 'runEnd', 'submitResult',
   'tickRoutines', 'uncertainAttempt', 'updateObjective',
+]);
+
+// In fake mode createObjective/updateObjective are implemented
+// (FakeHandlers ports); STUB_OPERATIONS lists the operations that
+// are stubs in fake mode, and serve mode stubs those two as well.
+export const FAKE_IMPLEMENTED_OBJECTIVE_OPS = Object.freeze([
+  'createObjective', 'updateObjective',
 ]);
 
 const clean = (rec) => {
@@ -66,7 +81,55 @@ function applyPatch(rec, body, fields) {
 const GOAL_FIELDS = new Set(['id', 'leader', 'title', 'why', 'priority', 'review_date', 'state', 'banner', 'color', 'version', 'revision', 'extra']);
 const QUEST_FIELDS = new Set(['id', 'leader', 'goal_id', 'title', 'summary', 'state', 'done_when', 'by', 'done', 'version', 'revision', 'extra']);
 
-export function createHandlers(repo, clock) {
+// Operations stubbed in fake mode (serve mode additionally stubs
+// FAKE_IMPLEMENTED_OBJECTIVE_OPS).
+export const FAKE_STUB_OPERATIONS = Object.freeze(
+  STUB_OPERATIONS.filter((op) => !FAKE_IMPLEMENTED_OBJECTIVE_OPS.includes(op)),
+);
+
+const PLACEHOLDERS = new Set(['', '?', '...', 'todo', 'tbd', 'wip', 'n/a', 'none', 'null']);
+
+function readable(value) {
+  return typeof value === 'string'
+    && !PLACEHOLDERS.has(value.trim().toLowerCase())
+    && /[0-9A-Za-z]/.test(value.trim());
+}
+
+function requireOwnerQuote(body) {
+  const b = body ?? {};
+  if (!readable(b.owner_quote)) {
+    throw new ApiError(422, 'owner_quote_required', 'owner_quote is required', 'owner_quote');
+  }
+  if (!readable(b.source)) {
+    throw new ApiError(422, 'owner_quote_required', 'source is required', 'source');
+  }
+  return [b.owner_quote, b.source];
+}
+
+const REF_RE = /([A-Z][A-Z0-9]{1,9}-\d+|#\d+|https?:\/\/\S+)/;
+
+function hasNamedLink(text, dealerIssue = null) {
+  if (dealerIssue) return true;
+  const t = String(text ?? '');
+  if (REF_RE.test(t)) return true;
+  return /\b(pull request|PR|dealer)\b/i.test(t) && /[A-Za-z0-9]/.test(t);
+}
+
+function validateMergedCheck(record) {
+  if (['done', 'canceled'].includes(record?.status)) return;
+  if (record?.done_tier !== 'merged') return;
+  if (record?.dealer_issue) return;
+  if (!hasNamedLink(record?.done_check)) {
+    throw new ApiError(422, 'merged_check_unresolvable',
+      'done_check for a merged-tier objective must name a ticket, pull request or Dealer link', 'done_check');
+  }
+}
+
+export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
+  if (!['fake', 'serve'].includes(mode)) {
+    throw new Error(`createHandlers: unknown mode ${mode} (expected fake|serve)`);
+  }
+  const serve = mode === 'serve';
   const appendEvent = (type, leader, entityId, body = {}) =>
     repo.appendEvent({ type, leader, entity_id: entityId, at: clock.nowIso(), body });
 
@@ -159,7 +222,7 @@ export function createHandlers(repo, clock) {
       }, { ETag: etag }];
     },
     listClaims(ctx) {
-      const leader = ('admin' in (ctx.token.scopes ?? [])) ? null : (ctx.token.leader ?? null);
+      const leader = (ctx.token.scopes ?? []).includes('admin') ? null : (ctx.token.leader ?? null);
       const key = ctx.query.key?.[0] ?? null;
       return [200, { items: repo.listClaims(leader, key).map(clean), revision: repo.revision }, {}];
     },
@@ -183,10 +246,73 @@ export function createHandlers(repo, clock) {
       return [200, { items: events.map(clean), revision: repo.revision }, {}];
     },
 
+    // ---- fake-mode objective writes (FakeHandlers ports) ----
+    // Registered in fake mode only; serve mode stubs these until the
+    // serve lifecycle port lands (see the stub loop below).
+    createObjective(ctx) {
+      const leader = ctx.params.l;
+      const body = ctx.body ?? {};
+      const existing = repo.listObjectives(leader).map((o) => o.id);
+      const oid = `${leader}/O${nextNumbered(existing, `${leader}/O`)}`;
+      const record = {
+        id: oid, leader, title: body.title ?? '',
+        label: null, owner: `leader:${leader}`,
+        session: ctx.token.session ?? null, raised_in: ctx.token.session ?? null,
+        status: 'active', waiting_on: 'none', check_by: null,
+        goal_id: null, quest: 'misc', no_goal_reason: null, parent: null,
+        depends_on: [], keys: [], skip: false, action_class: null,
+        done_tier: null, done_check: null, client: null, wake: false,
+        handed_over: false, reported: false, ask: null, asked_at: null,
+        proposal_ids: [], recommendations: null, dealer_issue: null,
+        routine_id: null, routine_firing_id: null,
+        form: body.form ?? null, version: 1, extra: {},
+      };
+      const merged = mergeObjectiveFields(record, body);
+      // service stamps identity fields from the token, never the body
+      merged.session = ctx.token.session ?? null;
+      merged.raised_in = ctx.token.session ?? null;
+      const saved = repo.upsertObjective(merged);
+      appendEvent('objective.created', leader, oid, { form: body.form ?? null });
+      return [201, clean(saved), {}];
+    },
+    updateObjective(ctx) {
+      const obj = objectiveOr404(repo, ctx.params.id);
+      if (obj.leader !== ctx.params.l) {
+        throw new ApiError(404, 'not_found', `objective ${ctx.params.id} not found`, 'id');
+      }
+      const merged = mergeObjectiveFields(obj, ctx.body ?? {});
+      merged.session = obj.session ?? null;
+      merged.raised_in = obj.raised_in ?? null;
+      validateMergedCheck(merged);
+      const saved = repo.upsertObjective(merged);
+      appendEvent('objective.updated', ctx.params.l, saved.id);
+      return [200, clean(saved), {}];
+    },
+
     // ---- simple writes (no lifecycle rules) ----
     createGoal(ctx) {
       const leader = ctx.params.l;
       const body = ctx.body ?? {};
+      if (serve) {
+        const [ownerQuote, source] = requireOwnerQuote(body);
+        return repo.atomic(() => {
+          const existing = repo.listGoals(leader).map((g) => g.id);
+          const rec = {
+            id: `${leader}/G${nextNumbered(existing, `${leader}/G`)}`,
+            leader, title: body.title ?? '', why: body.why ?? null,
+            priority: body.priority ?? null, review_date: body.review_date ?? null,
+            state: body.state ?? 'active', banner: body.banner ?? null,
+            color: body.color ?? null, version: 1, extra: {},
+          };
+          for (const [k, v] of Object.entries(body)) {
+            if (!GOAL_FIELDS.has(k)) rec.extra[k] = structuredClone(v);
+          }
+          rec.extra.history = [{ action: 'create', owner_quote: ownerQuote, source, at: clock.nowIso() }];
+          const saved = repo.upsertGoal(rec);
+          appendEvent('goal.created', leader, saved.id, { owner_quote: ownerQuote, source });
+          return [201, clean(saved), {}];
+        });
+      }
       const existing = repo.listGoals(leader).map((g) => g.id);
       const rec = {
         id: `${leader}/G${nextNumbered(existing, `${leader}/G`)}`,
@@ -201,16 +327,65 @@ export function createHandlers(repo, clock) {
       return [201, clean(repo.upsertGoal(rec)), {}];
     },
     changeGoal(ctx) {
+      const leader = ctx.params.l;
+      const body = ctx.body ?? {};
+      if (serve) {
+        const [ownerQuote, source] = requireOwnerQuote(body);
+        return repo.atomic(() => {
+          const goal = repo.getGoal(ctx.params.id);
+          if (!goal || goal.leader !== leader) {
+            throw new ApiError(404, 'not_found', 'goal not found', 'id');
+          }
+          for (const bad of ['id', 'leader', 'version', 'revision']) {
+            if (bad in body && body[bad] !== goal[bad]) {
+              throw new ApiError(422, 'immutable_field', `${bad} cannot change`, bad);
+            }
+          }
+          const rec = structuredClone(goal);
+          const extra = { ...(rec.extra ?? {}) };
+          for (const [k, v] of Object.entries(body)) {
+            if (['owner_quote', 'source', 'id', 'leader', 'version', 'revision'].includes(k)) continue;
+            if (GOAL_FIELDS.has(k)) rec[k] = structuredClone(v);
+            else extra[k] = structuredClone(v);
+          }
+          if ('title' in body && body.title !== null && !readable(body.title)) {
+            throw new ApiError(422, 'title_required', 'goal title must be readable', 'title');
+          }
+          const history = [...(extra.history ?? [])];
+          history.push({
+            action: 'change', owner_quote: ownerQuote, source,
+            at: clock.nowIso(), fields: Object.keys(body).sort(),
+          });
+          extra.history = history;
+          extra.owner_quote ??= ownerQuote;
+          extra.source = source;
+          rec.extra = extra;
+          const saved = repo.upsertGoal(rec);
+          appendEvent('goal.changed', leader, saved.id, { owner_quote: ownerQuote, source });
+          return [200, clean(saved), {}];
+        });
+      }
       const goal = repo.getGoal(ctx.params.id);
-      if (!goal) throw new ApiError(404, 'not_found', 'goal not found', 'id');
+      if (!goal || goal.leader !== leader) {
+        throw new ApiError(404, 'not_found', 'goal not found', 'id');
+      }
       return [200, clean(repo.upsertGoal(applyPatch(goal, ctx.body, GOAL_FIELDS))), {}];
     },
     createQuest(ctx) {
       const leader = ctx.params.l;
       const body = ctx.body ?? {};
+      if (serve && !readable(body.title)) {
+        throw new ApiError(422, 'title_required', 'quest title is required', 'title');
+      }
       const goal = body.goal_id ? repo.getGoal(body.goal_id) : null;
-      if (!goal) {
-        throw new ApiError(422, 'invalid_quest', 'goal_id does not name an existing goal', 'goal_id');
+      if (!goal || goal.leader !== leader) {
+        // The named goal must belong to the leader in the path; a
+        // goal under another leader is refused exactly like a
+        // missing one (serve wording), never adopted cross-leader.
+        const message = (!serve && !goal)
+          ? 'goal_id does not name an existing goal'
+          : 'goal_id does not name a goal of this leader';
+        throw new ApiError(422, 'invalid_quest', message, 'goal_id');
       }
       const existing = repo.listQuests(leader)
         .filter((q) => q.goal_id === goal.id).map((q) => q.id);
@@ -221,15 +396,105 @@ export function createHandlers(repo, clock) {
         done_when: body.done_when ?? null, by: body.by ?? null,
         done: null, version: 1, extra: {},
       };
+      if (serve) {
+        for (const [k, v] of Object.entries(body)) {
+          if (!QUEST_FIELDS.has(k) && !['goal_id', 'title'].includes(k)) {
+            rec.extra[k] = structuredClone(v);
+          }
+        }
+        return repo.atomic(() => {
+          const saved = repo.upsertQuest(rec);
+          appendEvent('quest.created', leader, saved.id, { goal_id: goal.id });
+          return [201, clean(saved), {}];
+        });
+      }
       return [201, clean(repo.upsertQuest(rec)), {}];
     },
     updateQuest(ctx) {
+      const leader = ctx.params.l;
+      const body = ctx.body ?? {};
+      if (serve) {
+        const mutable = new Set(['title', 'summary', 'done_when', 'by']);
+        for (const k of Object.keys(body)) {
+          if (!mutable.has(k)) {
+            throw new ApiError(422, 'immutable_field', `${k} cannot change via quest update`, k);
+          }
+        }
+        return repo.atomic(() => {
+          const quest = repo.getQuest(ctx.params.id);
+          if (!quest || quest.leader !== leader) {
+            throw new ApiError(404, 'not_found', 'quest not found', 'id');
+          }
+          if ('title' in body && body.title !== null && !readable(body.title)) {
+            throw new ApiError(422, 'title_required', 'quest title must be readable', 'title');
+          }
+          const rec = structuredClone(quest);
+          for (const [k, v] of Object.entries(body)) rec[k] = structuredClone(v);
+          const saved = repo.upsertQuest(rec);
+          appendEvent('quest.updated', leader, saved.id, { fields: Object.keys(body).sort() });
+          return [200, clean(saved), {}];
+        });
+      }
       const quest = repo.getQuest(ctx.params.id);
-      if (!quest) throw new ApiError(404, 'not_found', 'quest not found', 'id');
+      if (!quest || quest.leader !== leader) {
+        throw new ApiError(404, 'not_found', 'quest not found', 'id');
+      }
       return [200, clean(repo.upsertQuest(applyPatch(quest, ctx.body, QUEST_FIELDS))), {}];
     },
     setFocus(ctx) {
-      return [200, clean(repo.setFocus(ctx.params.l, ctx.body?.focus ?? [])), {}];
+      const leader = ctx.params.l;
+      const body = ctx.body ?? {};
+      if (serve) {
+        const [ownerQuote, source] = requireOwnerQuote(body);
+        const focus = body.focus ?? [];
+        if (!Array.isArray(focus)) {
+          throw new ApiError(422, 'validation_failed', 'focus must be a list', 'focus');
+        }
+        if (focus.length > 3) {
+          throw new ApiError(422, 'validation_failed', 'focus holds at most three quests', 'focus');
+        }
+        return repo.atomic(() => {
+          const valid = [];
+          const diagnostics = [];
+          for (const qid of focus) {
+            const quest = repo.getQuest(qid ?? '');
+            if (!quest || quest.leader !== leader) {
+              diagnostics.push({ quest: qid, code: 'invalid_quest', message: 'not a quest of this leader' });
+            } else if (quest.state === 'done') {
+              diagnostics.push({ quest: qid, code: 'closed_quest', message: 'focus quest is closed' });
+            } else if (quest.state !== 'active') {
+              diagnostics.push({ quest: qid, code: 'invalid_quest', message: 'focus quest is not active' });
+            } else if (valid.includes(qid)) {
+              diagnostics.push({ quest: qid, code: 'validation_failed', message: 'duplicate focus entry' });
+            } else {
+              valid.push(qid);
+            }
+          }
+          const saved = repo.setFocus(leader, valid);
+          const prev = repo.getSetting('focus_history', leader) ?? {};
+          const history = [...(prev.history ?? [])];
+          history.push({
+            action: 'set_focus', owner_quote: ownerQuote, source,
+            at: clock.nowIso(), focus: [...valid],
+          });
+          repo.putSetting('focus_history', leader, {
+            leader, history, diagnostics, owner_quote: ownerQuote, source,
+          });
+          appendEvent('focus.set', leader, leader, {
+            owner_quote: ownerQuote, source, focus: valid, diagnostics,
+          });
+          const out = clean(saved);
+          out.diagnostics = diagnostics;
+          out.history = history;
+          return [200, out, {}];
+        });
+      }
+      // Fake mode: cross-leader focus entries are never adopted.
+      const focus = (body.focus ?? []).filter((qid) => {
+        const q = repo.getQuest(qid ?? '');
+        return q && q.leader === leader;
+      });
+      return [200, clean(repo.setFocus(ctx.params.l, focus)), {}];
     },
     putSignal(ctx) {
       const body = ctx.body ?? {};
@@ -303,16 +568,18 @@ export function createHandlers(repo, clock) {
     return [200, clean(repo_.upsertImport({ ...imp, state })), {}];
   }
 
-  // appendEvent is referenced by future lifecycle ports; keep the
-  // helper reachable for handlers registered later.
-  void appendEvent;
-
-  for (const opid of STUB_OPERATIONS) handlers[opid] = notImplementedHandler(opid);
+  for (const opid of FAKE_STUB_OPERATIONS) handlers[opid] = notImplementedHandler(opid);
+  if (serve) {
+    // Serve-mode objective lifecycle remains the stubbed port surface.
+    for (const opid of FAKE_IMPLEMENTED_OBJECTIVE_OPS) {
+      handlers[opid] = notImplementedHandler(opid);
+    }
+  }
   return handlers;
 }
 
-export function registerHandlers(registry, repo, clock) {
-  registry.registerAll(createHandlers(repo, clock));
+export function registerHandlers(registry, repo, clock, options = {}) {
+  registry.registerAll(createHandlers(repo, clock, options));
   registry.assertComplete();
   return registry;
 }

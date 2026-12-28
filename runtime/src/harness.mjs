@@ -73,12 +73,12 @@ export function loadFixtureFile(repo, path) {
   return loadState(repo, JSON.parse(readFileSync(path, 'utf8')));
 }
 
-export function makeService({ repo = new MemoryRepository(), clock = new FixedClock(FIXED_NOW), doc = null } = {}) {
+export function makeService({ repo = new MemoryRepository(), clock = new FixedClock(FIXED_NOW), doc = null, mode = 'fake' } = {}) {
   const openapi = doc ?? loadOpenApi(OPENAPI_PATH);
   const registry = new HandlerRegistry(openapi);
-  registerHandlers(registry, repo, clock);
-  const server = createServiceServer({ repo, clock, registry, doc: openapi });
-  return { repo, clock, registry, server, doc: openapi };
+  registerHandlers(registry, repo, clock, { mode });
+  const server = createServiceServer({ repo, clock, registry, doc: openapi, mode });
+  return { repo, clock, registry, server, doc: openapi, mode };
 }
 
 export async function startService(options = {}) {
