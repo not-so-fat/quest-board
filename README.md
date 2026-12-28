@@ -116,8 +116,8 @@ offline), and `quest-service serve|fake` sharing one HTTP layer
 (bearer scopes, `Idempotency-Key`, per-entity `If-Match`, injectable
 Pacific Time clock) over in-memory and SQLite repositories.
 `serve` handles the objective lifecycle, board, work view, claims,
-admission, run settlement, recording, grading, quest closure and result
-submission. The in-memory `fake` shares the settlement rules,
+admission, run settlement, recording, grading, quest closure, result
+submission and scheduled routines (below). The in-memory `fake` shares the settlement rules,
 validates every request and response against the OpenAPI document,
 and exposes a test control API: `PUT /__fake/state`,
 `POST /__fake/script`, `GET /__fake/requests`.
@@ -138,6 +138,62 @@ Fixture tokens for the packaged two-leader fixtures live in
 `qs-fixture-mara-read`, `qs-fixture-mara-write`). The fake validates
 loaded state and scripted responses against the document and rejects
 violations with the schema path.
+
+### Scheduled routines (local service)
+
+Routines used to be created by a hosted scheduler; the local service
+now fires them itself, so no hosted service needs to be reachable.
+A routine record persists its leader, `schedule`, `timezone`,
+`instructions`, `enabled` state, optional goal/quest placement and
+done check. Schedule forms are `daily HH:MM`, `HH:MM`,
+`weekly <mon..sun> HH:MM`, and the cron subset `M H * * <dow>`
+(numeric minute/hour, `dow` `*`, 0-6 with 0=Sunday, or a comma list),
+all evaluated in the routine's time zone.
+
+```sh
+quest --base-url http://127.0.0.1:8765 --token-file ~/.config/quest/token \
+  routines create --leader mara --id morning-check --title "Morning check" \
+  --schedule "daily 06:00" --timezone America/Los_Angeles \
+  --instructions "Run the morning check and report what changed." \
+  --set done_tier='"verified"' --set done_check='"the check run is verified"'
+quest ... routines list --leader mara
+quest ... routines pause --leader mara --id morning-check --if-match 1
+quest ... routines resume --leader mara --id morning-check --if-match 2
+quest ... routines tick --leader mara      # fire everything due now
+quest ... routines fire --leader mara --id morning-check   # manual, separate
+```
+
+- Firing goes through the shared `form=routine` objective creation:
+  an ordinary objective carrying `routine_id` and
+  `routine_firing_id`, `wake: true`, and one `routine.fired` journal
+  event (the wake downstream consumers watch). Its instructions ride
+  as the first evidence entry; claims, results, recording and
+  grading then apply exactly as for any other objective.
+- Each scheduled occurrence is keyed by leader, routine and due
+  instant (`mara/morning-check@2026-01-15T14:00:00+00:00`) in a
+  persisted firing ledger, committed in the same transaction as the
+  objective. Retrying a tick, or restarting the service on the same
+  SQLite store, therefore fires exactly one objective per enabled
+  occurrence. A tick fires only the most recent due instant (a late
+  tick catches up the latest missed occurrence once); occurrences
+  before a routine was created or last enabled never fire, so an
+  occurrence missed while paused stays skipped after resume instead
+  of firing late.
+- Manual fire (`routines fire`) is explicit and separate: it uses a
+  `manual-N` firing key, works while paused, and never consumes the
+  scheduled occurrence.
+- One scheduler per routine: creating or resuming an enabled routine
+  with `hosted_scheduler: true` is refused `scheduler_conflict`, and
+  ticks never fire a hosted-scheduler routine. Disable the hosted
+  scheduler first if ownership moves to the local service.
+- Ticks run three ways: the `POST /v1/leaders/<leader>/routines/tick`
+  endpoint (optional `now` override for tests/operators), the
+  `quest routines tick` command, or in-process via
+  `quest-service serve --routine-tick-interval <seconds>`.
+  `tests/test_routine_scheduler.py` drives a settable clock through
+  06:00 local with retries and a restart, and shows one objective,
+  one wake and one graded result on the board, none while paused,
+  and a distinct result the next day after resume.
 
 ## Tests
 
