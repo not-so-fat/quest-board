@@ -64,6 +64,16 @@ function seedWorkRanking(repo, spec) {
     });
   }
   if (spec.focus) repo.setFocus(spec.leader ?? 'mara', spec.focus);
+  // Synthetic evidence events (NOT-1664): ids of objectives carrying
+  // an evidence event, so nested-dependency cases can supply (or
+  // withhold) a descendant's evidence through the real event path.
+  for (const oid of spec.evidence ?? []) {
+    repo.putObjectiveEvent({
+      id: `${oid}/E1`, objective_id: oid, leader: oid.split('/')[0],
+      kind: 'evidence', body: 'synthetic proof',
+      at: spec.clock ?? '2026-01-15T12:00:00-08:00',
+    });
+  }
 }
 
 test('1 registry enumerates every OpenAPI operation and rejects duplicates', () => {
