@@ -133,7 +133,9 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
   function recordFakeRequest(method, pathname, query, headers, body, status, opid) {
     if (mode !== 'fake') return;
-    if (!method || !pathname || pathname.startsWith('/__fake/')) return;
+    if (!method || !pathname) return;
+    // Successful /__fake/* calls return before recording (as in
+    // Python); failures fall through the error path and record.
     const tokenHdr = headers.authorization ?? '';
     const flatQuery = {};
     for (const [k, v] of Object.entries(query ?? {})) flatQuery[k] = Array.isArray(v) ? v[0] : v;

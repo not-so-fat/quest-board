@@ -713,6 +713,14 @@ test('10 live bins: spawned fake + board serve changed revisions, scoped reads o
       assert.equal(r.headers.authorization, 'Bearer <redacted>');
     }
     assert.ok(!JSON.stringify(recorded.body).includes(SECRET));
+
+    // Python parity: a failed fake-control call records (the
+    // dispatcher's error path), a successful one does not.
+    const bogus = await httpJson('GET', `${fakeUrl}/__fake/bogus`);
+    assert.equal(bogus.status, 404);
+    const recorded2 = await httpJson('GET', `${fakeUrl}/__fake/requests`);
+    assert.ok(recorded2.body.requests.some(
+      (r) => r.path === '/__fake/bogus' && r.status === 404 && r.operation_id === null));
   } finally {
     // Children are killed by the after() hook; a fresh board bin
     // in scenario 11 uses a different port.
