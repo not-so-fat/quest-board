@@ -357,6 +357,75 @@ class TestWorkView(ServeCase):
         w_side = self.work(token=SIDE_WRITE)
         self.assertEqual(["mara/O1"], [o["id"] for o in w_side["returned"]])
 
+    def test_returned_via_idempotency_link_to_latest_attempt(self):
+        # has_current_result mirrors reconcileAttempt: a result submitted
+        # against an attempt id (before accept stamped its run) counts
+        # for that attempt only, not for a later one.
+        self.add_obj("mara/O1", status="review", waiting_on="owner",
+                     title="Idempotency-linked return")
+        self.add_attempt("mara/O1", "mara/O1/A1", None)
+        w = self.work()
+        self.assertNotIn("mara/O1", [o["id"] for o in w["returned"]])
+        self.assertIn("mara/O1",
+                      [e["objective_id"] for e in w["groups"]["needs-verification"]])
+        self.repo.put_result({
+            "run": "fixture-runner-idem-1", "leader": "mara",
+            "result": {"schema": "agent-result/1", "run": "fixture-runner-idem-1",
+                       "status": "complete", "summary": "fixture result"},
+            "received_at": NOW, "extra": {"idempotency_key": "mara/O1/A1"}})
+        w2 = self.work()
+        self.assertEqual(["mara/O1"], [o["id"] for o in w2["returned"]],
+                         "result linked by idempotency_key to the latest attempt")
+        # a newer attempt makes that idempotency link obsolete
+        self.add_attempt("mara/O1", "mara/O1/A2", None)
+        w3 = self.work()
+        self.assertNotIn("mara/O1", [o["id"] for o in w3["returned"]],
+                         "previous attempt's idempotency-linked result is obsolete")
+        self.repo.put_result({
+            "run": "fixture-runner-idem-2", "leader": "mara",
+            "result": {"schema": "agent-result/1", "run": "fixture-runner-idem-2",
+                       "status": "complete", "summary": "fixture result"},
+            "received_at": NOW, "extra": {"idempotency_key": "mara/O1/A2"}})
+        w4 = self.work()
+        self.assertEqual(["mara/O1"], [o["id"] for o in w4["returned"]])
+
+    def test_returned_via_claim_run_on_latest_attempt(self):
+        # has_current_result also accepts a result for the run recorded
+        # on a claim belonging to the latest attempt, even when the
+        # attempt's own run has no result and no idempotency link exists.
+        self.add_obj("mara/O1", status="review", waiting_on="owner",
+                     title="Claim-linked return")
+        self.add_attempt("mara/O1", "mara/O1/A1", "fixture-run-attempt")
+        self.signal("run", "fixture-run-attempt", {"state": "complete"})
+        self.repo.upsert_claim({
+            "key": "fixture-claim-1", "leader": "mara",
+            "objective_id": "mara/O1", "attempt_id": "mara/O1/A1",
+            "run": "fixture-run-claimed-1", "version": 1,
+            "created_at": NOW, "extra": {}})
+        self.signal("run", "fixture-run-claimed-1", {"state": "complete"})
+        w = self.work()
+        self.assertNotIn("mara/O1", [o["id"] for o in w["returned"]],
+                         "claim run has no stored result yet")
+        self.add_result("fixture-run-claimed-1")
+        w2 = self.work()
+        self.assertEqual(["mara/O1"], [o["id"] for o in w2["returned"]],
+                         "result for the latest attempt's claim run counts")
+        # a claim on a previous attempt no longer counts for the latest
+        self.add_attempt("mara/O1", "mara/O1/A2", "fixture-run-attempt-2")
+        self.signal("run", "fixture-run-attempt-2", {"state": "complete"})
+        self.repo.upsert_claim({
+            "key": "fixture-claim-2", "leader": "mara",
+            "objective_id": "mara/O1", "attempt_id": "mara/O1/A2",
+            "run": "fixture-run-claimed-2", "version": 1,
+            "created_at": NOW, "extra": {}})
+        self.signal("run", "fixture-run-claimed-2", {"state": "complete"})
+        w3 = self.work()
+        self.assertNotIn("mara/O1", [o["id"] for o in w3["returned"]],
+                         "previous attempt's claim result is obsolete")
+        self.add_result("fixture-run-claimed-2")
+        w4 = self.work()
+        self.assertEqual(["mara/O1"], [o["id"] for o in w4["returned"]])
+
     def test_session_scope_unknown_never_released_blank_main_only(self):
         self.signal("session", MAIN, {"state": "live", "main": True})
         self.add_obj("mara/O1", session=SIDE, title="Side session work")
