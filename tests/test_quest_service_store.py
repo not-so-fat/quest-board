@@ -476,7 +476,12 @@ def test_focus_diagnostics_and_owner_quote(self):
     self.assertIn("/focus", str(body))
 
 def test_asks_read(self):
+    # NOT-1601's serve getAsks is session-visible: WRITE's session
+    # (claude:s1) owns mara/O2, a session-less read token sees none.
     st, body, _ = self.call("GET", "/v1/leaders/mara/asks", token=READ)
+    self.assertEqual(200, st, body)
+    self.assertEqual([], body["asks"])
+    st, body, _ = self.call("GET", "/v1/leaders/mara/asks", token=WRITE)
     self.assertEqual(200, st, body)
     self.assertEqual(["mara/O2"], [a["objective_id"] for a in body["asks"]])
 

@@ -317,6 +317,18 @@ class SQLiteRepository(Repository):
         return self._list("attempts", "objective_id=?" if objective_id else None,
                           (objective_id,) if objective_id else ())
 
+    def delete_claim(self, key):
+        with self.atomic():
+            conn = self._ensure()
+            cur = conn.execute("DELETE FROM claims WHERE key=?", (key,))
+            if cur.rowcount == 0:
+                return False
+            self._bump()
+            return True
+
+    def list_results(self):
+        return self._list("results")
+
     def put_objective_event(self, record):
         with self.atomic():
             rec = copy.deepcopy(record)

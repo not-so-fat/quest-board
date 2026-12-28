@@ -23,6 +23,7 @@ from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
 from .errors import ApiError
 from .repository import InMemoryRepository, merge_objective_fields
 from .validation import Validator
+from .work import ServeHandlers
 
 DATA_DIR = Path(__file__).parent / "data"
 OPENAPI = json.loads((DATA_DIR / "quest-service.openapi.json").read_text())
@@ -681,12 +682,13 @@ def load_fixtures_dir(repo, path):
 
 def _resolve_entity_version(repo, route, params):
     opid = route.opid
-    if opid in OBJECTIVE_OPS and "{id}" in route.template:
-        obj = repo.get_objective(params.get("id", ""))
-        return obj.get("version") if obj else None
+    # attempt transitions act on the attempt entity, not the objective
     if opid in ATTEMPT_STATE_BY_OP or opid == "reconcileAttempt":
         att = repo.get_attempt(params.get("aid", ""))
         return att.get("version") if att else None
+    if opid in OBJECTIVE_OPS and "{id}" in route.template:
+        obj = repo.get_objective(params.get("id", ""))
+        return obj.get("version") if obj else None
     if opid in ("updateQuest", "closeQuest"):
         q = repo.get_quest(params.get("id", ""))
         return q.get("version") if q else None
@@ -713,11 +715,10 @@ class QuestServer(ThreadingHTTPServer):
         self.repo = repo
         self.mode = mode
         self.clock = clock
-        if mode == "serve":
-            from .service import ServiceHandlers
-            self.handlers = ServiceHandlers(repo, clock)
-        else:
-            self.handlers = FakeHandlers(repo, clock)
+        self.handlers = FakeHandlers(repo, clock)
+        self.serve_handlers = ServeHandlers(repo, clock)
+        from .service import ServiceHandlers
+        self.service_handlers = ServiceHandlers(repo, clock)
         self.fake_requests = []
         self.fake_scripts = []
         super().__init__(address, QuestHandler)
@@ -858,13 +859,15 @@ class QuestHandler(BaseHTTPRequestHandler):
                         raise ApiError(422, "immutable_field",
                                        f"{bad} is stamped by the service from the caller's token", bad)
         ctx = {"params": params, "query": query, "body": body, "token": token, "headers": headers}
-        # serve: routes the real service does not define yet (NOT-1601/1602)
-        # answer 501 before idempotency/version checks can mask that.
+        # serve: routes neither the lifecycle service (NOT-1608) nor the
+        # work-view service (NOT-1601) defines yet answer 501 before
+        # idempotency/version checks can mask that.
         if self.server.mode == "serve":
             from .service import ServiceHandlers as _SH
             _reads = {"listGoals", "listQuests", "listObjectives",
                       "getObjective", "getAsks", "listEvents"}
-            if route.opid not in _SH.__dict__ and route.opid not in _reads:
+            if route.opid not in _SH.__dict__ and route.opid not in _reads \
+                    and route.opid not in ServeHandlers.__dict__:
                 raise ApiError(501, "not_implemented",
                                f"{route.opid} is not implemented yet", None)
         # idempotency (fake layer; serve stores nothing because handlers 501)
@@ -918,14 +921,24 @@ class QuestHandler(BaseHTTPRequestHandler):
                 e = errors[0]
                 raise ApiError(422, "validation_failed",
                                f"invalid request at {e.path}: {e.message}", e.path)
-        # handler: serve mode uses the real service handlers; routes they
-        # do not define (NOT-1601/NOT-1602) keep the 501 answer.
+        # handler dispatch: fake mode uses FakeHandlers; serve mode uses
+        # the lifecycle service (NOT-1608, ServiceHandlers) for its routes
+        # and inherited reads, and the work-view service (NOT-1601,
+        # ServeHandlers) for its routes. The two overlapping reads
+        # (getAsks, getObjectiveContext) stay with NOT-1601, whose
+        # session-visibility and dispatchable verdicts they carry.
         handler = getattr(self.server.handlers, route.opid, None)
         if self.server.mode == "serve":
             from .service import ServiceHandlers
             inherited_reads = {"listGoals", "listQuests", "listObjectives",
-                               "getObjective", "getAsks", "listEvents"}
-            if route.opid not in ServiceHandlers.__dict__ and route.opid not in inherited_reads:
+                               "getObjective", "listEvents"}
+            if route.opid in ("getAsks", "getObjectiveContext"):
+                handler = getattr(self.server.serve_handlers, route.opid, None)
+            elif route.opid in ServiceHandlers.__dict__ or route.opid in inherited_reads:
+                handler = getattr(self.server.service_handlers, route.opid, None)
+            elif route.opid in ServeHandlers.__dict__:
+                handler = getattr(self.server.serve_handlers, route.opid, None)
+            else:
                 handler = None
         if self.server.mode == "serve" and handler is None:
             raise ApiError(501, "not_implemented",
