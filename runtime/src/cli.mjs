@@ -36,35 +36,70 @@ const INT_FLAGS = new Set(['priority', 'if-match', 'after']);
 const BOOL_FLAGS = new Set(['json', 'check', 'enabled', 'hosted-scheduler', 'wake', 'skip']);
 const LIST_FLAGS = new Set(['focus', 'scope', 'set']);
 
+// Python argparse int() syntax: optional sign, digits (Unicode Nd
+// digits count, as in Python), single underscores between digits,
+// surrounding whitespace. JSON accepts none of that, so normalize
+// to the canonical JSON integer lexeme and let parseJsonText keep
+// unsafe magnitudes exact as BigInt. Digit values come from the
+// Unicode Nd blocks (each block is ten consecutive code points:
+// zero..nine), looked up by block start.
+const ND_BLOCK_STARTS = [
+  0x0030, 0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6,
+  0x0b66, 0x0be6, 0x0c66, 0x0ce6, 0x0d66, 0x0de6, 0x0e50, 0x0ed0,
+  0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80,
+  0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900,
+  0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x11066, 0x110f0,
+  0x11136, 0x111d0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730,
+  0x118e0, 0x11950, 0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50,
+  0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0,
+  0x1e4f0, 0x1fbf0,
+];
+function ndDigitValue(ch) {
+  const cp = ch.codePointAt(0);
+  let start = -1;
+  for (const s of ND_BLOCK_STARTS) {
+    if (s <= cp) start = s; else break;
+  }
+  return start >= 0 && cp - start < 10 ? cp - start : cp % 10;
+}
+function parsePythonInt(value, name) {
+  const trimmed = value.trim();
+  const m = /^([+-]?)(\p{Nd}(?:_?\p{Nd})*)$/u.exec(trimmed);
+  if (!m) throw new Error(`argument --${name}: invalid int value: '${value}'`);
+  const digits = [...m[2].replace(/_/g, '')]
+    .map((ch) => String(ndDigitValue(ch))).join('')
+    .replace(/^0+(?=\d)/, '');
+  const canonical = m[1] === '-' && digits !== '0' ? `-${digits}` : digits;
+  return parseJsonText(canonical);
+}
+
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === '--') { positionals.push(...argv.slice(i + 1)); break; }
     if (!arg.startsWith('--')) { positionals.push(arg); continue; }
-    const name = arg.slice(2);
-    if (BOOL_FLAGS.has(name)) { flags[name] = true; continue; }
+    // Python argparse accepts --flag=value for every long option
+    // (and --flag value); the two spellings are equivalent here,
+    // including for int flags (--priority=+1, --priority=01).
+    let name = arg.slice(2);
+    let inline = null;
+    const eq = name.indexOf('=');
+    if (eq >= 0) { inline = name.slice(eq + 1); name = name.slice(0, eq); }
+    if (BOOL_FLAGS.has(name)) {
+      if (inline !== null) throw new Error(`argument --${name}: ignored explicit argument '${inline}'`);
+      flags[name] = true; continue;
+    }
     if (VALUE_FLAGS.has(name) || LIST_FLAGS.has(name)) {
-      const value = argv[i + 1];
-      if (value == null || value.startsWith('--')) throw new Error(`argument --${name}: expected one argument`);
-      i += 1;
-      if (INT_FLAGS.has(name)) {
-        // Python argparse int is arbitrary precision; parse the
-        // lexeme wire-faithfully so integers beyond
-        // Number.MAX_SAFE_INTEGER keep their exact digits (BigInt)
-        // instead of collapsing to a neighbouring Number. Python's
-        // int() also accepts a leading '+', leading zeros and
-        // single underscores between digits (+1, 01, 1_0), none of
-        // which JSON accepts, so normalize to the canonical JSON
-        // integer lexeme first, then parseJsonText preserves any
-        // unsafe magnitude exactly.
-        const trimmed = value.trim();
-        const m = /^([+-]?)(\d(?:_?\d)*)$/.exec(trimmed);
-        if (!m) throw new Error(`argument --${name}: invalid int value: '${value}'`);
-        const digits = m[2].replace(/_/g, '').replace(/^0+(?=\d)/, '');
-        const canonical = m[1] === '-' && digits !== '0' ? `-${digits}` : digits;
-        flags[name] = parseJsonText(canonical);
-      } else if (LIST_FLAGS.has(name)) (flags[name] ??= []).push(value);
+      let value = inline;
+      if (value === null) {
+        value = argv[i + 1];
+        if (value == null || value.startsWith('--')) throw new Error(`argument --${name}: expected one argument`);
+        i += 1;
+      }
+      if (INT_FLAGS.has(name)) flags[name] = parsePythonInt(value, name);
+      else if (LIST_FLAGS.has(name)) (flags[name] ??= []).push(value);
       else flags[name] = value;
       continue;
     }
@@ -91,11 +126,14 @@ function stringifyWireBody(body) {
   if (!segments) return stringifyJson(body);
   const parts = [];
   for (const key of Object.keys(body)) {
-    const value = body[key];
-    // hasOwn, not a plain read: a key like "toString" must only
-    // splice a segment this CLI recorded for it, never an
-    // inherited Object.prototype property.
-    if (Object.hasOwn(segments, key)) parts.push(`${JSON.stringify(key)}:${segments[key]}`);
+    // Own data value only: never an inherited Object.prototype
+    // member (or its getter) for keys like toString/constructor.
+    const desc = Object.getOwnPropertyDescriptor(body, key);
+    const value = desc && 'value' in desc ? desc.value : undefined;
+    // hasOwn plus a string check: only a segment this CLI recorded
+    // for this key may be spliced, never an inherited property.
+    const seg = Object.hasOwn(segments, key) ? segments[key] : undefined;
+    if (typeof seg === 'string') parts.push(`${JSON.stringify(key)}:${seg}`);
     else if (value !== undefined) parts.push(`${JSON.stringify(key)}:${stringifyJson(value)}`);
   }
   return `{${parts.join(',')}}`;
@@ -132,7 +170,10 @@ function collectBody(flags, group, action) {
     } catch { setOwn(key, raw); delete rawSegments[key]; }
   }
   if (Object.keys(rawSegments).length) {
-    Object.defineProperty(body, RAW_SET_SEGMENTS, { value: rawSegments });
+    // Enumerable symbol: dispatch paths that rebuild the body by
+    // spreading it (auto-start) keep the raw segments. Symbol keys
+    // never appear in Object.keys or JSON output on their own.
+    Object.defineProperty(body, RAW_SET_SEGMENTS, { value: rawSegments, enumerable: true });
   }
   if (flags['if-match'] != null) body._ifMatch = flags['if-match'];
   return body;

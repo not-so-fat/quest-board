@@ -815,3 +815,48 @@ test('15 CLI --set inherited-property keys stay valid JSON and Python int spelli
   ], quiet), 0);
   assert.equal(captured.headers['If-Match'], '9007199254740993');
 });
+
+test('16 CLI equals-form flags, Python int spellings, inherited --set keys through spread bodies', async () => {
+  // Python argparse accepts --flag=value for every long option, so
+  // --priority=+1 / --priority=01 / --after=+01 / --if-match=01 and
+  // --set=key=value must work exactly like the space form (exit 0,
+  // canonical digits). A --set key naming an Object.prototype member
+  // (toString) must emit a valid JSON string on every command shape,
+  // including auto-start whose body is rebuilt by spreading the
+  // collected body (raw float segments must survive that spread).
+  let captured = null;
+  const fetchImpl = async (url, opts) => {
+    captured = { url, ...opts };
+    return { status: 200, text: async () => '{}' };
+  };
+  const quiet = { fetchImpl, writeStdout: () => {}, writeStderr: () => {} };
+  const base = ['--base-url', 'http://127.0.0.1:1', '--token', 't'];
+
+  assert.equal(await runQuest([...base, 'goals', 'create', '--leader=mara', '--priority=+1'], quiet), 0);
+  assert.ok(captured.body.includes('"priority":1'), captured.body);
+  assert.equal(await runQuest([...base, 'goals', 'create', '--leader', 'mara', '--priority=01'], quiet), 0);
+  assert.ok(captured.body.includes('"priority":1'), captured.body);
+
+  assert.equal(await runQuest([...base, 'events', 'list', '--after=+01'], quiet), 0);
+  assert.ok(captured.url.endsWith('/v1/events?after=1'), captured.url);
+
+  assert.equal(await runQuest([...base, 'objectives', 'update', '--leader', 'mara', '--id', 'mara/O1', '--if-match=01', '--title', 'x'], quiet), 0);
+  assert.equal(captured.headers['If-Match'], '1');
+
+  // Unicode Nd digits: Python int() accepts them for --priority.
+  assert.equal(await runQuest([...base, 'goals', 'create', '--leader', 'mara', '--priority', '١٢'], quiet), 0);
+  assert.ok(captured.body.includes('"priority":12'), captured.body);
+
+  // Equals-form --set with an inherited-property key: valid JSON
+  // string value, raw float segment spliced verbatim.
+  assert.equal(await runQuest([...base, 'objectives', 'create', '--leader', 'mara', '--set=effort=1.0', '--set=toString=hello'], quiet), 0);
+  assert.ok(captured.body.includes('"effort":1.0'), captured.body);
+  assert.equal(JSON.parse(captured.body).toString, 'hello');
+
+  // Auto-start rebuilds its body by spreading the collected body;
+  // the raw segment (1.0, not 1) and the toString string must both
+  // survive, and the emitted body must be parseable JSON.
+  assert.equal(await runQuest([...base, 'auto-start', '--leader', 'mara', '--set', 'effort=1.0', '--set', 'toString=hello'], quiet), 0);
+  assert.ok(captured.body.includes('"effort":1.0'), captured.body);
+  assert.equal(JSON.parse(captured.body).toString, 'hello');
+});

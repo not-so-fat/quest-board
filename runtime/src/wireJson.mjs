@@ -151,8 +151,14 @@ export function parseJsonText(text) {
 export function stringifyJson(value) {
   const stack = new Set();
   function ser(v) {
-    if (v !== null && typeof v === 'object' && typeof v.toJSON === 'function') {
-      v = v.toJSON();
+    if (v !== null && typeof v === 'object') {
+      // Honor toJSON for Dates/class values and own properties
+      // only; a plain JSON object's inherited members (none today,
+      // but never trust the prototype chain) are not data.
+      const proto = Object.getPrototypeOf(v);
+      const plain = proto === Object.prototype || proto === null;
+      const tj = plain ? Object.getOwnPropertyDescriptor(v, 'toJSON')?.value : v.toJSON;
+      if (typeof tj === 'function') v = tj.call(v);
     }
     if (v === null) return 'null';
     if (typeof v === 'bigint') return v.toString();
