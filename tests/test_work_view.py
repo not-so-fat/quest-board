@@ -322,6 +322,39 @@ class TestWorkView(ServeCase):
         self.assertTrue(any("dealer" in r for r in self.blocked_reasons(w, "mara/O2")))
         self.assertIn("mara/O3", self.cand_ids(w))
 
+    def test_claude_capped_falls_back_to_cursor(self):
+        # parity R29: preferred claude capped -> cursor, not codex
+        self.signal("client-cap", "claude", {"until": "2026-01-21T00:00:00-08:00"})
+        self.add_obj("mara/O1", client="claude", title="Wants claude")
+        w = self.work()
+        self.assertEqual("cursor", self.cand(w, "mara/O1")["assigned_client"])
+
+    def test_dealer_needs_human_listed_but_never_auto(self):
+        # parity R33: a dealer-needs_human item stays a ranked candidate
+        # but never auto-starts
+        self.add_obj("mara/O1", dealer_issue="dealer-9", title="Dealer returned")
+        self.signal("dealer-issue", "dealer-9", {"state": "needs_human"})
+        w = self.work()
+        self.assertIn("mara/O1", self.cand_ids(w))
+        self.assertFalse(self.cand(w, "mara/O1")["auto"])
+
+    def test_handed_over_not_a_candidate(self):
+        # parity R09: own handed-over work is not eligible until accepted
+        self.add_obj("mara/O1", handed_over=True, title="Handed to me")
+        self.add_obj("mara/O2", title="Plain work")
+        w = self.work()
+        self.assertNotIn("mara/O1", self.cand_ids(w))
+        self.assertIn("mara/O2", self.cand_ids(w))
+
+    def test_complete_requires_accepted_run(self):
+        # parity R27: commit/complete without an accepted run is refused
+        self.add_obj("mara/O1", keys=["k1"])
+        st, body = self.claim("mara/O1")
+        self.assertEqual(200, st, body)
+        st, body2 = self.transition("complete", "mara/O1", body["attempt_id"])
+        self.assertEqual(422, st, body2)
+        self.assertEqual("attempt_not_accepted", body2.get("code"))
+
     def test_client_caps_fallback_and_any(self):
         self.signal("client-cap", "codex", {"until": "2026-01-21T00:00:00-08:00"})
         self.add_obj("mara/O1", client="codex", title="Wants codex")

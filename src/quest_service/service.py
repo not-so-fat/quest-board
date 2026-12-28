@@ -106,7 +106,54 @@ class ServiceHandlers(FakeHandlers):
             raise _err(422, "invalid_quest", "goal_id does not name an active goal", "goal_id")
         return goal
 
+    def _advisories(self, record):
+        """Non-refusing advice carried additively on objective responses
+        (parity: the file-era commands warned instead of refusing)."""
+        out = []
+        if not _readable(record.get("label")):
+            out.append("missing_label: add a short label (verb + object)")
+        if not record.get("dealer_issue") \
+                and (not _readable(record.get("done_tier"))
+                     or not _readable(record.get("done_check"))):
+            out.append("missing_done_check: add done_tier and done_check")
+        if record.get("action_class") is None:
+            out.append("missing_action_class: no action_class "
+                       "(missing action_class never auto-starts)")
+        ask = record.get("ask")
+        if isinstance(ask, str) and "?" in ask:
+            out.append("ask_question: ask is a question; write an imperative "
+                       "or noun phrase")
+        return out
+
+    def _with_advisories(self, record):
+        out = _clean_record(record)
+        out["warnings"] = self._advisories(record)
+        return out
+
     def _validate_merged_objective(self, record):
+        if record.get("quest") is None:
+            raise _err(422, "invalid_quest", "missing quest", "quest")
+        if record.get("status") == "hold" \
+                and record.get("waiting_on") not in (None, "none"):
+            raise _err(422, "validation_failed",
+                       "status hold needs waiting_on none", "waiting_on")
+        if _readable(record.get("ask")):
+            asked = str(record.get("asked_at")
+                        or (record.get("extra") or {}).get("ask_updated") or "")[:10]
+            if asked:
+                answer_dates = []
+                for ev in self.repo.list_objective_events(record.get("id") or "", "answer"):
+                    extra = ev.get("extra") or {}
+                    d = str(extra.get("date") or ev.get("at") or "")[:10]
+                    if d:
+                        answer_dates.append(d)
+                for ans in (record.get("extra") or {}).get("answers") or []:
+                    if isinstance(ans, dict) and ans.get("date"):
+                        answer_dates.append(str(ans["date"])[:10])
+                if any(d > asked for d in answer_dates):
+                    raise _err(422, "stale_ask",
+                               "ask is still set but a newer answer exists; "
+                               "clear ask instead of asking again", "ask")
         if record.get("waiting_on") in ("owner", "other") and not _readable(record.get("check_by")):
             raise _err(422, "check_by_required", "waiting_on owner/other needs check_by", "check_by")
         if record.get("waiting_on") == "owner" and not _readable(record.get("ask")):
@@ -174,7 +221,11 @@ class ServiceHandlers(FakeHandlers):
             goal_id = body.get("goal_id")
             quest = body.get("quest") or "misc"
             self._validate_goal_quest(leader, goal_id, quest, body.get("no_goal_reason"))
-            oid = f"{leader}/O{_next_numbered([o['id'] for o in self.repo.list_objectives(leader)], leader + '/O')}"
+            oid = self._explicit_oid(leader, body) \
+                or f"{leader}/O{_next_numbered([o['id'] for o in self.repo.list_objectives(leader)], leader + '/O')}"
+            if self.repo.get_objective(oid) is not None:
+                raise _err(409, "payload_conflict",
+                           f"objective {oid} already exists", "id")
             rec = self._base_objective(leader, body, oid, token.get("session"))
             rec["goal_id"] = goal_id
             rec["quest"] = quest
@@ -183,7 +234,15 @@ class ServiceHandlers(FakeHandlers):
             self._validate_merged_objective(rec)
             saved = self.repo.upsert_objective(rec)
             _event(self.repo, self.clock, "objective.created", leader, oid, {"form": "new"})
-            return 201, _clean_record(saved), {}
+            return 201, self._with_advisories(saved), {}
+
+    @staticmethod
+    def _explicit_oid(leader, body):
+        raw = (body or {}).get("id")
+        if not _readable(raw):
+            return None
+        raw = str(raw).strip()
+        return raw if "/" in raw else f"{leader}/{raw}"
 
     def _create_request_routine(self, ctx, leader, body, token, form):
         given_id = body.get("id")
@@ -229,7 +288,11 @@ class ServiceHandlers(FakeHandlers):
         if dealer_named and token.get("session") != parent.get("session"):
             raise _err(422, "other_session",
                        "Dealer links move only from a session that is the parent's", "dealer_issue")
-        oid = f"{leader}/O{_next_numbered([o['id'] for o in self.repo.list_objectives(leader)], leader + '/O')}"
+        oid = self._explicit_oid(leader, body) \
+            or f"{leader}/O{_next_numbered([o['id'] for o in self.repo.list_objectives(leader)], leader + '/O')}"
+        if self.repo.get_objective(oid) is not None:
+            raise _err(409, "payload_conflict",
+                       f"objective {oid} already exists", "id")
         rec = self._base_objective(leader, body, oid, token.get("session"))
         rec["goal_id"] = parent.get("goal_id")
         rec["quest"] = parent.get("quest", "misc")
@@ -242,7 +305,7 @@ class ServiceHandlers(FakeHandlers):
         saved = self.repo.upsert_objective(rec)
         _event(self.repo, self.clock, "objective.created", leader, oid,
                {"form": "child", "parent": parent["id"]})
-        return 201, _clean_record(saved), {}
+        return 201, self._with_advisories(saved), {}
 
     def _create_leftover(self, ctx, leader, body, token):
         anchor = self._anchor(leader, body)
@@ -259,7 +322,7 @@ class ServiceHandlers(FakeHandlers):
         saved = self.repo.upsert_objective(rec)
         _event(self.repo, self.clock, "objective.created", leader, oid,
                {"form": "leftover", "parent": anchor["id"]})
-        return 201, _clean_record(saved), {}
+        return 201, self._with_advisories(saved), {}
 
     # ---------- objectives: update / lifecycle ----------
     def _objective_in_leader(self, ctx):
@@ -293,7 +356,9 @@ class ServiceHandlers(FakeHandlers):
             merged["raised_in"] = obj.get("raised_in")
             merged["id"] = obj["id"]
             merged["leader"] = obj.get("leader")
-            if "quest" in patch or "goal_id" in patch:
+            # the merged record as a whole must stay valid (parity cases
+            # re-validate seeded records through an empty update)
+            if merged.get("quest") is not None:
                 self._validate_goal_quest(leader, merged.get("goal_id"),
                                           merged.get("quest") or "misc",
                                           merged.get("no_goal_reason"))
@@ -301,7 +366,7 @@ class ServiceHandlers(FakeHandlers):
             saved = self.repo.upsert_objective(merged)
             _event(self.repo, self.clock, "objective.updated", leader, saved["id"],
                    {"fields": sorted(patch.keys())})
-            return 200, _clean_record(saved), {}
+            return 200, self._with_advisories(saved), {}
 
     def _append_event(self, obj, kind, text, extra=None):
         ev = {
@@ -349,11 +414,17 @@ class ServiceHandlers(FakeHandlers):
             ev["seq"] = self.repo.revision
             ev["revision"] = self.repo.revision
             self.repo.put_objective_event(ev)
-            if not deferred and obj.get("ask") is not None:
-                merged = merge_objective_fields(obj, {"ask": None, "waiting_on": "none",
-                                                      "proposal_ids": []})
+            if obj.get("ask") is not None:
+                # parity R39: an answer (deferred or not) clears the ask
+                # and stamps ask_updated; the deferred flag rides on the
+                # answer event itself
+                merged = merge_objective_fields(
+                    obj, {"ask": None, "waiting_on": "none", "proposal_ids": []})
                 merged["session"] = obj.get("session")
                 merged["raised_in"] = obj.get("raised_in")
+                extra = dict(merged.get("extra") or {})
+                extra["ask_updated"] = self.clock.today_iso()
+                merged["extra"] = extra
                 self.repo.upsert_objective(merged)
             return 200, _clean_record(ev), {}
 
@@ -827,12 +898,32 @@ class ServiceHandlers(FakeHandlers):
                     self.repo.upsert_objective(rec)
                 focus = sections.get("focus")
                 if isinstance(focus, list):
-                    valid = []
+                    valid, diagnostics = [], []
                     for qid in focus:
                         q = self.repo.get_quest(qid or "")
-                        if q is not None and q.get("leader") == leader and q.get("state") == "active":
+                        if q is None or q.get("leader") != leader:
+                            diagnostics.append({"quest": qid, "code": "invalid_quest",
+                                                "message": "not a quest of this leader"})
+                        elif q.get("state") == "done":
+                            diagnostics.append({"quest": qid, "code": "closed_quest",
+                                                "message": "focus quest is closed"})
+                        elif q.get("state") != "active":
+                            diagnostics.append({"quest": qid, "code": "invalid_quest",
+                                                "message": "focus quest is not active"})
+                        elif qid in valid:
+                            diagnostics.append({"quest": qid, "code": "validation_failed",
+                                                "message": "duplicate focus entry"})
+                        else:
                             valid.append(qid)
+                    if len(focus) > 3:
+                        diagnostics.append({"quest": None, "code": "validation_failed",
+                                            "message": "focus holds at most three quests"})
                     self.repo.set_focus(leader, valid[:3])
+                    prev = self.repo.get_setting("focus_history", leader) or {}
+                    self.repo.put_setting("focus_history", leader, {
+                        "leader": leader,
+                        "history": list(prev.get("history") or []),
+                        "diagnostics": diagnostics})
             rec = copy.deepcopy(imp)
             rec["state"] = "active"
             extra = dict(rec.get("extra") or {})
@@ -862,7 +953,7 @@ class ServiceHandlers(FakeHandlers):
                       "dealer_issue", "owner", "title", "label"):
             if known in row:
                 rec[known] = row[known]
-        if not rec.get("quest"):
+        if not rec.get("quest") and "quest" not in row:
             rec["quest"] = "misc"
         return rec
 
@@ -1000,14 +1091,10 @@ def _stage_import(repo, payload, default_leader):
                 bad = True
             if o.get("waiting_on", "none") not in _WAITING:
                 bad = True
-            if o.get("goal_id") == "none" and not _readable(o.get("no_goal_reason")):
-                bad = True
-            quest = o.get("quest") or "misc"
-            if quest != "misc" and quest not in quest_ids:
-                bad = True
-            goal_id = o.get("goal_id")
-            if goal_id and goal_id != "none" and goal_id not in goal_ids:
-                bad = True
+            # Referential rules (quest exists, quest under goal, goal
+            # active, `none` reason) are record-validity rules enforced
+            # by create/update, not import staging: an import may carry
+            # records the parity replay later re-validates in place.
             if bad:
                 invalid.append(oid)
     declared = payload.get("counts")

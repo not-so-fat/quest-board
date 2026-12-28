@@ -270,6 +270,54 @@ def test_update_refused_fields(self):
             self.assertEqual(rev, self.repo.revision)
             self.assertEqual(v, self.version_of("mara/O1"))
 
+
+def test_merged_validation_hold_missing_quest_and_stale_ask(self):
+    # parity R19/R37/R39: an empty update re-validates the merged record
+    self._fresh("mara/H9", status="hold", waiting_on="run", check_by="2026-01-30")
+    body = self.assert_refused(self.call(
+        "POST", "/v1/leaders/mara/objectives/mara/H9/update", {},
+        version=self.version_of("mara/H9")), ("validation_failed",))
+    self.assertEqual("waiting_on", body["field"])
+    self._fresh("mara/Q9", quest=None)
+    body = self.assert_refused(self.call(
+        "POST", "/v1/leaders/mara/objectives/mara/Q9/update", {},
+        version=self.version_of("mara/Q9")), ("invalid_quest",))
+    self.assertEqual("quest", body["field"])
+    self._fresh("mara/A9", ask="Approve the plan?", asked_at="2026-01-10T00:00:00-08:00",
+                waiting_on="owner", check_by="2026-01-20",
+                extra={"answers": [{"date": "2026-01-12", "text": "Ship it anyway."}]})
+    body = self.assert_refused(self.call(
+        "POST", "/v1/leaders/mara/objectives/mara/A9/update", {},
+        version=self.version_of("mara/A9")), ("stale_ask",))
+    self.assertEqual("ask", body["field"])
+
+def test_create_explicit_id_and_duplicate_conflict(self):
+    st, body, _ = self.call("POST", "/v1/leaders/mara/objectives",
+                            {"form": "child", "id": "mara/split-child",
+                             "title": "Split child", "parent": "mara/O1"})
+    self.assertEqual(201, st, body)
+    self.assertEqual("mara/split-child", body["id"])
+    body = self.assert_refused(self.call(
+        "POST", "/v1/leaders/mara/objectives",
+        {"form": "child", "id": "mara/split-child", "title": "Again",
+         "parent": "mara/O1"}), ("payload_conflict",))
+    self.assertEqual("id", body["field"])
+
+def test_create_advisories_dealer_suppresses_done_check(self):
+    st, body, _ = self.call("POST", "/v1/leaders/mara/objectives",
+                            {"form": "new", "title": "Plain work",
+                             "goal_id": "mara/G1", "quest": "mara/G1/Q1"})
+    self.assertEqual(201, st, body)
+    self.assertIn("missing_done_check: add done_tier and done_check",
+                  body.get("warnings") or [])
+    st, body, _ = self.call("POST", "/v1/leaders/mara/objectives",
+                            {"form": "new", "title": "Dealer work",
+                             "goal_id": "mara/G1", "quest": "mara/G1/Q1",
+                             "dealer_issue": "dealer:ISSUE-9"})
+    self.assertEqual(201, st, body)
+    self.assertNotIn("missing_done_check: add done_tier and done_check",
+                     body.get("warnings") or [])
+
 def _fresh(self, oid, **over):
     self.repo.upsert_objective(full_objective(oid, **over))
     return oid
@@ -353,8 +401,11 @@ def test_answer_and_deferred_answer(self):
                           version=self.version_of("mara/A1"))
     self.assertEqual(200, st, ev)
     obj = self.repo.get_objective("mara/A1")
-    self.assertEqual("Which colour?", obj["ask"])
-    self.assertEqual("owner", obj["waiting_on"])
+    # parity R39: a deferred answer still clears the ask (the deferred
+    # flag rides on the answer event) and stamps ask_updated
+    self.assertIsNone(obj["ask"])
+    self.assertEqual("none", obj["waiting_on"])
+    self.assertEqual("2026-01-15", (obj.get("extra") or {}).get("ask_updated"))
     # multi-line refused, nothing changes
     rev = self.repo.revision
     body = self.assert_refused(self.call(
