@@ -42,9 +42,145 @@ export const GROUPS = {
   result: ['submit'],
 };
 
-const USAGE = `usage: quest [-h] [--base-url BASE_URL] [--token TOKEN]
-             [--token-file TOKEN_FILE] [--json]
-             {${Object.keys(GROUPS).join(',')}} ...`;
+// Python argparse formatting (HelpFormatter, width 78 = fallback
+// terminal 80 - 2): usage wrapping, help layout and diagnostics are
+// reproduced so stdout/stderr/exit codes match cli.py exactly.
+const TEXT_WIDTH = 78;
+const HELP_TEXT = 'show this help message and exit';
+const OPTION_HELP = {
+  set: 'KEY=JSONVALUE, repeatable',
+  'hosted-scheduler': 'routine is owned by the hosted scheduler (local service never fires it)',
+  focus: 'quest ID, repeatable (max 3)',
+  check: 'validate offline against agent-result/1',
+  input: 'file to read the agent-result/1 object from (default stdin)',
+  json: 'emit JSON (the default)',
+};
+
+function metavar(name) {
+  return name === 'body' ? 'BODY_TEXT' : name.replaceAll('-', '_').toUpperCase();
+}
+
+function wrapWords(text, width) {
+  const words = text.split(/\s+/).filter(Boolean);
+  const lines = [];
+  let line = '';
+  for (const word of words) {
+    if (line && line.length + 1 + word.length > width) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = line ? `${line} ${word}` : word;
+    }
+  }
+  if (line) lines.push(line);
+  return lines.length ? lines : [''];
+}
+
+function formatUsage(prog, optParts, posParts = []) {
+  const prefix = 'usage: ';
+  const allParts = [...optParts, ...posParts];
+  const usage = [prog, ...allParts].filter(Boolean).join(' ');
+  if (prefix.length + usage.length <= TEXT_WIDTH) return prefix + usage;
+  const getLines = (parts, indent, withPrefix) => {
+    const lines = [];
+    let line = [];
+    let lineLen = withPrefix ? prefix.length - 1 : indent.length - 1;
+    for (const part of parts) {
+      if (lineLen + 1 + part.length > TEXT_WIDTH && line.length) {
+        lines.push(indent + line.join(' '));
+        line = [];
+        lineLen = indent.length - 1;
+      }
+      line.push(part);
+      lineLen += part.length + 1;
+    }
+    if (line.length) lines.push(indent + line.join(' '));
+    if (withPrefix && lines.length) lines[0] = lines[0].slice(indent.length);
+    return lines;
+  };
+  if (prefix.length + prog.length <= 0.75 * TEXT_WIDTH) {
+    const indent = ' '.repeat(prefix.length + prog.length + 1);
+    let lines;
+    if (optParts.length) {
+      lines = getLines([prog, ...optParts], indent, true);
+      lines.push(...getLines(posParts, indent, false));
+    } else if (posParts.length) {
+      lines = getLines([prog, ...posParts], indent, true);
+    } else {
+      lines = [prog];
+    }
+    return prefix + lines.join('\n');
+  }
+  const indent = ' '.repeat(prefix.length);
+  return `${prefix}${prog}\n${getLines(allParts, indent, false).join('\n')}`;
+}
+
+function descriptorFor(name, scope) {
+  if (name === 'help') {
+    return { name, kind: 'bool', help: HELP_TEXT, invocation: '-h, --help' };
+  }
+  const kind = scope.bool.includes(name) ? 'bool' : 'value';
+  return {
+    name,
+    kind,
+    help: OPTION_HELP[name] ?? null,
+    invocation: kind === 'bool' ? `--${name}` : `--${name} ${metavar(name)}`,
+  };
+}
+
+function usagePart(descriptor) {
+  if (descriptor.name === 'help') return '[-h]';
+  return descriptor.kind === 'bool'
+    ? `[--${descriptor.name}]`
+    : `[--${descriptor.name} ${metavar(descriptor.name)}]`;
+}
+
+function formatHelpText(prog, scope, { description = null, positional = null } = {}) {
+  const descriptors = ['help', ...scope.ordered].map((n) => descriptorFor(n, scope));
+  const usage = formatUsage(
+    prog,
+    descriptors.map(usagePart),
+    positional ? [`${positional} ...`] : [],
+  );
+  const invocations = descriptors.map((d) => d.invocation);
+  const maxLen = Math.max(
+    ...invocations.map((i) => i.length + 2),
+    ...(positional ? [positional.length + 2] : []),
+  );
+  const helpPos = Math.min(maxLen + 2, 24);
+  const optionLines = [];
+  for (const d of descriptors) {
+    const header = `  ${d.invocation}`;
+    if (!d.help) {
+      optionLines.push(header);
+      continue;
+    }
+    const wrapped = wrapWords(d.help, Math.max(TEXT_WIDTH - helpPos, 11));
+    if (d.invocation.length <= helpPos - 4) {
+      optionLines.push(header.padEnd(helpPos) + wrapped[0]);
+      for (const line of wrapped.slice(1)) optionLines.push(' '.repeat(helpPos) + line);
+    } else {
+      optionLines.push(header);
+      for (const line of wrapped) optionLines.push(' '.repeat(helpPos) + line);
+    }
+  }
+  let text = `${usage}\n`;
+  if (description) text += `\n${description}\n`;
+  if (positional) text += `\npositional arguments:\n  ${positional}\n`;
+  text += `\noptions:\n${optionLines.join('\n')}\n`;
+  return text;
+}
+
+function makeParserContext(prog, scope, opts = {}) {
+  const descriptors = ['help', ...scope.ordered].map((n) => descriptorFor(n, scope));
+  return {
+    prog,
+    scope,
+    names: ['help', ...scope.ordered],
+    usage: formatUsage(prog, descriptors.map(usagePart), opts.positional ? [`${opts.positional} ...`] : []),
+    helpText: formatHelpText(prog, scope, opts),
+  };
+}
 
 // cli.py _BODY_ATTRS order (flag name -> body key).
 const BODY_ATTRS = [
@@ -73,28 +209,67 @@ const COMMON_INT = ['if-match', 'priority'];
 
 function leafScope(group, action) {
   if (group === 'result') {
-    return { value: ['run', 'input', 'idempotency-key'], bool: ['check'], append: [], int: [] };
+    return {
+      value: ['run', 'input', 'idempotency-key'],
+      bool: ['check'],
+      append: [],
+      int: [],
+      ordered: ['check', 'run', 'input', 'idempotency-key'],
+    };
   }
   const value = [...COMMON_VALUE];
   const bool = [...COMMON_BOOL];
   const append = [...COMMON_APPEND];
   const int = [...COMMON_INT];
-  if (group === 'focus' && action === 'set') { value.push('focus'); append.push('focus'); }
-  if (group === 'events' && action === 'list') { value.push('after'); int.push('after'); }
-  if (group === 'signals' && action === 'put') value.push('signal-kind');
-  if (group === 'auto-start' && action === 'put') bool.push('enabled');
-  if (group === 'tokens' && action === 'create') { value.push('scope', 'token-run'); append.push('scope'); }
-  return { value, bool, append, int };
+  // Display order follows cli.py: _add_common adds --hosted-scheduler
+  // last, then each leaf's extras.
+  const ordered = [...COMMON_VALUE, 'hosted-scheduler'];
+  if (group === 'focus' && action === 'set') {
+    value.push('focus'); append.push('focus'); ordered.push('focus');
+  }
+  if (group === 'events' && action === 'list') {
+    value.push('after'); int.push('after'); ordered.push('after');
+  }
+  if (group === 'signals' && action === 'put') { value.push('signal-kind'); ordered.push('signal-kind'); }
+  if (group === 'auto-start' && action === 'put') { bool.push('enabled'); ordered.push('enabled'); }
+  if (group === 'tokens' && action === 'create') {
+    value.push('scope', 'token-run'); append.push('scope'); ordered.push('scope', 'token-run');
+  }
+  return { value, bool, append, int, ordered };
 }
 
-function resolveFlag(name, allowed) {
-  if (allowed.includes(name)) return name;
-  const matches = allowed.filter((a) => a.startsWith(name) && name.length > 0);
+class HelpRequested extends Error {
+  constructor(text) {
+    super('help requested');
+    this.text = text;
+  }
+}
+
+// A usage diagnostic in Python's shape: the owning parser's usage block
+// plus `<prog>: error: <detail>` (detail null prints usage only, as
+// main_quest does for a bare `quest`).
+class UsageError extends Error {
+  constructor(usage, prog, detail) {
+    super(detail ?? 'usage');
+    this.usage = usage;
+    this.prog = prog;
+    this.detail = detail;
+  }
+}
+
+function resolveFlag(name, ctx) {
+  if (!name) return null;
+  if (ctx.names.includes(name)) return name;
+  const matches = ctx.names.filter((a) => a.startsWith(name));
   if (matches.length === 1) return matches[0];
   if (matches.length > 1) {
-    throw new Error(`ambiguous argument: --${name} (could match ${matches.map((m) => `--${m}`).join(', ')})`);
+    throw new UsageError(
+      ctx.usage,
+      ctx.prog,
+      `ambiguous option: --${name} could match ${matches.map((m) => `--${m}`).join(', ')}`,
+    );
   }
-  throw new Error(`unrecognized arguments: --${name}`);
+  return null;
 }
 
 function splitFlag(token) {
@@ -103,25 +278,62 @@ function splitFlag(token) {
   return { name: token.slice(2), inline: null, hasInline: false };
 }
 
-class HelpRequested extends Error {}
+function isHelpShort(token) {
+  return token.startsWith('-h') && !token.startsWith('--');
+}
 
-function parseFlags(argv, start, scope) {
+function isOptionLike(token) {
+  return token != null && token.length > 1 && token.startsWith('-') && !/^-\d+$/.test(token);
+}
+
+// Parse one parser level's flags. mode 'top' stops at the first
+// positional (returning its index); mode 'leaf' consumes the rest of
+// argv, collecting unknown flags/positionals as unrecognized (Python's
+// parse_known_args at the subparser, reported by the top parser) while
+// still parsing known flags that follow them. Help and value errors
+// throw immediately, in argv order, with this level's context.
+function parseFlagSegment(argv, start, ctx, mode) {
   const flags = {};
-  const allowed = [
-    ...scope.value.map((n) => ({ name: n, kind: 'value' })),
-    ...scope.bool.map((n) => ({ name: n, kind: 'bool' })),
-  ];
-  const allNames = allowed.map((a) => a.name);
+  const unrecognized = [];
   let i = start;
   for (; i < argv.length; i += 1) {
     const token = argv[i];
-    if (token === '-h' || token === '--help') throw new HelpRequested();
-    if (!token.startsWith('--')) break;
+    if (isHelpShort(token)) throw new HelpRequested(ctx.helpText);
+    if (token === '--') {
+      if (mode === 'leaf') {
+        unrecognized.push(...argv.slice(i));
+        return { flags, index: argv.length, unrecognized };
+      }
+      if (i + 1 < argv.length) return { flags, index: i + 1, unrecognized };
+      unrecognized.push(token);
+      return { flags, index: argv.length, unrecognized };
+    }
+    if (!token.startsWith('--')) {
+      if (mode === 'top' && token.length > 1 && token.startsWith('-')) {
+        unrecognized.push(token);
+        continue;
+      }
+      if (mode === 'top') return { flags, index: i, unrecognized };
+      unrecognized.push(token);
+      continue;
+    }
     const { name, inline, hasInline } = splitFlag(token);
-    const canonical = resolveFlag(name, allNames);
-    const kind = allowed.find((a) => a.name === canonical).kind;
+    const canonical = resolveFlag(name, ctx);
+    if (canonical == null) {
+      unrecognized.push(token);
+      continue;
+    }
+    if (canonical === 'help') {
+      if (hasInline) {
+        throw new UsageError(ctx.usage, ctx.prog, `argument -h, --help: ignored explicit argument '${inline}'`);
+      }
+      throw new HelpRequested(ctx.helpText);
+    }
+    const kind = ctx.scope.bool.includes(canonical) ? 'bool' : 'value';
     if (kind === 'bool') {
-      if (hasInline) throw new Error(`argument --${canonical}: ignored explicit argument '${inline}'`);
+      if (hasInline) {
+        throw new UsageError(ctx.usage, ctx.prog, `argument --${canonical}: ignored explicit argument '${inline}'`);
+      }
       flags[canonical] = true;
       continue;
     }
@@ -130,24 +342,24 @@ function parseFlags(argv, start, scope) {
       value = inline;
     } else {
       const next = argv[i + 1];
-      if (next == null || next.startsWith('--')) {
-        throw new Error(`argument --${canonical}: expected one argument`);
+      if (next == null || isOptionLike(next)) {
+        throw new UsageError(ctx.usage, ctx.prog, `argument --${canonical}: expected one argument`);
       }
       value = next;
       i += 1;
     }
-    if (scope.int.includes(canonical)) {
+    if (ctx.scope.int.includes(canonical)) {
       if (!/^[+-]?\d+$/.test(value)) {
-        throw new Error(`argument --${canonical}: invalid int value: '${value}'`);
+        throw new UsageError(ctx.usage, ctx.prog, `argument --${canonical}: invalid int value: '${value}'`);
       }
       flags[canonical] = Number(value);
-    } else if (scope.append.includes(canonical)) {
+    } else if (ctx.scope.append.includes(canonical)) {
       (flags[canonical] ??= []).push(value);
     } else {
       flags[canonical] = value;
     }
   }
-  return { flags, rest: argv.slice(i) };
+  return { flags, index: argv.length, unrecognized };
 }
 
 export function parseQuestArgs(argv) {
@@ -156,26 +368,100 @@ export function parseQuestArgs(argv) {
     bool: GLOBAL_BOOL,
     append: [],
     int: [],
+    ordered: ['base-url', 'token', 'token-file', 'json'],
   };
-  // Globals come first; parseFlags stops at the first positional.
-  const { flags, rest } = parseFlags(argv, 0, globalScope);
-  const group = rest[0];
-  if (group == null) throw new Error(USAGE);
-  if (!(group in GROUPS)) {
-    throw new Error(`quest: error: argument group: invalid choice: '${group}' (choose from ${Object.keys(GROUPS).join(', ')})`);
+  const groupPositional = `{${Object.keys(GROUPS).join(',')}}`;
+  const topCtx = makeParserContext('quest', globalScope, {
+    description: 'Quest service client',
+    positional: groupPositional,
+  });
+  const top = parseFlagSegment(argv, 0, topCtx, 'top');
+  const quoted = (values) => values.map((v) => `'${v}'`).join(', ');
+  if (top.index >= argv.length) {
+    if (top.unrecognized.length) {
+      throw new UsageError(topCtx.usage, 'quest', `unrecognized arguments: ${top.unrecognized.join(' ')}`);
+    }
+    // Bare `quest`: Python's main prints usage to stderr, exit 2.
+    throw new UsageError(topCtx.usage, null, null);
   }
-  const action = rest[1];
-  if (action == null || action.startsWith('-')) {
-    throw new Error(`quest: error: argument action: expected a command for ${group} (choose from ${GROUPS[group].join(', ')})`);
+  const group = argv[top.index];
+  if (!(group in GROUPS)) {
+    throw new UsageError(
+      topCtx.usage,
+      'quest',
+      `argument group: invalid choice: '${group}' (choose from ${quoted(Object.keys(GROUPS))})`,
+    );
+  }
+  const actionPositional = `{${GROUPS[group].join(',')}}`;
+  const groupCtx = makeParserContext(`quest ${group}`, {
+    value: [], bool: [], append: [], int: [], ordered: [],
+  }, { positional: actionPositional });
+
+  // Between group and action only help / unrecognized flags may appear;
+  // the action is the first remaining positional.
+  const unrecognized = [...top.unrecognized];
+  let action = null;
+  let actionIndex = -1;
+  let separator = false;
+  for (let j = top.index + 1; j < argv.length; j += 1) {
+    const token = argv[j];
+    if (!separator && token === '--') { separator = true; continue; }
+    if (!separator && isHelpShort(token)) throw new HelpRequested(groupCtx.helpText);
+    if (!separator && token.length > 1 && token.startsWith('-')) {
+      if (token.startsWith('--')) {
+        const { name, inline, hasInline } = splitFlag(token);
+        const canonical = resolveFlag(name, groupCtx);
+        if (canonical === 'help') {
+          if (hasInline) {
+            throw new UsageError(groupCtx.usage, groupCtx.prog, `argument -h, --help: ignored explicit argument '${inline}'`);
+          }
+          throw new HelpRequested(groupCtx.helpText);
+        }
+      }
+      unrecognized.push(token);
+      continue;
+    }
+    action = token;
+    actionIndex = j;
+    break;
+  }
+  if (action == null) {
+    if (unrecognized.length) {
+      throw new UsageError(topCtx.usage, 'quest', `unrecognized arguments: ${unrecognized.join(' ')}`);
+    }
+    throw new UsageError(
+      groupCtx.usage,
+      `quest ${group}`,
+      `argument action: expected a command for ${group} (choose from ${quoted(GROUPS[group])})`,
+    );
   }
   if (!GROUPS[group].includes(action)) {
-    throw new Error(`quest: error: argument action: invalid choice: '${action}' (choose from ${GROUPS[group].join(', ')})`);
+    throw new UsageError(
+      groupCtx.usage,
+      `quest ${group}`,
+      `argument action: invalid choice: '${action}' (choose from ${quoted(GROUPS[group])})`,
+    );
   }
-  const leaf = parseFlags(rest, 2, leafScope(group, action));
-  if (leaf.rest.length) {
-    throw new Error(`unrecognized arguments: ${leaf.rest.join(' ')}`);
+  const leafCtx = makeParserContext(`quest ${group} ${action}`, leafScope(group, action));
+  const leaf = parseFlagSegment(argv, actionIndex + 1, leafCtx, 'leaf');
+  const allUnrecognized = [...unrecognized, ...leaf.unrecognized];
+  if (allUnrecognized.length) {
+    throw new UsageError(topCtx.usage, 'quest', `unrecognized arguments: ${allUnrecognized.join(' ')}`);
   }
-  return { group, action, flags: { ...flags, ...leaf.flags } };
+  return { group, action, flags: { ...top.flags, ...leaf.flags } };
+}
+
+// True only when argv parses as a `result submit` without --input
+// (abbreviations resolved by the real parser), so callers can parse
+// before deciding to read stdin — help and usage errors exit without
+// ever touching stdin, matching cli.py's parse-then-read order.
+export function shouldReadStdin(argv) {
+  try {
+    const parsed = parseQuestArgs(argv);
+    return parsed.group === 'result' && parsed.action === 'submit' && !parsed.flags.input;
+  } catch {
+    return false;
+  }
 }
 
 export function collectBody(flags, group, action) {
@@ -300,8 +586,14 @@ export async function runQuest(argv, {
     parsed = parseQuestArgs(argv);
   } catch (err) {
     if (err instanceof HelpRequested) {
-      writeStdout(`${USAGE}\n`);
+      writeStdout(err.text);
       return 0;
+    }
+    if (err instanceof UsageError) {
+      writeStderr(err.detail == null
+        ? `${err.usage}\n`
+        : `${err.usage}\n${err.prog}: error: ${err.detail}\n`);
+      return 2;
     }
     writeStderr(`${err.message}\n`);
     return 2;

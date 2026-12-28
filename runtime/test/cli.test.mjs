@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
 import { runQuest } from '../src/cli.mjs';
 import { OPENAPI_PATH, compareCliResult, runCli, seedTwoLeaders, startService } from '../src/harness.mjs';
 import { loadOpenApi } from '../src/registry.mjs';
@@ -328,33 +329,104 @@ test('6 retry keys and If-Match: passthrough, auto-generation, GET/token suppres
   assert.equal(signal.requests[0].headers['If-Match'], '4');
 });
 
-test('7 invalid flags and usage errors exit 2 with clean stderr and no request', async () => {
+// Exact Python argparse diagnostics (recorded from cli.py's parser):
+// unrecognized arguments bubble to the top parser, value errors stay in
+// the leaf parser, invalid choices name their own parser. Width 78
+// (terminal fallback 80 minus 2), as in CPython HelpFormatter.
+const TOP_USAGE = 'usage: quest [-h] [--base-url BASE_URL] [--token TOKEN]\n'
+  + '             [--token-file TOKEN_FILE] [--json]\n'
+  + '             {goals,quests,focus,objectives,work,asks,board,routines,claims,events,signals,auto-start,tokens,imports,runs,result} ...';
+function leafUsage(prog, lines) {
+  const indent = ' '.repeat(prog.length + 'usage: '.length + 1);
+  return [`usage: ${prog} ${lines[0]}`, ...lines.slice(1).map((l) => indent + l)].join('\n');
+}
+const GOALS_LIST_USAGE = leafUsage('quest goals list', [
+  '[-h] [--leader LEADER] [--id ID] [--aid AID]',
+  '[--run RUN] [--if-match IF_MATCH]',
+  '[--idempotency-key IDEMPOTENCY_KEY] [--set SET]',
+  '[--form FORM] [--title TITLE] [--body BODY_TEXT]',
+  '[--ask ASK] [--to TO] [--source SOURCE]',
+  '[--state STATE] [--goal GOAL] [--summary SUMMARY]',
+  '[--done-when DONE_WHEN] [--by BY] [--label LABEL]',
+  '[--why WHY] [--priority PRIORITY]',
+  '[--review-date REVIEW_DATE] [--banner BANNER]',
+  '[--color COLOR] [--session SESSION] [--key KEY]',
+  '[--kind KIND] [--quest QUEST] [--check-by CHECK_BY]',
+  '[--status STATUS] [--schedule SCHEDULE]',
+  '[--timezone TIMEZONE] [--instructions INSTRUCTIONS]',
+  '[--hosted-scheduler]',
+]);
+const GOALS_CREATE_USAGE = leafUsage('quest goals create', [
+  '[-h] [--leader LEADER] [--id ID] [--aid AID]',
+  '[--run RUN] [--if-match IF_MATCH]',
+  '[--idempotency-key IDEMPOTENCY_KEY] [--set SET]',
+  '[--form FORM] [--title TITLE] [--body BODY_TEXT]',
+  '[--ask ASK] [--to TO] [--source SOURCE]',
+  '[--state STATE] [--goal GOAL] [--summary SUMMARY]',
+  '[--done-when DONE_WHEN] [--by BY] [--label LABEL]',
+  '[--why WHY] [--priority PRIORITY]',
+  '[--review-date REVIEW_DATE] [--banner BANNER]',
+  '[--color COLOR] [--session SESSION] [--key KEY]',
+  '[--kind KIND] [--quest QUEST] [--check-by CHECK_BY]',
+  '[--status STATUS] [--schedule SCHEDULE]',
+  '[--timezone TIMEZONE] [--instructions INSTRUCTIONS]',
+  '[--hosted-scheduler]',
+]);
+const EVENTS_LIST_USAGE = leafUsage('quest events list', [
+  '[-h] [--leader LEADER] [--id ID] [--aid AID]',
+  '[--run RUN] [--if-match IF_MATCH]',
+  '[--idempotency-key IDEMPOTENCY_KEY] [--set SET]',
+  '[--form FORM] [--title TITLE] [--body BODY_TEXT]',
+  '[--ask ASK] [--to TO] [--source SOURCE]',
+  '[--state STATE] [--goal GOAL] [--summary SUMMARY]',
+  '[--done-when DONE_WHEN] [--by BY] [--label LABEL]',
+  '[--why WHY] [--priority PRIORITY]',
+  '[--review-date REVIEW_DATE] [--banner BANNER]',
+  '[--color COLOR] [--session SESSION] [--key KEY]',
+  '[--kind KIND] [--quest QUEST] [--check-by CHECK_BY]',
+  '[--status STATUS] [--schedule SCHEDULE]',
+  '[--timezone TIMEZONE] [--instructions INSTRUCTIONS]',
+  '[--hosted-scheduler] [--after AFTER]',
+]);
+
+test('7 invalid flags and usage errors exit 2 with exact Python stderr and no request', async () => {
+  const unrecognized = (args) => `${TOP_USAGE}\nquest: error: unrecognized arguments: ${args}\n`;
   const cases = [
-    [[], 'usage: quest'],
-    [['bogus', 'list'], 'bogus'],
-    [['goals', 'bogus'], 'bogus'],
-    [['goals'], 'action'],
-    [['--bogus'], '--bogus'],
-    [['goals', 'list', '--bogus', '--leader', 'mara'], '--bogus'],
-    [['goals', 'list', '--leader', 'mara', '--token', SECRET], '--token'],
-    [['goals', 'create', '--leader', 'mara', '--priority', 'banana'], '--priority'],
-    [['goals', 'create', '--leader', 'mara', '--if-match', '1.5'], '--if-match'],
-    [['events', 'list', '--after', 'soon'], '--after'],
-    [['goals', 'list', '--leader'], '--leader'],
-    [['tokens', 'revoke', '--id', 'tok-1', '--scope', 'read:mara'], '--scope'],
-    [['goals', 'create', '--leader', 'mara', '--after', '3'], '--after'],
-    [['result', 'submit', '--leader', 'mara', '--check'], '--leader'],
-    [['goals', 'list', '--leader', 'mara', 'extra-positional'], 'extra-positional'],
-    [['--token-file', '/tmp/definitely-no-token-file-quest', 'goals', 'list', '--leader', 'mara'], '--token-file'],
+    [[], `${TOP_USAGE}\n`],
+    [['bogus', 'list'], `${TOP_USAGE}\nquest: error: argument group: invalid choice: 'bogus' (choose from 'goals', 'quests', 'focus', 'objectives', 'work', 'asks', 'board', 'routines', 'claims', 'events', 'signals', 'auto-start', 'tokens', 'imports', 'runs', 'result')\n`],
+    [['goals', 'bogus'], `usage: quest goals [-h] {list,create,change} ...\nquest goals: error: argument action: invalid choice: 'bogus' (choose from 'list', 'create', 'change')\n`],
+    [['objectives', 'bogus'], `usage: quest objectives [-h]\n                        {list,get,context,create,update,evidence,ask,answer,reported,hold,resume,handover,accept,claim,attempts,attempt-accept,attempt-uncertain,attempt-fail,attempt-complete,attempt-reconcile,run-end,record} ...\nquest objectives: error: argument action: invalid choice: 'bogus' (choose from 'list', 'get', 'context', 'create', 'update', 'evidence', 'ask', 'answer', 'reported', 'hold', 'resume', 'handover', 'accept', 'claim', 'attempts', 'attempt-accept', 'attempt-uncertain', 'attempt-fail', 'attempt-complete', 'attempt-reconcile', 'run-end', 'record')\n`],
+    [['goals'], `usage: quest goals [-h] {list,create,change} ...\nquest goals: error: argument action: expected a command for goals (choose from 'list', 'create', 'change')\n`],
+    [['--bogus'], unrecognized('--bogus')],
+    [['goals', 'list', '--bogus', '--leader', 'mara'], unrecognized('--bogus')],
+    [['goals', 'list', '--leader', 'mara', '--token', SECRET], unrecognized(`--token ${SECRET}`)],
+    [['goals', 'create', '--leader', 'mara', '--priority', 'banana'], `${GOALS_CREATE_USAGE}\nquest goals create: error: argument --priority: invalid int value: 'banana'\n`],
+    [['goals', 'create', '--leader', 'mara', '--if-match', '1.5'], `${GOALS_CREATE_USAGE}\nquest goals create: error: argument --if-match: invalid int value: '1.5'\n`],
+    [['events', 'list', '--after', 'soon'], `${EVENTS_LIST_USAGE}\nquest events list: error: argument --after: invalid int value: 'soon'\n`],
+    [['goals', 'list', '--leader'], `${GOALS_LIST_USAGE}\nquest goals list: error: argument --leader: expected one argument\n`],
+    [['goals', 'list', '--l', 'mara'], `${GOALS_LIST_USAGE}\nquest goals list: error: ambiguous option: --l could match --leader, --label\n`],
+    [['tokens', 'revoke', '--id', 'tok-1', '--scope', 'read:mara'], unrecognized('--scope read:mara')],
+    [['goals', 'create', '--leader', 'mara', '--after', '3'], unrecognized('--after 3')],
+    [['result', 'submit', '--leader', 'mara', '--check'], unrecognized('--leader mara')],
+    [['goals', 'list', '--leader', 'mara', 'extra-positional'], unrecognized('extra-positional')],
   ];
-  for (const [argv, needle] of cases) {
+  for (const [argv, expectedStderr] of cases) {
     const r = await runFixture(argv, { status: 200, body: { ok: true } });
     assert.equal(r.code, 2, `${JSON.stringify(argv)} -> ${r.code} ${r.stdout} ${r.stderr}`);
     assert.equal(r.stdout, '', JSON.stringify(argv));
-    assert.ok(r.stderr.includes(needle), `${JSON.stringify(argv)} stderr missing ${needle}: ${r.stderr}`);
-    assert.ok(!r.stderr.includes(SECRET), `${JSON.stringify(argv)} leaked token`);
+    assert.equal(r.stderr, expectedStderr, JSON.stringify(argv));
     assert.equal(r.requests.length, 0, JSON.stringify(argv));
   }
+  // The --token case above follows Python (the flag's value is echoed as
+  // an unrecognized argument); it is a fixture-only synthetic value.
+  // An unreadable token file is a runtime error, not usage: clean stderr.
+  const noFile = await runFixture(
+    ['--token-file', '/tmp/definitely-no-token-file-quest', 'goals', 'list', '--leader', 'mara'],
+    { status: 200, body: { ok: true } });
+  assert.equal(noFile.code, 2);
+  assert.equal(noFile.stdout, '');
+  assert.ok(noFile.stderr.includes('--token-file'), noFile.stderr);
+  assert.equal(noFile.requests.length, 0);
 });
 
 test('8 unavailable service exits 2 without credentials; refusal exits 1', async () => {
@@ -451,4 +523,116 @@ test('10 QuestClient drift: one method per OpenAPI operation, Python wire defaul
   // The packaged schema used by --check is the canonical one.
   const schema = JSON.parse(readFileSync(new URL('../../schema/agent-result-1.schema.json', import.meta.url), 'utf8'));
   assert.deepEqual(schema.required, ['schema', 'run', 'status', 'summary']);
+});
+
+test('11 help at top, group and leaf levels exits 0 on stdout with Python text', async () => {
+  const topHelp = `${TOP_USAGE}\n\nQuest service client\n\npositional arguments:\n  {goals,quests,focus,objectives,work,asks,board,routines,claims,events,signals,auto-start,tokens,imports,runs,result}\n\noptions:\n  -h, --help            show this help message and exit\n  --base-url BASE_URL\n  --token TOKEN\n  --token-file TOKEN_FILE\n  --json                emit JSON (the default)\n`;
+  const goalsGroupHelp = 'usage: quest goals [-h] {list,create,change} ...\n\npositional arguments:\n  {list,create,change}\n\noptions:\n  -h, --help            show this help message and exit\n';
+  const resultGroupHelp = 'usage: quest result [-h] {submit} ...\n\npositional arguments:\n  {submit}\n\noptions:\n  -h, --help  show this help message and exit\n';
+  const submitLeafHelp = 'usage: quest result submit [-h] [--check] [--run RUN] [--input INPUT]\n'
+    + '                           [--idempotency-key IDEMPOTENCY_KEY]\n'
+    + '\noptions:\n'
+    + '  -h, --help            show this help message and exit\n'
+    + '  --check               validate offline against agent-result/1\n'
+    + '  --run RUN\n'
+    + '  --input INPUT         file to read the agent-result/1 object from (default\n'
+    + '                        stdin)\n'
+    + '  --idempotency-key IDEMPOTENCY_KEY\n';
+  const goalsListHelp = `${GOALS_LIST_USAGE}\n\noptions:\n`
+    + '  -h, --help            show this help message and exit\n'
+    + '  --leader LEADER\n  --id ID\n  --aid AID\n  --run RUN\n  --if-match IF_MATCH\n'
+    + '  --idempotency-key IDEMPOTENCY_KEY\n'
+    + '  --set SET             KEY=JSONVALUE, repeatable\n'
+    + '  --form FORM\n  --title TITLE\n  --body BODY_TEXT\n  --ask ASK\n  --to TO\n'
+    + '  --source SOURCE\n  --state STATE\n  --goal GOAL\n  --summary SUMMARY\n'
+    + '  --done-when DONE_WHEN\n  --by BY\n  --label LABEL\n  --why WHY\n'
+    + '  --priority PRIORITY\n  --review-date REVIEW_DATE\n  --banner BANNER\n'
+    + '  --color COLOR\n  --session SESSION\n  --key KEY\n  --kind KIND\n'
+    + '  --quest QUEST\n  --check-by CHECK_BY\n  --status STATUS\n'
+    + '  --schedule SCHEDULE\n  --timezone TIMEZONE\n  --instructions INSTRUCTIONS\n'
+    + '  --hosted-scheduler    routine is owned by the hosted scheduler (local\n'
+    + '                        service never fires it)\n';
+  const cases = [
+    [['--help'], topHelp],
+    [['-h'], topHelp],
+    [['goals', '--help'], goalsGroupHelp],
+    [['goals', '-h'], goalsGroupHelp],
+    [['result', '--help'], resultGroupHelp],
+    [['result', 'submit', '--help'], submitLeafHelp],
+    [['goals', 'list', '--help'], goalsListHelp],
+    [['goals', 'list', '-h'], goalsListHelp],
+  ];
+  for (const [argv, expected] of cases) {
+    const r = await runFixture(argv, { status: 200, body: { ok: true } });
+    assert.equal(r.code, 0, JSON.stringify(argv));
+    assert.equal(r.stderr, '', JSON.stringify(argv));
+    assert.equal(r.stdout, expected, JSON.stringify(argv));
+    assert.equal(r.requests.length, 0, JSON.stringify(argv));
+  }
+});
+
+// Spawn a bin with stdin held open (never EOF): a correct CLI must exit
+// without reading stdin for --help and --input forms.
+function runCliOpenStdin(binRelativePath, args, timeoutMs = 4000) {
+  return new Promise((resolvePromise) => {
+    const proc = spawn(process.execPath, [new URL(`../${binRelativePath}`, import.meta.url).pathname, ...args]);
+    let stdout = '';
+    let stderr = '';
+    let done = false;
+    const finish = (status, timedOut) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolvePromise({ status, stdout, stderr, timedOut });
+    };
+    const timer = setTimeout(() => { proc.kill('SIGKILL'); finish(null, true); }, timeoutMs);
+    proc.stdout.on('data', (d) => { stdout += d; });
+    proc.stderr.on('data', (d) => { stderr += d; });
+    proc.on('error', () => finish(null, false));
+    proc.on('close', (status) => finish(status, false));
+  });
+}
+
+test('12 stdin is decided by parsing argv first: abbreviations, --input, --help', async () => {
+  const { shouldReadStdin } = await import('../src/cli.mjs');
+  assert.equal(typeof shouldReadStdin, 'function');
+  const valid = JSON.stringify({ schema: 'agent-result/1', run: 'r1', status: 'complete', summary: 'ok' });
+  // Abbreviated global flag: --base consumes the URL, result/submit are
+  // the positionals, so stdin must be read.
+  assert.equal(shouldReadStdin(['--base', 'http://127.0.0.1:8765', 'result', 'submit']), true);
+  assert.equal(shouldReadStdin(['result', 'submit']), true);
+  assert.equal(shouldReadStdin(['result', 'submit', '--check']), true);
+  // Abbreviated --input resolves to --input: no stdin read.
+  assert.equal(shouldReadStdin(['result', 'submit', '--inp', 'file.json']), false);
+  assert.equal(shouldReadStdin(['result', 'submit', '--input=file.json']), false);
+  assert.equal(shouldReadStdin(['result', 'submit', '--input']), false);
+  // Help and usage errors never read stdin.
+  assert.equal(shouldReadStdin(['result', 'submit', '--help']), false);
+  assert.equal(shouldReadStdin(['result', '--help']), false);
+  assert.equal(shouldReadStdin(['result', 'submit', '--bogus']), false);
+  assert.equal(shouldReadStdin(['goals', 'list', '--leader', 'mara']), false);
+  assert.equal(shouldReadStdin([]), false);
+
+  // End to end through the bin: --base (abbreviation) + stdin payload.
+  const checked = await runCli('bin/quest.mjs',
+    ['--base', 'http://127.0.0.1:1', 'result', 'submit', '--check'], { input: valid });
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+  assert.equal(checked.stdout, '');
+  assert.equal(checked.stderr, '');
+
+  // --help and --inp with stdin held open must not block on stdin.
+  const help = await runCliOpenStdin('bin/quest.mjs', ['result', 'submit', '--help']);
+  assert.equal(help.timedOut, false, 'result submit --help waited on stdin');
+  assert.equal(help.status, 0, help.stdout + help.stderr);
+  assert.ok(help.stdout.startsWith('usage: quest result submit'), help.stdout);
+  assert.equal(help.stderr, '');
+
+  const dir = mkdtempSync(join(tmpdir(), 'quest-cli-'));
+  const inputPath = join(dir, 'result.json');
+  writeFileSync(inputPath, valid);
+  const fromFile = await runCliOpenStdin('bin/quest.mjs',
+    ['result', 'submit', '--inp', inputPath, '--check']);
+  assert.equal(fromFile.timedOut, false, 'result submit --inp waited on stdin');
+  assert.equal(fromFile.status, 0, fromFile.stdout + fromFile.stderr);
+  assert.equal(fromFile.stderr, '');
 });
