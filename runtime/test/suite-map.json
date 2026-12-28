@@ -5,7 +5,7 @@
       "python": "tests/test_quest_service.py",
       "node": "runtime/test/contract.test.mjs",
       "status": "ported",
-      "covers": "OpenAPI walk + handler enumeration (TestOpenAPIWalk), HTTP layer auth/scope/session/idempotency/If-Match (TestHttpLayer), CLI result --check + exit codes (TestResultCheckOffline), drift enumeration (TestDrift, registry half). Fake-server scripting (TestFakeServer) is a boundary stub: scripted-response control API is not part of this slice."
+      "covers": "OpenAPI walk + handler enumeration (TestOpenAPIWalk), HTTP layer auth/scope/session/idempotency/If-Match (TestHttpLayer), CLI result --check + exit codes (TestResultCheckOffline), drift enumeration (TestDrift, registry half). Fake-server scripting (TestFakeServer's /__fake/* control API) is ported in http.mjs fake mode (state.mjs loadState) as of NOT-1660 and exercised by tests/live-board.test.mjs."
     },
     {
       "python": "src/quest_service/conformance.py via tests/test_quest_service.py::TestRepository",
@@ -39,15 +39,15 @@
     },
     {
       "python": "tests/test_board.py",
-      "node": "runtime/test/contract.test.mjs",
+      "node": "runtime/test/view.test.mjs",
       "status": "ported",
-      "covers": "getBoard projection + ETag/304 contract cases."
+      "covers": "Snapshot validation messages, render + escaping, legacy snapshot-cmd server (page/snapshot.json/healthz/exact asset bytes), action envelope and refusals, broken-snapshot 502, CLI --version/validate/serve source rules — scenarios 1-7, 11-12 of view.test.mjs. getBoard projection + ETag/304 contract cases remain in contract.test.mjs."
     },
     {
       "python": "tests/test_live_board.py",
       "node": "tests/live-board.test.mjs",
-      "status": "oracle",
-      "covers": "Existing root Node live-board suite; untouched by this slice (root npm wrapper belongs to NOT-1645)."
+      "status": "ported",
+      "covers": "Live board served directly from the quest service: 150 objectives timed, revision-moving record/answer, scripted-503 and malformed-board 502+recovery, action envelope — now spawning the Node quest-service fake and Node quest-board bins (no Python). Live failure modes (timeout/bad-JSON/partial/unreachable) and exactly-one-scoped-fetch checks are scenarios 8-10 of runtime/test/view.test.mjs."
     },
     {
       "python": "tests/test_parity_replay.py",
