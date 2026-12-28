@@ -13,7 +13,10 @@ Amended rules (2026-12-28) win over the original ticket text:
   session signal;
 * there is no quarantine and no legacy fields (``quest_hold``, ``next``,
   ``heavy``, ``weight`` are ignored if present in ``extra``);
-* ``GET /work`` carries an empty ``quest_close`` list (NOT-1602 fills it).
+* ``GET /work`` carries an empty ``quest_close`` list (NOT-1602 fills it);
+* ``returned`` lists only visible review rows whose current attempt has
+  a stored result; other review rows stay visible in candidates/groups
+  but are not returns (NOT-1624).
 
 Signal bodies are facts pushed via ``PUT /v1/signals/{kind}/{key}``:
 run ``{state}``, session ``{state, main}``, dealer-issue ``{state}``,
@@ -143,6 +146,20 @@ class _Ctx:
         for a in self.attempts:
             self.attempts_by_obj.setdefault(a.get("objective_id"), []).append(a)
         self.claims = repo.list_claims()
+        # Authoritative stored results, keyed by run (for `returned`).
+        # Repositories without a list_results implementation fall back
+        # to get_result(run) in _result_for_run.
+        self.results_by_run = {}
+        self._results_listed = False
+        try:
+            listed = repo.list_results()
+        except Exception:
+            listed = None
+        if listed is not None:
+            self._results_listed = True
+            for rec in listed:
+                if isinstance(rec, dict) and rec.get("run") is not None:
+                    self.results_by_run[rec["run"]] = rec
         signals = repo.list_signals()
         self.signals_by_kind = {}
         for s in signals:
@@ -298,6 +315,76 @@ class _Ctx:
             else:
                 inflight.append(run)
         return inflight, unknown
+
+    def _result_for_run(self, run):
+        if run is None:
+            return None
+        rec = self.results_by_run.get(run)
+        if rec is not None or self._results_listed:
+            return rec
+        try:
+            return self.repo.get_result(run)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _result_matches_attempt(rec, attempt_id):
+        """A stored result submitted for this attempt before its accept
+        stamped the run on it (mirrors reconcileAttempt's matching)."""
+        if not attempt_id:
+            return False
+        if rec.get("run") == attempt_id:
+            return True
+        extra = rec.get("extra") or {}
+        result = rec.get("result") or {}
+        if not isinstance(result, dict):
+            result = {}
+        return attempt_id in (
+            extra.get("idempotency_key"), extra.get("attempt_id"),
+            result.get("idempotency_key"), result.get("attempt_id"))
+
+    def has_current_result(self, obj):
+        """True when the objective's current attempt has a stored result.
+
+        The current attempt is the latest attempt for the objective (the
+        same ordering settle uses for its latest run, NOT-1602); a result
+        belonging to any earlier attempt is obsolete and does not count.
+        With no attempts, only a stored result that itself names this
+        objective (or its last run-end / claim run) links the two.
+        """
+        attempts = self.attempts_by_obj.get(obj["id"], [])
+        if attempts:
+            latest = attempts[-1]
+            for rec in self.results_by_run.values():
+                if self._result_matches_attempt(rec, latest.get("id")):
+                    return True
+            if self._result_for_run(latest.get("run")) is not None:
+                return True
+            for claim in self.claims:
+                if claim.get("objective_id") != obj["id"]:
+                    continue
+                if claim.get("attempt_id") != latest.get("id"):
+                    continue
+                if self._result_for_run(claim.get("run")) is not None:
+                    return True
+            return False
+        for rec in self.results_by_run.values():
+            result = rec.get("result") or {}
+            if not isinstance(result, dict):
+                continue
+            extra = rec.get("extra") or {}
+            if obj["id"] in (result.get("ledger"), result.get("objective_id"),
+                             extra.get("objective_id")):
+                return True
+        last_end = (obj.get("extra") or {}).get("last_run_end") or {}
+        if isinstance(last_end, dict) \
+                and self._result_for_run(last_end.get("run")) is not None:
+            return True
+        for claim in self.claims:
+            if claim.get("objective_id") == obj["id"] \
+                    and self._result_for_run(claim.get("run")) is not None:
+                return True
+        return False
 
     def claim_active(self, claim):
         obj = self.by_id.get(claim.get("objective_id"))
@@ -796,8 +883,13 @@ class ServeHandlers:
             return sorted(objs_list, key=key)
 
         open_visible = [o for o in visible if o.get("status") not in ("done", "canceled")]
+        # `returned` is narrower than review status: a run has returned
+        # only when its current attempt has a stored result (the result
+        # reader requires one).  Review rows without a current result
+        # stay visible via candidates / groups needs-verification.
         returned = [_clean(o) for o in by_rank(
-            [o for o in open_visible if o.get("status") == "review"])]
+            [o for o in open_visible if o.get("status") == "review"
+             and ectx.has_current_result(o)])]
         due_checks = [_clean(o) for o in by_rank(
             [o for o in open_visible if o.get("check_by")
              and str(o.get("check_by"))[:10] <= ectx.today])]
