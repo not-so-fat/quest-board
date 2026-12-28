@@ -1,0 +1,90 @@
+#!/usr/bin/env node
+// quest-service serve|fake|backup — local bin layout for the Node runtime.
+// serve boots over the node:sqlite store when --db (or QUEST_SERVICE_DB)
+// is given, opening existing quest databases in place; without --db it
+// stays in-memory as in the frozen boundary. fake always boots over
+// memory seeded from the two-leaders fixture, as in Python.
+// backup --db PATH --out PATH prints {"out": PATH, "revision": N},
+// the same JSON shape as the Python backup command.
+import { readFileSync, existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { PTClock } from '../src/clock.mjs';
+import { MemoryRepository } from '../src/repository.mjs';
+import { SqliteRepository } from '../src/sqlite_repository.mjs';
+import { loadFixtureFile, makeService, TWO_LEADERS_PATH } from '../src/harness.mjs';
+
+const argv = process.argv.slice(2);
+const command = argv[0];
+const flags = {};
+for (let i = 1; i < argv.length; i += 1) {
+  if (argv[i].startsWith('--')) {
+    const name = argv[i].slice(2);
+    const value = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true;
+    flags[name] = value;
+  }
+}
+
+if (command === 'backup') {
+  if (!flags.db || !flags.out) {
+    process.stderr.write('usage: quest-service backup --db PATH --out PATH\n');
+    process.exit(2);
+  }
+  let repo;
+  try {
+    repo = new SqliteRepository(String(flags.db));
+    const revision = repo.backup(String(flags.out));
+    process.stdout.write(`${JSON.stringify({ out: String(flags.out), revision })}\n`);
+  } catch (err) {
+    process.stderr.write(`quest-service backup: ${err.message}\n`);
+    process.exit(2);
+  } finally {
+    repo?.close();
+  }
+  process.exit(0);
+}
+if (command !== 'serve' && command !== 'fake') {
+  process.stderr.write('usage: quest-service serve|fake [--host H] [--port N] [--db PATH] [--fixtures PATH] [--token-file PATH]\n');
+  process.exit(2);
+}
+
+const dbPath = command === 'serve' ? (flags.db ?? process.env.QUEST_SERVICE_DB) : null;
+let repo;
+try {
+  repo = dbPath ? new SqliteRepository(String(dbPath)) : new MemoryRepository();
+} catch (err) {
+  process.stderr.write(`quest-service ${command}: ${err.message}\n`);
+  process.exit(2);
+}
+if (flags['token-file']) {
+  const data = JSON.parse(readFileSync(String(flags['token-file']), 'utf8'));
+  const tokens = Array.isArray(data) ? data : (data.tokens ?? []);
+  for (const tok of tokens) {
+    const rec = { ...tok };
+    if ('secret' in rec) { rec._secret = rec.secret; delete rec.secret; }
+    const existing = repo.getToken(rec.id);
+    const same = existing && !existing.revoked
+      && ['_secret', 'leader', 'session', 'run', 'scopes', 'label']
+        .every((k) => JSON.stringify(existing[k]) === JSON.stringify(rec[k]));
+    if (!same) repo.putToken(rec);
+  }
+}
+if (command === 'fake') {
+  const fixtures = String(flags.fixtures ?? TWO_LEADERS_PATH);
+  if (existsSync(fixtures)) loadFixtureFile(repo, resolve(fixtures));
+}
+
+const clock = new PTClock();
+// serve enforces the serve-mode scoped rules (ServiceHandlers);
+// fake keeps the FakeHandlers surface plus the two fake objective
+// writes. The handlers are mode-selected, never shared blindly.
+const mode = command === 'serve' ? 'serve' : 'fake';
+const { server, registry } = makeService({ repo, clock, mode });
+registry.assertComplete();
+const host = String(flags.host ?? '127.0.0.1');
+const port = Number(flags.port ?? (command === 'serve' ? 1913 : 8765));
+server.listen(port, host, () => {
+  const addr = server.address();
+  process.stderr.write(`quest-service ${command} listening on http://${addr.address}:${addr.port}\n`);
+});
+process.on('SIGINT', () => server.close(() => { repo.close?.(); process.exit(0); }));
+process.on('SIGTERM', () => server.close(() => { repo.close?.(); process.exit(0); }));

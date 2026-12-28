@@ -1,0 +1,65 @@
+{
+  "description": "Map of existing Python suites to Node test entry points (NOT-1650). 'ported' suites run in Node today; 'boundary' suites are represented by the frozen contract cases / stub enumeration until the domain port lands; 'oracle' suites remain Python-only development oracles and are not Node entry points.",
+  "suites": [
+    {
+      "python": "tests/test_quest_service.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "ported",
+      "covers": "OpenAPI walk + handler enumeration (TestOpenAPIWalk), HTTP layer auth/scope/session/idempotency/If-Match (TestHttpLayer), CLI result --check + exit codes (TestResultCheckOffline), drift enumeration (TestDrift, registry half). Fake-server scripting (TestFakeServer) moved to runtime/test/http.test.mjs (NOT-1652)."
+    },
+    {
+      "python": "tests/test_quest_service.py (TestFakeServer + TestHttpLayer transport)",
+      "node": "runtime/test/http.test.mjs",
+      "status": "ported",
+      "covers": "Loopback replay of the Python transport cases (NOT-1652): /__fake/state load and schema-invalid refusal, scripted responses across template/concrete/result/sub-action routes with queue-time schema validation, request recording with redacted auth, unknown routes, malformed bodies, objectives/events pagination and board ETag, scopes and form limits, revoked tokens, session/immutable-field/stale-version refusals leaving state unchanged, idempotency replay/conflict with independent-entity commits, and serve-mode rejection of every fake control."
+    },
+    {
+      "python": "src/quest_service/conformance.py via tests/test_quest_service.py::TestRepository",
+      "node": "runtime/test/repository-conformance.test.mjs",
+      "status": "ported",
+      "covers": "run_repository_conformance against MemoryRepository."
+    },
+    {
+      "python": "tests/test_quest_service_store.py",
+      "node": "runtime/test/store.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1651 store scenarios (10): pre-port Python DB read-back of every table, Node write/restart compare, conformance op script vs memory, mid-transaction + injected-commit rollback with single-commit retry, unsupported-schema refusal, v1->v3 migration, online WAL backup, CLI serve --db/backup restart, closed-store 503/reopen. Service-lifecycle halves of that suite remain boundary until their domain port lands."
+    },
+    {
+      "python": "tests/test_quest_service_settle.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "boundary",
+      "covers": "submitResult/runEnd/recordObjective/closeQuest enumerated as explicit 501 stubs (STUB_OPERATIONS); settlement rules port with the domain ticket."
+    },
+    {
+      "python": "tests/test_work_view.py",
+      "node": "runtime/test/work.test.mjs",
+      "status": "ported",
+      "covers": "Serve-mode work-view read projections ported: candidate/blocked ranking, session scope, signals, groups/stale flags, returned-vs-review, miscellaneous goal-none rows, outstanding asks, context verdict, active claims and auto-start state. Admission writes in that suite (claim/createAttempt/transitions) remain stubbed lifecycle operations for their port ticket."
+    },
+    {
+      "python": "tests/test_routine_scheduler.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "boundary",
+      "covers": "Routine operations enumerated as explicit 501 stubs; scheduler port is a follow-up ticket."
+    },
+    {
+      "python": "tests/test_board.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "ported",
+      "covers": "getBoard projection + ETag/304 contract cases; live board reads (signals, unlinked bucket, done entries, quest evidence, focus diagnostics) also covered in runtime/test/work.test.mjs scenario 12."
+    },
+    {
+      "python": "tests/test_live_board.py",
+      "node": "tests/live-board.test.mjs",
+      "status": "oracle",
+      "covers": "Existing root Node live-board suite; untouched by this slice (root npm wrapper belongs to NOT-1645)."
+    },
+    {
+      "python": "tests/test_parity_replay.py",
+      "node": "runtime/test/contract.test.mjs",
+      "status": "boundary",
+      "covers": "Parity cases (tests/parity/cases) replay against lifecycle rules; enumerated here, replayed once handlers land."
+    }
+  ]
+}
