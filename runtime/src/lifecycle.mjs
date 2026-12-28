@@ -1,0 +1,642 @@
+// Serve-mode objective lifecycle port of src/quest_service/service.py
+// (NOT-1653): create (new / child / leftover / request / routine),
+// update, evidence, ask/answer, reported, hold/resume and
+// handover/accept. Every handler runs in one repository transaction
+// and is leader-scoped: an objective owned by another leader is a
+// 404 in this leader's namespace, never its record, and a refusal
+// commits no writes, events or revision move (atomic rollback).
+//
+// `insertRoutineObjective` is the shared routine-objective creation
+// path ported from routines.py: the scheduled-routine port consumes
+// it so a firing and a form=routine create share one route.
+
+import { createHash } from 'node:crypto';
+import { ApiError } from './errors.mjs';
+import { mergeObjectiveFields } from './repository.mjs';
+
+const err = (status, code, message, field = null) =>
+  new ApiError(status, code, message, field);
+
+export const PLACEHOLDERS = new Set(['', '?', '...', 'todo', 'tbd', 'wip', 'n/a', 'none', 'null']);
+
+export function readable(value) {
+  return typeof value === 'string'
+    && !PLACEHOLDERS.has(value.trim().toLowerCase())
+    && /[0-9A-Za-z]/.test(value.trim());
+}
+
+function requireOwnerQuote(body) {
+  const b = body ?? {};
+  if (!readable(b.owner_quote)) {
+    throw err(422, 'owner_quote_required', 'owner_quote is required', 'owner_quote');
+  }
+  if (!readable(b.source)) {
+    throw err(422, 'owner_quote_required', 'source is required', 'source');
+  }
+  return [b.owner_quote, b.source];
+}
+
+// service.py _REF_PATTERNS, verbatim.
+const REF_PATTERNS = [
+  /\b[A-Z][A-Z0-9]{1,}-\d+\b/,
+  /#\d+/,
+  /\bpull\s*(request)?\s*#?\d+/i,
+  /https?:\/\/\S+/,
+  /\bdealer\b/i,
+];
+
+export function checkNamesRef(record) {
+  if (readable(record?.dealer_issue)) return true;
+  const text = record?.done_check ?? '';
+  return REF_PATTERNS.some((p) => p.test(String(text)));
+}
+
+function parseOffset(value) {
+  if (typeof value !== 'string') return null;
+  const v = value.replace(/Z$/, '+00:00');
+  if (!/[+-]\d{2}:?\d{2}$/.test(v)) return null;
+  return Number.isNaN(Date.parse(v)) ? null : Date.parse(v);
+}
+
+function nextNumbered(ids, prefix) {
+  const nums = new Set();
+  const re = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\d+)$`);
+  for (const raw of ids) {
+    const m = re.exec(raw ?? '');
+    if (m) nums.add(Number(m[1]));
+  }
+  let n = 1;
+  while (nums.has(n)) n += 1;
+  return n;
+}
+
+// Python json.dumps(value, sort_keys=True, default=str) with default
+// separators and ensure_ascii=True, for the create_hash stamp.
+function pyJsonString(s) {
+  let res = '"';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    const code = s.charCodeAt(i);
+    if (ch === '"') res += '\\"';
+    else if (ch === '\\') res += '\\\\';
+    else if (ch === '\n') res += '\\n';
+    else if (ch === '\r') res += '\\r';
+    else if (ch === '\t') res += '\\t';
+    else if (ch === '\b') res += '\\b';
+    else if (ch === '\f') res += '\\f';
+    else if (code < 0x20 || code > 0x7f) res += `\\u${code.toString(16).padStart(4, '0')}`;
+    else res += ch;
+  }
+  return `${res}"`;
+}
+
+export function canonicalJson(value) {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'string') return pyJsonString(value);
+  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(', ')}]`;
+  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
+  return `{${keys.map((k) => `${pyJsonString(k)}: ${canonicalJson(value[k])}`).join(', ')}}`;
+}
+
+export function sha256Hex(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function clean(rec) {
+  if (rec == null) return rec;
+  const out = {};
+  for (const [k, v] of Object.entries(structuredClone(rec))) {
+    if (!k.startsWith('_')) out[k] = v;
+  }
+  return out;
+}
+
+// ---- shared validation (service.py) ----
+
+export function validateGoalQuest(repo, leader, goalId, quest, noGoalReason) {
+  if (goalId === 'none') {
+    if (!readable(noGoalReason)) {
+      throw err(422, 'validation_failed', 'goal_id none needs no_goal_reason', 'no_goal_reason');
+    }
+    if (quest !== 'misc') {
+      throw err(422, 'invalid_quest', 'goal_id none requires quest misc', 'quest');
+    }
+    return null;
+  }
+  if (quest === 'misc') {
+    if (goalId) {
+      const goal = repo.getGoal(goalId);
+      if (!goal || goal.leader !== leader) {
+        throw err(422, 'invalid_quest', 'goal_id does not name a goal of this leader', 'goal_id');
+      }
+      if (goal.state !== 'active') {
+        throw err(422, 'invalid_quest', 'goal is not active', 'goal_id');
+      }
+      return goal;
+    }
+    return null;
+  }
+  const questRec = repo.getQuest(quest ?? '');
+  if (!questRec || questRec.leader !== leader) {
+    throw err(422, 'invalid_quest', 'quest does not name a quest of this leader', 'quest');
+  }
+  if (questRec.state === 'done') {
+    throw err(422, 'closed_quest', 'a closed quest takes no new objective', 'quest');
+  }
+  if (questRec.state !== 'active') {
+    throw err(422, 'invalid_quest', 'quest is not active', 'quest');
+  }
+  if (!goalId || goalId !== questRec.goal_id) {
+    throw err(422, 'invalid_quest', 'quest is not under goal_id', 'goal_id');
+  }
+  const goal = repo.getGoal(goalId);
+  if (!goal || goal.leader !== leader || goal.state !== 'active') {
+    throw err(422, 'invalid_quest', 'goal_id does not name an active goal', 'goal_id');
+  }
+  return goal;
+}
+
+export function advisories(record) {
+  const out = [];
+  if (!readable(record?.label)) {
+    out.push('missing_label: add a short label (verb + object)');
+  }
+  if (!record?.dealer_issue
+      && (!readable(record?.done_tier) || !readable(record?.done_check))) {
+    out.push('missing_done_check: add done_tier and done_check');
+  }
+  if (record?.action_class == null) {
+    out.push('missing_action_class: no action_class (missing action_class never auto-starts)');
+  }
+  const ask = record?.ask;
+  if (typeof ask === 'string' && ask.includes('?')) {
+    out.push('ask_question: ask is a question; write an imperative or noun phrase');
+  }
+  return out;
+}
+
+function withAdvisories(record) {
+  const out = clean(record);
+  out.warnings = advisories(record);
+  return out;
+}
+
+export function validateMergedObjective(repo, record) {
+  if (record?.quest == null) {
+    throw err(422, 'invalid_quest', 'missing quest', 'quest');
+  }
+  if (record.status === 'hold' && record.waiting_on != null && record.waiting_on !== 'none') {
+    throw err(422, 'validation_failed', 'status hold needs waiting_on none', 'waiting_on');
+  }
+  if (readable(record.ask)) {
+    const asked = String(record.asked_at || record.extra?.ask_updated || '').slice(0, 10);
+    if (asked) {
+      const answerDates = [];
+      for (const ev of repo.listObjectiveEvents(record.id || '', 'answer')) {
+        const d = String(ev.extra?.date || ev.at || '').slice(0, 10);
+        if (d) answerDates.push(d);
+      }
+      for (const ans of record.extra?.answers ?? []) {
+        if (ans && typeof ans === 'object' && ans.date) answerDates.push(String(ans.date).slice(0, 10));
+      }
+      if (answerDates.some((d) => d > asked)) {
+        throw err(422, 'stale_ask',
+          'ask is still set but a newer answer exists; clear ask instead of asking again', 'ask');
+      }
+    }
+  }
+  if (['owner', 'other'].includes(record.waiting_on) && !readable(record.check_by)) {
+    throw err(422, 'check_by_required', 'waiting_on owner/other needs check_by', 'check_by');
+  }
+  if (record.waiting_on === 'owner' && !readable(record.ask)) {
+    throw err(422, 'ask_required', 'waiting_on owner needs a concrete ask', 'ask');
+  }
+  const props = record.proposal_ids;
+  // Python `props or []` then `if props:` — an empty list skips.
+  if (props && !(Array.isArray(props) && props.length === 0)) {
+    if (!Array.isArray(props) || new Set(props).size !== props.length) {
+      throw err(422, 'proposal_ids_invalid', 'proposal_ids must be a unique list', 'proposal_ids');
+    }
+    if (parseOffset(record.asked_at) == null) {
+      throw err(422, 'proposal_ids_invalid',
+        'proposal_ids needs asked_at with a UTC offset', 'asked_at');
+    }
+    const ask = record.ask ?? '';
+    for (const pid of props) {
+      if (!String(ask).includes(String(pid))) {
+        throw err(422, 'proposal_ids_invalid', 'the ask must list every proposal id', 'proposal_ids');
+      }
+    }
+  }
+  if (!['done', 'canceled'].includes(record.status)
+      && record.done_tier === 'merged' && !checkNamesRef(record)) {
+    throw err(422, 'merged_check_unresolvable',
+      'done_tier merged needs a done_check naming a ticket, PR or Dealer link', 'done_check');
+  }
+}
+
+// ---- base records ----
+
+export function baseObjective(leader, body, oid, session) {
+  const rec = {
+    id: oid, leader, title: body?.title ?? '',
+    label: body?.label ?? null,
+    owner: body?.owner || `leader:${leader}`,
+    session: session ?? null, raised_in: session ?? null,
+    status: 'active', waiting_on: 'none', check_by: null,
+    goal_id: null, quest: 'misc', no_goal_reason: null, parent: null,
+    depends_on: [], keys: [], skip: false, action_class: null,
+    done_tier: null, done_check: null, client: null, wake: false,
+    handed_over: false, reported: false, ask: null, asked_at: null,
+    proposal_ids: [], recommendations: null, dealer_issue: null,
+    routine_id: null, routine_firing_id: null,
+    form: body?.form ?? null, version: 1, extra: {},
+  };
+  return mergeObjectiveFields(rec, body ?? {});
+}
+
+// Port of routines.py insert_routine_objective: hash-replays a
+// repeated given id, stamps create_hash, validates, upserts and
+// emits objective.created. Callers hold repo.atomic() so a firing
+// commits together or not at all. Returns [status, record, created].
+export function insertRoutineObjective(repo, clock, leader, body, session, { validateMerged = null } = {}) {
+  const givenId = body?.id;
+  const payloadHash = sha256Hex(canonicalJson(body));
+  const existing = repo.getObjective(givenId);
+  if (existing) {
+    if (existing.extra?.create_hash === payloadHash) return [200, existing, false];
+    throw err(409, 'payload_conflict', 'id already exists with a different payload', 'id');
+  }
+  const rec = baseObjective(leader, body, givenId, session);
+  rec.extra = { ...(rec.extra ?? {}), create_hash: payloadHash };
+  if (validateMerged) validateMerged(rec);
+  const saved = repo.upsertObjective(rec);
+  repo.appendEvent({
+    type: 'objective.created', leader, entity_id: givenId,
+    at: clock.nowIso(), body: { form: body?.form || 'routine' },
+  });
+  return [201, saved, true];
+}
+
+// ---- handlers ----
+
+export const SERVE_LIFECYCLE_OPERATIONS = Object.freeze([
+  'createObjective', 'updateObjective', 'addEvidence', 'answerObjective',
+  'askObjective', 'reportObjective', 'holdObjective', 'resumeObjective',
+  'handoverObjective', 'acceptObjective',
+]);
+
+export function createServeLifecycleHandlers(repo, clock) {
+  const appendEvent = (type, leader, entityId, body = {}) =>
+    repo.appendEvent({ type, leader, entity_id: entityId, at: clock.nowIso(), body });
+
+  function objectiveInLeader(ctx) {
+    const obj = repo.getObjective(ctx.params.id);
+    if (!obj) throw err(404, 'not_found', `objective ${ctx.params.id} not found`, 'id');
+    const leader = ctx.params.l;
+    if (leader && obj.leader !== leader) {
+      throw err(404, 'not_found', 'objective not found', 'id');
+    }
+    return obj;
+  }
+
+  function explicitOid(leader, body) {
+    const raw0 = body?.id;
+    if (!readable(raw0)) return null;
+    const raw = String(raw0).trim();
+    return raw.includes('/') ? raw : `${leader}/${raw}`;
+  }
+
+  function nextOid(leader) {
+    return `${leader}/O${nextNumbered(repo.listObjectives(leader).map((o) => o.id), `${leader}/O`)}`;
+  }
+
+  function anchor(leader, body) {
+    const parentId = body?.parent;
+    if (!readable(parentId)) {
+      throw err(422, 'invalid_parent', 'parent is required', 'parent');
+    }
+    const parent = repo.getObjective(parentId);
+    if (!parent || parent.leader !== leader) {
+      throw err(422, 'invalid_parent', 'parent does not name an objective of this leader', 'parent');
+    }
+    if (parent.status === 'canceled') {
+      throw err(422, 'canceled_anchor', 'a canceled anchor is refused', 'parent');
+    }
+    return parent;
+  }
+
+  function nextEventId(obj) {
+    const existing = repo.listObjectiveEvents(obj.id).map((e) => e.id);
+    return `${obj.id}/E${nextNumbered(existing, `${obj.id}/E`)}`;
+  }
+
+  function history(record, entry) {
+    const out = structuredClone(record);
+    const extra = { ...(out.extra ?? {}) };
+    extra.history = [...(extra.history ?? []), entry];
+    out.extra = extra;
+    return out;
+  }
+
+  function appendObjectiveEvent(obj, kind, text, extra = null) {
+    const ev = {
+      id: nextEventId(obj), objective_id: obj.id,
+      leader: obj.leader ?? null, kind, body: text,
+      at: clock.nowIso(),
+    };
+    if (extra) ev.extra = extra;
+    return ev;
+  }
+
+  function stampKept(rec, obj) {
+    rec.session = obj.session ?? null;
+    rec.raised_in = obj.raised_in ?? null;
+    return rec;
+  }
+
+  function createRequestRoutine(ctx, leader, body, token, form) {
+    const givenId = body.id;
+    if (!readable(givenId)) {
+      throw err(422, 'validation_failed', 'request/routine creation needs the given id', 'id');
+    }
+    const quest = body.quest || 'misc';
+    const canonicalBody = { ...structuredClone(body), quest, form };
+    const existing = repo.getObjective(givenId);
+    if (existing) {
+      const storedHash = sha256Hex(canonicalJson(canonicalBody));
+      if (existing.extra?.create_hash === storedHash) return [200, clean(existing), {}];
+      throw err(409, 'payload_conflict', 'id already exists with a different payload', 'id');
+    }
+    if (quest !== 'misc') {
+      validateGoalQuest(repo, leader, body.goal_id, quest, body.no_goal_reason);
+    }
+    const [, saved] = insertRoutineObjective(repo, clock, leader, canonicalBody, token.session ?? null, {
+      validateMerged: (rec) => validateMergedObjective(repo, rec),
+    });
+    return [201, clean(saved), {}];
+  }
+
+  function createChild(leader, body, token) {
+    const parent = anchor(leader, body);
+    const dealerNamed = readable(body.dealer_issue);
+    if (dealerNamed && token.session !== parent.session) {
+      throw err(422, 'other_session',
+        "Dealer links move only from a session that is the parent's", 'dealer_issue');
+    }
+    const oid = explicitOid(leader, body) || nextOid(leader);
+    if (repo.getObjective(oid)) {
+      throw err(409, 'payload_conflict', `objective ${oid} already exists`, 'id');
+    }
+    const rec = baseObjective(leader, body, oid, token.session ?? null);
+    rec.goal_id = parent.goal_id ?? null;
+    rec.quest = parent.quest ?? 'misc';
+    rec.owner = parent.owner ?? null;
+    rec.parent = parent.id;
+    rec.dealer_issue = dealerNamed ? body.dealer_issue : null;
+    rec.session = token.session ?? null;
+    rec.raised_in = token.session ?? null;
+    validateMergedObjective(repo, rec);
+    const saved = repo.upsertObjective(rec);
+    appendEvent('objective.created', leader, oid, { form: 'child', parent: parent.id });
+    return [201, withAdvisories(saved), {}];
+  }
+
+  function createLeftover(leader, body, token) {
+    const anchorRec = anchor(leader, body);
+    const oid = nextOid(leader);
+    const rec = baseObjective(leader, body, oid, token.session ?? null);
+    rec.goal_id = anchorRec.goal_id ?? null;
+    rec.quest = anchorRec.quest ?? 'misc';
+    rec.owner = anchorRec.owner ?? null;
+    rec.parent = anchorRec.id;
+    rec.session = token.session ?? null;
+    rec.raised_in = token.session ?? null;
+    validateMergedObjective(repo, rec);
+    const saved = repo.upsertObjective(rec);
+    appendEvent('objective.created', leader, oid, { form: 'leftover', parent: anchorRec.id });
+    return [201, withAdvisories(saved), {}];
+  }
+
+  return {
+    createObjective(ctx) {
+      const leader = ctx.params.l;
+      const body = ctx.body ?? {};
+      const token = ctx.token ?? {};
+      const form = body.form || 'new';
+      if (!readable(body.title) && !readable(body.label)) {
+        throw err(422, 'title_required', 'a readable label or title is required', 'title');
+      }
+      return repo.atomic(() => {
+        if (form === 'request' || form === 'routine') {
+          return createRequestRoutine(ctx, leader, body, token, form);
+        }
+        if (form === 'child') return createChild(leader, body, token);
+        if (form === 'leftover') return createLeftover(leader, body, token);
+        const goalId = body.goal_id ?? null;
+        const quest = body.quest || 'misc';
+        validateGoalQuest(repo, leader, goalId, quest, body.no_goal_reason);
+        const oid = explicitOid(leader, body) || nextOid(leader);
+        if (repo.getObjective(oid)) {
+          throw err(409, 'payload_conflict', `objective ${oid} already exists`, 'id');
+        }
+        const rec = baseObjective(leader, body, oid, token.session ?? null);
+        rec.goal_id = goalId;
+        rec.quest = quest;
+        rec.session = token.session ?? null;
+        rec.raised_in = token.session ?? null;
+        validateMergedObjective(repo, rec);
+        const saved = repo.upsertObjective(rec);
+        appendEvent('objective.created', leader, oid, { form: 'new' });
+        return [201, withAdvisories(saved), {}];
+      });
+    },
+
+    updateObjective(ctx) {
+      const leader = ctx.params.l;
+      const patch = { ...(ctx.body ?? {}) };
+      return repo.atomic(() => {
+        const obj = objectiveInLeader(ctx);
+        for (const bad of ['handed_over', 'evidence', 'answers', 'answer']) {
+          if (bad in patch) throw err(422, 'immutable_field', `${bad} cannot change via update`, bad);
+        }
+        if ('id' in patch && patch.id !== obj.id) {
+          throw err(422, 'immutable_field', 'id cannot change', 'id');
+        }
+        if ('form' in patch && patch.form != null && patch.form !== obj.form) {
+          throw err(422, 'immutable_field', 'form cannot change', 'form');
+        }
+        if (['done', 'canceled'].includes(patch.status)) {
+          throw err(422, 'direct_close', 'status done/canceled cannot be set directly', 'status');
+        }
+        if ('proposal_ids' in patch && patch.proposal_ids != null) {
+          const props = patch.proposal_ids;
+          if (!Array.isArray(props) || new Set(props).size !== props.length) {
+            throw err(422, 'proposal_ids_invalid', 'proposal_ids must be a unique list', 'proposal_ids');
+          }
+        }
+        const merged = mergeObjectiveFields(obj, patch);
+        merged.session = obj.session ?? null;
+        merged.raised_in = obj.raised_in ?? null;
+        merged.id = obj.id;
+        merged.leader = obj.leader ?? null;
+        if (merged.quest != null) {
+          validateGoalQuest(repo, leader, merged.goal_id, merged.quest || 'misc', merged.no_goal_reason);
+        }
+        validateMergedObjective(repo, merged);
+        const saved = repo.upsertObjective(merged);
+        appendEvent('objective.updated', leader, saved.id, { fields: Object.keys(patch).sort() });
+        return [200, withAdvisories(saved), {}];
+      });
+    },
+
+    addEvidence(ctx) {
+      const body = ctx.body ?? {};
+      const text = body.body ?? '';
+      if (typeof text !== 'string' || !readable(text)) {
+        throw err(422, 'validation_failed', 'evidence body is required', 'body');
+      }
+      return repo.atomic(() => {
+        const obj = objectiveInLeader(ctx);
+        const ev = appendObjectiveEvent(obj, 'evidence', text);
+        appendEvent('objective.evidence', obj.leader ?? null, obj.id, { body: text, event_id: ev.id });
+        ev.seq = repo.revision;
+        ev.revision = repo.revision;
+        repo.putObjectiveEvent(ev);
+        return [200, clean(ev), {}];
+      });
+    },
+
+    answerObjective(ctx) {
+      const body = ctx.body ?? {};
+      let text = body.body;
+      if (text === undefined) text = body.text ?? '';
+      if (typeof text !== 'string' || text.includes('\n') || text.includes('\r')) {
+        throw err(422, 'validation_failed', 'an answer is one line', 'body');
+      }
+      if (!readable(text)) {
+        throw err(422, 'validation_failed', 'an answer is required', 'body');
+      }
+      const deferred = Boolean(body.deferred);
+      const extra = { date: clock.todayIso(), deferred };
+      if (body.correction != null) extra.correction = body.correction;
+      return repo.atomic(() => {
+        const obj = objectiveInLeader(ctx);
+        const ev = appendObjectiveEvent(obj, 'answer', text, extra);
+        appendEvent('objective.answer', obj.leader ?? null, obj.id,
+          { body: text, deferred, event_id: ev.id });
+        ev.seq = repo.revision;
+        ev.revision = repo.revision;
+        repo.putObjectiveEvent(ev);
+        if (obj.ask != null) {
+          const merged = mergeObjectiveFields(obj, { ask: null, waiting_on: 'none', proposal_ids: [] });
+          merged.session = obj.session ?? null;
+          merged.raised_in = obj.raised_in ?? null;
+          merged.extra = { ...(merged.extra ?? {}), ask_updated: clock.todayIso() };
+          repo.upsertObjective(merged);
+        }
+        return [200, clean(ev), {}];
+      });
+    },
+
+    askObjective(ctx) {
+      const body = ctx.body ?? {};
+      if (!readable(body.ask)) {
+        throw err(422, 'ask_required', 'ask is required', 'ask');
+      }
+      return repo.atomic(() => {
+        const obj = objectiveInLeader(ctx);
+        const patch = { ask: body.ask, asked_at: clock.nowIso() };
+        if ('check_by' in body) patch.check_by = body.check_by;
+        const merged = stampKept(mergeObjectiveFields(obj, patch), obj);
+        validateMergedObjective(repo, merged);
+        const saved = repo.upsertObjective(merged);
+        appendEvent('objective.asked', ctx.params.l, saved.id, { ask: body.ask });
+        return [200, clean(saved), {}];
+      });
+    },
+
+    reportObjective(ctx) {
+      const body = ctx.body ?? {};
+      return repo.atomic(() => {
+        const obj = objectiveInLeader(ctx);
+        const merged = stampKept(
+          mergeObjectiveFields(obj, { reported: 'reported' in body ? body.reported : true }), obj);
+        const saved = repo.upsertObjective(merged);
+        appendEvent('objective.reported', ctx.params.l, saved.id, { reported: saved.reported ?? null });
+        return [200, clean(saved), {}];
+      });
+    },
+
+    holdObjective(ctx) {
+      return repo.atomic(() => {
+        const obj = objectiveInLeader(ctx);
+        if (['done', 'canceled'].includes(obj.status)) {
+          throw err(422, 'validation_failed', 'a closed objective cannot be held', 'status');
+        }
+        const merged = stampKept(mergeObjectiveFields(obj, {
+          status: 'hold', waiting_on: 'none', ask: null, proposal_ids: [],
+        }), obj);
+        const saved = repo.upsertObjective(merged);
+        appendEvent('objective.held', ctx.params.l, saved.id);
+        return [200, clean(saved), {}];
+      });
+    },
+
+    resumeObjective(ctx) {
+      const [ownerQuote, source] = requireOwnerQuote(ctx.body ?? {});
+      return repo.atomic(() => {
+        const obj = objectiveInLeader(ctx);
+        if (obj.status !== 'hold') {
+          throw err(409, 'validation_failed', 'only a held objective can resume', 'status');
+        }
+        let merged = stampKept(mergeObjectiveFields(obj, { status: 'active' }), obj);
+        merged = history(merged, {
+          action: 'resume', owner_quote: ownerQuote, source, at: clock.nowIso(),
+        });
+        const saved = repo.upsertObjective(merged);
+        appendEvent('objective.resumed', ctx.params.l, saved.id, { owner_quote: ownerQuote, source });
+        return [200, clean(saved), {}];
+      });
+    },
+
+    handoverObjective(ctx) {
+      const body = ctx.body ?? {};
+      return repo.atomic(() => {
+        const obj = objectiveInLeader(ctx);
+        if (['done', 'canceled'].includes(obj.status)) {
+          throw err(422, 'validation_failed', 'a closed objective cannot be handed over', 'status');
+        }
+        const patch = { handed_over: true };
+        const to = 'to' in body ? body.to : '';
+        const note = 'note' in body ? body.note : null;
+        if (typeof to === 'string' && /^leader:.+$/.test(to)) patch.owner = to;
+        let merged = stampKept(mergeObjectiveFields(obj, patch), obj);
+        if (to && !String(to).startsWith('leader:')) {
+          merged.extra = { ...(merged.extra ?? {}), handed_to: to };
+        }
+        merged = history(merged, { action: 'handover', to, note, at: clock.nowIso() });
+        const saved = repo.upsertObjective(merged);
+        appendEvent('objective.handed_over', ctx.params.l, saved.id, { to, note });
+        return [200, clean(saved), {}];
+      });
+    },
+
+    acceptObjective(ctx) {
+      return repo.atomic(() => {
+        const obj = objectiveInLeader(ctx);
+        if (!obj.handed_over) {
+          throw err(409, 'not_handed_over', 'objective is not handed over', 'handed_over');
+        }
+        let merged = stampKept(mergeObjectiveFields(obj, { handed_over: false }), obj);
+        merged.extra = { ...(merged.extra ?? {}), accepted_at: clock.nowIso() };
+        merged = history(merged, { action: 'accept', at: clock.nowIso() });
+        const saved = repo.upsertObjective(merged);
+        appendEvent('objective.accepted', ctx.params.l, saved.id);
+        return [200, clean(saved), {}];
+      });
+    },
+  };
+}
