@@ -69,11 +69,7 @@ export async function startService(options = {}) {
       const res = await fetch(`${baseUrl}${path}`, {
         method,
         headers: h,
-<<<<<<< HEAD
-        body: body == null ? undefined : stringifyJson(body),
-=======
-        body: rawBody ?? (body == null ? undefined : JSON.stringify(body)),
->>>>>>> origin/main
+        body: rawBody ?? (body == null ? undefined : stringifyJson(body)),
       });
       const text = await res.text();
       let json = null;

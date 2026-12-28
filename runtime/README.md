@@ -41,13 +41,9 @@ runtime/
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
   test/
-<<<<<<< HEAD
-    contract.test.mjs   focused contract scenarios (see below)
-    state.test.mjs      NOT-1653 lifecycle scenarios (12)
-=======
     contract.test.mjs   focused boundary/contract scenarios (see below)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
->>>>>>> origin/main
+    state.test.mjs      NOT-1653 lifecycle scenarios (12)
     repository-conformance.test.mjs   ported conformance regression
     store.test.mjs      NOT-1651 node:sqlite store scenarios (10)
     contract-cases.json portable HTTP/CLI cases captured from Python
@@ -247,7 +243,6 @@ Python serve handlers seeded the same way); HTTP cases compare
 status, headers, and exact JSON, CLI cases compare exit codes and
 exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
-<<<<<<< HEAD
 from the Python baseline arrays. Current run:
 13 contract tests + 1 ported conformance test pass.
 
@@ -259,10 +254,7 @@ hold/resume, handover/accept with allowed and refused actors,
 goal/quest/focus owner rules, unmet-dependency creation, and the
 exported `insertRoutineObjective`). A differential replay of a
 17-step sequence against the Python serve server matched status,
-body, persisted fields and event order exactly. Current run:
-26 tests pass across the three suites.
-=======
-from the Python baseline arrays.
+body, persisted fields and event order exactly.
 
 `http.test.mjs` (NOT-1652) holds 12 focused loopback scenarios
 replaying `test_quest_service.py` transport cases: (1) fake
@@ -275,9 +267,7 @@ ETag, (8) scopes and form limits, (9) revoked access,
 (10) session/immutable-field/stale-version refusals leaving
 state unchanged, (11) idempotency replay/conflict with
 independent-entity commits, (12) serve-mode rejection of fake
-controls. Current run: 26 tests pass (13 contract scenarios +
-12 HTTP transport scenarios + 1 ported conformance suite).
->>>>>>> origin/main
+controls.
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is

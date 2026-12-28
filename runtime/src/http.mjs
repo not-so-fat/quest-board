@@ -12,12 +12,9 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
-<<<<<<< HEAD
 import { canonicalJson, floatPathsFromJsonText } from './lifecycle.mjs';
 import { parseJsonText, stringifyJson } from './wireJson.mjs';
-=======
 import { createFakeControl } from './fake.mjs';
->>>>>>> origin/main
 import { SchemaValidator } from './validation.mjs';
 
 export const OBJECTIVE_OPS = new Set([
@@ -259,9 +256,6 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
-<<<<<<< HEAD
-    const ctx = { params, query, body, token, headers, mode, floatPaths };
-=======
     // Fake-mode scripted responses: taken after idempotency,
     // If-Match and request validation, before the handler, exactly
     // as in Python. A scripted success is stored for idempotency
@@ -279,8 +273,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
-    const ctx = { params, query, body, token, headers, mode };
->>>>>>> origin/main
+    const ctx = { params, query, body, token, headers, mode, floatPaths };
     let result;
     try {
       result = handler(ctx);
@@ -337,50 +330,27 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       for (const [k, v] of Object.entries(req.headers)) headers[k.toLowerCase()] = v;
       const method = req.method.toUpperCase();
       let body = {};
+      let floatPaths = null;
       let opid = null;
       try {
-<<<<<<< HEAD
-        const url = new URL(req.url, 'http://127.0.0.1');
-        const pathname = url.pathname;
-        const query = Object.fromEntries(
-          [...url.searchParams.entries()].map(([k, v]) => [k, [v]]),
-        );
-        const headers = {};
-        for (const [k, v] of Object.entries(req.headers)) headers[k.toLowerCase()] = v;
-        const method = req.method.toUpperCase();
-
-        let body = {};
-        let floatPaths = null;
-        const rawBody = Buffer.concat(chunks).toString('utf8');
-        const hasBody = rawBody.length > 0;
-        if (method !== 'GET' || hasBody) {
-          if (hasBody) {
-            try {
-              // Wire-faithful parse (Python json semantics): unsafe
-              // integers keep their exact digits as BigInt instead
-              // of collapsing to one Number, and duplicate keys are
-              // last-wins — so stored values, responses and both
-              // hashes (idempotency here, create_hash in lifecycle)
-              // all follow the wire payload.
-              const parsed = parseJsonText(rawBody);
-              const isObject = parsed && typeof parsed === 'object' && !Array.isArray(parsed);
-              body = isObject ? parsed : { _value: parsed };
-              floatPaths = floatPathsFromJsonText(rawBody);
-              if (!isObject) floatPaths = prefixPaths(floatPaths, '_value');
-            } catch {
-              throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
-            }
-=======
         const rawBody = Buffer.concat(chunks).toString('utf8');
         const hasBody = rawBody.length > 0;
         const parseBody = () => {
           if (!hasBody) return {};
           try {
-            const parsed = JSON.parse(rawBody);
-            return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
+            // Wire-faithful parse (Python json semantics): unsafe
+            // integers keep their exact digits as BigInt instead of
+            // collapsing to one Number, and duplicate keys are
+            // last-wins — so stored values, responses and both
+            // hashes (idempotency here, create_hash in lifecycle)
+            // all follow the wire payload.
+            const parsed = parseJsonText(rawBody);
+            const isObject = parsed && typeof parsed === 'object' && !Array.isArray(parsed);
+            floatPaths = floatPathsFromJsonText(rawBody);
+            if (!isObject) floatPaths = prefixPaths(floatPaths, '_value');
+            return isObject ? parsed : { _value: parsed };
           } catch {
             throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
->>>>>>> origin/main
           }
         };
 
@@ -416,10 +386,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         for (const k of Object.keys(params)) {
           try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
         }
-<<<<<<< HEAD
         const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname, floatPaths);
-=======
-        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname);
         // Python _dispatch records the response body for a
         // successful GET and the (original) request body otherwise
         // (`body if command == "GET" else _last_body`); refusals
@@ -429,7 +396,6 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
           body: method === 'GET' ? respBody : body,
           status, operationId: opid,
         });
->>>>>>> origin/main
         send(status, status === 304 ? null : respBody, outHeaders);
       } catch (err) {
         if (err instanceof ApiError) {
