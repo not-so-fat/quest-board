@@ -13,6 +13,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { pythonJsonDumps } from './python-json.mjs';
 
 export class QuestApiError extends Error {
   constructor(status, code, message, field = null) {
@@ -206,7 +207,9 @@ export class QuestClient {
       const init = {
         method,
         headers,
-        body: body == null ? undefined : JSON.stringify(body),
+        // Wire bytes are Python json.dumps(body) (client.py): default
+        // separators and ASCII escaping, not compact JSON.stringify.
+        body: body == null ? undefined : pythonJsonDumps(body),
       };
       if (controller) init.signal = controller.signal;
       res = await this.fetchImpl(url, init);

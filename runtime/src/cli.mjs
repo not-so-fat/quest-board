@@ -16,6 +16,7 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { QuestApiError, QuestClient, QuestTransportError } from './client.mjs';
 import { SchemaValidator } from './validation.mjs';
+import { pythonJsonDumps } from './python-json.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RESULT_SCHEMA_PATH = resolve(here, '../../schema/agent-result-1.schema.json');
@@ -257,6 +258,46 @@ class UsageError extends Error {
   }
 }
 
+// Credential values never enter command output (acceptance criterion),
+// even where Python's argparse would echo them: a --token/--token-file
+// supplied after the group or at leaf level is unrecognized there and
+// its value becomes an unrecognized argument (or, at group level, the
+// purported action). Collect those values from argv — exact flags and
+// unique-prefix abbreviations, `--flag=value` and `--flag value`
+// forms — and scrub them from every usage detail.
+const CREDENTIAL_FLAGS = ['token', 'token-file'];
+
+function credentialValues(argv, extra = []) {
+  const values = [];
+  const consider = (v) => { if (v) values.push(v); };
+  for (const v of extra) consider(v);
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (typeof token !== 'string' || !token.startsWith('--')) continue;
+    const eq = token.indexOf('=');
+    const name = token.slice(2, eq >= 0 ? eq : undefined);
+    if (!name) continue;
+    if (!CREDENTIAL_FLAGS.some((flag) => flag === name || flag.startsWith(name))) continue;
+    if (eq >= 0) {
+      consider(token.slice(eq + 1));
+      continue;
+    }
+    const next = argv[i + 1];
+    if (next != null && !isOptionLike(next)) consider(next);
+  }
+  // Longest first, so a shorter value that is a substring of a longer
+  // one does not partially consume the longer match.
+  return [...new Set(values)].sort((a, b) => b.length - a.length);
+}
+
+function redactCredentials(text, values) {
+  let out = text;
+  for (const v of values) {
+    if (v) out = out.split(v).join('<redacted>');
+  }
+  return out;
+}
+
 // CPython int() syntax: surrounding whitespace, an optional sign,
 // single underscores between digits, and any Unicode decimal digit
 // (Nd ranges below are the code points whose digit value is 0; each
@@ -417,6 +458,17 @@ function parseFlagSegment(argv, start, ctx, mode) {
 }
 
 export function parseQuestArgs(argv) {
+  try {
+    return parseQuestArgsInner(argv);
+  } catch (err) {
+    if (err instanceof UsageError && err.detail != null) {
+      err.detail = redactCredentials(err.detail, credentialValues(argv));
+    }
+    throw err;
+  }
+}
+
+function parseQuestArgsInner(argv) {
   const globalScope = {
     value: GLOBAL_VALUE,
     bool: GLOBAL_BOOL,
@@ -644,9 +696,14 @@ export async function runQuest(argv, {
       return 0;
     }
     if (err instanceof UsageError) {
-      writeStderr(err.detail == null
+      // parseQuestArgs already scrubs argv credential values; also
+      // scrub a token supplied through the environment.
+      const detail = err.detail == null
+        ? null
+        : redactCredentials(err.detail, credentialValues(argv, [env.QUEST_SERVICE_TOKEN]));
+      writeStderr(detail == null
         ? `${err.usage}\n`
-        : `${err.usage}\n${err.prog}: error: ${err.detail}\n`);
+        : `${err.usage}\n${err.prog}: error: ${detail}\n`);
       return 2;
     }
     writeStderr(`${err.message}\n`);
@@ -677,11 +734,12 @@ export async function runQuest(argv, {
     }
     try {
       const result = await work(client);
-      writeStdout(`${JSON.stringify(result)}\n`);
+      // cli.py prints json.dumps(...): Python separators/escaping.
+      writeStdout(`${pythonJsonDumps(result)}\n`);
       return 0;
     } catch (err) {
       if (err instanceof QuestApiError) {
-        writeStdout(`${JSON.stringify({ code: err.code, message: err.message, field: err.field ?? null })}\n`);
+        writeStdout(`${pythonJsonDumps({ code: err.code, message: err.message, field: err.field ?? null })}\n`);
         return 1;
       }
       if (err instanceof QuestTransportError || err.transport) {

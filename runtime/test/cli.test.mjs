@@ -70,7 +70,8 @@ test('1 replay: objectives accept refusal carries argv, raw slash path, headers 
   const recorded = { status: 422, body: { code: 'not_handed_over', message: 'no', field: 'handed_over' } };
   const first = await runFixture(argv, recorded);
   assert.equal(first.code, 1);
-  assert.equal(first.stdout, '{"code":"not_handed_over","message":"no","field":"handed_over"}\n');
+  // Python cli.py prints json.dumps(result): ', ' / ': ' separators.
+  assert.equal(first.stdout, '{"code": "not_handed_over", "message": "no", "field": "handed_over"}\n');
   assert.equal(first.stderr, '');
   assert.equal(first.requests.length, 1);
   assert.equal(first.requests[0].method, 'POST');
@@ -120,10 +121,13 @@ test('2 result submission: stdin, --check fields, --input, --run override', asyn
     { status: 201, body: { run: 'r1', status: 'complete' } },
     { stdinText: JSON.stringify(valid) });
   assert.equal(submitted.code, 0, submitted.stderr);
-  assert.equal(submitted.stdout, '{"run":"r1","status":"complete"}\n');
+  assert.equal(submitted.stdout, '{"run": "r1", "status": "complete"}\n');
   assert.equal(submitted.requests[0].method, 'POST');
   assert.equal(pathOf(submitted.requests[0]), '/v1/runs/r1/result');
   assert.deepEqual(bodyOf(submitted.requests[0]), valid);
+  // client.py sends json.dumps(body): default separators, ASCII-escaped.
+  assert.equal(submitted.requests[0].body,
+    '{"schema": "agent-result/1", "run": "r1", "status": "complete", "summary": "ok"}');
   assert.deepEqual(submitted.requests[0].headers, {
     'Content-Type': 'application/json',
     Authorization: 'Bearer qs-run',
@@ -158,7 +162,7 @@ test('2 result submission: stdin, --check fields, --input, --run override', asyn
     { status: 409, body: { code: 'result_locked', message: 'locked', field: 'run' } },
     { stdinText: JSON.stringify(valid) });
   assert.equal(refused.code, 1);
-  assert.equal(refused.stdout, '{"code":"result_locked","message":"locked","field":"run"}\n');
+  assert.equal(refused.stdout, '{"code": "result_locked", "message": "locked", "field": "run"}\n');
   assert.equal(refused.stderr, '');
 });
 
@@ -267,6 +271,10 @@ test('5 body collection: flag mapping, --set parsing, special bodies', async () 
     title: 'T', body: 'b text', priority: 3, review_date: '2026-03-01',
     extra: { x: 1 }, flag: true, plain: 'mara', novalue: '',
   });
+  // Raw wire bytes are Python json.dumps(body): ', ' / ': ' separators.
+  assert.equal(req.body, '{"title": "T", "body": "b text", "priority": 3, '
+    + '"review_date": "2026-03-01", "extra": {"x": 1}, "flag": true, '
+    + '"plain": "mara", "novalue": ""}');
   req = await run([...tok, 'quests', 'create', '--leader', 'mara', '--goal', 'mara/G1',
     '--title', 'Q', '--done-when', 'when done', '--check-by', '2026-01-01']);
   assert.deepEqual(bodyOf(req), { goal_id: 'mara/G1', title: 'Q', done_when: 'when done', check_by: '2026-01-01' });
@@ -295,6 +303,14 @@ test('5 body collection: flag mapping, --set parsing, special bodies', async () 
   req = await run([...tok, 'focus', 'set', '--leader', 'mara', '--focus', 'q1', '--focus', 'q2']);
   assert.equal(req.method, 'PUT');
   assert.deepEqual(bodyOf(req), { focus: ['q1', 'q2'] });
+  // Python json.dumps defaults: ensure_ascii escapes non-ASCII as
+  // \uXXXX (astral characters as surrogate pairs), and floats use
+  // Python repr spelling (1e-07, not JS 1e-7).
+  req = await run([...tok, 'goals', 'create', '--leader', 'mara',
+    '--title', 'héllo 😀', '--set', 'note="café"', '--set', 'ratio=1.5', '--set', 'tiny=1e-07']);
+  assert.equal(req.body, '{"title": "h\\u00e9llo \\ud83d\\ude00", "note": "caf\\u00e9", '
+    + '"ratio": 1.5, "tiny": 1e-07}');
+  assert.deepEqual(bodyOf(req), { title: 'héllo 😀', note: 'café', ratio: 1.5, tiny: 1e-7 });
 });
 
 test('6 retry keys and If-Match: passthrough, auto-generation, GET/token suppression', async () => {
@@ -399,7 +415,14 @@ test('7 invalid flags and usage errors exit 2 with exact Python stderr and no re
     [['goals'], `usage: quest goals [-h] {list,create,change} ...\nquest goals: error: argument action: expected a command for goals (choose from 'list', 'create', 'change')\n`],
     [['--bogus'], unrecognized('--bogus')],
     [['goals', 'list', '--bogus', '--leader', 'mara'], unrecognized('--bogus')],
-    [['goals', 'list', '--leader', 'mara', '--token', SECRET], unrecognized(`--token ${SECRET}`)],
+    // Credential values never reach diagnostics, even where Python's
+    // argparse echoes an unrecognized --token at leaf/group level.
+    [['goals', 'list', '--leader', 'mara', '--token', SECRET], unrecognized('--token <redacted>')],
+    [['goals', 'list', '--leader', 'mara', `--token=${SECRET}`], unrecognized('--token=<redacted>')],
+    [['goals', 'list', '--leader', 'mara', `--tok=${SECRET}`], unrecognized('--tok=<redacted>')],
+    [['goals', 'list', '--leader', 'mara', '--token-file', '/tmp/token-path'], unrecognized('--token-file <redacted>')],
+    [['goals', '--token', SECRET, 'list', '--leader', 'mara'],
+      "usage: quest goals [-h] {list,create,change} ...\nquest goals: error: argument action: invalid choice: '<redacted>' (choose from 'list', 'create', 'change')\n"],
     [['goals', 'create', '--leader', 'mara', '--priority', 'banana'], `${GOALS_CREATE_USAGE}\nquest goals create: error: argument --priority: invalid int value: 'banana'\n`],
     [['goals', 'create', '--leader', 'mara', '--if-match', '1.5'], `${GOALS_CREATE_USAGE}\nquest goals create: error: argument --if-match: invalid int value: '1.5'\n`],
     [['events', 'list', '--after', 'soon'], `${EVENTS_LIST_USAGE}\nquest events list: error: argument --after: invalid int value: 'soon'\n`],
@@ -433,8 +456,9 @@ test('7 invalid flags and usage errors exit 2 with exact Python stderr and no re
     assert.equal(r.stderr, expectedStderr, JSON.stringify(argv));
     assert.equal(r.requests.length, 0, JSON.stringify(argv));
   }
-  // The --token case above follows Python (the flag's value is echoed as
-  // an unrecognized argument); it is a fixture-only synthetic value.
+  // The --token cases above redact the credential value (Python echoes
+  // it as an unrecognized argument); no credential material may appear
+  // in command output.
   // Accepted Python int spellings normalize to the same wire value.
   const spaced = await runFixture(
     ['--token', 'qs-write', 'goals', 'create', '--leader', 'mara', '--priority', ' 1_0 '],
@@ -488,7 +512,7 @@ test('9 bin subprocess against the Node fake service: success and field refusals
         ['--base-url', svc.baseUrl, '--token', 'qs-fixture-mara-read',
           'objectives', 'context', '--leader', 'mara', '--id', 'mara/O1']);
       assert.equal(ctx.status, 0, `${bin}: ${ctx.stdout} ${ctx.stderr}`);
-      assert.ok(ctx.stdout.includes('"id":"mara/O1"'), ctx.stdout);
+      assert.ok(ctx.stdout.includes('"id": "mara/O1"'), ctx.stdout);
     }
     // Field refusal: objective create without a title parses as a
     // documented 422 and lands on stdout with exit 1, stderr empty.

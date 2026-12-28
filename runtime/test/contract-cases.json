@@ -1584,7 +1584,7 @@
       "stdin": "",
       "expect": {
         "exit": 1,
-        "stdout": "{\"code\":\"unauthorized\",\"message\":\"missing or revoked token\",\"field\":\"Authorization\"}\n",
+        "stdout": "{\"code\": \"unauthorized\", \"message\": \"missing or revoked token\", \"field\": \"Authorization\"}\n",
         "stderr": ""
       }
     },
@@ -1604,7 +1604,7 @@
       "stdin": "",
       "expect": {
         "exit": 0,
-        "stdout": "{\"leader\":\"mara\",\"items\":[{\"id\":\"mara/G1\",\"leader\":\"mara\",\"title\":\"Ship the fixture robot\",\"why\":\"Prove the invented fixture workflow\",\"priority\":1,\"review_date\":\"2026-02-01\",\"state\":\"active\",\"banner\":\"fixture banner\",\"color\":\"teal\",\"version\":1,\"revision\":11},{\"id\":\"mara/G2\",\"leader\":\"mara\",\"title\":\"Keep a tidy fixture notebook\",\"why\":null,\"priority\":2,\"review_date\":null,\"state\":\"inactive\",\"banner\":null,\"color\":null,\"version\":1,\"revision\":12}],\"revision\":29}\n",
+        "stdout": "{\"leader\": \"mara\", \"items\": [{\"id\": \"mara/G1\", \"leader\": \"mara\", \"title\": \"Ship the fixture robot\", \"why\": \"Prove the invented fixture workflow\", \"priority\": 1, \"review_date\": \"2026-02-01\", \"state\": \"active\", \"banner\": \"fixture banner\", \"color\": \"teal\", \"version\": 1, \"revision\": 11}, {\"id\": \"mara/G2\", \"leader\": \"mara\", \"title\": \"Keep a tidy fixture notebook\", \"why\": null, \"priority\": 2, \"review_date\": null, \"state\": \"inactive\", \"banner\": null, \"color\": null, \"version\": 1, \"revision\": 12}], \"revision\": 29}\n",
         "stderr": ""
       }
     },
