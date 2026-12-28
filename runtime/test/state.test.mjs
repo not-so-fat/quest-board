@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startService } from '../src/harness.mjs';
-import { insertRoutineObjective, readable, canonicalJson, sha256Hex } from '../src/lifecycle.mjs';
+import { insertRoutineObjective, readable, canonicalJson, floatPathsFromJsonText, sha256Hex } from '../src/lifecycle.mjs';
 import { FixedClock } from '../src/clock.mjs';
 
 const CLOCK_ISO = '2026-01-15T12:00:00-08:00';
@@ -664,5 +664,65 @@ test('15 create_hash matches Python for integral floats (wire 1.0) and ints (wir
     assert.equal(createdInt.status, 201, JSON.stringify(createdInt.body));
     assert.equal(repo.getObjective('mara/RF4').extra.create_hash,
       sha256Hex('{"effort": 1, "form": "request", "id": "mara/RF4", "quest": "misc", "title": "Nested int request"}'));
+
+    // Cross-type replay is a different Python payload: float-created
+    // then int-submitted (and vice versa) must conflict, not replay.
+    // Python hashes 1 and 1.0 differently, so wire type governs.
+    const floatCreated = await rawPost('{"id":"mara/RF5","form":"request","title":"Cross type request","quest":"misc","effort":1.0}', 'rf5');
+    assert.equal(floatCreated.status, 201, JSON.stringify(floatCreated.body));
+    const revCross = repo.revision;
+    const floatSameReplay = await rawPost('{"id":"mara/RF5","form":"request","title":"Cross type request","quest":"misc","effort":1.0}', 'rf5-replay');
+    assert.equal(floatSameReplay.status, 200, JSON.stringify(floatSameReplay.body));
+    assert.equal(repo.revision, revCross);
+    const floatToInt = await rawPost('{"id":"mara/RF5","form":"request","title":"Cross type request","quest":"misc","effort":1}', 'rf5-int');
+    assertRefused(floatToInt, 409, 'payload_conflict', 'id');
+    assert.equal(repo.revision, revCross);
+    // Same Idempotency-Key with the other lexeme conflicts at the
+    // HTTP layer too (Python hashes the parsed body), never a
+    // cached 200.
+    const floatSameKeyInt = await rawPost('{"id":"mara/RF5","form":"request","title":"Cross type request","quest":"misc","effort":1}', 'rf5');
+    assertRefused(floatSameKeyInt, 409, 'payload_conflict', 'Idempotency-Key');
+    assert.equal(repo.revision, revCross);
+
+    const intCreated = await rawPost('{"id":"mara/RF6","form":"request","title":"Cross type int request","quest":"misc","effort":1}', 'rf6');
+    assert.equal(intCreated.status, 201, JSON.stringify(intCreated.body));
+    const revCross2 = repo.revision;
+    const intSameReplay = await rawPost('{"id":"mara/RF6","form":"request","title":"Cross type int request","quest":"misc","effort":1}', 'rf6-replay');
+    assert.equal(intSameReplay.status, 200, JSON.stringify(intSameReplay.body));
+    assert.equal(repo.revision, revCross2);
+    const intToFloat = await rawPost('{"id":"mara/RF6","form":"request","title":"Cross type int request","quest":"misc","effort":1.0}', 'rf6-float');
+    assertRefused(intToFloat, 409, 'payload_conflict', 'id');
+    assert.equal(repo.revision, revCross2);
+
+    // Nested numbers are wire-typed too.
+    const nestedCreated = await rawPost('{"id":"mara/RF7","form":"request","title":"Nested cross request","quest":"misc","meta":{"score":2.0}}', 'rf7');
+    assert.equal(nestedCreated.status, 201, JSON.stringify(nestedCreated.body));
+    const revCross3 = repo.revision;
+    const nestedCross = await rawPost('{"id":"mara/RF7","form":"request","title":"Nested cross request","quest":"misc","meta":{"score":2}}', 'rf7-int');
+    assertRefused(nestedCross, 409, 'payload_conflict', 'id');
+    assert.equal(repo.revision, revCross3);
+
+    // Seeded Python-stamped records: cross-type replay conflicts too.
+    const seededCross = await rawPost('{"id":"mara/RF1","form":"request","title":"Float effort request","quest":"misc","effort":1}', 'rf1-int');
+    assertRefused(seededCross, 409, 'payload_conflict', 'id');
+    const seededCross2 = await rawPost('{"id":"mara/RF2","form":"request","title":"Int effort request","quest":"misc","effort":1.0}', 'rf2-float');
+    // Same value, different lexeme: still a conflict.
+    assertRefused(seededCross2, 409, 'payload_conflict', 'id');
+
+    // Direct in-memory routine insert with explicit wire float paths:
+    // float-created replayed as int conflicts; same wire type replays.
+    const clock = new FixedClock(CLOCK_ISO);
+    const rbody = { id: 'mara/RF8', form: 'routine', title: 'Direct cross request', quest: 'misc', effort: 1 };
+    const floatPaths = floatPathsFromJsonText('{"effort":1.0}');
+    const [ds1, , dcreated1] = repo.atomic(() => insertRoutineObjective(repo, clock, 'mara', rbody, null, { floatPaths }));
+    assert.equal(ds1, 201);
+    assert.equal(dcreated1, true);
+    const [ds2, , dcreated2] = repo.atomic(() => insertRoutineObjective(repo, clock, 'mara', rbody, null, { floatPaths }));
+    assert.equal(ds2, 200);
+    assert.equal(dcreated2, false);
+    assert.throws(
+      () => repo.atomic(() => insertRoutineObjective(repo, clock, 'mara', rbody, null, { floatPaths: new Set() })),
+      (e) => e.status === 409 && e.code === 'payload_conflict' && e.field === 'id',
+    );
   } finally { await svc.close(); }
 });

@@ -232,17 +232,13 @@ function payloadHashFor(body, floatPaths) {
   return sha256Hex(canonicalJson(body, floatPaths ?? null));
 }
 
-// Every hash a previously stamped create_hash may legitimately
-// carry for this body: the wire-faithful one (when known), the
-// JS-number float rendering, and the int rendering Python writes
-// for int lexemes (and earlier Node stamps). Replay accepts any;
-// a different payload still conflicts.
-function createHashVariants(body, floatPaths) {
-  const variants = new Set();
-  if (floatPaths) variants.add(sha256Hex(canonicalJson(body, floatPaths)));
-  variants.add(sha256Hex(canonicalJson(body, null)));
-  variants.add(sha256Hex(canonicalJson(body, new Set())));
-  return variants;
+// The single hash a replay must match: the wire-faithful rendering
+// when floatPaths is known (1 and 1.0 are different Python payloads
+// and conflict), otherwise the JS-number float rendering that
+// payloadHashFor stamps for in-memory callers. Accepting any other
+// rendering would replay a payload Python rejects as conflicting.
+function createHashMatches(body, floatPaths, stored) {
+  return stored === payloadHashFor(body, floatPaths);
 }
 
 export function sha256Hex(text) {
@@ -414,7 +410,7 @@ export function insertRoutineObjective(repo, clock, leader, body, session, { val
     if (existing.leader !== leader) {
       throw err(404, 'not_found', 'objective not found', 'id');
     }
-    if (createHashVariants(body, floatPaths).has(existing.extra?.create_hash)) return [200, existing, false];
+    if (createHashMatches(body, floatPaths, existing.extra?.create_hash)) return [200, existing, false];
     throw err(409, 'payload_conflict', 'id already exists with a different payload', 'id');
   }
   const rec = baseObjective(leader, body, givenId, session);
@@ -518,7 +514,7 @@ export function createServeLifecycleHandlers(repo, clock) {
       if (existing.leader !== leader) {
         throw err(404, 'not_found', 'objective not found', 'id');
       }
-      if (createHashVariants(canonicalBody, floatPaths).has(existing.extra?.create_hash)) return [200, clean(existing), {}];
+      if (createHashMatches(canonicalBody, floatPaths, existing.extra?.create_hash)) return [200, clean(existing), {}];
       throw err(409, 'payload_conflict', 'id already exists with a different payload', 'id');
     }
     if (quest !== 'misc') {

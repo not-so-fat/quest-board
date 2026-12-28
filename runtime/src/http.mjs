@@ -11,7 +11,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
-import { floatPathsFromJsonText } from './lifecycle.mjs';
+import { canonicalJson, floatPathsFromJsonText } from './lifecycle.mjs';
 import { SchemaValidator } from './validation.mjs';
 
 export const OBJECTIVE_OPS = new Set([
@@ -112,11 +112,12 @@ function resolveEntityVersion(repo, opid, params) {
   return null;
 }
 
-function stableStringify(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+// Python json.dumps(body, sort_keys=True) hash input, wire-typed:
+// 1 and 1.0 hash differently, as in http_api.py, so an
+// Idempotency-Key replay with the other lexeme conflicts instead
+// of returning the cached response.
+function stableStringify(value, floatPaths = null) {
+  return canonicalJson(value ?? {}, floatPaths);
 }
 
 export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' }) {
@@ -182,7 +183,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
     const isWrite = method !== 'GET';
     const idemKey = headers['idempotency-key'];
-    const bodyHash = createHash('sha256').update(stableStringify(body ?? {})).digest('hex');
+    const bodyHash = createHash('sha256').update(stableStringify(body ?? {}, floatPaths)).digest('hex');
     let idemScope = null;
     if (isWrite) {
       if (!idemKey) {
