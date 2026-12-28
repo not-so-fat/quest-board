@@ -3,8 +3,12 @@
 // Implemented here (frozen boundary, NOT-1650): the repository
 // projection reads and the simple goal/quest/token/import/signal
 // writes, ported from FakeHandlers in http_api.py — these carry no
-// lifecycle rules. Fake-mode objective create/update are the
-// FakeHandlers ports (they stamp the token session and emit the
+// lifecycle rules. Serve-mode imports/tokens are the
+// ServiceHandlers ports (NOT-1654): staged normalization, report
+// and atomic activation live in import-staging.mjs plus the
+// import handlers below; tokens keep the shared FakeHandlers
+// create/revoke semantics in both modes. Fake-mode objective
+// create/update are the FakeHandlers ports (they stamp the token session and emit the
 // created/updated event); in serve mode they stay explicit
 // notImplementedHandler stubs until the serve lifecycle port lands,
 // as do the remaining objective transitions, attempts, settlement
@@ -27,6 +31,9 @@ import { randomBytes } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 import { notImplementedHandler } from './registry.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
+import {
+  actionClassesFromDoc, importObjective, pythonJsonDumpsSorted, stageImport,
+} from './import-staging.mjs';
 
 export const STUB_OPERATIONS = Object.freeze([
   'acceptAttempt', 'acceptObjective', 'addEvidence', 'answerObjective',
@@ -299,11 +306,15 @@ function serveBoard(repo, clock, leader, etag) {
   });
 }
 
-export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
+export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) {
   if (!['fake', 'serve'].includes(mode)) {
     throw new Error(`createHandlers: unknown mode ${mode} (expected fake|serve)`);
   }
   const serve = mode === 'serve';
+  // Import staging derives its action_class allowlist from the
+  // OpenAPI document (service.py reads it from OPENAPI), so a
+  // documented enum change moves staging with it.
+  const actionClasses = actionClassesFromDoc(doc);
   const appendEvent = (type, leader, entityId, body = {}) =>
     repo.appendEvent({ type, leader, entity_id: entityId, at: clock.nowIso(), body });
 
@@ -731,25 +742,194 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
       repo.putToken({ ...tok, revoked: true });
       return [200, { id: tok.id, revoked: true }, {}];
     },
+    // ---- imports ----
+    // Serve mode is the ServiceHandlers port (service.py): staging
+    // normalizes and reports, activation exposes the whole batch in
+    // one transaction, abort changes nothing readable. Fake mode
+    // keeps the FakeHandlers surface (raw payload, plain state
+    // transitions) for boundary parity.
     createImport(ctx) {
       const body = ctx.body ?? {};
       const existing = repo.listImports().map((i) => i.id);
-      const rec = {
-        id: `imp-${nextNumbered(existing, 'imp-')}`, leader: body.leader ?? null,
-        state: 'draft', payload: body.payload ?? {}, counts: {}, version: 1, extra: {},
-      };
-      return [201, clean(repo.upsertImport(rec)), {}];
+      const iid = `imp-${nextNumbered(existing, 'imp-')}`;
+      if (!serve) {
+        const rec = {
+          id: iid, leader: body.leader ?? null,
+          state: 'draft', payload: body.payload ?? {}, counts: {}, version: 1, extra: {},
+        };
+        return [201, clean(repo.upsertImport(rec)), {}];
+      }
+      const leader = body.leader ?? null;
+      const payload = body.payload ?? {};
+      return repo.atomic(() => {
+        const { normalized, report, invalid, counts } = stageImport(
+          repo, payload, leader, { actionClasses },
+        );
+        const rec = {
+          id: iid, leader, state: 'draft', payload: normalized, counts, version: 1,
+          extra: {
+            original_bytes: pythonJsonDumpsSorted(payload),
+            report, invalid_ids: invalid,
+            leaders: Object.keys(normalized.leaders ?? {}).sort(),
+            history: [{ event: 'created', at: clock.nowIso() }],
+          },
+        };
+        const saved = repo.upsertImport(rec);
+        appendEvent('import.created', leader, iid, {
+          leaders: rec.extra.leaders, invalid_ids: invalid,
+        });
+        return [201, clean(saved), {}];
+      });
     },
     updateImport(ctx) {
-      return [200, clean(repo.upsertImport(importPatch(repo, ctx))), {}];
+      if (!serve) {
+        return [200, clean(repo.upsertImport(importPatch(repo, ctx))), {}];
+      }
+      const body = ctx.body ?? {};
+      return repo.atomic(() => {
+        const imp = repo.getImport(ctx.params.id);
+        if (!imp) throw new ApiError(404, 'not_found', 'import not found', 'id');
+        if (imp.state !== 'draft') {
+          throw new ApiError(409, 'validation_failed', 'only a draft import can be updated', 'state');
+        }
+        if (body.state !== undefined && body.state !== null && body.state !== 'draft') {
+          throw new ApiError(422, 'validation_failed', 'use activate/abort to change import state', 'state');
+        }
+        const rec = structuredClone(imp);
+        const extra = { ...(rec.extra ?? {}) };
+        if ('payload' in body) {
+          const { normalized, report, invalid, counts } = stageImport(
+            repo, body.payload || {}, rec.leader, { actionClasses },
+          );
+          rec.payload = normalized;
+          rec.counts = counts;
+          extra.original_bytes = pythonJsonDumpsSorted(body.payload);
+          extra.report = report;
+          extra.invalid_ids = invalid;
+          extra.leaders = Object.keys(normalized.leaders ?? {}).sort();
+        }
+        const history = [...(extra.history ?? [])];
+        history.push({ event: 'updated', at: clock.nowIso() });
+        extra.history = history;
+        rec.extra = extra;
+        const saved = repo.upsertImport(rec);
+        appendEvent('import.updated', rec.leader, rec.id);
+        return [200, clean(saved), {}];
+      });
     },
     getImport(ctx) {
       const imp = repo.getImport(ctx.params.id);
       if (!imp) throw new ApiError(404, 'not_found', 'import not found', 'id');
       return [200, clean(imp), {}];
     },
-    activateImport(ctx) { return importTransition(repo, ctx, 'active'); },
-    abortImport(ctx) { return importTransition(repo, ctx, 'aborted'); },
+    activateImport(ctx) {
+      if (!serve) return importTransition(repo, ctx, 'active');
+      return repo.atomic(() => {
+        const imp = repo.getImport(ctx.params.id);
+        if (!imp) throw new ApiError(404, 'not_found', 'import not found', 'id');
+        if (imp.state === 'active') return [200, clean(imp), {}];
+        if (imp.state === 'aborted') {
+          throw new ApiError(409, 'validation_failed', 'an aborted import cannot activate', 'state');
+        }
+        const invalid = (imp.extra ?? {}).invalid_ids ?? [];
+        if (invalid.length) {
+          throw new ApiError(422, 'validation_failed',
+            `invalid rows block activation: ${invalid.join(', ')}`, 'invalid_ids');
+        }
+        const getOr = (row, k, fallback) => (Object.prototype.hasOwnProperty.call(row, k) ? row[k] : fallback);
+        const leaders = imp.payload?.leaders ?? {};
+        for (const [leader, sections] of Object.entries(leaders)) {
+          for (const row of sections.goals ?? []) {
+            const rec = {
+              id: row.id, leader, title: getOr(row, 'title', ''),
+              why: row.why ?? null, priority: row.priority ?? null,
+              review_date: row.review_date ?? null,
+              state: getOr(row, 'state', 'active'), banner: row.banner ?? null,
+              color: row.color ?? null, version: 1, extra: {},
+            };
+            for (const [k, v] of Object.entries(row)) {
+              if (!GOAL_FIELDS.has(k)) rec.extra[k] = structuredClone(v);
+            }
+            repo.upsertGoal(rec);
+          }
+          for (const row of sections.quests ?? []) {
+            const rec = {
+              id: row.id, leader, goal_id: row.goal_id ?? null,
+              title: getOr(row, 'title', ''), summary: row.summary ?? null,
+              state: getOr(row, 'state', 'active'), done_when: row.done_when ?? null,
+              by: row.by ?? null, done: row.done ?? null, version: 1, extra: {},
+            };
+            for (const [k, v] of Object.entries(row)) {
+              if (!QUEST_FIELDS.has(k)) rec.extra[k] = structuredClone(v);
+            }
+            repo.upsertQuest(rec);
+          }
+          for (const row of sections.objectives ?? []) {
+            repo.upsertObjective(importObjective(leader, row));
+          }
+          const focus = sections.focus;
+          if (Array.isArray(focus)) {
+            const valid = [];
+            const diagnostics = [];
+            for (const qid of focus) {
+              const q = repo.getQuest(qid ?? '');
+              if (!q || q.leader !== leader) {
+                diagnostics.push({ quest: qid, code: 'invalid_quest', message: 'not a quest of this leader' });
+              } else if (q.state === 'done') {
+                diagnostics.push({ quest: qid, code: 'closed_quest', message: 'focus quest is closed' });
+              } else if (q.state !== 'active') {
+                diagnostics.push({ quest: qid, code: 'invalid_quest', message: 'focus quest is not active' });
+              } else if (valid.includes(qid)) {
+                diagnostics.push({ quest: qid, code: 'validation_failed', message: 'duplicate focus entry' });
+              } else {
+                valid.push(qid);
+              }
+            }
+            if (focus.length > 3) {
+              diagnostics.push({ quest: null, code: 'validation_failed', message: 'focus holds at most three quests' });
+            }
+            repo.setFocus(leader, valid.slice(0, 3));
+            const prev = repo.getSetting('focus_history', leader) ?? {};
+            repo.putSetting('focus_history', leader, {
+              leader,
+              history: [...(prev.history ?? [])],
+              diagnostics,
+            });
+          }
+        }
+        const rec = structuredClone(imp);
+        rec.state = 'active';
+        const extra = { ...(rec.extra ?? {}) };
+        const history = [...(extra.history ?? [])];
+        history.push({ event: 'activated', at: clock.nowIso(), counts: imp.counts ?? {} });
+        extra.history = history;
+        rec.extra = extra;
+        const saved = repo.upsertImport(rec);
+        appendEvent('import.activated', imp.leader, imp.id, { counts: imp.counts ?? {} });
+        return [200, clean(saved), {}];
+      });
+    },
+    abortImport(ctx) {
+      if (!serve) return importTransition(repo, ctx, 'aborted');
+      return repo.atomic(() => {
+        const imp = repo.getImport(ctx.params.id);
+        if (!imp) throw new ApiError(404, 'not_found', 'import not found', 'id');
+        if (imp.state === 'active') {
+          throw new ApiError(409, 'validation_failed', 'an active import cannot be aborted', 'state');
+        }
+        if (imp.state === 'aborted') return [200, clean(imp), {}];
+        const rec = structuredClone(imp);
+        rec.state = 'aborted';
+        const extra = { ...(rec.extra ?? {}) };
+        const history = [...(extra.history ?? [])];
+        history.push({ event: 'aborted', at: clock.nowIso() });
+        extra.history = history;
+        rec.extra = extra;
+        const saved = repo.upsertImport(rec);
+        appendEvent('import.aborted', imp.leader, imp.id);
+        return [200, clean(saved), {}];
+      });
+    },
   };
 
   function importPatch(repo_, ctx) {

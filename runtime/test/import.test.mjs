@@ -468,7 +468,12 @@ test('8 abort leaves every read unchanged; state guards refuse update/activate/a
       ]) {
         const res = await call(svc, method, path, { token });
         assert.equal(res.status, 200, `${name}: ${JSON.stringify(res.body)}`);
-        reads[name] = res.body;
+        // The envelope revision is the global commit counter: the
+        // import record + its event legitimately move it. Every
+        // record read must otherwise be identical.
+        const body = structuredClone(res.body);
+        delete body.revision;
+        reads[name] = body;
       }
       reads.attempts = svc.repo.listAttempts();
       reads.claims = svc.repo.listClaims();
@@ -548,7 +553,7 @@ test('9 mixed legacy fixture with active attempts and claims activates atomicall
     const payload = {
       leaders: {
         mara: {
-          goals: [{ id: 'mara/G9', name: 'Legacy mixed goal', status: 'paused' }],
+          goals: [{ id: 'mara/G9', name: 'Legacy mixed goal', state: 'paused' }],
           quests: [{
             id: 'mara/G9/Q1', name: 'Legacy mixed quest', goal: 'mara/G9',
             status: 'active', doneWhen: 'legacy quest done when',

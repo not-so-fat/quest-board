@@ -76,7 +76,7 @@ export function loadFixtureFile(repo, path) {
 export function makeService({ repo = new MemoryRepository(), clock = new FixedClock(FIXED_NOW), doc = null, mode = 'fake' } = {}) {
   const openapi = doc ?? loadOpenApi(OPENAPI_PATH);
   const registry = new HandlerRegistry(openapi);
-  registerHandlers(registry, repo, clock, { mode });
+  registerHandlers(registry, repo, clock, { mode, doc: openapi });
   const server = createServiceServer({ repo, clock, registry, doc: openapi, mode });
   return { repo, clock, registry, server, doc: openapi, mode };
 }
