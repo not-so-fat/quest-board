@@ -49,9 +49,13 @@ function parseArgs(argv) {
       if (value == null || value.startsWith('--')) throw new Error(`argument --${name}: expected one argument`);
       i += 1;
       if (INT_FLAGS.has(name)) {
-        const num = Number(value);
-        if (!Number.isInteger(num)) throw new Error(`argument --${name}: invalid int value: '${value}'`);
-        flags[name] = num;
+        // Python argparse int is arbitrary precision; parse the
+        // lexeme wire-faithfully so integers beyond
+        // Number.MAX_SAFE_INTEGER keep their exact digits (BigInt)
+        // instead of collapsing to a neighbouring Number.
+        const trimmed = value.trim();
+        if (!/^-?\d+$/.test(trimmed)) throw new Error(`argument --${name}: invalid int value: '${value}'`);
+        flags[name] = parseJsonText(trimmed);
       } else if (LIST_FLAGS.has(name)) (flags[name] ??= []).push(value);
       else flags[name] = value;
       continue;
@@ -59,6 +63,31 @@ function parseArgs(argv) {
     throw new Error(`unrecognized arguments: --${name}`);
   }
   return { positionals, flags };
+}
+
+// --set values are parsed with json.loads in Python and dumped
+// back, so a float lexeme (effort=1.0) stays a float on the wire
+// and nested floats keep their type. A JS Number cannot tell 1.0
+// from 1, so collectBody records the raw JSON segment of every
+// successfully parsed --set value under a symbol key (invisible
+// to JSON serialization of the body as a whole, to Object.keys
+// and to structuredClone) and stringifyWireBody splices those
+// segments verbatim — exactly the text Python's json.loads would
+// have re-dumped with the wire type intact. A segment Python
+// would also accept (duplicate keys inside the value included)
+// reaches the server raw, where json semantics apply there too.
+export const RAW_SET_SEGMENTS = Symbol('questRawSetSegments');
+
+function stringifyWireBody(body) {
+  const segments = body?.[RAW_SET_SEGMENTS];
+  if (!segments) return stringifyJson(body);
+  const parts = [];
+  for (const key of Object.keys(body)) {
+    const value = body[key];
+    if (segments[key] !== undefined) parts.push(`${JSON.stringify(key)}:${segments[key]}`);
+    else if (value !== undefined) parts.push(`${JSON.stringify(key)}:${stringifyJson(value)}`);
+  }
+  return `{${parts.join(',')}}`;
 }
 
 function collectBody(flags, group, action) {
@@ -74,11 +103,18 @@ function collectBody(flags, group, action) {
   if (group === 'tokens' && action === 'create' && flags['token-run']) body.run = flags['token-run'];
   if (flags.focus?.length) body.focus = [...flags.focus];
   for (const scope of flags.scope ?? []) (body.scopes ??= []).push(scope);
+  const rawSegments = {};
   for (const item of flags.set ?? []) {
     const eq = item.indexOf('=');
     const key = item.slice(0, eq);
     const raw = item.slice(eq + 1);
-    try { body[key] = parseJsonText(raw); } catch { body[key] = raw; }
+    try {
+      body[key] = parseJsonText(raw);
+      rawSegments[key] = raw;
+    } catch { body[key] = raw; delete rawSegments[key]; }
+  }
+  if (Object.keys(rawSegments).length) {
+    Object.defineProperty(body, RAW_SET_SEGMENTS, { value: rawSegments });
   }
   if (flags['if-match'] != null) body._ifMatch = flags['if-match'];
   return body;
@@ -151,7 +187,7 @@ async function callApi({ baseUrl, token, method, path, body, flags, fetchImpl })
   let res;
   try {
     res = await fetchImpl(`${baseUrl}${path}`, {
-      method, headers, body: body == null ? undefined : stringifyJson(body),
+      method, headers, body: body == null ? undefined : stringifyWireBody(body),
     });
   } catch (err) {
     const wrapped = new Error(err?.cause?.message ?? err?.message ?? String(err));

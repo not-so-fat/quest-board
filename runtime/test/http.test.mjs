@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { seedTwoLeaders, startService, TWO_LEADERS_PATH } from '../src/harness.mjs';
+import { runCli, seedTwoLeaders, startService, TWO_LEADERS_PATH } from '../src/harness.mjs';
 
 const WRITE = 'qs-fixture-mara-write';
 const WRITE_NOSESSION = 'qs-fixture-mara-write-nosession';
@@ -605,4 +605,148 @@ test('12 serve mode rejects every fake control and records nothing', async (t) =
   assert.equal(goals.status, 200, JSON.stringify(goals.body));
   assert.equal(goals.body.items.length, 2);
   assert.deepEqual(svc.server.fakeRequests, [], 'serve mode never records');
+});
+
+test('13 raw duplicate keys and unsafe integers keep wire identity through the harness (serve + fake)', async (t) => {
+  // Reviewer surface: raw JSON text sent through the harness
+  // request() rawBody option. Python json.loads is last-wins for
+  // duplicate keys and keeps integers exact at any magnitude, so a
+  // float-created objective must conflict (409 payload_conflict) —
+  // by create hash under a fresh key and by cached response under
+  // the same key — when the final duplicate value is the int 1,
+  // and neighbour integers ...92/...93 must never replay as one.
+  const dup = (id, title) => `"id":"${id}","form":"request","title":"${title}","quest":"misc"`;
+  const raw = (svc, text, key) => svc.request('POST', '/v1/leaders/mara/objectives', {
+    token: REQUEST, rawBody: text, headers: { 'Idempotency-Key': key },
+  });
+
+  const svc = await startService({ mode: 'serve' });
+  t.after(() => svc.close());
+  seedTwoLeaders(svc.repo);
+
+  const created = await raw(svc, `{${dup('mara/RH1', 'Harness dup request')},"effort":1.0}`, 'rh1');
+  assert.equal(created.status, 201, created.text);
+  const rev = svc.repo.revision;
+  const dupFresh = await raw(svc, `{${dup('mara/RH1', 'Harness dup request')},"effort":1.0,"effort":1}`, 'rh1-dup');
+  assert.equal(dupFresh.status, 409, dupFresh.text);
+  assert.equal(dupFresh.body.code, 'payload_conflict');
+  assert.equal(dupFresh.body.field, 'id');
+  assert.equal(svc.repo.revision, rev, 'duplicate-key conflict must not write');
+  const dupSameKey = await raw(svc, `{${dup('mara/RH1', 'Harness dup request')},"effort":1.0,"effort":1}`, 'rh1');
+  assert.equal(dupSameKey.status, 409, dupSameKey.text);
+  assert.equal(dupSameKey.body.code, 'payload_conflict');
+  assert.equal(dupSameKey.body.field, 'Idempotency-Key');
+  assert.equal(svc.repo.revision, rev);
+  const floatReplay = await raw(svc, `{${dup('mara/RH1', 'Harness dup request')},"effort":1.0}`, 'rh1-replay');
+  assert.equal(floatReplay.status, 200, floatReplay.text);
+
+  const big92 = await raw(svc, `{${dup('mara/RH2', 'Harness big request')},"effort":9007199254740992}`, 'rh2');
+  assert.equal(big92.status, 201, big92.text);
+  const revBig = svc.repo.revision;
+  const big93Fresh = await raw(svc, `{${dup('mara/RH2', 'Harness big request')},"effort":9007199254740993}`, 'rh2-next');
+  assert.equal(big93Fresh.status, 409, big93Fresh.text);
+  assert.equal(big93Fresh.body.field, 'id');
+  const big93SameKey = await raw(svc, `{${dup('mara/RH2', 'Harness big request')},"effort":9007199254740993}`, 'rh2');
+  assert.equal(big93SameKey.status, 409, big93SameKey.text);
+  assert.equal(big93SameKey.body.field, 'Idempotency-Key');
+  assert.equal(svc.repo.revision, revBig);
+  assert.equal((await raw(svc, `{${dup('mara/RH2', 'Harness big request')},"effort":9007199254740992}`, 'rh2-replay')).status, 200);
+
+  // The exact digits are the persisted value, not only the hash,
+  // whether the digits arrive as raw text or as a BigInt body the
+  // harness serializes.
+  const big93 = await raw(svc, `{${dup('mara/RH3', 'Harness big exact request')},"effort":9007199254740993}`, 'rh3');
+  assert.equal(big93.status, 201, big93.text);
+  assert.ok(big93.text.includes('"effort":9007199254740993'), big93.text);
+  assert.equal(svc.repo.getObjective('mara/RH3').extra.effort, 9007199254740993n);
+  const viaBody = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    token: REQUEST,
+    body: { id: 'mara/RH4', form: 'request', title: 'Harness bigint body', quest: 'misc', effort: 9007199254740993n },
+    headers: { 'Idempotency-Key': 'rh4' },
+  });
+  assert.equal(viaBody.status, 201, viaBody.text);
+  assert.ok(viaBody.text.includes('"effort":9007199254740993'), viaBody.text);
+  const neighbour = await raw(svc, `{${dup('mara/RH4', 'Harness bigint body')},"effort":9007199254740992}`, 'rh4-next');
+  assert.equal(neighbour.status, 409, neighbour.text);
+  assert.equal(neighbour.body.field, 'id');
+
+  // Fake mode shares the HTTP idempotency layer: the same key with
+  // a duplicate-key/neighbour body conflicts instead of replaying
+  // the cached response (Python hashes the parsed body). A fresh
+  // key creates a new objective, as in Python's FakeHandlers.
+  const fake = await startService({ mode: 'fake' });
+  t.after(() => fake.close());
+  seedTwoLeaders(fake.repo);
+  assert.equal((await raw(fake, `{${dup('mara/RH1', 'Harness dup request')},"effort":1.0}`, 'fh1')).status, 201);
+  const fakeDup = await raw(fake, `{${dup('mara/RH1', 'Harness dup request')},"effort":1.0,"effort":1}`, 'fh1');
+  assert.equal(fakeDup.status, 409, fakeDup.text);
+  assert.equal(fakeDup.body.code, 'payload_conflict');
+  assert.equal(fakeDup.body.field, 'Idempotency-Key');
+  assert.equal((await raw(fake, `{${dup('mara/RH2', 'Harness big request')},"effort":9007199254740992}`, 'fh2')).status, 201);
+  const fakeBig = await raw(fake, `{${dup('mara/RH2', 'Harness big request')},"effort":9007199254740993}`, 'fh2');
+  assert.equal(fakeBig.status, 409, fakeBig.text);
+  assert.equal(fakeBig.body.field, 'Idempotency-Key');
+});
+
+test('14 CLI --set preserves wire float and unsafe integer identity on create replay', async (t) => {
+  // Python's CLI parses --set values with json.loads and dumps
+  // them back, so effort=1.0 stays a float on the wire and a
+  // duplicate --set effort=1 wins as the int. Through the Node
+  // CLI the float creation must therefore conflict with the
+  // duplicate-key-shaped submission, and unsafe integers must
+  // keep their exact digits.
+  const svc = await startService({ mode: 'serve' });
+  t.after(() => svc.close());
+  seedTwoLeaders(svc.repo);
+  const cli = (args) => runCli('bin/quest.mjs', [
+    '--base-url', svc.baseUrl, '--token', REQUEST, 'objectives', 'create', '--leader', 'mara',
+    ...args,
+  ]);
+  const refuse = (res, field) => {
+    assert.equal(res.status, 1, `stdout: ${res.stdout} stderr: ${res.stderr}`);
+    assert.ok(res.stdout.includes('"code":"payload_conflict"'), res.stdout);
+    assert.ok(res.stdout.includes(`"field":"${field}"`), res.stdout);
+  };
+
+  const created = await cli([
+    '--form', 'request', '--title', 'CLI dup request',
+    '--set', 'id="mara/RC1"', '--set', 'quest="misc"', '--set', 'effort=1.0',
+    '--idempotency-key', 'rc1',
+  ]);
+  assert.equal(created.status, 0, `stdout: ${created.stdout} stderr: ${created.stderr}`);
+  const rev = svc.repo.revision;
+  refuse(await cli([
+    '--form', 'request', '--title', 'CLI dup request',
+    '--set', 'id="mara/RC1"', '--set', 'quest="misc"', '--set', 'effort=1.0', '--set', 'effort=1',
+    '--idempotency-key', 'rc1-dup',
+  ]), 'id');
+  assert.equal(svc.repo.revision, rev);
+  refuse(await cli([
+    '--form', 'request', '--title', 'CLI dup request',
+    '--set', 'id="mara/RC1"', '--set', 'quest="misc"', '--set', 'effort=1.0', '--set', 'effort=1',
+    '--idempotency-key', 'rc1',
+  ]), 'Idempotency-Key');
+  assert.equal(svc.repo.revision, rev);
+  const replay = await cli([
+    '--form', 'request', '--title', 'CLI dup request',
+    '--set', 'id="mara/RC1"', '--set', 'quest="misc"', '--set', 'effort=1.0',
+    '--idempotency-key', 'rc1-replay',
+  ]);
+  assert.equal(replay.status, 0, `stdout: ${replay.stdout} stderr: ${replay.stderr}`);
+
+  const big = await cli([
+    '--form', 'request', '--title', 'CLI big request',
+    '--set', 'id="mara/RC2"', '--set', 'quest="misc"', '--set', 'effort=9007199254740993',
+    '--idempotency-key', 'rc2',
+  ]);
+  assert.equal(big.status, 0, `stdout: ${big.stdout} stderr: ${big.stderr}`);
+  assert.ok(big.stdout.includes('"effort":9007199254740993'), big.stdout);
+  assert.equal(svc.repo.getObjective('mara/RC2').extra.effort, 9007199254740993n);
+  const revBig = svc.repo.revision;
+  refuse(await cli([
+    '--form', 'request', '--title', 'CLI big request',
+    '--set', 'id="mara/RC2"', '--set', 'quest="misc"', '--set', 'effort=9007199254740992',
+    '--idempotency-key', 'rc2-next',
+  ]), 'id');
+  assert.equal(svc.repo.revision, revBig);
 });
