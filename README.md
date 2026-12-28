@@ -92,6 +92,15 @@ optional `title` and `owner`, and `goals`. Each goal has `id`,
 `done`) and a `done` list. See the schema file and
 `tests/fixtures/snapshot.json` for the full shape.
 
+Objectives without a goal (`goal_id` null or the literal `"none"`)
+are not hidden: the quest service appends one snapshot-only bucket
+entry to `goals` — `id` `"none"`, `title` `"No goal"`, `unlinked:
+true`, empty `quests` — whose `objectives` (and `done` list) carry
+those rows with their `quest`, `status` and `ask` intact. The bucket
+exists only when such rows exist, no goal with that id exists in the
+store, and readers enumerate it exactly like a goal entry's
+objectives.
+
 ## Quest service contract and fake server
 
 `openapi/quest-service.openapi.json` is the contract for the quest

@@ -22,6 +22,10 @@
         "properties": {
           "id": {"type": "string", "minLength": 1},
           "title": {"type": "string", "minLength": 1},
+          "unlinked": {
+            "type": "boolean",
+            "description": "True only on the snapshot-only bucket (id 'none', title 'No goal') holding this leader's objectives that have no goal (goal_id null or literal 'none'). No such goal exists in the store; the bucket is appended only when unlinked objectives exist, and readers enumerate its objectives like any other entry's."
+          },
           "state": {"enum": ["active", "paused", "done"]},
           "priority": {"type": "integer"},
           "why": {"type": "string"},
