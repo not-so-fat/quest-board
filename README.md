@@ -7,6 +7,37 @@ tests. It never contains owner data — see "Public-repo rules" below.
 
 ## Install
 
+From npm (public, MIT; no account or private access needed):
+
+```sh
+npm install -g @not-so-fat/quest-board
+quest-board --version   # prints the pinned package version
+quest-board --help
+```
+
+The npm package is a thin entry point: it bundles the Python
+renderer in this repository at the matching version and its
+`quest-board` shim execs that bundled code. Prerequisites:
+
+- Node 18 or newer (runs the shim and performs the install), and
+- Python 3.10 or newer on `PATH` at run time. The renderer is
+  standard-library only, so no `pip`/`uv` install of quest-board
+  itself is needed for the npm path.
+- Set `QUEST_BOARD_PYTHON` to override Python discovery (for
+  example a `uv`-created venv interpreter). If no suitable Python
+  is found the shim exits with a message naming this prerequisite
+  instead of fetching anything.
+
+The npm tarball contains only the renderer (`src/quest_board/`),
+the shim and package metadata: no dependencies, no install hooks,
+no tests and no quest-service package, and the shim makes no
+network calls. `bash tests/tack-install.sh` packs the artifact,
+installs it offline into an empty home/cache, and proves
+`--help`, a synthetic snapshot render and loopback-only binding.
+See `docs/SECURITY-REVIEW.md` for the redacted release review.
+
+From Python tooling (uv/pip, unchanged from before the npm package):
+
 From a tagged release (version comes from the git tag):
 
 ```sh
@@ -199,6 +230,7 @@ quest ... routines fire --leader mara --id morning-check   # manual, separate
 
 ```sh
 bash tests/run.sh          # unit + live-board (python and node) + smokes
+bash tests/tack-install.sh # npm pack -> clean install -> synthetic render
 node --test tests/live-board.test.mjs
 ```
 
@@ -235,7 +267,12 @@ answers the fixture page. No other checkout is needed.
   (see `.github/scripts/reuse-check.sh`); anything else runs the suite.
 - Pushing a `v*` tag runs the suite, builds the package, verifies the
   built version matches the tag, and publishes a GitHub Release with
-  the sdist and wheel. Nothing is published to a package index.
+  the sdist and wheel. The tag workflow publishes nothing to a
+  package index; the public npm package
+  `@not-so-fat/quest-board` (MIT) is published by an operator from
+  the reviewed tarball after the checks in
+  `docs/SECURITY-REVIEW.md`, and downstream pins are bumped through
+  the existing release process at that point.
 
 ## Public-repo rules
 

@@ -215,6 +215,13 @@ else
   fail "clean-environment install"
 fi
 
+echo "== tack-install smoke (npm) =="
+if bash tests/tack-install.sh; then
+  ok "tack-install: clean npm install renders synthetic snapshot on loopback"
+else
+  fail "tack-install smoke"
+fi
+
 if [ "$fails" -ne 0 ]; then
   echo "run.sh: $fails failure(s)" >&2
   exit 1
