@@ -1,0 +1,132 @@
+{
+  "command": "core/leader/ledger-check.py --hook",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "done_check": "the owner confirms the outcome",
+        "done_tier": "owner",
+        "goal_id": "personal/G1",
+        "id": "title-source",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Orca runtime alternatives pilot",
+        "waiting_on": "none"
+      },
+      {
+        "action_class": "internal",
+        "goal_id": "personal/G1",
+        "id": "title-peer",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-side",
+        "status": "active",
+        "title": "Orca runtime alternatives",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": [
+        {
+          "id": "claude-rc:fixture-side",
+          "liveness": "live"
+        }
+      ]
+    }
+  },
+  "id": "R08-contrast-near-duplicate-title-warns",
+  "kind": "contrast",
+  "row": "R08",
+  "rule": "A near-duplicate title of a recent session's item warns.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/title-peer": {
+          "action_class": "internal",
+          "goal_id": "personal/G1",
+          "id": "title-peer",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-side",
+          "status": "active",
+          "title": "Orca runtime alternatives",
+          "waiting_on": "none"
+        },
+        "personal/title-source": {
+          "action_class": "internal",
+          "done_check": "the owner confirms the outcome",
+          "done_tier": "owner",
+          "goal_id": "personal/G1",
+          "id": "title-source",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Orca runtime alternatives pilot",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "denied": false
+    },
+    "warnings": [
+      "Ledger title-peer is owned by session claude-rc:fixture-side (active <time> PT). Confirm with the owner or redirect; add `Session-override: <reason>` to proceed silently."
+    ]
+  },
+  "when": {
+    "args": [],
+    "op": "hook",
+    "stdin": "Ledger: title-source\nYour goal: Orca runtime alternatives pilot, done when a note exists"
+  }
+}

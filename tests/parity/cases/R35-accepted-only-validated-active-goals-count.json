@@ -1,0 +1,126 @@
+{
+  "command": "core/leader/goal-brief.py goals",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      },
+      {
+        "confirmed": null,
+        "id": "G2",
+        "leader": "personal",
+        "priority": 2,
+        "quests": [],
+        "state": "active",
+        "title": "Unconfirmed goal",
+        "why": "not yet confirmed"
+      },
+      {
+        "confirmed": "2026-12-01",
+        "id": "G3",
+        "leader": "personal",
+        "priority": 3,
+        "quests": [],
+        "state": "paused",
+        "title": "Paused goal",
+        "why": "resting"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R35-accepted-only-validated-active-goals-count",
+  "kind": "accepted",
+  "row": "R35",
+  "rule": "Only validated active goals of the leader's own goal file count.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [],
+      "objectives": {}
+    },
+    "view": {
+      "focus": [],
+      "focus_errors": [],
+      "goals": [
+        {
+          "confirmed_on": "2026-12-01",
+          "id": "G1",
+          "priority": 1,
+          "quests": [
+            {
+              "by_on": "2026-12-30",
+              "done_on": null,
+              "done_when": "the first outcome exists",
+              "id": "Q1",
+              "ref": "personal/G1/Q1",
+              "state": "active"
+            },
+            {
+              "by_on": "2026-12-27",
+              "done_on": null,
+              "done_when": "the second outcome exists",
+              "id": "Q2",
+              "ref": "personal/G1/Q2",
+              "state": "active"
+            }
+          ],
+          "review_by": "2026-12-28",
+          "state": "active"
+        }
+      ],
+      "invalid": [
+        "G2",
+        "G3"
+      ],
+      "invalid_quests": [],
+      "status": "ok"
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [],
+    "op": "goals"
+  }
+}

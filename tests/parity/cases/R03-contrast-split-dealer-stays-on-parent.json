@@ -1,0 +1,126 @@
+{
+  "command": "core/leader/ledger-child.py <parent> <child>",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "dealer_issue": "dealer-issue-301",
+        "goal_id": "personal/G1",
+        "id": "parent-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Parent Item",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R03-contrast-split-dealer-stays-on-parent",
+  "kind": "contrast",
+  "row": "R03",
+  "rule": "Dealer builds stay on the parent unless named for transfer.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/child-item": {
+          "evidence": [],
+          "goal_id": "personal/G1",
+          "id": "child-item",
+          "keys": [],
+          "owner": "leader:personal",
+          "parent": "parent-item",
+          "quest": "personal/G1/Q1",
+          "raised_in": "claude-rc:fixture-main",
+          "reported": false,
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Plain follow-up work",
+          "waiting_on": "none"
+        },
+        "personal/parent-item": {
+          "action_class": "internal",
+          "dealer_issue": "dealer-issue-301",
+          "goal_id": "personal/G1",
+          "id": "parent-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Parent Item",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "stdout": [
+        "Ledger: child-item"
+      ]
+    },
+    "warnings": [
+      "created <tmp>/leaders/personal/ledger/child-item.md (quest personal/G1/Q1); record its run on this item, not on parent-item",
+      "add a short `label:` (verb + object, about 8 words / 50 characters)",
+      "add done_tier: and done_check: (the cheapest honest pass/fail check; see ledger/README.md)",
+      "ledger-child: warning: child-item has no action_class (missing action_class never auto-starts); set action_class: internal only for unrestricted independent work, or the fitting protected class (which needs owner approval)"
+    ]
+  },
+  "when": {
+    "args": [
+      "parent-item",
+      "child-item",
+      "--title",
+      "Plain follow-up work"
+    ],
+    "op": "create-child"
+  }
+}

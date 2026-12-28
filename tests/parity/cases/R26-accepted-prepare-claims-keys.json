@@ -1,0 +1,136 @@
+{
+  "command": "core/leader/quest-admission.py prepare",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "goal_id": "personal/G1",
+        "id": "keyed-item",
+        "keys": [
+          "deploy:fixture"
+        ],
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Keyed Item",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R26-accepted-prepare-claims-keys",
+  "kind": "accepted",
+  "row": "R26",
+  "rule": "prepare rechecks eligibility and claims the item's keys on the receipt.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [
+        {
+          "attempt_id": "quest-<attempt>",
+          "goal_id": "personal/G1",
+          "keys": [
+            "deploy:fixture",
+            "task:personal/keyed-item"
+          ],
+          "leader": "personal",
+          "runtime": "codex",
+          "session": "claude-rc:fixture-main",
+          "slot": "codex",
+          "state": "pending",
+          "task_id": "personal/keyed-item"
+        }
+      ],
+      "objectives": {
+        "personal/keyed-item": {
+          "action_class": "internal",
+          "goal_id": "personal/G1",
+          "id": "keyed-item",
+          "keys": [
+            "deploy:fixture"
+          ],
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Keyed Item",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "prepare": {
+        "action_class": "internal",
+        "attempt_id": "quest-<attempt>",
+        "dispatchable": true,
+        "goal_id": "personal/G1",
+        "keys": [
+          "deploy:fixture",
+          "task:personal/keyed-item"
+        ],
+        "runtime": "codex",
+        "session": "claude-rc:fixture-main",
+        "slot": "codex",
+        "state": "pending",
+        "task_id": "personal/keyed-item"
+      }
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [
+      "personal/keyed-item",
+      "--runtime",
+      "codex"
+    ],
+    "op": "prepare"
+  }
+}

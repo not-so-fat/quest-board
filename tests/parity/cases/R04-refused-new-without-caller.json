@@ -1,0 +1,83 @@
+{
+  "command": "core/leader/ledger-child.py --new",
+  "given": {
+    "caller": {
+      "is_main": false,
+      "leader": "personal",
+      "session": null
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R04-refused-new-without-caller",
+  "kind": "refused",
+  "row": "R04",
+  "rule": "With no identifiable caller chat, creation refuses.",
+  "then": {
+    "accepted": false,
+    "refusal": "ledger-child: cannot identify the calling chat: pass --session <runtime>:<id> (or run from the chat's own environment); nothing was created",
+    "state_after": {
+      "attempts": [],
+      "objectives": {}
+    },
+    "view": {
+      "stdout": []
+    },
+    "warnings": [
+      "ledger-child: cannot identify the calling chat: pass --session <runtime>:<id> (or run from the chat's own environment); nothing was created"
+    ]
+  },
+  "when": {
+    "args": [
+      "--new",
+      "orphan-new",
+      "--title",
+      "Callerless deliverable",
+      "--goal",
+      "personal/G1",
+      "--quest",
+      "personal/G1/Q1"
+    ],
+    "op": "create-new"
+  }
+}

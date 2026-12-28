@@ -137,6 +137,16 @@ bash tests/run.sh          # unit + live-board (python and node) + smokes
 node --test tests/live-board.test.mjs
 ```
 
+`tests/run.sh` includes the parity replay (NOT-1609): the agent-box
+behavior cases vendored under `tests/parity/cases/` (pinned in
+`tests/parity/source.json`, refreshable with
+`bash tests/parity/refresh.sh <agent-box-commit>`) are replayed
+against the real service on the SQLite store by
+`tests/parity/replay.py`, with refusal/warning translation in
+`tests/parity/mapping.json`. The replay lists every rule row with its
+case counts and fails naming any case that differs, is skipped, or has
+no mapping; `tests/parity/accepted-differences.json` stays empty.
+
 Runs the unit tests on an invented-owner fixture snapshot, the
 live-board tests (a temporary `quest-service fake` seeded with
 >=150 objectives: ten timed full page loads, revision agreement

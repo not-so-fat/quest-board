@@ -1,0 +1,107 @@
+{
+  "command": "core/leader/ledger-check.py --hook",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "done_check": "the owner confirms the outcome",
+        "done_tier": "owner",
+        "goal_id": "personal/G1",
+        "id": "peer-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-side",
+        "status": "active",
+        "title": "Finish the peer work",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": [
+        {
+          "id": "claude-rc:fixture-side",
+          "liveness": "live"
+        }
+      ]
+    }
+  },
+  "id": "R08-accepted-session-override-silences-warning",
+  "kind": "accepted",
+  "row": "R08",
+  "rule": "Session-override with a reason proceeds silently.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/peer-item": {
+          "action_class": "internal",
+          "done_check": "the owner confirms the outcome",
+          "done_tier": "owner",
+          "goal_id": "personal/G1",
+          "id": "peer-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-side",
+          "status": "active",
+          "title": "Finish the peer work",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "stdout": []
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [],
+    "op": "hook",
+    "stdin": "Ledger: peer-item\nYour goal: Finish the peer work, done when the owner confirms\nSession-override: the peer session asked main to dispatch this"
+  }
+}

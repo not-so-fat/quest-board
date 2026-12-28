@@ -1,0 +1,7 @@
+{
+  "source": "https://github.com/not-so-fat/agent-box",
+  "path": "tests/parity/cases",
+  "commit": "f5e1b20a44b6ca4e375ee46b28cc4a1165f37595",
+  "format": "quest-parity/1",
+  "note": "Vendored verbatim by tests/parity/refresh.sh. Do not edit cases here; fix the service or the replay mapping instead."
+}

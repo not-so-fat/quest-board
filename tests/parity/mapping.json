@@ -1,0 +1,244 @@
+{
+  "version": "quest-parity-mapping/1",
+  "purpose": "Translates agent-box command outcomes (texts) to quest-service error codes and warning categories for tests/parity/replay.py. Patterns are regexes matched in order; first match wins. A refusal text with no matching pattern fails the replay by name.",
+  "refusals": [
+    {
+      "pattern": "does not resolve to a quest of an active goal",
+      "code": "invalid_quest"
+    },
+    {
+      "pattern": "belongs to another leader than owner",
+      "code": "invalid_quest"
+    },
+    {
+      "pattern": "is not under goal_id",
+      "code": "invalid_quest"
+    },
+    {
+      "pattern": "missing goal_id",
+      "code": "invalid_quest"
+    },
+    {
+      "pattern": "missing quest, so it would not show",
+      "code": "invalid_quest"
+    },
+    {
+      "pattern": "goal_id: none needs a body line",
+      "code": "validation_failed"
+    },
+    {
+      "pattern": "is closed \\(state: done",
+      "code": "closed_quest"
+    },
+    {
+      "pattern": "already exists; choose another child ID",
+      "code": "payload_conflict"
+    },
+    {
+      "pattern": "already exists with different content",
+      "code": "payload_conflict"
+    },
+    {
+      "pattern": "split work only from an open or done item",
+      "code": "canceled_anchor"
+    },
+    {
+      "pattern": "cannot identify the calling chat",
+      "code": "session_required"
+    },
+    {
+      "pattern": "is not among the ranked eligible candidates",
+      "codes": [
+        "other_session",
+        "on_hold",
+        "closed_quest",
+        "invalid_quest",
+        "not_auto_startable",
+        "blocked_dependency",
+        "attempt_unresolved",
+        "key_conflict"
+      ]
+    },
+    {
+      "pattern": "Link the conflicting item and tell the owner",
+      "code": "key_conflict"
+    },
+    {
+      "pattern": "^<home>/leaders/\\S+ \\| owner=leader:",
+      "code": "key_conflict"
+    },
+    {
+      "pattern": "missing check_by",
+      "code": "check_by_required"
+    },
+    {
+      "pattern": "needs a concrete ask",
+      "code": "ask_required"
+    },
+    {
+      "pattern": "status hold needs waiting_on: none",
+      "code": "validation_failed"
+    },
+    {
+      "pattern": "ask is still set but",
+      "code": "stale_ask"
+    },
+    {
+      "pattern": "proposal_ids must be a list of unique",
+      "code": "proposal_ids_invalid"
+    },
+    {
+      "pattern": "ask must list every proposal_ids",
+      "code": "proposal_ids_invalid"
+    },
+    {
+      "pattern": "close with proactive-check.py record",
+      "code": "direct_close"
+    },
+    {
+      "pattern": "use a JSON object of mutable fields",
+      "code": "immutable_field"
+    },
+    {
+      "pattern": "attempt receipt is expired",
+      "code": "attempt_expired"
+    },
+    {
+      "pattern": "commit requires a run acknowledged",
+      "code": "attempt_not_accepted"
+    },
+    {
+      "pattern": "new starts stopped",
+      "code": "auto_start_stopped"
+    },
+    {
+      "pattern": "inconclusive: Deck did not report",
+      "code": "not_found"
+    },
+    {
+      "pattern": "is not the item's latest run",
+      "code": "not_latest_run"
+    },
+    {
+      "pattern": "expected exactly one agent-result block",
+      "codes": [
+        "result_invalid",
+        "validation_failed"
+      ]
+    },
+    {
+      "pattern": "agent-result: field 'run' is",
+      "codes": [
+        "result_invalid",
+        "validation_failed"
+      ]
+    },
+    {
+      "pattern": "agent-result unverified",
+      "codes": [
+        "result_invalid",
+        "validation_failed"
+      ]
+    },
+    {
+      "pattern": "agent-result verified",
+      "codes": [
+        "result_invalid",
+        "validation_failed"
+      ]
+    },
+    {
+      "pattern": "merged check names no ticket",
+      "code": "merged_check_unresolvable"
+    }
+  ],
+  "case_overrides": {
+    "R07-refused-prepare-other-sessions-item": "other_session",
+    "R19-refused-prepare-held-misc": "on_hold"
+  },
+  "warnings": [
+    {
+      "pattern": "add a short `?label",
+      "category": "missing_label"
+    },
+    {
+      "pattern": "add done_tier",
+      "category": "missing_done_check"
+    },
+    {
+      "pattern": "no action_class",
+      "category": "missing_action_class"
+    },
+    {
+      "pattern": "ask is a question",
+      "category": "ask_question"
+    },
+    {
+      "pattern": "^done-check missing:",
+      "category": "done_check_missing"
+    },
+    {
+      "pattern": "^done-check invalid:",
+      "category": "done_check_invalid"
+    },
+    {
+      "pattern": "^unverified:",
+      "category": "unverified_claim"
+    },
+    {
+      "pattern": "is owned by session .*Confirm with the owner",
+      "category": "other_session_live"
+    },
+    {
+      "pattern": "Ledger override recorded in this brief",
+      "category": "key_override_recorded"
+    },
+    {
+      "pattern": "transferred Dealer build",
+      "category": "dealer_transferred"
+    },
+    {
+      "pattern": "^created <tmp>/",
+      "category": "file_created"
+    }
+  ],
+  "ops": {
+    "validate": "Seed via import, then POST /update {} per given objective (merged-record validation).",
+    "create-new": "POST /objectives form=new with explicit id from --new.",
+    "create-child": "POST /objectives form=child with explicit id, parent and optional dealer_issue.",
+    "update": "POST /update for --fields, /evidence for --evidence, /answer for --answer.",
+    "prepare": "POST /objectives/{id}/attempts {runtime} (automatic admission).",
+    "attempt-launch": "prepare, then POST attempts/{aid}/accept {run} (guarded launch); when.now advances the clock first.",
+    "attempt-launch-twice": "accept twice with the same run; second is idempotent.",
+    "attempt-uncertain": "prepare, then POST attempts/{aid}/uncertain.",
+    "attempt-reconcile": "prepare, uncertain, optionally submit a stored result for the minted run, then POST attempts/{aid}/reconcile.",
+    "attempt-commit": "prepare, then POST attempts/{aid}/complete without an accepted run (refused).",
+    "check": "GET /work plus GET /asks, /goals and /board for the normalized view.",
+    "record": "POST /runs/{source}/result (when given.result exists; a missing status is derived from outcome), then POST /objectives/{id}/record. Malformed results refuse at submission with result_invalid or at HTTP schema validation with validation_failed.",
+    "settle-run-end": "POST /objectives/{id}/run-end {run,state} with state from the run signal.",
+    "goals": "GET /goals, /quests and /board focus diagnostics after import seeding.",
+    "task-context": "GET /objectives/{id}/context.",
+    "keys": "--key: GET /claims after holder-claim seeding; --lock: POST /claim on the named item.",
+    "hook": "POST /claim with Session-override/Ledger-override parsed from the prompt. An other_session refusal maps to the file-era warn-and-proceed gate (warning category, accepted); key_conflict stays a denial.",
+    "leader-request": "POST /objectives form=request (repeated per when.repeat/args2)."
+  },
+  "normalization": {
+    "evidence": "Timestamps stripped. 'run-end <run>: <state>' lines reduce to (run-end, run, state-token). Grading lines reduce to (done-check, tier). Other lines compare verbatim after the timestamp.",
+    "attempt_keys": "The file-era synthesized task:<id> key is dropped from expected attempt keys; the service claims declared keys only.",
+    "attempt_states": "Service accepted -> in_flight; failed+expired -> prelaunch_failed; run_id/accepted_run_id compare as presence booleans.",
+    "skip": "File-era skip is free text; compared as (skips on the case PT date) derived from the text date on the expected side and skip/extra.skip_date on the service side.",
+    "hook_and_keys_attempts": "state_after.attempts is not compared for hook/keys ops: the file-era gate is read-only while /claim is the dispatch it gates.",
+    "seeded_linkage_attempts": "Attempts the harness seeds to link a run (from 'rrun-... builder ...' evidence) are excluded from state_after.attempts for non-admission ops, where the file era encodes linkage as evidence only.",
+    "check_view": "Candidates compare as (id, tier, slot-when-present, auto-vs-noauto). A service blocked entry whose only blocker is an unknown-signal dealer link maps to candidate_noauto. Host telemetry subviews that are empty in every vendored case (memory, gaps, malformed, incomplete, escalated_to_main, invalid_asks, stale_waits, dealer, quest_attempts, evidence_live_runs) and the picked-empty handover list are not compared.",
+    "goals_focus": "The service stores only valid focus entries (at most three) plus diagnostics; the file era retains the raw list. Compared: the valid subset and diagnostic categories (too_many, invalid_quest, closed_quest).",
+    "warnings_surface": "Per op the harness compares the warning categories that op surfaces: create advisories, validate/update ask_question, record grading/unverified, hook gate warnings. File paths in texts are dropped.",
+    "dropped_warnings": "Warning lines matching dropped_warning_patterns are the owner-approved lock-token/lock-file prose drop; they are skipped on the expected side.",
+    "quest_close": "quest_close compared only for no_open rows: stale rows derive from the dropped `updated` field and the verification reason was removed file-era (NOT-1151), so neither is asserted by the vendored cases.",
+    "attempt_launch_evidence": "Launch evidence stamps ('rrun-<run> ... (quest-attempt: ...)') and the resulting waiting_on=run are file-era attempt-file conventions; the service records the run on the attempt. Expected launch stamps are dropped and waiting_on compares equal when the service attempt holds the run.",
+    "answers": "Answer dates in state_after are exporter wall-clock stamps; answers compare by text, ask_updated by presence."
+  },
+  "dropped_warning_patterns": [
+    "^<home>/leaders/\\S+ \\| owner=leader:",
+    "^Ledger key locks taken in "
+  ]
+}

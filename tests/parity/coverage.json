@@ -1,0 +1,408 @@
+{
+  "rows": {
+    "R01": {
+      "accepted": [
+        "R01-accepted-goal-none-with-reason",
+        "R01-accepted-valid-item"
+      ],
+      "refused_or_contrast": [
+        "R01-refused-goal-none-no-reason",
+        "R01-refused-missing-goal-id",
+        "R01-refused-unknown-quest"
+      ]
+    },
+    "R02": {
+      "accepted": [
+        "R02-accepted-prepare-under-active-quest"
+      ],
+      "refused_or_contrast": [
+        "R02-refused-create-under-closed-quest",
+        "R02-refused-dispatch-under-closed-quest"
+      ]
+    },
+    "R03": {
+      "accepted": [
+        "R03-accepted-split-copies-parent",
+        "R03-accepted-split-dealer-transfers-in-parent-chat"
+      ],
+      "refused_or_contrast": [
+        "R03-contrast-split-dealer-stays-on-parent",
+        "R03-refused-split-duplicate-id"
+      ]
+    },
+    "R04": {
+      "accepted": [
+        "R04-accepted-followup-on-done-anchor",
+        "R04-accepted-new-stamps-calling-chat"
+      ],
+      "refused_or_contrast": [
+        "R04-refused-canceled-anchor",
+        "R04-refused-new-without-caller"
+      ]
+    },
+    "R06": {
+      "accepted": [
+        "R06-accepted-owner-quest-match"
+      ],
+      "refused_or_contrast": [
+        "R06-refused-quest-of-other-leader"
+      ]
+    },
+    "R07": {
+      "accepted": [
+        "R07-accepted-blank-session-prepares-from-main",
+        "R07-accepted-prepare-own-side-item"
+      ],
+      "refused_or_contrast": [
+        "R07-contrast-idle-side-keeps-items",
+        "R07-contrast-unknown-liveness-never-releases",
+        "R07-refused-prepare-other-sessions-item"
+      ]
+    },
+    "R08": {
+      "accepted": [
+        "R08-accepted-session-override-silences-warning"
+      ],
+      "refused_or_contrast": [
+        "R08-contrast-dispatch-other-live-session-warns",
+        "R08-contrast-near-duplicate-title-warns"
+      ]
+    },
+    "R09": {
+      "accepted": [
+        "R09-accepted-other-handed-over-listed"
+      ],
+      "refused_or_contrast": [
+        "R09-contrast-own-handed-over-not-eligible"
+      ]
+    },
+    "R11": {
+      "accepted": [
+        "R11-accepted-request-replay-reuses-item"
+      ],
+      "refused_or_contrast": [
+        "R11-refused-request-different-payload"
+      ]
+    },
+    "R12": {
+      "accepted": [
+        "R12-accepted-key-free",
+        "R12-accepted-key-free-after-holder-closes",
+        "R12-accepted-ledger-override-proceeds"
+      ],
+      "refused_or_contrast": [
+        "R12-refused-hook-key-conflict-denies",
+        "R12-refused-key-held-by-other-owner"
+      ]
+    },
+    "R15": {
+      "accepted": [
+        "R15-accepted-create-with-unmet-dependency",
+        "R15-accepted-dependency-satisfied-by-done-evidence"
+      ],
+      "refused_or_contrast": [
+        "R15-contrast-cyclic-dependency-blocks",
+        "R15-contrast-unfinished-dependency-blocks"
+      ]
+    },
+    "R16": {
+      "accepted": [
+        "R16-accepted-none-wait-may-omit-check-by",
+        "R16-accepted-run-wait-may-omit-check-by"
+      ],
+      "refused_or_contrast": [
+        "R16-refused-other-wait-needs-check-by",
+        "R16-refused-owner-wait-needs-check-by"
+      ]
+    },
+    "R17": {
+      "accepted": [
+        "R17-accepted-owner-wait-with-ask"
+      ],
+      "refused_or_contrast": [
+        "R17-refused-owner-wait-needs-concrete-ask"
+      ]
+    },
+    "R18": {
+      "accepted": [
+        "R18-accepted-due-other-wait-is-tier0-handle"
+      ],
+      "refused_or_contrast": [
+        "R18-contrast-future-wait-is-not-due"
+      ]
+    },
+    "R19": {
+      "accepted": [
+        "R19-accepted-valid-hold-validates"
+      ],
+      "refused_or_contrast": [
+        "R19-refused-hold-with-run-wait",
+        "R19-refused-prepare-held-misc"
+      ]
+    },
+    "R20": {
+      "accepted": [
+        "R20-accepted-skip-set-for-today",
+        "R20-accepted-skip-yesterday-back-in"
+      ],
+      "refused_or_contrast": [
+        "R20-contrast-skip-today-excludes"
+      ]
+    },
+    "R22": {
+      "accepted": [
+        "R22-accepted-update-title"
+      ],
+      "refused_or_contrast": [
+        "R22-refused-update-cannot-set-done"
+      ]
+    },
+    "R23": {
+      "accepted": [
+        "R23-accepted-update-appends-evidence",
+        "R23-accepted-update-null-clears-field"
+      ],
+      "refused_or_contrast": [
+        "R23-refused-update-cannot-change-id",
+        "R23-refused-update-cannot-replace-evidence"
+      ]
+    },
+    "R24": {
+      "accepted": [
+        "R24-accepted-internal-auto-starts"
+      ],
+      "refused_or_contrast": [
+        "R24-contrast-missing-class-listed-never-holds-turn"
+      ]
+    },
+    "R25": {
+      "accepted": [
+        "R25-accepted-internal-ranked-and-auto-starts"
+      ],
+      "refused_or_contrast": [
+        "R25-contrast-dealer-linked-never-auto-starts",
+        "R25-contrast-protected-stays-ranked-but-never-auto-starts"
+      ]
+    },
+    "R26": {
+      "accepted": [
+        "R26-accepted-prepare-claims-keys"
+      ],
+      "refused_or_contrast": [
+        "R26-refused-launch-expired-receipt"
+      ]
+    },
+    "R27": {
+      "accepted": [
+        "R27-accepted-launch-once",
+        "R27-accepted-reconcile-attaches-minted-row",
+        "R27-accepted-uncertain-keeps-claims"
+      ],
+      "refused_or_contrast": [
+        "R27-contrast-launch-replay-submits-once",
+        "R27-contrast-reconcile-without-row-stays-uncertain",
+        "R27-refused-commit-without-accepted-run"
+      ]
+    },
+    "R28": {
+      "accepted": [
+        "R28-accepted-prepare-when-not-stopped"
+      ],
+      "refused_or_contrast": [
+        "R28-contrast-stopped-item-fits-nowhere",
+        "R28-refused-prepare-while-stopped"
+      ]
+    },
+    "R29": {
+      "accepted": [
+        "R29-accepted-uncapped-codex-slot"
+      ],
+      "refused_or_contrast": [
+        "R29-contrast-any-client-prefers-codex-then-claude",
+        "R29-contrast-capped-claude-falls-back-to-cursor",
+        "R29-contrast-capped-codex-falls-back-to-cursor"
+      ]
+    },
+    "R31": {
+      "accepted": [
+        "R31-accepted-ranking-tier-order"
+      ],
+      "refused_or_contrast": [
+        "R31-contrast-ranking-without-focus"
+      ]
+    },
+    "R32": {
+      "accepted": [
+        "R32-accepted-eligible-item"
+      ],
+      "refused_or_contrast": [
+        "R32-contrast-foreign-key-blocks-eligibility",
+        "R32-contrast-unknown-run-still-in-flight"
+      ]
+    },
+    "R33": {
+      "accepted": [
+        "R33-accepted-dealer-return-still-listed"
+      ],
+      "refused_or_contrast": [
+        "R33-contrast-dealer-wait-is-no-fresh-start"
+      ]
+    },
+    "R34": {
+      "accepted": [
+        "R34-accepted-valid-focus"
+      ],
+      "refused_or_contrast": [
+        "R34-contrast-bad-focus-is-diagnostic-only"
+      ]
+    },
+    "R35": {
+      "accepted": [
+        "R35-accepted-only-validated-active-goals-count"
+      ],
+      "refused_or_contrast": [
+        "R35-contrast-inactive-goal-excluded-from-active"
+      ]
+    },
+    "R36": {
+      "accepted": [
+        "R36-accepted-quest-close-flag-carries-done-when"
+      ],
+      "refused_or_contrast": [
+        "R36-contrast-missing-done-when-cannot-pass"
+      ]
+    },
+    "R37": {
+      "accepted": [
+        "R37-accepted-misc-is-normal-destination"
+      ],
+      "refused_or_contrast": [
+        "R37-refused-missing-quest-refused"
+      ]
+    },
+    "R38": {
+      "accepted": [
+        "R38-accepted-open-ask-listed-verbatim"
+      ],
+      "refused_or_contrast": [
+        "R38-contrast-unsent-ask-listed-separately"
+      ]
+    },
+    "R39": {
+      "accepted": [
+        "R39-accepted-answer-clears-ask",
+        "R39-accepted-deferred-answer-marked"
+      ],
+      "refused_or_contrast": [
+        "R39-refused-ask-stale-under-newer-answer"
+      ]
+    },
+    "R41": {
+      "accepted": [
+        "R41-accepted-proposal-ids-valid"
+      ],
+      "refused_or_contrast": [
+        "R41-refused-duplicate-proposal-ids",
+        "R41-refused-proposal-ask-missing-id"
+      ]
+    },
+    "R42": {
+      "accepted": [
+        "R42-accepted-record-ask-sets-reported"
+      ],
+      "refused_or_contrast": [
+        "R42-contrast-record-without-ask-not-reported"
+      ]
+    },
+    "R44": {
+      "accepted": [
+        "R44-accepted-settle-lost-run-to-review",
+        "R44-accepted-settle-terminal-run"
+      ],
+      "refused_or_contrast": [
+        "R44-contrast-settle-duplicate-callback-once",
+        "R44-contrast-settle-unknown-run-inconclusive"
+      ]
+    },
+    "R45": {
+      "accepted": [
+        "R45-accepted-record-dealer-source",
+        "R45-accepted-record-latest-run-source"
+      ],
+      "refused_or_contrast": [
+        "R45-refused-record-stale-run-source"
+      ]
+    },
+    "R46": {
+      "accepted": [
+        "R46-accepted-done-outcome-closes-done",
+        "R46-accepted-partial-outcome-goes-to-review"
+      ],
+      "refused_or_contrast": [
+        "R46-contrast-status-flag-overrides-outcome",
+        "R46-refused-result-run-mismatch",
+        "R46-refused-two-result-blocks"
+      ]
+    },
+    "R47": {
+      "accepted": [
+        "R47-accepted-leftover-creates-child-once"
+      ],
+      "refused_or_contrast": [
+        "R47-refused-failed-record-creates-no-child"
+      ]
+    },
+    "R48": {
+      "accepted": [
+        "R48-accepted-flagged-scratch-becomes-cleanup-child"
+      ],
+      "refused_or_contrast": [
+        "R48-contrast-kept-scratch-no-cleanup-child"
+      ]
+    },
+    "R49": {
+      "accepted": [
+        "R49-accepted-valid-unverified-returned-at-done"
+      ],
+      "refused_or_contrast": [
+        "R49-refused-unverified-without-reason",
+        "R49-refused-verified-missing-passes-now"
+      ]
+    },
+    "R50": {
+      "accepted": [
+        "R50-accepted-done-check-file-tier-passes",
+        "R50-accepted-merged-tier-with-pr-ref"
+      ],
+      "refused_or_contrast": [
+        "R50-contrast-done-check-fail-flagged-never-refuses",
+        "R50-refused-merged-tier-without-ref"
+      ]
+    },
+    "R51": {
+      "accepted": [
+        "R51-accepted-dealer-linked-record-not-graded"
+      ],
+      "refused_or_contrast": [
+        "R51-contrast-non-dealer-record-is-graded"
+      ]
+    },
+    "R55": {
+      "accepted": [
+        "R55-accepted-task-context-dispatchable"
+      ],
+      "refused_or_contrast": [
+        "R55-contrast-task-context-not-dispatchable"
+      ]
+    },
+    "R57": {
+      "accepted": [
+        "R57-accepted-routine-firing-is-ordinary-objective"
+      ],
+      "refused_or_contrast": [
+        "R57-contrast-routine-fields-on-task-context"
+      ]
+    }
+  },
+  "schema": "quest-parity-coverage/1"
+}

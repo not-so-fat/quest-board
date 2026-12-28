@@ -1,0 +1,105 @@
+{
+  "command": "core/leader/quest-admission.py update",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "goal_id": "personal/G1",
+        "id": "skip-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Skip Item",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R20-accepted-skip-set-for-today",
+  "kind": "accepted",
+  "row": "R20",
+  "rule": "update records a same-day skip.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/skip-item": {
+          "action_class": "internal",
+          "goal_id": "personal/G1",
+          "id": "skip-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "skip": "owner asked to pause today 2026-12-23",
+          "status": "active",
+          "title": "Skip Item",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "result": {},
+      "stdout": [
+        "{\"updated\": \"personal/skip-item\"}"
+      ]
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [
+      "personal/skip-item",
+      "--fields",
+      "{\"skip\": \"owner asked to pause today 2026-12-23\"}"
+    ],
+    "op": "update"
+  }
+}

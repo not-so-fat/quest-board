@@ -1,0 +1,127 @@
+{
+  "command": "core/leader/ledger-child.py <parent> <child>",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "goal_id": "personal/G1",
+        "id": "parent-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Parent Item",
+        "waiting_on": "none"
+      },
+      {
+        "action_class": "internal",
+        "goal_id": "personal/G1",
+        "id": "child-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Existing child",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R03-refused-split-duplicate-id",
+  "kind": "refused",
+  "row": "R03",
+  "rule": "A split never overwrites an existing ID.",
+  "then": {
+    "accepted": false,
+    "refusal": "ledger-child: item child-item already exists; choose another child ID",
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/child-item": {
+          "action_class": "internal",
+          "goal_id": "personal/G1",
+          "id": "child-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Existing child",
+          "waiting_on": "none"
+        },
+        "personal/parent-item": {
+          "action_class": "internal",
+          "goal_id": "personal/G1",
+          "id": "parent-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Parent Item",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "stdout": []
+    },
+    "warnings": [
+      "ledger-child: item child-item already exists; choose another child ID"
+    ]
+  },
+  "when": {
+    "args": [
+      "parent-item",
+      "child-item",
+      "--title",
+      "Overwrite attempt"
+    ],
+    "op": "create-child"
+  }
+}

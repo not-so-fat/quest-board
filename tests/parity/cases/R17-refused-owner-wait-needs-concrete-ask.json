@@ -1,0 +1,100 @@
+{
+  "command": "core/leader/ledger-check.py --validate",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "ask": null,
+        "check_by": "2026-12-30",
+        "goal_id": "personal/G1",
+        "id": "vague-ask",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "status": "active",
+        "title": "Vague Ask",
+        "waiting_on": "owner"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R17-refused-owner-wait-needs-concrete-ask",
+  "kind": "refused",
+  "row": "R17",
+  "rule": "waiting_on owner needs a concrete ask.",
+  "then": {
+    "accepted": false,
+    "refusal": "vague-ask: item vague-ask: waiting_on owner needs a concrete ask; set ask: <imperative action for the owner> or waiting_on: none",
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/vague-ask": {
+          "action_class": "internal",
+          "check_by": "2026-12-30",
+          "goal_id": "personal/G1",
+          "id": "vague-ask",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "status": "active",
+          "title": "Vague Ask",
+          "waiting_on": "owner"
+        }
+      }
+    },
+    "view": {
+      "problems": [
+        "vague-ask: item vague-ask: waiting_on owner needs a concrete ask; set ask: <imperative action for the owner> or waiting_on: none"
+      ]
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [],
+    "op": "validate"
+  }
+}

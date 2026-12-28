@@ -1,0 +1,116 @@
+{
+  "command": "core/leader/goal-brief.py goals",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": [
+      "personal/G1/Q1",
+      "personal/G1/Q2",
+      "personal/G1/Q9",
+      "personal/G9/Q1"
+    ],
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R34-contrast-bad-focus-is-diagnostic-only",
+  "kind": "contrast",
+  "row": "R34",
+  "rule": "A bad focus is a diagnostic and never withholds a goal.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [],
+      "objectives": {}
+    },
+    "view": {
+      "focus": [
+        "personal/G1/Q1",
+        "personal/G1/Q2",
+        "personal/G1/Q9"
+      ],
+      "focus_errors": [
+        "focus lists 4 quests (line 3); at most 3 allowed — remove the extra entries",
+        "focus quest 'personal/G1/Q9' is not a quest in this file (line 3); check the goal and quest IDs",
+        "focus quest 'personal/G9/Q1' is not a quest in this file (line 3); check the goal and quest IDs"
+      ],
+      "goals": [
+        {
+          "confirmed_on": "2026-12-01",
+          "id": "G1",
+          "priority": 1,
+          "quests": [
+            {
+              "by_on": "2026-12-30",
+              "done_on": null,
+              "done_when": "the first outcome exists",
+              "id": "Q1",
+              "ref": "personal/G1/Q1",
+              "state": "active"
+            },
+            {
+              "by_on": "2026-12-27",
+              "done_on": null,
+              "done_when": "the second outcome exists",
+              "id": "Q2",
+              "ref": "personal/G1/Q2",
+              "state": "active"
+            }
+          ],
+          "review_by": "2026-12-28",
+          "state": "active"
+        }
+      ],
+      "invalid": [],
+      "invalid_quests": [],
+      "status": "ok"
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [],
+    "op": "goals"
+  }
+}

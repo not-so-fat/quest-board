@@ -1,0 +1,136 @@
+{
+  "command": "core/leader/ledger-check.py --owner --key",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "kite",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      },
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "goal_id": "kite/G1",
+        "id": "holder-item",
+        "keys": [
+          "deploy:fixture"
+        ],
+        "leader": "kite",
+        "owner": "leader:kite",
+        "quest": "kite/G1/Q1",
+        "status": "active",
+        "title": "Holder Item",
+        "waiting_on": "none"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R12-refused-key-held-by-other-owner",
+  "kind": "refused",
+  "row": "R12",
+  "rule": "A key held by another owner's open item in any leader conflicts.",
+  "then": {
+    "accepted": false,
+    "refusal": "<home>/leaders/kite/ledger/holder-item.md | owner=leader:kite | status=active | updated= | keys=deploy:fixture",
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "kite/holder-item": {
+          "action_class": "internal",
+          "goal_id": "kite/G1",
+          "id": "holder-item",
+          "keys": [
+            "deploy:fixture"
+          ],
+          "owner": "leader:kite",
+          "quest": "kite/G1/Q1",
+          "status": "active",
+          "title": "Holder Item",
+          "waiting_on": "none"
+        }
+      }
+    },
+    "view": {
+      "stdout": [
+        "<home>/leaders/kite/ledger/holder-item.md | owner=leader:kite | status=active | updated= | keys=deploy:fixture"
+      ]
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [
+      "--owner",
+      "leader:personal",
+      "--key",
+      "deploy:fixture"
+    ],
+    "op": "keys"
+  }
+}

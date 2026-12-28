@@ -1,0 +1,119 @@
+{
+  "command": "core/leader/proactive-check.py record",
+  "given": {
+    "caller": {
+      "is_main": true,
+      "leader": "personal",
+      "session": "claude-rc:fixture-main"
+    },
+    "focus": null,
+    "goals": [
+      {
+        "confirmed": "2026-12-01",
+        "id": "G1",
+        "leader": "personal",
+        "priority": 1,
+        "quests": [
+          {
+            "by": "2026-12-30",
+            "done_when": "the first outcome exists",
+            "id": "Q1",
+            "state": "active",
+            "summary": "First quest sentence.",
+            "title": "First quest"
+          },
+          {
+            "by": "2026-12-27",
+            "done_when": "the second outcome exists",
+            "id": "Q2",
+            "state": "active",
+            "summary": "Second quest sentence.",
+            "title": "Second quest"
+          }
+        ],
+        "review_by": "2026-12-28",
+        "state": "active",
+        "title": "Ship things",
+        "why": "ship reviewed work"
+      }
+    ],
+    "now": "2026-12-23T20:00:00Z",
+    "objectives": [
+      {
+        "action_class": "internal",
+        "dealer_issue": "dealer-issue-701",
+        "goal_id": "personal/G1",
+        "id": "rec-item",
+        "leader": "personal",
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
+        "status": "active",
+        "title": "Rec Item",
+        "waiting_on": "run"
+      }
+    ],
+    "result": null,
+    "scratch_flagged": [],
+    "signals": {
+      "auto_start_stopped": false,
+      "client_caps": [],
+      "dealer_issues": [],
+      "runs": [],
+      "sessions": []
+    }
+  },
+  "id": "R45-accepted-record-dealer-source",
+  "kind": "accepted",
+  "row": "R45",
+  "rule": "The source may be one Dealer ID instead of a run; a Dealer-linked record takes the one-line result.",
+  "then": {
+    "accepted": true,
+    "refusal": null,
+    "state_after": {
+      "attempts": [],
+      "objectives": {
+        "personal/rec-item": {
+          "action_class": "internal",
+          "dealer_issue": "dealer-issue-701",
+          "evidence": [
+            "automated dealer-issue-701: Dealer delivery recorded."
+          ],
+          "goal_id": "personal/G1",
+          "id": "rec-item",
+          "owner": "leader:personal",
+          "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
+          "status": "active",
+          "title": "Rec Item",
+          "waiting_on": "run"
+        }
+      }
+    },
+    "view": {
+      "steps": [
+        {
+          "exit": 0,
+          "refusal": null,
+          "stdout": [
+            "recorded: <time> PT automated dealer-issue-701: Dealer delivery recorded."
+          ]
+        }
+      ]
+    },
+    "warnings": []
+  },
+  "when": {
+    "args": [
+      "--leader",
+      "personal",
+      "--item",
+      "rec-item",
+      "--source",
+      "dealer-issue-701",
+      "--result",
+      "Dealer delivery recorded."
+    ],
+    "op": "record"
+  }
+}
