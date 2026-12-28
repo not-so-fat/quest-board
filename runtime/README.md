@@ -257,7 +257,10 @@ leader (a foreign leader's token gets 404 and cannot fail or
 release another leader's attempt), and automatic admission
 checking a caller-requested `body.key` against live claims,
 declared-only holders, accepted attempts, and non-string keys
-before writing any claim. Current run: 12 attempt tests pass, 13 contract
+before writing any claim, and the manual claim path refusing
+live-claimed requested/declared keys under string-normalized
+comparison (numeric recorded key vs string request and vice
+versa), re-checked inside the claim's atomic commit. Current run: 12 attempt tests pass, 13 contract
 tests pass, 1 conformance test passes, 10 store tests pass.
 
 `http.test.mjs` (NOT-1652) holds 12 focused loopback scenarios

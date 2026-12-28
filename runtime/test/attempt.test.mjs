@@ -486,6 +486,68 @@ test('11 automatic admission checks the requested body.key against live claims b
     assert.equal(ok.status, 201, JSON.stringify(ok.body));
     assert.equal(h.repo.getClaim('free-key').objective_id, 'mara/O2');
     assert.equal(h.repo.getClaim('free-key').attempt_id, ok.body.id);
+    // The manual claim path must likewise refuse a requested body.key
+    // that is live-claimed by another objective (Jin still holds
+    // 'shared' from above), without replacing his claim.
+    h.addObj('mara/O8', { keys: [], title: 'Mara manual shared work' });
+    const manualShared = await h.claim('mara/O8', { body: { key: 'shared' } });
+    assert.equal(manualShared.status, 409, JSON.stringify(manualShared.body));
+    assert.equal(manualShared.body.code, 'key_conflict');
+    assert.equal(h.repo.getClaim('shared').objective_id, 'jin/O1', 'manual claim did not replace live claim');
+    assert.equal(h.repo.getClaim('shared').attempt_id, jinAttemptId);
+    assert.equal(h.repo.getAttempt(jinAttemptId).state, 'pending', 'Jin attempt still pending');
+    assert.equal(h.repo.listAttempts('mara/O8').length, 0, 'refused manual claim created no attempt');
+    // String-normalized comparison on the manual path too: a live
+    // claim recorded under the numeric key 456 blocks Mara's string
+    // requested key '456' (and vice versa), instead of coexisting as
+    // a second claim or replacing Jin's at the store layer.
+    h.addObj('jin/O6', {
+      session: JIN_SESS, raised_in: JIN_SESS, keys: [456], title: 'Jin numeric-key work',
+    });
+    await h.claim('jin/O6', { leader: 'jin', token: 't-jin-write' });
+    assert.ok(
+      h.repo.listClaims().some((c) => String(c.key) === '456' && c.objective_id === 'jin/O6'),
+      'Jin numeric claim recorded',
+    );
+    const jinNumericAttempt = h.repo.listClaims()
+      .find((c) => String(c.key) === '456' && c.objective_id === 'jin/O6').attempt_id;
+    h.addObj('mara/O9', { keys: [], title: 'Mara manual numeric work' });
+    const manualNumeric = await h.claim('mara/O9', { body: { key: '456' } });
+    assert.equal(manualNumeric.status, 409, JSON.stringify(manualNumeric.body));
+    assert.equal(manualNumeric.body.code, 'key_conflict');
+    assert.equal(h.repo.listAttempts('mara/O9').length, 0, 'refused manual numeric claim created no attempt');
+    assert.equal(
+      h.repo.listClaims().filter((c) => c.objective_id === 'mara/O9').length, 0,
+      'refused manual numeric claim wrote no claims',
+    );
+    assert.equal(
+      h.repo.getAttempt(jinNumericAttempt).state, 'pending',
+      'Jin numeric attempt still pending',
+    );
+    // Vice versa: Mara's objective declares the string key '456'
+    // while Jin holds it under the numeric key 456; her manual
+    // claim (no requested key) is refused all-or-none.
+    h.addObj('mara/O10', { keys: ['456'], title: 'Mara declared numeric work' });
+    const manualDeclared = await h.claim('mara/O10');
+    assert.equal(manualDeclared.status, 409, JSON.stringify(manualDeclared.body));
+    assert.equal(manualDeclared.body.code, 'key_conflict');
+    assert.ok(
+      h.repo.listClaims().some((c) => String(c.key) === '456' && c.objective_id === 'jin/O6'),
+      'live numeric claim not replaced',
+    );
+    assert.equal(h.repo.listAttempts('mara/O10').length, 0);
+    assert.equal(
+      h.repo.listClaims().filter((c) => c.objective_id === 'mara/O10').length, 0,
+      'refused manual declared claim wrote no claims',
+    );
+    // The explicit manual override remains the only escape (work.py
+    // parity): with override_reason the same requested key claims.
+    const overridden = await h.claim('mara/O8', {
+      body: { key: 'shared', override_reason: 'owner approved the switch' },
+    });
+    assert.equal(overridden.status, 200, JSON.stringify(overridden.body));
+    assert.equal(h.repo.getClaim('shared').objective_id, 'mara/O8');
+    assert.equal(h.repo.getClaim('shared').extra.override_reason, 'owner approved the switch');
   } finally { await h.svc.close(); }
 });
 

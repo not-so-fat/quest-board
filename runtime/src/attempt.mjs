@@ -743,6 +743,31 @@ function updateClaimRuns(repo, attemptId, run) {
 // affinity) while the foreign attempt stays pending.
 const sameKey = (a, b) => String(a) === String(b);
 
+// First live claim (string-normalized key match) held by another
+// objective covering any effective key, or null. Scanning the claim
+// records — rather than a point getClaim(k) lookup — is what makes
+// a numeric recorded key (456) conflict with a string request
+// ('456') and vice versa, on both the memory and SQLite adapters.
+function findClaimConflict(repo, clock, obj, keys) {
+  if (!keys.length) return null;
+  const fresh = buildContext(repo, clock);
+  for (const k of keys) {
+    for (const claim of fresh.claims) {
+      if (!sameKey(claim.key, k) || claim.objective_id === obj.id) continue;
+      if (claimActive(fresh, claim)) return [String(k), claim];
+    }
+  }
+  return null;
+}
+
+function throwKeyConflict([k, claim]) {
+  throw new ApiError(
+    409, 'key_conflict',
+    `key ${k} is claimed by ${claim.objective_id} (leader ${claim.leader}, attempt ${claim.attempt_id})`,
+    'key',
+  );
+}
+
 function assertKeysFree(repo, clock, obj, keys) {
   if (!keys.length) return;
   const fresh = buildContext(repo, clock);
@@ -757,18 +782,8 @@ function assertKeysFree(repo, clock, obj, keys) {
       throw new ApiError(409, 'key_conflict', `key ${shared[0]} held by ${other.id}`, 'key');
     }
   }
-  for (const k of effective) {
-    for (const claim of fresh.claims) {
-      if (!sameKey(claim.key, k) || claim.objective_id === obj.id) continue;
-      if (claimActive(fresh, claim)) {
-        throw new ApiError(
-          409, 'key_conflict',
-          `key ${k} is claimed by ${claim.objective_id} (leader ${claim.leader}, attempt ${claim.attempt_id})`,
-          'key',
-        );
-      }
-    }
-  }
+  const conflict = findClaimConflict(repo, clock, obj, keys);
+  if (conflict) throwKeyConflict(conflict);
 }
 
 // A caller-requested claim key must be a string (an absent/empty
@@ -847,27 +862,15 @@ export function createAttemptHandlers(repo, clock) {
 
     const requested = requestedKeyOrThrow(body);
     const keys = requested ? [requested] : ((obj.keys ?? []).length ? [...obj.keys] : [`${oid}-claim`]);
-    // All-or-none: every key is conflict-checked before any write.
-    let conflict = null;
-    for (const k of keys) {
-      const existing = repo.getClaim(k);
-      if (existing && existing.objective_id !== oid) {
-        const fresh = buildContext(repo, clock);
-        const rec = fresh.claims.find((c) => c.key === k) ?? null;
-        if (rec && claimActive(fresh, rec)) {
-          conflict = [k, existing];
-          break;
-        }
-      }
-    }
-    if (conflict && !overrideReason) {
-      const [k, existing] = conflict;
-      throw new ApiError(
-        409, 'key_conflict',
-        `key ${k} is claimed by ${existing.objective_id} (leader ${existing.leader}, attempt ${existing.attempt_id})`,
-        'key',
-      );
-    }
+    // All-or-none: every effective key (a requested body.key included)
+    // is conflict-checked against live claims before any write, with
+    // string-normalized comparison so a numeric recorded key cannot
+    // slip past a string request (or vice versa) and then coexist
+    // with — or replace, at the store layer — the live foreign claim
+    // while its attempt stays pending. An explicit override_reason
+    // remains the only escape, as in work.py.
+    let conflict = findClaimConflict(repo, clock, obj, keys);
+    if (conflict && !overrideReason) throwKeyConflict(conflict);
 
     const [inflight] = runInflight(ectx, obj);
     if (inflight.length) {
@@ -879,6 +882,14 @@ export function createAttemptHandlers(repo, clock) {
     if (overrideReason) extra.override_reason = overrideReason;
     // One commit: attempt + every claim + event land together or not at all.
     return repo.atomic(() => {
+      // Re-check inside the commit (unless an explicit override
+      // reason was given) so a claim landing between the pre-check
+      // and this write cannot be replaced while its attempt stays
+      // pending — mirroring the automatic path's in-commit check.
+      if (!overrideReason) {
+        const raced = findClaimConflict(repo, clock, obj, keys);
+        if (raced) throwKeyConflict(raced);
+      }
       const attempt = createAttemptRecord(repo, clock, obj, 'manual', body.run ?? null, extra);
       const claims = takeClaims(repo, clock, obj, attempt, keys, extra);
       appendAttemptEvent(repo, clock, leader, attempt, 'manual', oid, keys);
