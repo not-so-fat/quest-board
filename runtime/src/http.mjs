@@ -330,9 +330,12 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         // Fake controls: dispatched before routing/auth, and a
         // successful control call is never request-recorded (an
         // ApiError refusal is, with the dispatch body still {} —
-        // Python parity). Serve mode rejects every control call.
+        // Python parity). Serve mode rejects every control call
+        // before its body is read/parsed, as in Python
+        // (_fake_control checks mode before _read_body), so a
+        // malformed serve-mode body is 404, not 422.
         if (pathname.startsWith('/__fake/')) {
-          const fakeBody = ['PUT', 'POST', 'DELETE'].includes(method) ? parseBody() : {};
+          const fakeBody = mode === 'fake' && ['PUT', 'POST', 'DELETE'].includes(method) ? parseBody() : {};
           const [status, respBody] = fake.handle(method, pathname, fakeBody);
           send(status, respBody);
           return;

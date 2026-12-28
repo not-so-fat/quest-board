@@ -48,6 +48,10 @@ test('1 fake state PUT loads two-leaders; invalid state is 400 with schema path 
   assert.equal(noSecret.body.code, 'validation_failed');
   assert.equal(noSecret.body.field, '/tokens');
   assert.match(noSecret.body.message, /token needs id and secret/);
+  assert.equal(svc.repo.revision, revision, 'token-invalid state must not clear previously loaded state');
+  const goalsAfter = await svc.request('GET', '/v1/leaders/mara/goals', { token: READ });
+  assert.equal(goalsAfter.status, 200, JSON.stringify(goalsAfter.body));
+  assert.deepEqual(goalsAfter.body.items.map((g) => g.id), ['mara/G1', 'mara/G2']);
 });
 
 test('2 fake scripts replay three route kinds (template, concrete GET, result POST) and are consumed once', async (t) => {
@@ -278,6 +282,12 @@ test('5 unknown routes: normal and fake-control 404 shapes with field path', asy
   const wrongMethod = await svc.request('POST', '/__fake/state', { body: {} });
   assert.equal(wrongMethod.status, 404, JSON.stringify(wrongMethod.body));
   assert.deepEqual(wrongMethod.body, { code: 'not_found', message: 'no fake control route /__fake/state', field: 'path' });
+
+  // In fake mode the body is parsed (after the mode check), so a
+  // malformed fake-control body is still 422 validation_failed.
+  const malformedFake = await svc.request('PUT', '/__fake/state', { rawBody: '{not json' });
+  assert.equal(malformedFake.status, 422, JSON.stringify(malformedFake.body));
+  assert.deepEqual(malformedFake.body, { code: 'validation_failed', message: 'request body is not valid JSON', field: '/' });
 });
 
 test('6 malformed bodies: invalid JSON 422 field /, non-object wraps as _value; state unchanged', async (t) => {
@@ -552,6 +562,20 @@ test('12 serve mode rejects every fake control and records nothing', async (t) =
   ]) {
     const res = await svc.request(method, path, { body });
     assert.equal(res.status, 404, `${method} ${path}: ${JSON.stringify(res.body)}`);
+    assert.deepEqual(res.body, { code: 'not_found', message: 'fake control API is disabled', field: 'path' });
+  }
+  assert.deepEqual(svc.server.fakeRequests, []);
+  assert.deepEqual(svc.server.fakeScripts, []);
+
+  // Serve mode is rejected before the body is parsed: malformed JSON
+  // on a fake control is 404 'fake control API is disabled', not 422.
+  for (const [method, path] of [
+    ['PUT', '/__fake/state'],
+    ['POST', '/__fake/script'],
+    ['DELETE', '/__fake/state'],
+  ]) {
+    const res = await svc.request(method, path, { rawBody: '{not json' });
+    assert.equal(res.status, 404, `${method} ${path} malformed: ${JSON.stringify(res.body)}`);
     assert.deepEqual(res.body, { code: 'not_found', message: 'fake control API is disabled', field: 'path' });
   }
   assert.deepEqual(svc.server.fakeRequests, []);

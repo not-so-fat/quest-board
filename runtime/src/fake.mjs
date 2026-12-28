@@ -12,8 +12,9 @@ import { ApiError } from './errors.mjs';
 
 // load_state() port: when a validator+schema are supplied the state
 // is schema-validated *before* the repo is cleared (invalid state
-// leaves the previous state intact), then loaded write-for-write in
-// the Python order so revision stamps match the Python fake.
+// leaves the previous state intact); token id/secret entries are
+// likewise validated before clearing, then loaded write-for-write
+// in the Python order so revision stamps match the Python fake.
 export function loadState(repo, state, { validator = null, schema = null } = {}) {
   if (validator && schema) {
     const errors = validator.validate(state ?? {}, schema);
@@ -22,11 +23,16 @@ export function loadState(repo, state, { validator = null, schema = null } = {})
       throw new ApiError(400, 'validation_failed', `invalid state at ${e.path}: ${e.message}`, e.path);
     }
   }
-  repo.clear();
+  // Validate token entries before clearing: a refusal must leave
+  // previously loaded state unchanged, even when the entry is not
+  // caught by schema validation above.
   for (const tok of state?.tokens ?? []) {
-    if (!tok.id || !tok.secret) {
+    if (!tok?.id || !tok?.secret) {
       throw new ApiError(400, 'validation_failed', 'invalid state at /tokens: token needs id and secret', '/tokens');
     }
+  }
+  repo.clear();
+  for (const tok of state?.tokens ?? []) {
     const rec = structuredClone(tok);
     rec._secret = rec.secret;
     delete rec.secret;
