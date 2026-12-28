@@ -423,6 +423,63 @@ test('11 automatic admission checks the requested body.key against live claims b
     assert.ok(res2.body.message.includes('jin/O2'), res2.body.message);
     assert.equal(h.repo.getClaim('claimed-only').objective_id, 'jin/O2');
     assert.equal(h.repo.listAttempts('mara/O3').length, 0);
+    // Same refusal when the foreign key is only declared by an open
+    // objective (no claim record exists for it yet).
+    h.addObj('jin/O3', {
+      session: JIN_SESS, raised_in: JIN_SESS, keys: ['declared-shared'], title: 'Jin declared-only work',
+    });
+    assert.equal(h.repo.getClaim('declared-shared'), null);
+    h.addObj('mara/O4', { keys: [], title: 'Mara declared-only work' });
+    const res3 = await h.createAttempt('mara/O4', { body: { key: 'declared-shared' } });
+    assert.equal(res3.status, 409, JSON.stringify(res3.body));
+    assert.equal(res3.body.code, 'key_conflict');
+    assert.ok(res3.body.message.includes('jin/O3'), res3.body.message);
+    assert.equal(h.repo.getClaim('declared-shared'), null, 'no claim written for declared-only key');
+    assert.equal(h.repo.listAttempts('mara/O4').length, 0);
+    // Requested foreign key on an objective with its own keys: refused
+    // all-or-none (the objective's own key is not claimed either).
+    h.addObj('mara/O5', { keys: ['mine'], title: 'Mara own-key work' });
+    const res4 = await h.createAttempt('mara/O5', { body: { key: 'shared' } });
+    assert.equal(res4.status, 409, JSON.stringify(res4.body));
+    assert.equal(res4.body.code, 'key_conflict');
+    assert.equal(h.repo.getClaim('mine'), null, 'own key not claimed on refused admission');
+    assert.equal(h.repo.listAttempts('mara/O5').length, 0);
+    assert.equal(h.repo.getClaim('shared').objective_id, 'jin/O1');
+    // Same refusal against an accepted (live-run) foreign attempt.
+    h.addObj('jin/O4', {
+      session: JIN_SESS, raised_in: JIN_SESS, keys: ['accepted-shared'], title: 'Jin accepted work',
+    });
+    const jin4 = await h.claim('jin/O4', { leader: 'jin', token: 't-jin-write' });
+    assert.equal(jin4.status, 200, JSON.stringify(jin4.body));
+    const acc = await h.transition('accept', 'jin/O4', jin4.body.attempt_id, {
+      leader: 'jin', token: 't-jin-write', body: { run: 'jin-run-1' },
+    });
+    assert.equal(acc.status, 200, JSON.stringify(acc.body));
+    h.addObj('mara/O6', { keys: [], title: 'Mara accepted-shared work' });
+    const res5 = await h.createAttempt('mara/O6', { body: { key: 'accepted-shared' } });
+    assert.equal(res5.status, 409, JSON.stringify(res5.body));
+    assert.equal(res5.body.code, 'key_conflict');
+    assert.equal(h.repo.getClaim('accepted-shared').attempt_id, jin4.body.attempt_id);
+    assert.equal(h.repo.listAttempts('mara/O6').length, 0);
+    // A non-string requested key is refused before any write, so it
+    // cannot collide with a live string claim at the store layer.
+    h.addObj('jin/O5', {
+      session: JIN_SESS, raised_in: JIN_SESS, keys: ['123'], title: 'Jin numeric-key work',
+    });
+    const jin5 = await h.claim('jin/O5', { leader: 'jin', token: 't-jin-write' });
+    assert.equal(jin5.status, 200, JSON.stringify(jin5.body));
+    h.addObj('mara/O7', { keys: [], title: 'Mara numeric-key work' });
+    const res6 = await h.createAttempt('mara/O7', { body: { key: 123 } });
+    assert.equal(res6.status, 422, JSON.stringify(res6.body));
+    assert.equal(res6.body.code, 'validation_failed');
+    assert.equal(res6.body.field, 'key');
+    assert.equal(h.repo.getClaim('123').objective_id, 'jin/O5', 'live claim not replaced');
+    assert.equal(h.repo.getClaim('123').attempt_id, jin5.body.attempt_id);
+    assert.equal(h.repo.listAttempts('mara/O7').length, 0);
+    assert.equal(
+      h.repo.listClaims().filter((c) => c.objective_id === 'mara/O7').length, 0,
+      'refused non-string key wrote no claims',
+    );
     // A requested key with no live claim still admits on the automatic path.
     h.addObj('mara/O2', { keys: [], title: 'Mara free-key work' });
     const ok = await h.createAttempt('mara/O2', { body: { key: 'free-key' } });

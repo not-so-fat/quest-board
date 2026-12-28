@@ -736,6 +736,13 @@ function updateClaimRuns(repo, attemptId, run) {
 // to write — otherwise a requested key could upsert-replace a live
 // foreign claim while its attempt stays pending. All-or-none: every
 // key is checked before any claim is written.
+// Keys are string identifiers. Compare string-normalized so a
+// non-string requested key (e.g. the number 123 against a live
+// claim on '123') cannot slip past the JS-side check and then
+// collide/replace the claim at the store layer (SQLite TEXT
+// affinity) while the foreign attempt stays pending.
+const sameKey = (a, b) => String(a) === String(b);
+
 function assertKeysFree(repo, clock, obj, keys) {
   if (!keys.length) return;
   const fresh = buildContext(repo, clock);
@@ -743,14 +750,16 @@ function assertKeysFree(repo, clock, obj, keys) {
   for (const other of fresh.objectives) {
     if (other.id === obj.id) continue;
     if (['done', 'canceled'].includes(other.status)) continue;
-    const shared = [...effective].filter((k) => (other.keys ?? []).includes(k)).sort();
+    const shared = [...effective]
+      .filter((k) => (other.keys ?? []).some((ok) => sameKey(ok, k)))
+      .map(String).sort();
     if (shared.length) {
       throw new ApiError(409, 'key_conflict', `key ${shared[0]} held by ${other.id}`, 'key');
     }
   }
   for (const k of effective) {
     for (const claim of fresh.claims) {
-      if (claim.key !== k || claim.objective_id === obj.id) continue;
+      if (!sameKey(claim.key, k) || claim.objective_id === obj.id) continue;
       if (claimActive(fresh, claim)) {
         throw new ApiError(
           409, 'key_conflict',
@@ -760,6 +769,19 @@ function assertKeysFree(repo, clock, obj, keys) {
       }
     }
   }
+}
+
+// A caller-requested claim key must be a string (an absent/empty
+// key falls back to the objective's declared keys, as before).
+// Refusing other JSON types here keeps a malformed key from being
+// written as a claim that collides with a live string key at the
+// store layer while missing the conflict check above.
+function requestedKeyOrThrow(body) {
+  const requested = body.key;
+  if (requested && typeof requested !== 'string') {
+    throw new ApiError(422, 'validation_failed', 'key must be a string', 'key');
+  }
+  return requested || null;
 }
 
 function attemptOr404(repo, ctx) {
@@ -823,7 +845,7 @@ export function createAttemptHandlers(repo, clock) {
       );
     }
 
-    const requested = body.key;
+    const requested = requestedKeyOrThrow(body);
     const keys = requested ? [requested] : ((obj.keys ?? []).length ? [...obj.keys] : [`${oid}-claim`]);
     // All-or-none: every key is conflict-checked before any write.
     let conflict = null;
@@ -910,7 +932,7 @@ export function createAttemptHandlers(repo, clock) {
       throw new ApiError(422, 'not_auto_startable', ev.autoReasons.join('; '), 'action_class');
     }
 
-    const requested = body.key;
+    const requested = requestedKeyOrThrow(body);
     const keys = requested ? [requested] : [...(obj.keys ?? [])];
     // Check the effective keys (requested body.key included) before
     // writing any claim; re-checked inside the commit so a claim
