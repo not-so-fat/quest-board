@@ -90,7 +90,7 @@ Another repository installs this package at a pinned commit and
 starts the fake like this:
 
 ```sh
-pip install "quest-board @ git+https://github.com/not-so-fat/quest-board@<commit>"
+pip install "git+https://github.com/not-so-fat/quest-board@<commit>#egg=quest-board"
 quest-service fake --host 127.0.0.1 --port 8766
 # loads the packaged two-leader fixtures; or point at your own:
 # quest-service fake --host 127.0.0.1 --port 8766 --fixtures DIR
