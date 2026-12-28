@@ -1,0 +1,48 @@
+{
+  "comment": "Portable import fixture: two leaders staged invisibly, activated atomically. Includes opaque-pass-through history and a deletion of a pre-existing entity.",
+  "manifest": {
+    "manifest_version": 1,
+    "complete": true,
+    "expected_leaders": ["carol-leader", "dan-leader"],
+    "leaders": {
+      "carol-leader": {
+        "complete": true,
+        "history": [{ "at": "2026-01-01T00:00:00.000Z", "note": "fixture history entry" }],
+        "goals": [{ "id": "CG1", "title": "Carol imported goal", "state": "active", "priority": 3 }],
+        "objectives": [{ "id": "CG1/O1", "title": "Imported objective", "detail": "Imported detail", "goal_id": "CG1" }],
+        "quests": [{ "id": "CG1/Q1", "title": "Imported quest", "goal_id": "CG1", "status": "active", "waiting_on": "run", "evidence": ["import-evidence-1"], "history": [{ "status": "active", "waiting_on": "run", "at": "2026-01-02T00:00:00.000Z" }] }],
+        "checks": [{ "id": "CC1", "title": "Imported check", "quest_id": "CG1/Q1", "goal_id": "CG1", "source": "ledger-check", "outcome": "pass" }],
+        "results": [],
+        "asks": [],
+        "answers": [],
+        "deletions": [{ "kind": "quest", "id": "CG1/OLD" }]
+      },
+      "dan-leader": {
+        "complete": true,
+        "history": [],
+        "goals": [{ "id": "DG1", "title": "Dan imported goal", "state": "paused" }],
+        "objectives": [],
+        "quests": [{ "id": "DG1/Q1", "title": "Dan imported quest", "goal_id": "DG1", "status": "hold", "waiting_on": "other" }],
+        "checks": [],
+        "results": [{ "id": "DR1", "title": "Dan result", "quest_id": "DG1/Q1", "goal_id": "DG1", "source": "proactive-check", "outcome": "blocked" }],
+        "asks": [{ "id": "DA1", "title": "Dan ask", "quest_id": "DG1/Q1", "goal_id": "DG1", "question": "Proceed?", "audience": "owner" }],
+        "answers": [],
+        "deletions": []
+      }
+    }
+  },
+  "partialManifest": {
+    "complete": false,
+    "leaders": { "carol-leader": { "complete": true, "goals": [], "objects": [] } }
+  },
+  "duplicateManifest": {
+    "complete": true,
+    "leaders": {
+      "carol-leader": {
+        "complete": true,
+        "goals": [{ "id": "DUP1", "title": "One" }, { "id": "DUP1", "title": "Two" }],
+        "objectives": [], "quests": [], "checks": [], "results": [], "asks": [], "answers": [], "deletions": []
+      }
+    }
+  }
+}

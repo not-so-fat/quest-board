@@ -1,0 +1,106 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Quest service",
+    "version": "1.0.0",
+    "description": "Loopback transactional quest API (127.0.0.1:1913). One box owns writes via a single SQLite store (WAL, migrations, audit log, transactional board rows). Bearer tokens are scoped per leader with read/write scopes; an admin scope additionally owns /v1/imports. All writes require Idempotency-Key; PATCH and update/record/answer transitions on existing entities also require If-Match with the leader board revision (stale -> 412). All seven kinds (goals, quests, objectives, checks, results, asks, answers) and all POST/PATCH writes funnel through the same rules as POST /transitions/{admit,update,record,answer}: blocked depends_on, protected auto-start, invalid parent, empty owner ask, direct close, and invalid source/outcome are rejected without mutation. GET board serves the materialized quest-board-snapshot/1 row with a revision ETag; no request-time leader analysis."
+  },
+  "servers": [{ "url": "http://127.0.0.1:1913" }],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "summary": "Liveness and store availability",
+        "responses": { "200": { "description": "OK" }, "503": { "description": "Store unavailable" } }
+      }
+    },
+    "/v1/leaders/{leader}/board": {
+      "get": {
+        "summary": "Scoped quest-board-snapshot/1 board with revision ETag",
+        "parameters": [
+          { "name": "leader", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "If-None-Match", "in": "header", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "quest-board-snapshot/1 document (additionalProperties preserved, incl. details, ranks, evidence and unknown signals)" },
+          "304": { "description": "Revision unchanged" },
+          "401": { "description": "Missing or invalid token" },
+          "403": { "description": "Wrong scope or leader" },
+          "503": { "description": "Store unavailable" }
+        }
+      }
+    },
+    "/v1/leaders/{leader}/{kind}": {
+      "get": {
+        "summary": "List entities of a kind (goals|quests|objectives|checks|results|asks|answers)",
+        "parameters": [{ "name": "leader", "in": "path", "required": true, "schema": { "type": "string" } }, { "name": "kind", "in": "path", "required": true, "schema": { "type": "string", "enum": ["goals", "quests", "objectives", "checks", "results", "asks", "answers"] } }],
+        "responses": { "200": { "description": "Entity list with leader revision" }, "401": { "description": "Missing token" }, "403": { "description": "Wrong scope" } }
+      },
+      "post": {
+        "summary": "Create an entity (same rules as transitions/admit)",
+        "parameters": [
+          { "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string" } },
+          { "name": "If-Match", "in": "header", "schema": { "type": "string" }, "description": "Optional on create; checked against leader revision when present (stale -> 412)" }
+        ],
+        "responses": { "201": { "description": "Created" }, "400": { "description": "Missing Idempotency-Key" }, "401": { "description": "Missing token" }, "403": { "description": "Wrong scope" }, "409": { "description": "Duplicate id, claimed task/resource key, or idempotency-key conflict" }, "412": { "description": "Stale revision" }, "422": { "description": "Rule rejection without mutation (blocked_depends_on, protected_auto_start, invalid_parent, empty_owner_ask, direct_close, invalid_source, invalid_outcome, status_wait_pair)" } }
+      }
+    },
+    "/v1/leaders/{leader}/{kind}/{id}": {
+      "get": { "summary": "Entity detail by ID", "responses": { "200": { "description": "Entity" }, "404": { "description": "Not found" } } },
+      "patch": {
+        "summary": "Patch an entity by ID (same rules as transitions/update)",
+        "parameters": [
+          { "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string" } },
+          { "name": "If-Match", "in": "header", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Updated" }, "412": { "description": "Stale revision" }, "422": { "description": "Rule rejection without mutation" }, "428": { "description": "If-Match required" } }
+      }
+    },
+    "/v1/leaders/{leader}/transitions/{name}": {
+      "post": {
+        "summary": "Transition write: admit | update | record | answer. record pairs status+waiting_on, creates the graded result (once per source+evidence key), flags non-pass outcomes without veto, and may close terminally only with passing evidence. answer with deferred=true records history without clearing the wait; a non-deferred answer clears the wait.",
+        "parameters": [
+          { "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string" } },
+          { "name": "If-Match", "in": "header", "schema": { "type": "string" }, "description": "Required for update (and checked when present for other transitions)" }
+        ],
+        "responses": { "200": { "description": "Transition applied" }, "201": { "description": "Created via admit/answer" }, "412": { "description": "Stale revision" }, "422": { "description": "Rule rejection without mutation" } }
+      }
+    },
+    "/v1/imports": {
+      "post": {
+        "summary": "Admin-only: stage a complete multi-leader manifest invisibly. Original request bytes are stored opaquely (sha256 reported on inspect). Partial or duplicate manifests are rejected.",
+        "responses": { "201": { "description": "Staged import" }, "403": { "description": "Admin scope required" }, "422": { "description": "partial_manifest or duplicate_manifest" } }
+      }
+    },
+    "/v1/imports/{id}": {
+      "get": { "summary": "Admin-only: inspect a staged/activated import", "responses": { "200": { "description": "Import with counts, opaque-bytes hash/length, manifest (incl. history and deletions)" }, "404": { "description": "Not found" } } },
+      "put": { "summary": "Admin-only: replace a staged manifest", "responses": { "200": { "description": "Replaced" }, "409": { "description": "Import no longer staged" } } }
+    },
+    "/v1/imports/{id}/activate": {
+      "post": { "summary": "Admin-only: atomically activate the complete batch (all leaders in one transaction). Re-activation is a safe replay returning the stored result. Requires Idempotency-Key.", "responses": { "200": { "description": "Activated (or replay)" }, "409": { "description": "Not staged / idempotency conflict" }, "422": { "description": "Validation failed; nothing applied" } } }
+    },
+    "/v1/imports/{id}/abort": {
+      "post": { "summary": "Admin-only: abort a staged import without changes", "responses": { "200": { "description": "Aborted" } } }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": { "type": "http", "scheme": "bearer", "description": "Token scoped to one leader with read and/or write scope, or an admin token (scopes=[admin]) for /v1/imports." }
+    },
+    "schemas": {
+      "Entity": { "type": "object", "additionalProperties": true, "description": "Canonical fields (leader, kind, id, parent_id, goal_id, quest_id, ask_id, status, waiting_on, rank/priority, version, timestamps) plus the caller's fields preserved verbatim, including unknown signals." },
+      "TransitionRecord": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["status", "waiting_on"],
+        "properties": {
+          "status": { "type": "string", "enum": ["active", "waiting", "review", "hold", "done", "closed", "completed"] },
+          "waiting_on": { "type": "string", "description": "Paired with status: active=none|run, waiting=human|other|run, review/hold=human|other, terminal=none" },
+          "outcome": { "type": "string", "enum": ["pass", "fail", "blocked", "inconclusive", "unknown"] },
+          "source": { "type": "string", "enum": ["ledger-check", "quest-admission", "proactive-check", "manual", "service"] },
+          "evidence": { "type": "array", "description": "Evidence strings or {key, source, outcome, text} items; graded once per (source, key)" }
+        }
+      }
+    }
+  },
+  "security": [{ "bearer": [] }]
+}

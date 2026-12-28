@@ -1,0 +1,12 @@
+{
+  "name": "quest-board",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.23.5"
+  },
+  "scripts": {
+    "test:service": "node --test tests/service.test.mjs",
+    "start:service": "node service/cli.mjs serve --host 127.0.0.1 --port 1913"
+  }
+}

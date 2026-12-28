@@ -1,0 +1,37 @@
+{
+  "comment": "Portable round-trip fixture: two leaders, all seven kinds. Invented slugs only. Create order matters (parents first) and is the array order below.",
+  "leaders": {
+    "alice-leader": {
+      "goals": [
+        { "id": "G1", "title": "Ship the demo robot", "kind": "goal", "state": "active", "priority": 1, "rank": 1, "why": "Prove the fixture workflow", "done_when": "Demo completes", "unknown_signal": "alice-goal-signal" }
+      ],
+      "objectives": [
+        { "id": "G1/O1", "title": "Calibrate arm", "detail": "Bench calibration only", "goal_id": "G1", "rank": 2 }
+      ],
+      "quests": [
+        { "id": "G1/Q1", "title": "Assemble chassis", "goal_id": "G1", "status": "active", "waiting_on": "none", "next": "Fit bracket", "evidence": ["commit fixture-1"], "task_key": "task-assemble-1", "rank": 1, "custom_signal": { "source": "fixture", "value": 7 } }
+      ],
+      "checks": [
+        { "id": "C1", "title": "Ledger check chassis", "quest_id": "G1/Q1", "goal_id": "G1", "source": "ledger-check", "outcome": "pass", "evidence_key": "ledger-c1" }
+      ],
+      "results": [
+        { "id": "R1", "title": "Admission result", "quest_id": "G1/Q1", "goal_id": "G1", "source": "quest-admission", "outcome": "pass" }
+      ],
+      "asks": [
+        { "id": "A1", "title": "Paint colour ask", "quest_id": "G1/Q1", "goal_id": "G1", "question": "Which fixture colour?", "audience": "owner" }
+      ],
+      "answers": [
+        { "id": "AN1", "quest_id": "G1/Q1", "ask_id": "A1", "goal_id": "G1", "text": "Matte fixture finish", "deferred": false }
+      ]
+    },
+    "bob-leader": {
+      "goals": [ { "id": "G9", "title": "Keep tidy notebook", "state": "active", "priority": 1 } ],
+      "objectives": [ { "id": "G9/O1", "title": "Label pages", "detail": "Every page", "goal_id": "G9" } ],
+      "quests": [ { "id": "G9/Q1", "title": "Label first page", "goal_id": "G9", "status": "waiting", "waiting_on": "other", "waiting_since": "2026-01-13T00:00:00.000Z", "task_key": "task-label-9" } ],
+      "checks": [ { "id": "C9", "title": "Proactive check", "quest_id": "G9/Q1", "goal_id": "G9", "source": "proactive-check", "outcome": "unknown" } ],
+      "results": [ { "id": "R9", "title": "Notebook result", "quest_id": "G9/Q1", "goal_id": "G9", "source": "ledger-check", "outcome": "inconclusive" } ],
+      "asks": [ { "id": "A9", "title": "Supplies ask", "quest_id": "G9/Q1", "goal_id": "G9", "question": "Have supplies arrived?", "audience": "owner" } ],
+      "answers": [ { "id": "AN9", "quest_id": "G9/Q1", "ask_id": "A9", "goal_id": "G9", "text": "Not yet, checking later", "deferred": true } ]
+    }
+  }
+}
