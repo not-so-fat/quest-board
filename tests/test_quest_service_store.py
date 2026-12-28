@@ -828,6 +828,115 @@ class TestBoard(ServeCase):
         self.assertTrue(any(o.get("signal_state") == "unknown"
                             for g in jboard["goals"] for o in g["objectives"]))
 
+    def test_board_exposes_unlinked_objectives_once_without_fabricating_goal(self):
+        # Fabricated fixtures only, on this test's isolated store at the
+        # fixed clock (see ServeCase.setUp).
+        from quest_board.render import render_page
+        from quest_board.snapshot import adapt_board, validate_snapshot
+
+        repo = self.repo
+        st, before, _ = self.call("GET", "/v1/leaders/mara/board", token=READ)
+        self.assertEqual(200, st, before)
+        linked_counts_before = {
+            g["id"]: len(g["objectives"]) for g in before["goals"]
+        }
+        real_goal_ids_before = [g["id"] for g in before["goals"]]
+        self.assertEqual(["mara/G1", "mara/G2"], real_goal_ids_before)
+
+        staged = [
+            # null goal reference, active
+            full_objective("mara/OU1", goal_id=None, quest="misc",
+                           no_goal_reason=None, status="active",
+                           waiting_on="none"),
+            # literal "none" goal reference (valid reason required and
+            # given), waiting on owner with an intact ask
+            full_objective("mara/OU2", goal_id="none", quest="misc",
+                           no_goal_reason="one-off fixture chore",
+                           status="waiting", waiting_on="owner",
+                           ask="Approve the fixture chore?",
+                           asked_at=CLOCK_ISO, check_by="2026-01-20"),
+            # literal "none", done
+            full_objective("mara/OU3", goal_id="none", quest="misc",
+                           no_goal_reason="one-off fixture chore",
+                           status="done", waiting_on="none",
+                           extra={"done_date": "2026-01-14"}),
+            # null, canceled
+            full_objective("mara/OU4", goal_id=None, quest="misc",
+                           no_goal_reason=None, status="canceled",
+                           waiting_on="none"),
+        ]
+        for rec in staged:
+            repo.upsert_objective(rec)
+        # another leader's unlinked row must never leak into mara's board
+        repo.upsert_objective(full_objective(
+            "jin/OU1", leader="jin", goal_id="none", quest="misc",
+            no_goal_reason="one-off fixture chore", status="active",
+            waiting_on="none"))
+
+        st, board, _ = self.call("GET", "/v1/leaders/mara/board", token=READ)
+        self.assertEqual(200, st, board)
+
+        schema = json.loads((ROOT / "schema" / "quest-board-snapshot-1.schema.json").read_text())
+        self.assertEqual([], [str(e) for e in Validator(schema).validate(board, schema)])
+
+        # every objective id exactly once across the whole snapshot
+        seen = [o["id"] for g in board["goals"] for o in g["objectives"]]
+        self.assertEqual(len(seen), len(set(seen)), seen)
+        by_id = {o["id"]: o for g in board["goals"] for o in g["objectives"]}
+
+        # linked control (seeded mara/O1..O4 under mara/G1) intact, and
+        # no cross-leader disclosure
+        self.assertEqual("mara/G1/Q1", by_id["mara/O1"]["quest"])
+        self.assertEqual("Which colour?", by_id["mara/O2"]["ask"])
+        self.assertEqual("waiting", by_id["mara/O2"]["status"])
+        self.assertNotIn("jin/OU1", by_id)
+        self.assertNotIn("jin/O1", by_id)
+
+        # real-goal entries and their objective counts are unaltered
+        for gid, count in linked_counts_before.items():
+            entry = next(g for g in board["goals"] if g["id"] == gid)
+            self.assertEqual(count, len(entry["objectives"]), gid)
+            self.assertNotEqual("none", gid)
+
+        # the staged rows appear once, under the marked snapshot-only
+        # unlinked bucket, with quest/status/ask intact
+        buckets = [g for g in board["goals"] if g.get("unlinked")]
+        self.assertEqual(1, len(buckets))
+        bucket = buckets[0]
+        self.assertEqual("none", bucket["id"])
+        self.assertEqual({r["id"] for r in staged},
+                         {o["id"] for o in bucket["objectives"]})
+        for rec in staged:
+            got = by_id[rec["id"]]
+            self.assertEqual(rec["quest"], got["quest"], rec["id"])
+            self.assertEqual(rec["status"], got["status"], rec["id"])
+            self.assertEqual(rec["ask"], got["ask"], rec["id"])
+
+        # no real goal was fabricated to hold them
+        self.assertIsNone(repo.get_goal("none"))
+        self.assertEqual(sorted(real_goal_ids_before),
+                         sorted(g["id"] for g in repo.list_goals("mara")))
+
+        # the existing snapshot consumer validates the board document
+        # and can enumerate the unlinked rows from it
+        adapted = validate_snapshot(adapt_board(copy.deepcopy(board)))
+        unlinked = [o for g in adapted["goals"] if g.get("unlinked")
+                    for o in g["objectives"]]
+        self.assertEqual(sorted(r["id"] for r in staged),
+                         sorted(o["id"] for o in unlinked))
+        page = render_page(adapted)
+        for rec in staged:
+            self.assertIn(rec["title"], page)
+
+        # jin's board carries jin's unlinked row, none of mara's
+        st, jboard, _ = self.call("GET", "/v1/leaders/jin/board", token=JINREAD)
+        self.assertEqual(200, st, jboard)
+        jin_seen = [o["id"] for g in jboard["goals"] for o in g["objectives"]]
+        self.assertEqual(len(jin_seen), len(set(jin_seen)), jin_seen)
+        self.assertIn("jin/OU1", jin_seen)
+        for rec in staged:
+            self.assertNotIn(rec["id"], jin_seen)
+
 
 class TestTokens(ServeCase):
     repo_kind = "sqlite"
@@ -923,6 +1032,140 @@ class TestImports(ServeCase):
 
     def _create(self, payload):
         return self.call("POST", "/v1/imports", {"leader": "mara", "payload": payload}, token=ADMIN)
+
+    def _action_class_obj(self, oid, **over):
+        rec = {"id": oid, "leader": "mara", "title": f"Title for {oid}",
+               "owner": "leader:mara", "goal_id": "mara/G5", "quest": "mara/G5/Q1",
+               "session": "claude:s1"}
+        rec.update(over)
+        return rec
+
+    def _action_class_manifest(self, objectives):
+        return {"leaders": {"mara": {
+            "goals": [{"id": "mara/G5", "title": "Imported goal", "state": "active"}],
+            "quests": [{"id": "mara/G5/Q1", "leader": "mara", "goal_id": "mara/G5",
+                        "title": "Imported quest", "state": "active"}],
+            "objectives": objectives,
+        }}}
+
+    def test_unsupported_action_class_reported_and_blocks_promotion(self):
+        # NOT-1615: a synthetic legacy-x action_class must be reported by
+        # id alone at staging and must never reach live storage, where it
+        # would fail response validation for the whole leader.
+        payload = self._action_class_manifest([
+            self._action_class_obj("mara/O51", action_class="internal"),
+            self._action_class_obj("mara/O52", action_class="legacy-x"),
+        ])
+        st, imp, _ = self._create(payload)
+        self.assertEqual(201, st, imp)
+        self.assertEqual("draft", imp["state"])
+        self.assertEqual(["mara/O52"], (imp.get("extra") or {}).get("invalid_ids"))
+        rev = self.repo.revision
+        st, body, _ = self.call("POST", f"/v1/imports/{imp['id']}/activate", {}, token=ADMIN,
+                                version=imp["version"])
+        self.assertEqual(422, st, body)
+        self.assertIn("mara/O52", str(body))
+        self.assertEqual(rev, self.repo.revision)
+        self.assertIsNone(self.repo.get_objective("mara/O51"))
+        self.assertIsNone(self.repo.get_objective("mara/O52"))
+
+    def test_actionclass_alias_on_replacement_then_deploy_promotes(self):
+        # NOT-1615: the camelCase alias on a replacement import gets the
+        # same staging check; correcting it to the documented `deploy`
+        # class promotes cleanly, reads stay schema-valid, and `deploy`
+        # remains protected from automatic admission.
+        created = self._action_class_manifest([
+            self._action_class_obj("mara/O51", action_class="internal"),
+            self._action_class_obj("mara/O52", action_class="internal"),
+        ])
+        st, imp, _ = self._create(created)
+        self.assertEqual(201, st, imp)
+        self.assertEqual([], (imp.get("extra") or {}).get("invalid_ids"))
+        bad = self._action_class_manifest([
+            self._action_class_obj("mara/O51", action_class="internal"),
+            self._action_class_obj("mara/O52", actionClass="legacy-x"),
+        ])
+        st, imp, _ = self.call("PUT", f"/v1/imports/{imp['id']}", {"payload": bad},
+                               token=ADMIN, version=imp["version"])
+        self.assertEqual(200, st, imp)
+        self.assertEqual(["mara/O52"], (imp.get("extra") or {}).get("invalid_ids"))
+        report = (imp.get("extra") or {}).get("report") or []
+        self.assertTrue(any(r.get("id") == "mara/O52" and r.get("field") == "actionClass"
+                            and r.get("to") == "action_class" and r.get("to_value") == "legacy-x"
+                            for r in report), report)
+        rev = self.repo.revision
+        st, body, _ = self.call("POST", f"/v1/imports/{imp['id']}/activate", {}, token=ADMIN,
+                                version=imp["version"])
+        self.assertEqual(422, st, body)
+        self.assertIn("mara/O52", str(body))
+        self.assertEqual(rev, self.repo.revision)
+        self.assertIsNone(self.repo.get_objective("mara/O52"))
+        # correct the alias to the documented deploy class and promote
+        fixed = self._action_class_manifest([
+            self._action_class_obj("mara/O51", action_class="internal"),
+            self._action_class_obj("mara/O52", actionClass="deploy"),
+        ])
+        st, imp, _ = self.call("PUT", f"/v1/imports/{imp['id']}", {"payload": fixed},
+                               token=ADMIN, version=imp["version"])
+        self.assertEqual(200, st, imp)
+        self.assertEqual([], (imp.get("extra") or {}).get("invalid_ids"))
+        st, imp, _ = self.call("POST", f"/v1/imports/{imp['id']}/activate", {}, token=ADMIN,
+                               version=imp["version"])
+        self.assertEqual(200, st, imp)
+        self.assertEqual("active", imp["state"])
+        stored = self.repo.get_objective("mara/O52")
+        self.assertIsNotNone(stored)
+        self.assertEqual("deploy", stored["action_class"])
+        # reads are schema-valid 200s (the HTTP layer 503s invalid bodies;
+        # validate explicitly here too)
+        st, work, _ = self.call("GET", "/v1/leaders/mara/work", token=WRITE)
+        self.assertEqual(200, st, work)
+        openapi_doc = json.loads((ROOT / "openapi" / "quest-service.openapi.json").read_text())
+        work_errors = Validator(openapi_doc).validate(
+            work, {"$ref": "#/components/schemas/WorkView"})
+        self.assertEqual([], [str(e) for e in work_errors])
+        st, board, _ = self.call("GET", "/v1/leaders/mara/board", token=READ)
+        self.assertEqual(200, st, board)
+        board_schema = json.loads(
+            (ROOT / "schema" / "quest-board-snapshot-1.schema.json").read_text())
+        self.assertEqual([], [str(e) for e in Validator(board_schema).validate(board, board_schema)])
+        board_objs = {o["id"]: o for g in board["goals"] for o in g["objectives"]}
+        self.assertEqual("deploy", board_objs["mara/O52"]["action_class"])
+        # the protected class remains protected: deploy never auto-starts
+        cand = next((c for c in work["candidates"] if c["objective_id"] == "mara/O52"), None)
+        self.assertIsNotNone(cand, work["candidates"])
+        self.assertFalse(cand["auto"])
+        self.assertIn("action_class deploy is not internal", cand["auto_reasons"])
+        st, body, _ = self.call("POST", "/v1/leaders/mara/objectives/mara/O52/attempts", {},
+                                token=WRITE, version=self.version_of("mara/O52"))
+        self.assertEqual(422, st, body)
+        self.assertEqual("not_auto_startable", body.get("code"))
+
+    def test_action_class_absent_null_and_documented_values_are_valid(self):
+        # NOT-1615 controls: absent, null, and every documented enum
+        # value (read from the OpenAPI document) stage and promote.
+        openapi_doc = json.loads((ROOT / "openapi" / "quest-service.openapi.json").read_text())
+        enum = openapi_doc["components"]["schemas"]["Objective"]["properties"]["action_class"]["enum"]
+        values = [v for v in enum if v is not None]
+        self.assertIn("deploy", values)
+        objectives = [self._action_class_obj("mara/OC-absent"),
+                      self._action_class_obj("mara/OC-null", action_class=None)]
+        expected = {"mara/OC-absent": None, "mara/OC-null": None}
+        for i, value in enumerate(values):
+            oid = f"mara/OC{i}"
+            objectives.append(self._action_class_obj(oid, action_class=value))
+            expected[oid] = value
+        st, imp, _ = self._create(self._action_class_manifest(objectives))
+        self.assertEqual(201, st, imp)
+        self.assertEqual([], (imp.get("extra") or {}).get("invalid_ids"))
+        st, imp, _ = self.call("POST", f"/v1/imports/{imp['id']}/activate", {}, token=ADMIN,
+                               version=imp["version"])
+        self.assertEqual(200, st, imp)
+        self.assertEqual("active", imp["state"])
+        for oid, value in expected.items():
+            stored = self.repo.get_objective(oid)
+            self.assertIsNotNone(stored, oid)
+            self.assertEqual(value, stored["action_class"], oid)
 
     def test_two_leaders_staged_invisibly_then_activate(self):
         payload = self._manifest()

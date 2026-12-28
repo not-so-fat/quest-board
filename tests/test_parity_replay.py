@@ -58,7 +58,13 @@ class TestParityReplay(unittest.TestCase):
         failures = replay.run_case(case, disable_hold=True)
         self.assertTrue(failures, "disabled-hold build must fail the case")
         joined = "\n".join(failures)
-        self.assertIn("accepted mismatch", joined)
+        # NOT-1622: a held misc row with goal_id "none" is now also
+        # ineligible on the missing-goal gate, so disabling hold surfaces
+        # as a refusal-code mismatch (invalid_quest) rather than the row
+        # wrongly being accepted. Either signal proves detection.
+        self.assertTrue(
+            "accepted mismatch" in joined
+            or "refusal code mismatch" in joined, joined)
 
 
 if __name__ == "__main__":

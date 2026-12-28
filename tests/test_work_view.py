@@ -134,6 +134,7 @@ class ServeCase(unittest.TestCase):
             "id": f"{oid}/E1", "objective_id": oid, "leader": "mara",
             "kind": "evidence", "body": "proof", "at": NOW})
 
+<<<<<<< HEAD
     def add_attempt(self, oid, aid, run, state="complete"):
         return self.repo.upsert_attempt({
             "id": aid, "objective_id": oid, "leader": "mara",
@@ -146,6 +147,24 @@ class ServeCase(unittest.TestCase):
             "result": {"schema": "agent-result/1", "run": run,
                        "status": "complete", "summary": "fixture result"},
             "received_at": NOW, "extra": extra or {}})
+=======
+    def answer(self, oid, date, text="fixture answer"):
+        self.repo.put_objective_event({
+            "id": f"{oid}/A1", "objective_id": oid, "leader": "mara",
+            "kind": "answer", "body": text, "at": f"{date}T09:00:00-08:00",
+            "extra": {"date": date}})
+
+    def asks(self, token=MAIN_READ):
+        st, body = req(self.port, "GET", "/v1/leaders/mara/asks", token=token)
+        self.assertEqual(200, st, body)
+        return body["asks"]
+
+    def context(self, oid, token=MAIN_READ):
+        st, body = req(self.port, "GET",
+                       f"/v1/leaders/mara/objectives/{oid}/context", token=token)
+        self.assertEqual(200, st, body)
+        return body
+>>>>>>> origin/main
 
     # -- HTTP helpers
     def work(self, leader="mara", token=MAIN_WRITE):
@@ -276,6 +295,70 @@ class TestWorkView(ServeCase):
         self.assertTrue(any("waiting_on: owner" in r for r in self.blocked_reasons(w, "mara/O3")))
         self.assertTrue(any("not active" in r for r in self.blocked_reasons(w, "mara/O4")))
         self.assertIn("mara/O5", self.cand_ids(w))
+
+    def test_misc_goal_none_not_candidate_main_and_scoped(self):
+        # NOT-1622: a no-goal reason makes a misc row import-valid, but it
+        # does not establish membership of an active goal, so the row is
+        # never a fresh candidate (active, due, or waiting), for verified
+        # main or an explicitly scoped session, assigned or unassigned.
+        # The row stays readable and keeps its reason.
+        reason = "No goal: one-off fixture chore"
+        self.signal("session", MAIN, {"state": "live", "main": True})
+        self.add_goal()  # mara/G1, active
+        self.add_obj("mara/O1", goal_id="none", quest="misc",
+                     no_goal_reason=reason, title="Misc active")
+        self.add_obj("mara/O2", goal_id="none", quest="misc",
+                     no_goal_reason=reason, check_by="2026-01-19",
+                     title="Misc due")
+        self.add_obj("mara/O6", goal_id="none", quest="misc",
+                     no_goal_reason=reason, check_by="2026-01-19",
+                     waiting_on="owner", title="Misc due waiting")
+        self.add_obj("mara/O3", goal_id="none", quest="misc",
+                     no_goal_reason=reason, session=None, raised_in=None,
+                     title="Misc unassigned")
+        self.add_obj("mara/O4", goal_id="none", quest="misc",
+                     no_goal_reason=reason, session=SIDE, raised_in=SIDE,
+                     title="Misc side scoped")
+        # control: misc quest with a confirmed active goal stays actionable
+        self.add_obj("mara/O5", goal_id="mara/G1", quest="misc",
+                     no_goal_reason=None, title="Misc with goal")
+
+        w = self.work(token=MAIN_WRITE)
+        for oid in ("mara/O1", "mara/O2", "mara/O6", "mara/O3"):
+            self.assertNotIn(oid, self.cand_ids(w), oid)
+            self.assertIn("goal none is missing",
+                          self.blocked_reasons(w, oid), oid)
+        self.assertIn("mara/O5", self.cand_ids(w))
+        blk = next(b for b in w["blocked"] if b["objective_id"] == "mara/O1")
+        self.assertIn("invalid_quest", [b["code"] for b in blk["blockers"]])
+        self.assertEqual(reason, blk["objective"]["no_goal_reason"])
+        # misc rows stay readable for main, including the reason; the
+        # side-scoped row is out of scope for main (unknown liveness)
+        misc_main = {o["id"]: o for o in w["miscellaneous"]}
+        for oid in ("mara/O1", "mara/O2", "mara/O6", "mara/O3"):
+            self.assertEqual(reason, misc_main[oid]["no_goal_reason"], oid)
+        self.assertNotIn("mara/O4", misc_main)
+        self.assertNotIn("mara/O4", self.cand_ids(w))
+        self.assertEqual([], self.blocked_reasons(w, "mara/O4"))
+        self.assertIn("mara/O2", [o["id"] for o in w["due_checks"]])
+        # automatic admission follows the same candidate gate
+        st, body = self.create_attempt("mara/O1")
+        self.assertEqual((422, "invalid_quest"), (st, body.get("code")), body)
+        st, body = self.create_attempt("mara/O5")
+        self.assertEqual(201, st, body)
+
+        # explicitly scoped session: its own misc-none row is blocked, not
+        # a candidate; main's and unassigned rows stay out of scope
+        w_side = self.work(token=SIDE_WRITE)
+        self.assertNotIn("mara/O4", self.cand_ids(w_side))
+        self.assertIn("goal none is missing",
+                      self.blocked_reasons(w_side, "mara/O4"))
+        misc_side = {o["id"]: o for o in w_side["miscellaneous"]}
+        self.assertEqual(reason, misc_side["mara/O4"]["no_goal_reason"])
+        for oid in ("mara/O1", "mara/O3", "mara/O5"):
+            self.assertNotIn(oid, self.cand_ids(w_side), oid)
+            self.assertNotIn(oid, misc_side, oid)
+            self.assertEqual([], self.blocked_reasons(w_side, oid), oid)
 
     def test_closed_quest_blocks(self):
         self.add_goal()
@@ -559,9 +642,9 @@ class TestWorkView(ServeCase):
     def test_handovers_misc_and_asks(self):
         self.add_obj("mara/O1", handed_over=True, title="Handed to me")
         self.add_obj("mara/O2", quest="misc", title="Misc work")
-        self.add_obj("mara/O3", ask="Which colour?", label="colour",
+        self.add_obj("mara/O3", waiting_on="owner", ask="Which colour?", label="colour",
                      reported=False, asked_at="2026-01-19T00:00:00-08:00")
-        self.add_obj("mara/O4", ask="Already told?", label="done-ask",
+        self.add_obj("mara/O4", waiting_on="owner", ask="Already told?", label="done-ask",
                      reported=True, asked_at="2026-01-18T00:00:00-08:00")
         self.add_obj("mara/O5", ask="Closed ask", status="done", reported=False)
         w = self.work()
@@ -575,6 +658,62 @@ class TestWorkView(ServeCase):
         self.assertTrue(by_id["mara/O3"]["not_yet_reported"])
         self.assertFalse(by_id["mara/O4"]["not_yet_reported"])
         self.assertNotIn("mara/O5", by_id)
+
+    def test_asks_only_owner_wait_identical_text_context_keeps_history(self):
+        # identical fabricated question on none / other / owner waits:
+        # only the outstanding owner wait is an open ask, verbatim;
+        # the other rows keep their historical ask text in context.
+        text = "Approve the fixture plan? I recommend yes."
+        self.add_obj("mara/O-none", waiting_on="none", ask=text, label="none wait",
+                     asked_at="2026-01-19T00:00:00-08:00")
+        self.add_obj("mara/O-other", waiting_on="other", check_by="2026-01-25",
+                     ask=text, label="other wait",
+                     asked_at="2026-01-19T00:00:00-08:00")
+        self.add_obj("mara/O-owner", waiting_on="owner", check_by="2026-01-25",
+                     ask=text, label="owner wait", reported=False,
+                     asked_at="2026-01-19T00:00:00-08:00")
+        by_id = {a["objective_id"]: a for a in self.asks()}
+        self.assertEqual(["mara/O-owner"], sorted(by_id))
+        self.assertEqual(text, by_id["mara/O-owner"]["ask"])
+        self.assertEqual("owner wait", by_id["mara/O-owner"]["label"])
+        for oid in ("mara/O-none", "mara/O-other"):
+            self.assertEqual(text, self.context(oid)["objective"]["ask"],
+                             f"{oid} historical ask text preserved in context")
+
+    def test_asks_answered_fresh_closed_and_cross_session(self):
+        # an answer newer than the ask settles it even if the text and
+        # the owner wait are still stored; a fresh question asked after
+        # that answer is open again.
+        self.add_obj("mara/O-answered", waiting_on="owner", check_by="2026-01-25",
+                     ask="Old fixture question?", label="answered",
+                     asked_at="2026-01-18T00:00:00-08:00")
+        self.answer("mara/O-answered", "2026-01-19")
+        self.add_obj("mara/O-fresh", waiting_on="owner", check_by="2026-01-25",
+                     ask="Fresh fixture question?", label="fresh",
+                     asked_at="2026-01-20T00:00:00-08:00")
+        self.answer("mara/O-fresh", "2026-01-19")
+        self.add_obj("mara/O-done", waiting_on="owner", status="done",
+                     ask="Closed fixture question?", check_by="2026-01-25",
+                     asked_at="2026-01-19T00:00:00-08:00")
+        self.add_obj("mara/O-canceled", waiting_on="owner", status="canceled",
+                     ask="Canceled fixture question?", check_by="2026-01-25",
+                     asked_at="2026-01-19T00:00:00-08:00")
+        # another session's outstanding owner wait: visible to its own
+        # session only, never disclosed across sessions
+        self.add_obj("mara/O-side", waiting_on="owner", session=SIDE,
+                     raised_in=SIDE, check_by="2026-01-25",
+                     ask="Side-only fixture question?",
+                     asked_at="2026-01-19T00:00:00-08:00")
+        main_ids = [a["objective_id"] for a in self.asks()]
+        self.assertEqual(["mara/O-fresh"], main_ids)
+        self.assertEqual("Fresh fixture question?", self.asks()[0]["ask"])
+        # historical text survives on the answered row's context
+        self.assertEqual("Old fixture question?",
+                         self.context("mara/O-answered")["objective"]["ask"])
+        side_ids = [a["objective_id"] for a in self.asks(token=SIDE_WRITE)]
+        self.assertIn("mara/O-side", side_ids)
+        self.assertNotIn("mara/O-fresh", side_ids)
+        self.assertEqual([], self.asks(token=NOSESSION_READ))
 
     def test_auto_start_state_in_work(self):
         self.add_obj("mara/O1")
