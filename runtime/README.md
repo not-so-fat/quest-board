@@ -48,7 +48,7 @@ runtime/
     work.mjs            serve-mode read projections (work.py + getBoard)
   test/
     contract.test.mjs   focused boundary/contract scenarios (see below)
-    attempt.test.mjs    12 focused admission/attempt scenarios (NOT-1656)
+    attempt.test.mjs    13 focused admission/attempt scenarios (NOT-1656)
     work.test.mjs       ported work-view/board scenarios (NOT-1655)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
     repository-conformance.test.mjs   ported conformance regression
@@ -261,12 +261,9 @@ node --test runtime/test/contract.test.mjs
 node --test runtime/test/work.test.mjs
 node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
-<<<<<<< HEAD
 node --test runtime/test/attempt.test.mjs
-=======
 node --test runtime/test/view.test.mjs
 node --test tests/live-board.test.mjs
->>>>>>> origin/main
 node --test runtime/test/store.test.mjs
 # or: cd runtime && npm test
 
@@ -309,7 +306,7 @@ exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
 from the Python baseline arrays.
 
-`attempt.test.mjs` holds 12 focused NOT-1656 scenarios ported from
+`attempt.test.mjs` holds 13 focused NOT-1656 scenarios ported from
 `tests/test_work_view.py` admission/attempt cases: automatic and
 manual all-keys claims, foreign-session (incl. title-overlap)
 refusals, dependency/hold/wait refusals with no partial writes,
