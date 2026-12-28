@@ -213,6 +213,9 @@ test('4 request recording: redacted auth, query/headers/body/status/operation; c
   await svc.request('PUT', '/__fake/state', { body: state });
   const list = await svc.request('GET', '/v1/leaders/mara/objectives?status=waiting', { token: READ });
   assert.equal(list.status, 200);
+  const goals = await svc.request('GET', '/v1/leaders/mara/goals', { token: READ });
+  assert.equal(goals.status, 200, JSON.stringify(goals.body));
+  assert.deepEqual(goals.body.items.map((g) => g.id), ['mara/G1', 'mara/G2']);
   const payload = { form: 'new', title: 'Recorded create' };
   const created = await svc.request('POST', '/v1/leaders/mara/objectives', {
     body: payload, token: WRITE, headers: { 'Idempotency-Key': 'rec-1' },
@@ -235,6 +238,17 @@ test('4 request recording: redacted auth, query/headers/body/status/operation; c
   assert.equal(createRec.headers['if-match'], null);
   assert.deepEqual(createRec.body, payload);
   assert.equal(createRec.status, 201);
+  // The cited case: a successful GET /v1/leaders/mara/goals (no
+  // request body) records the response body, not the parsed
+  // request body {} — Python _dispatch with command == "GET".
+  const goalsRec = requests.find((r) => r.operation_id === 'listGoals');
+  assert.ok(goalsRec, 'goals GET recorded');
+  assert.equal(goalsRec.method, 'GET');
+  assert.equal(goalsRec.path, '/v1/leaders/mara/goals');
+  assert.deepEqual(goalsRec.query, {});
+  assert.equal(goalsRec.status, 200);
+  assert.deepEqual(goalsRec.body, goals.body);
+  assert.deepEqual(goalsRec.body.items.map((g) => g.id), ['mara/G1', 'mara/G2']);
   const listRec = requests.find((r) => r.operation_id === 'listObjectives');
   assert.deepEqual(listRec.query, { status: 'waiting' });
   assert.equal(listRec.status, 200);
