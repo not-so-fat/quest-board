@@ -5,7 +5,13 @@
       "python": "tests/test_quest_service.py",
       "node": "runtime/test/contract.test.mjs",
       "status": "ported",
-      "covers": "OpenAPI walk + handler enumeration (TestOpenAPIWalk), HTTP layer auth/scope/session/idempotency/If-Match (TestHttpLayer), CLI result --check + exit codes (TestResultCheckOffline), drift enumeration (TestDrift, registry half). Fake-server scripting (TestFakeServer) is a boundary stub: scripted-response control API is not part of this slice."
+      "covers": "OpenAPI walk + handler enumeration (TestOpenAPIWalk), HTTP layer auth/scope/session/idempotency/If-Match (TestHttpLayer), CLI result --check + exit codes (TestResultCheckOffline), drift enumeration (TestDrift, registry half). Fake-server scripting (TestFakeServer) moved to runtime/test/http.test.mjs (NOT-1652)."
+    },
+    {
+      "python": "tests/test_quest_service.py (TestFakeServer + TestHttpLayer transport)",
+      "node": "runtime/test/http.test.mjs",
+      "status": "ported",
+      "covers": "Loopback replay of the Python transport cases (NOT-1652): /__fake/state load and schema-invalid refusal, scripted responses across template/concrete/result/sub-action routes with queue-time schema validation, request recording with redacted auth, unknown routes, malformed bodies, objectives/events pagination and board ETag, scopes and form limits, revoked tokens, session/immutable-field/stale-version refusals leaving state unchanged, idempotency replay/conflict with independent-entity commits, and serve-mode rejection of every fake control."
     },
     {
       "python": "tests/test_quest_service.py (CLI/client matrix)",
@@ -21,9 +27,9 @@
     },
     {
       "python": "tests/test_quest_service_store.py",
-      "node": "runtime/test/contract.test.mjs",
-      "status": "boundary",
-      "covers": "Atomic commit / injected-failure / ordered-events scenario over the memory adapter. The node:sqlite store port is a follow-up ticket; its suite maps there."
+      "node": "runtime/test/store.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1651 store scenarios (10): pre-port Python DB read-back of every table, Node write/restart compare, conformance op script vs memory, mid-transaction + injected-commit rollback with single-commit retry, unsupported-schema refusal, v1->v3 migration, online WAL backup, CLI serve --db/backup restart, closed-store 503/reopen. Service-lifecycle halves of that suite remain boundary until their domain port lands."
     },
     {
       "python": "tests/test_quest_service_settle.py",
