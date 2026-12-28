@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import secrets
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -532,6 +533,23 @@ class FakeHandlers:
         rec = {"leader": body.get("leader"), "enabled": bool(body.get("enabled")), "version": 1}
         return 200, _clean_record(self.repo.put_setting("auto_start", body.get("leader"), rec)), {}
 
+    # scheduled routines (NOT-1629): the fake shares the serve rules,
+    # like settle/record/grading above.
+    def _routine_handlers(self):
+        cached = getattr(self, "_routines_delegate", None)
+        if cached is None:
+            from .service import ServiceHandlers as _ServiceHandlers
+            cached = _ServiceHandlers(self.repo, self.clock)
+            self._routines_delegate = cached
+        return cached
+
+    def createRoutine(self, ctx): return self._routine_handlers().createRoutine(ctx)
+    def listRoutines(self, ctx): return self._routine_handlers().listRoutines(ctx)
+    def pauseRoutine(self, ctx): return self._routine_handlers().pauseRoutine(ctx)
+    def resumeRoutine(self, ctx): return self._routine_handlers().resumeRoutine(ctx)
+    def fireRoutine(self, ctx): return self._routine_handlers().fireRoutine(ctx)
+    def tickRoutines(self, ctx): return self._routine_handlers().tickRoutines(ctx)
+
     # admin
     def createToken(self, ctx):
         body = ctx["body"] or {}
@@ -628,6 +646,8 @@ def load_state(repo, state, clock=None):
         repo.put_result(copy.deepcopy(r))
     for imp in state.get("imports") or []:
         repo.upsert_import(copy.deepcopy(imp))
+    for r in state.get("routines") or []:
+        repo.upsert_routine(copy.deepcopy(r))
     for e in state.get("events") or []:
         repo.append_event(copy.deepcopy(e))
     for leader, rec in (state.get("auto_start") or {}).items():
@@ -679,6 +699,9 @@ def _resolve_entity_version(repo, route, params):
     if opid in ("updateImport", "activateImport", "abortImport"):
         imp = repo.get_import(params.get("id", ""))
         return imp.get("version") if imp else None
+    if opid in ("pauseRoutine", "resumeRoutine"):
+        rec = repo.get_routine(params.get("l", ""), params.get("id", ""))
+        return rec.get("version") if rec else None
     return None
 
 
@@ -686,13 +709,14 @@ IF_MATCH_REQUIRED_OPS = OBJECTIVE_OPS | {
     "acceptAttempt", "uncertainAttempt", "failAttempt", "completeAttempt",
     "reconcileAttempt", "updateQuest", "closeQuest", "changeGoal",
     "updateImport", "activateImport", "abortImport",
+    "pauseRoutine", "resumeRoutine",
 }
 
 
 class QuestServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, repo, mode, clock):
+    def __init__(self, address, repo, mode, clock, routine_tick_interval=None):
         self.repo = repo
         self.mode = mode
         self.clock = clock
@@ -702,7 +726,36 @@ class QuestServer(ThreadingHTTPServer):
         self.service_handlers = ServiceHandlers(repo, clock)
         self.fake_requests = []
         self.fake_scripts = []
+        # NOT-1629: in serve mode a background ticker fires due routine
+        # occurrences off the service clock (default every 30s; 0/None
+        # via make_server disables it for deterministic tests — the
+        # tickRoutines endpoint always remains available). Firing is
+        # keyed by leader+routine+due instant and runs inside the
+        # repository transaction, so ticker and endpoint ticks cannot
+        # double-fire an occurrence across retries or restarts.
+        self._routine_ticker_stop = threading.Event()
+        self._routine_ticker = None
+        self.routine_tick_interval = routine_tick_interval
         super().__init__(address, QuestHandler)
+        if mode == "serve" and routine_tick_interval:
+            self._routine_ticker = threading.Thread(
+                target=self._routine_ticker_loop, daemon=True,
+                name="quest-routine-ticker")
+            self._routine_ticker.start()
+
+    def _routine_ticker_loop(self):
+        interval = float(self.routine_tick_interval or 30)
+        while not self._routine_ticker_stop.wait(interval):
+            try:
+                self.service_handlers.tick_all_routines()
+            except Exception:
+                pass
+
+    def server_close(self):
+        self._routine_ticker_stop.set()
+        super().server_close()
+        if self._routine_ticker is not None:
+            self._routine_ticker.join(timeout=2)
 
     def serve_handler(self, opid):
         # Settle owns run-end, including the signal consumed by the work view.
@@ -1006,7 +1059,8 @@ class QuestHandler(BaseHTTPRequestHandler):
         return 200, {"ok": True, "queued": len(self.server.fake_scripts)}
 
 
-def make_server(host, port, repo=None, mode="fake", clock=None):
+def make_server(host, port, repo=None, mode="fake", clock=None, routine_tick_interval=None):
     repo = repo if repo is not None else InMemoryRepository()
     clock = clock if clock is not None else PTClock()
-    return QuestServer((host, port), repo, mode, clock)
+    return QuestServer((host, port), repo, mode, clock,
+                       routine_tick_interval=routine_tick_interval)

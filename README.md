@@ -113,6 +113,26 @@ validates every request and response against the OpenAPI document,
 and exposes a test control API: `PUT /__fake/state`,
 `POST /__fake/script`, `GET /__fake/requests`.
 
+Scheduled routines fire inside the local service (no hosted scheduler
+needed): `quest routines create|list|pause|resume|fire|tick` manages
+routines persisted with leader, schedule (`{"type":"daily","time":"06:00"}`
+or a bare `"HH:MM"`, or `{"type":"weekly","time":"06:00","weekdays":[4]}`),
+timezone (IANA name, default `America/Los_Angeles`), instructions and
+enabled state, plus optional objective template fields (`goal_id`,
+`quest`, `label`, `done_tier`, `done_check`). In `serve` mode a
+background ticker (every 30s by default; `--routine-tick-seconds 0`
+disables it) plus the explicit `tick` endpoint fire each due
+occurrence exactly once, keyed by leader, routine and due instant
+(`<leader>/<routine>@<due ISO>` as `routine_firing_id` on an ordinary
+form=`routine` objective carrying `wake=true` and a `routine.fired`
+event), across tick retries and restarts. Occurrences that fell due
+while paused or before creation never fire retroactively; resume
+jumps the cursor past them. `fire` is manual only: it creates a
+distinct `@manual-<n>` firing and never consumes a scheduled
+occurrence. A routine created with `"scheduler":"hosted"` is
+persisted but never fired locally, so both schedulers are never
+enabled for one routine — pick exactly one owner per routine.
+
 Another repository installs this package at a pinned commit and
 starts the fake like this:
 

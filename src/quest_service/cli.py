@@ -135,6 +135,16 @@ def _build_quest_parser():
         p.add_argument("--enabled", action="store_true")
     leaf(group("auto-start"), "put", auto_args)
 
+    def routine_args(p):
+        p.add_argument("--instructions")
+        p.add_argument("--timezone")
+        p.add_argument("--schedule", help='"HH:MM" or {"type":"daily","time":"HH:MM"} JSON')
+        p.add_argument("--scheduler", choices=["local", "hosted"])
+    g = group("routines")
+    leaf(g, "create", routine_args)
+    leaf(g, "list")
+    leaf(g, "pause"); leaf(g, "resume"); leaf(g, "fire"); leaf(g, "tick")
+
     g = group("tokens")
     def token_args(p):
         p.add_argument("--scope", action="append")
@@ -218,6 +228,29 @@ def _dispatch(client, args):
         return client.putAutoStart(body={"leader": L, "enabled": bool(args.enabled),
                                          **{k: v for k, v in body.items() if k != "leader"}},
                                    idempotency_key=args.idempotency_key)
+    if group == "routines":
+        if action == "list": return client.listRoutines(L)
+        if action == "tick": return client.tickRoutines(L, **kw)
+        if action == "pause": return client.pauseRoutine(L, I, **kw)
+        if action == "resume": return client.resumeRoutine(L, I, **kw)
+        if action == "fire": return client.fireRoutine(L, I, **kw)
+        # create: --instructions/--timezone/--scheduler plus --schedule
+        # accepting "HH:MM" or a JSON schedule object
+        if getattr(args, "instructions", None) is not None:
+            body["instructions"] = args.instructions
+        if getattr(args, "timezone", None) is not None:
+            body["timezone"] = args.timezone
+        if getattr(args, "scheduler", None) is not None:
+            body["scheduler"] = args.scheduler
+        if getattr(args, "schedule", None) is not None:
+            raw = args.schedule
+            try:
+                body["schedule"] = json.loads(raw)
+            except ValueError:
+                body["schedule"] = raw
+        if args.id is not None:
+            body["id"] = args.id
+        return client.createRoutine(L, **{**kw, "body": body})
     if group == "tokens":
         if action == "create":
             if getattr(args, "token_run", None):
@@ -308,6 +341,8 @@ def main_service(argv=None):
         if name == "serve":
             p.add_argument("--db", default=os.environ.get("QUEST_SERVICE_DB", "quest-service.db"),
                            help="SQLite store path (serve only)")
+            p.add_argument("--routine-tick-seconds", type=float, default=30,
+                           help="background routine ticker interval (serve only; 0 disables)")
     bp = sub.add_parser("backup", help="daily backup of the SQLite store to a copy file")
     bp.add_argument("--db", required=True, help="SQLite store path")
     bp.add_argument("--out", required=True, help="backup destination path")
@@ -333,7 +368,9 @@ def main_service(argv=None):
         repo = InMemoryRepository()
     if args.token_file:
         _seed_tokens_from_file(repo, args.token_file)
-    server = make_server(args.host, args.port, repo, mode=args.command)
+    server = make_server(args.host, args.port, repo, mode=args.command,
+                         routine_tick_interval=(getattr(args, "routine_tick_seconds", None)
+                                                if args.command == "serve" else None))
     if args.command == "fake":
         fixtures = args.fixtures or str(DATA_DIR / "fake-fixtures" / "two-leaders.json")
         if Path(fixtures).exists():

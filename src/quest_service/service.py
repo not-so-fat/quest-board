@@ -70,6 +70,110 @@ def _parse_offset(value):
     return dt if dt.tzinfo is not None else None
 
 
+# ---------- scheduled routines (NOT-1629) ----------
+
+_WEEKDAY_NAMES = {"mon": 0, "monday": 0, "tue": 1, "tuesday": 1, "wed": 2,
+                  "wednesday": 2, "thu": 3, "thursday": 3, "fri": 4,
+                  "friday": 4, "sat": 5, "saturday": 5, "sun": 6, "sunday": 6}
+_TIME_RE = re.compile(r"^(\d{2}):(\d{2})$")
+_ROUTINE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _parse_clock_time(value, field="schedule"):
+    m = _TIME_RE.match(str(value or ""))
+    if not m:
+        raise _err(422, "validation_failed", f"schedule time {value!r} is not HH:MM", field)
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if hour > 23 or minute > 59:
+        raise _err(422, "validation_failed", f"schedule time {value!r} is not HH:MM", field)
+    return hour, minute
+
+
+def _normalize_schedule(raw):
+    """Normalize a routine schedule to {type, time[, weekdays]}.
+
+    A bare "HH:MM" string is a daily schedule. Weekly schedules carry
+    `weekdays` (Mon=0..Sun=6; ints or English names accepted)."""
+    if isinstance(raw, str):
+        raw = {"type": "daily", "time": raw}
+    if not isinstance(raw, dict):
+        raise _err(422, "validation_failed", "schedule must be an object or HH:MM", "schedule")
+    typ = raw.get("type") or raw.get("freq") or "daily"
+    if typ not in ("daily", "weekly"):
+        raise _err(422, "validation_failed", f"unsupported schedule type {typ!r}", "schedule")
+    hour, minute = _parse_clock_time(raw.get("time"))
+    out = {"type": typ, "time": f"{hour:02d}:{minute:02d}"}
+    if typ == "weekly":
+        days = []
+        for day in raw.get("weekdays") or []:
+            if isinstance(day, bool):
+                raise _err(422, "validation_failed", "weekdays must be integers 0-6", "schedule")
+            if isinstance(day, int):
+                if not 0 <= day <= 6:
+                    raise _err(422, "validation_failed", "weekdays must be integers 0-6", "schedule")
+                days.append(day)
+            elif isinstance(day, str) and day.strip().lower() in _WEEKDAY_NAMES:
+                days.append(_WEEKDAY_NAMES[day.strip().lower()])
+            else:
+                raise _err(422, "validation_failed", f"unsupported weekday {day!r}", "schedule")
+        if not days:
+            raise _err(422, "validation_failed", "weekly schedule needs weekdays", "schedule")
+        out["weekdays"] = sorted(set(days))
+    elif raw.get("weekdays"):
+        raise _err(422, "validation_failed", "daily schedule takes no weekdays", "schedule")
+    return out
+
+
+def _routine_tz(name):
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        return ZoneInfo(str(name or "America/Los_Angeles"))
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        raise _err(422, "validation_failed", f"unknown timezone {name!r}", "timezone")
+
+
+def _due_on(day, hour, minute, tz):
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz)
+
+
+def _latest_due(schedule, tz, now):
+    """Most recent due instant <= now for this schedule in its timezone."""
+    from datetime import timedelta
+    hour, minute = _parse_clock_time(schedule.get("time"))
+    local = now.astimezone(tz)
+    if schedule.get("type") == "weekly":
+        wanted = set(schedule.get("weekdays") or [])
+        for offset in range(8):
+            day = local.date() - timedelta(days=offset)
+            if day.weekday() in wanted:
+                cand = _due_on(day, hour, minute, tz)
+                if cand <= local:
+                    return cand
+        return None
+    cand = _due_on(local.date(), hour, minute, tz)
+    return cand if cand <= local else cand - timedelta(days=1)
+
+
+def _next_due_after(schedule, tz, after):
+    """First due instant strictly after the given instant."""
+    from datetime import timedelta
+    hour, minute = _parse_clock_time(schedule.get("time"))
+    local = after.astimezone(tz)
+    wanted = set(schedule.get("weekdays") or [])
+    for offset in range(9):
+        day = local.date() + timedelta(days=offset)
+        if schedule.get("type") == "weekly" and day.weekday() not in wanted:
+            continue
+        cand = _due_on(day, hour, minute, tz)
+        if cand > local:
+            return cand
+    return None
+
+
+def _due_iso(dt):
+    return dt.isoformat() if dt is not None else None
+
+
 class ServiceHandlers(FakeHandlers):
     """FakeHandlers provides the shared reads; overridden here where the
     real rules differ (board, objective context). All write handlers
@@ -793,6 +897,256 @@ class ServiceHandlers(FakeHandlers):
                 pass
             del orphan_goals
             return 200, body, {"ETag": etag}
+
+    # ---------- scheduled routines (NOT-1629) ----------
+    def _routine_or_404(self, leader, rid):
+        rec = self.repo.get_routine(leader, rid or "")
+        if rec is None:
+            raise _err(404, "not_found", f"routine {rid} not found", "id")
+        return rec
+
+    def _routine_out(self, rec):
+        out = _clean_record(rec)
+        out.setdefault("schedule", {"type": "daily", "time": "06:00"})
+        out.setdefault("timezone", "America/Los_Angeles")
+        out.setdefault("enabled", True)
+        out.setdefault("scheduler", "local")
+        for key in ("goal_id", "quest", "label", "done_tier", "done_check",
+                    "last_fired_due", "cursor_due", "last_firing_id", "created_at"):
+            out.setdefault(key, None)
+        next_due = None
+        if out.get("enabled") and out.get("scheduler") == "local":
+            try:
+                tz = _routine_tz(out["timezone"])
+                schedule = _normalize_schedule(out["schedule"])
+                cursor = _parse_offset(out.get("cursor_due"))
+                if cursor is None:
+                    cursor = _latest_due(schedule, tz, self.clock.now())
+                nxt = _next_due_after(schedule, tz, cursor) if cursor else None
+                next_due = _due_iso(nxt)
+            except ApiError:
+                next_due = None
+        out["next_due"] = next_due
+        return out
+
+    def createRoutine(self, ctx):
+        leader, body = ctx["params"]["l"], ctx["body"] or {}
+        rid = str(body.get("id") or "").strip()
+        if not _ROUTINE_ID_RE.match(rid):
+            raise _err(422, "validation_failed",
+                       "routine id must be a slug (letters, digits, ._-)", "id")
+        if not _readable(body.get("title")):
+            raise _err(422, "validation_failed", "routine title is required", "title")
+        if not _readable(body.get("instructions")):
+            raise _err(422, "validation_failed", "routine instructions are required", "instructions")
+        schedule = _normalize_schedule(body.get("schedule"))
+        tz_name = str(body.get("timezone") or "America/Los_Angeles")
+        tz = _routine_tz(tz_name)
+        scheduler = body.get("scheduler") or "local"
+        if scheduler not in ("local", "hosted"):
+            raise _err(422, "validation_failed",
+                       "scheduler must be local or hosted", "scheduler")
+        enabled = body.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise _err(422, "validation_failed", "enabled must be a boolean", "enabled")
+        payload_hash = hashlib.sha256(
+            json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
+        with self.repo.atomic():
+            existing = self.repo.get_routine(leader, rid)
+            if existing is not None:
+                if (existing.get("extra") or {}).get("create_hash") == payload_hash:
+                    return 200, self._routine_out(existing), {}
+                raise _err(409, "payload_conflict",
+                           f"routine {rid} already exists with a different payload", "id")
+            now = self.clock.now()
+            cursor = _latest_due(schedule, tz, now)
+            rec = {
+                "id": rid, "leader": leader, "title": body.get("title", ""),
+                "instructions": body.get("instructions", ""),
+                "schedule": schedule, "timezone": tz_name,
+                "enabled": enabled, "scheduler": scheduler,
+                "goal_id": body.get("goal_id"), "quest": body.get("quest") or "misc",
+                "label": body.get("label"), "done_tier": body.get("done_tier"),
+                "done_check": body.get("done_check"),
+                "last_fired_due": None, "cursor_due": _due_iso(cursor),
+                "last_firing_id": None, "created_at": self.clock.now_iso(),
+                "version": 1, "extra": {"create_hash": payload_hash},
+            }
+            for k, v in body.items():
+                if k not in rec and k not in ("version", "revision"):
+                    rec["extra"][k] = v
+            saved = self.repo.upsert_routine(rec)
+            _event(self.repo, self.clock, "routine.created", leader, rid,
+                   {"scheduler": scheduler, "enabled": enabled})
+            return 201, self._routine_out(saved), {}
+
+    def listRoutines(self, ctx):
+        leader = ctx["params"]["l"]
+        items = [self._routine_out(r) for r in self.repo.list_routines(leader)]
+        items.sort(key=lambda r: r["id"])
+        return 200, {"leader": leader, "items": items, "revision": self.repo.revision}, {}
+
+    def pauseRoutine(self, ctx):
+        leader, rid = ctx["params"]["l"], ctx["params"]["id"]
+        with self.repo.atomic():
+            rec = self._routine_or_404(leader, rid)
+            if rec.get("enabled") is False:
+                return 200, self._routine_out(rec), {}
+            new = copy.deepcopy(rec)
+            new["enabled"] = False
+            saved = self.repo.upsert_routine(new)
+            _event(self.repo, self.clock, "routine.paused", leader, rid, {})
+            return 200, self._routine_out(saved), {}
+
+    def resumeRoutine(self, ctx):
+        leader, rid = ctx["params"]["l"], ctx["params"]["id"]
+        with self.repo.atomic():
+            rec = self._routine_or_404(leader, rid)
+            if rec.get("enabled") is True:
+                return 200, self._routine_out(rec), {}
+            new = copy.deepcopy(rec)
+            new["enabled"] = True
+            # Occurrences that fell due while paused (or before resume)
+            # never fire retroactively: the cursor jumps past them.
+            schedule = _normalize_schedule(new.get("schedule"))
+            cursor = _latest_due(schedule, _routine_tz(new.get("timezone")), self.clock.now())
+            new["cursor_due"] = _due_iso(cursor)
+            saved = self.repo.upsert_routine(new)
+            _event(self.repo, self.clock, "routine.resumed", leader, rid,
+                   {"cursor_due": new["cursor_due"]})
+            return 200, self._routine_out(saved), {}
+
+    def _create_routine_objective(self, leader, routine, firing_id, oid, session, due_iso=None):
+        quest = routine.get("quest") or "misc"
+        if quest != "misc":
+            self._validate_goal_quest(leader, routine.get("goal_id"), quest,
+                                      routine.get("no_goal_reason"))
+        body = {
+            "title": routine.get("title", ""), "label": routine.get("label"),
+            "form": "routine", "routine_id": routine["id"],
+            "routine_firing_id": firing_id, "wake": True,
+            "done_tier": routine.get("done_tier"), "done_check": routine.get("done_check"),
+            "goal_id": routine.get("goal_id"), "quest": quest,
+        }
+        rec = self._base_objective(leader, body, oid, session)
+        rec["quest"] = quest
+        rec["goal_id"] = routine.get("goal_id")
+        rec["session"] = session
+        rec["raised_in"] = session
+        extra = dict(rec.get("extra") or {})
+        extra["instructions"] = routine.get("instructions")
+        extra["routine_scheduler"] = routine.get("scheduler") or "local"
+        if due_iso is not None:
+            extra["due"] = due_iso
+        rec["extra"] = extra
+        self._validate_merged_objective(rec)
+        saved = self.repo.upsert_objective(rec)
+        _event(self.repo, self.clock, "objective.created", leader, oid,
+               {"form": "routine", "routine_id": routine["id"],
+                "routine_firing_id": firing_id})
+        _event(self.repo, self.clock, "routine.fired", leader, oid,
+               {"routine_id": routine["id"], "routine_firing_id": firing_id,
+                "objective_id": oid, "due": due_iso, "manual": due_iso is None})
+        instructions = routine.get("instructions")
+        if isinstance(instructions, str) and instructions.strip():
+            ev = self._append_event(saved, "evidence", instructions)
+            ev["seq"] = self.repo.revision
+            ev["revision"] = self.repo.revision
+            self.repo.put_objective_event(ev)
+        return saved
+
+    def _scheduled_objective_id(self, leader, routine, due):
+        from .settle import slugify
+        digest = hashlib.sha256(
+            f"{leader}\n{routine['id']}\n{_due_iso(due)}".encode()).hexdigest()[:8]
+        return (f"{leader}/RU-{slugify(routine['id'])}-"
+                f"{due.strftime('%Y%m%dT%H%M')}-{digest}")
+
+    def _tick_routine(self, leader, routine, now):
+        """Fire one routine's latest due occurrence if it is enabled,
+        locally scheduled, and not already fired. Returns (fired|None, skip|None)."""
+        rid = routine["id"]
+        tz = _routine_tz(routine.get("timezone"))
+        schedule = _normalize_schedule(routine.get("schedule"))
+        due = _latest_due(schedule, tz, now)
+        due_iso = _due_iso(due)
+        if (routine.get("scheduler") or "local") != "local":
+            return None, {"routine_id": rid, "reason": "hosted_scheduler", "due": due_iso}
+        if not routine.get("enabled", True):
+            return None, {"routine_id": rid, "reason": "paused", "due": due_iso}
+        cursor = _parse_offset(routine.get("cursor_due"))
+        if due is None or (cursor is not None and due <= cursor):
+            return None, {"routine_id": rid, "reason": "not_due", "due": due_iso}
+        firing_id = f"{leader}/{rid}@{due_iso}"
+        existing = [o for o in self.repo.list_objectives(leader)
+                    if o.get("routine_firing_id") == firing_id]
+        oid = self._scheduled_objective_id(leader, routine, due)
+        if existing or self.repo.get_objective(oid) is not None:
+            # Self-heal the cursor from the already-created objective.
+            new = copy.deepcopy(routine)
+            new["cursor_due"] = due_iso
+            new["last_fired_due"] = due_iso
+            new["last_firing_id"] = firing_id
+            self.repo.upsert_routine(new)
+            return None, {"routine_id": rid, "reason": "already_fired", "due": due_iso}
+        saved = self._create_routine_objective(leader, routine, firing_id, oid, None, due_iso)
+        new = copy.deepcopy(routine)
+        new["cursor_due"] = due_iso
+        new["last_fired_due"] = due_iso
+        new["last_firing_id"] = firing_id
+        self.repo.upsert_routine(new)
+        return _clean_record(saved), None
+
+    def tick_leader_routines(self, leader):
+        now = self.clock.now()
+        fired, skipped = [], []
+        routines = sorted(self.repo.list_routines(leader), key=lambda r: r["id"])
+        for routine in routines:
+            try:
+                with self.repo.atomic():
+                    current = self.repo.get_routine(leader, routine["id"]) or routine
+                    got, skip = self._tick_routine(leader, current, now)
+                if got is not None:
+                    fired.append(got)
+                elif skip is not None:
+                    skipped.append(skip)
+            except ApiError as exc:
+                skipped.append({"routine_id": routine["id"], "reason": "error",
+                                "due": None, "message": exc.message})
+        return {"leader": leader, "fired": fired, "skipped": skipped,
+                "fired_count": len(fired)}
+
+    def tickRoutines(self, ctx):
+        return 200, self.tick_leader_routines(ctx["params"]["l"]), {}
+
+    def tick_all_routines(self):
+        leaders = sorted({r.get("leader") for r in self.repo.list_routines() if r.get("leader")})
+        out = {}
+        for leader in leaders:
+            try:
+                out[leader] = self.tick_leader_routines(leader)
+            except Exception:
+                continue
+        return out
+
+    def fireRoutine(self, ctx):
+        """Manual fire: separate from scheduled occurrences — it never
+        consumes or moves a routine's due cursor, and works while paused."""
+        leader, rid = ctx["params"]["l"], ctx["params"]["id"]
+        token = ctx.get("token") or {}
+        with self.repo.atomic():
+            routine = self._routine_or_404(leader, rid)
+            from .settle import slugify
+            existing_ids = {o.get("routine_firing_id") for o in self.repo.list_objectives(leader)}
+            n = 1
+            while f"{leader}/{rid}@manual-{n}" in existing_ids:
+                n += 1
+            firing_id = f"{leader}/{rid}@manual-{n}"
+            stamp = self.clock.now().strftime("%Y%m%dT%H%M%S")
+            oid = f"{leader}/RU-{slugify(rid)}-manual-{stamp}-{n}"
+            saved = self._create_routine_objective(
+                leader, routine, firing_id, oid, token.get("session"), None)
+            return 201, _clean_record(saved), {}
 
     # ---------- tokens (persisted via repository) ----------
     def createToken(self, ctx):

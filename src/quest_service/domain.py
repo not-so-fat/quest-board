@@ -194,6 +194,32 @@ class Token:
 
 
 @dataclass
+class Routine:
+    id: str = ""
+    leader: str = ""
+    title: str = ""
+    instructions: str = ""
+    schedule: dict = field(default_factory=dict)
+    timezone: str = "America/Los_Angeles"
+    enabled: bool = True
+    scheduler: str = "local"
+    goal_id: object = None
+    quest: object = None
+    label: object = None
+    done_tier: object = None
+    done_check: object = None
+    last_fired_due: object = None
+    cursor_due: object = None
+    last_firing_id: object = None
+    created_at: object = None
+    version: int = 1
+    revision: int = 0
+    extra: dict = field(default_factory=dict)
+    from_dict = classmethod(_from_dict)
+    to_dict = _to_dict
+
+
+@dataclass
 class ImportRow:
     id: str = ""
     leader: str = ""
@@ -223,3 +249,4 @@ class Event:
 OBJECTIVE_FIELDS = {f.name for f in fields(Objective)}
 GOAL_FIELDS = {f.name for f in fields(Goal)}
 QUEST_FIELDS = {f.name for f in fields(Quest)}
+ROUTINE_FIELDS = {f.name for f in fields(Routine)}

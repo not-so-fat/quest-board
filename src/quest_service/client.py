@@ -317,6 +317,36 @@ class QuestClient:
                              idempotency_key, expected_version)
     def put_auto_start(self, *a, **kw): return self.putAutoStart(*a, **kw)
 
+    # -- scheduled routines (NOT-1629) --
+    def listRoutines(self, leader):
+        return self._request("GET", f"/v1/leaders/{leader}/routines")
+    def list_routines(self, *a, **kw): return self.listRoutines(*a, **kw)
+
+    def createRoutine(self, leader, body=None, idempotency_key=None, expected_version=None, **kw):
+        return self._request("POST", f"/v1/leaders/{leader}/routines",
+                             self._body(body, kw), idempotency_key, expected_version)
+    def create_routine(self, *a, **kw): return self.createRoutine(*a, **kw)
+
+    def pauseRoutine(self, leader, routine_id, body=None, idempotency_key=None, expected_version=None, **kw):
+        return self._request("POST", f"/v1/leaders/{leader}/routines/{routine_id}/pause",
+                             self._body(body, kw), idempotency_key, expected_version)
+    def pause_routine(self, *a, **kw): return self.pauseRoutine(*a, **kw)
+
+    def resumeRoutine(self, leader, routine_id, body=None, idempotency_key=None, expected_version=None, **kw):
+        return self._request("POST", f"/v1/leaders/{leader}/routines/{routine_id}/resume",
+                             self._body(body, kw), idempotency_key, expected_version)
+    def resume_routine(self, *a, **kw): return self.resumeRoutine(*a, **kw)
+
+    def fireRoutine(self, leader, routine_id, body=None, idempotency_key=None, expected_version=None, **kw):
+        return self._request("POST", f"/v1/leaders/{leader}/routines/{routine_id}/fire",
+                             self._body(body, kw), idempotency_key, expected_version)
+    def fire_routine(self, *a, **kw): return self.fireRoutine(*a, **kw)
+
+    def tickRoutines(self, leader, body=None, idempotency_key=None, expected_version=None, **kw):
+        return self._request("POST", f"/v1/leaders/{leader}/routines/tick",
+                             self._body(body, kw), idempotency_key, expected_version)
+    def tick_routines(self, *a, **kw): return self.tickRoutines(*a, **kw)
+
     # -- admin
     def createToken(self, body=None, idempotency_key=None, expected_version=None, **kw):
         return self._request("POST", "/v1/tokens", self._body(body, kw),

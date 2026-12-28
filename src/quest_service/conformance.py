@@ -98,6 +98,19 @@ def run_repository_conformance(tc, factory):
     repo.put_setting("auto_start", "mara", {"leader": "mara", "enabled": True})
     tc.assertTrue(repo.get_setting("auto_start", "mara")["enabled"])
 
+    # routines (NOT-1629): persisted by (leader, id) across restarts
+    rou = repo.upsert_routine({"id": "nightly", "leader": "mara", "title": "Nightly",
+                               "instructions": "Run it", "schedule": {"type": "daily", "time": "06:00"},
+                               "timezone": "America/Los_Angeles", "enabled": True,
+                               "scheduler": "local"})
+    tc.assertEqual(1, rou["version"])
+    tc.assertEqual("nightly", repo.get_routine("mara", "nightly")["id"])
+    tc.assertIsNone(repo.get_routine("jin", "nightly"))
+    tc.assertEqual(["nightly"], [r["id"] for r in repo.list_routines("mara")])
+    rou2 = repo.upsert_routine({**rou, "enabled": False})
+    tc.assertEqual(2, rou2["version"])
+    tc.assertFalse(repo.get_routine("mara", "nightly")["enabled"])
+
     # global revision only ever moves forward, one per commit-ish write
     rev = repo.revision
     repo.upsert_goal({"id": "mara/G2", "leader": "mara", "title": "later", "state": "active"})

@@ -52,11 +52,15 @@ CREATE INDEX idx_claims_leader ON claims (leader);
 CREATE INDEX idx_tokens_secret ON tokens (secret);
 CREATE INDEX idx_imports_leader ON imports (leader);
 """),
+    (3, """
+CREATE TABLE routines (leader TEXT NOT NULL, id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL, revision INTEGER NOT NULL, record TEXT NOT NULL, PRIMARY KEY (leader, id));
+CREATE INDEX idx_routines_leader ON routines (leader);
+"""),
 ]
 
 _TABLES = ["goals", "quests", "objectives", "focus", "events", "objective_events",
            "claims", "attempts", "signals", "results", "tokens", "idempotency",
-           "imports", "settings"]
+           "imports", "settings", "routines"]
 
 
 class StoreUnavailable(RuntimeError):
@@ -416,6 +420,19 @@ class SQLiteRepository(Repository):
 
     def get_setting(self, name, key):
         return self._get("settings", ["name", "key"], [name, key])
+
+    # routines (NOT-1629)
+    def upsert_routine(self, record):
+        return self._upsert("routines", ["leader", "id"],
+                            [record["leader"], record["id"]], record,
+                            {"enabled": 1 if record.get("enabled") else 0})
+
+    def get_routine(self, leader, routine_id):
+        return self._get("routines", ["leader", "id"], [leader, routine_id])
+
+    def list_routines(self, leader=None):
+        return self._list("routines", "leader=?" if leader else None,
+                          (leader,) if leader else ())
 
     # ---------- backup ----------
     def backup(self, destination):
