@@ -216,7 +216,7 @@ class TestScheduledFiring(RoutineCase):
         fired = ticked["fired"][0]
         self.assertEqual("routine", fired["form"])
         self.assertEqual("nightly", fired["routine_id"])
-        self.assertEqual("2026-01-16T06:00:00-08:00", fired["routine_firing_id"])
+        self.assertEqual("mara/nightly@2026-01-16T06:00:00-08:00", fired["routine_firing_id"])
         self.assertTrue(fired["wake"])
         self.assertEqual(1, len(self.routine_objectives()))
         self.assertEqual(1, len(self.wake_events()))
@@ -243,9 +243,9 @@ class TestScheduledFiring(RoutineCase):
         self.assertEqual("done", recorded["status"])
         self.assertEqual("pass", recorded["grade"]["state"])
         goal = self.board()["goals"][0]
-        self.assertIn({"id": fired["id"], "title": fired["title"]},
-                      [{d.get("id"), } and {"id": d["id"], "title": d["title"]}
-                       for d in goal.get("done") or []])
+        done_entries = [{"id": d["id"], "title": d["title"]}
+                        for d in goal.get("done") or []]
+        self.assertIn({"id": fired["id"], "title": fired["title"]}, done_entries)
         # persisted routine shows the fired occurrence
         persisted = self.repo.get_routine("mara", "nightly")
         self.assertEqual("2026-01-16T06:00:00-08:00", persisted["last_fired_due"])
@@ -273,7 +273,7 @@ class TestScheduledFiring(RoutineCase):
         self.assertEqual(1, len(ticked["fired"]), ticked)
         day3 = ticked["fired"][0]
         self.assertNotEqual(fired["id"], day3["id"])
-        self.assertEqual("2026-01-18T06:00:00-08:00", day3["routine_firing_id"])
+        self.assertEqual("mara/nightly@2026-01-18T06:00:00-08:00", day3["routine_firing_id"])
         self.assertEqual(2, len(self.routine_objectives()))
         self.assertEqual(2, len(self.wake_events()))
 
@@ -302,7 +302,7 @@ class TestScheduledFiring(RoutineCase):
         st, ticked = self.tick("2026-01-16T06:00:00-08:00")
         self.assertEqual(200, st, ticked)
         self.assertEqual(1, len(ticked["fired"]), ticked)
-        self.assertEqual("2026-01-16T06:00:00-08:00",
+        self.assertEqual("mara/nightly@2026-01-16T06:00:00-08:00",
                          ticked["fired"][0]["routine_firing_id"])
         self.assertEqual(2, len(self.routine_objectives()))
 
@@ -341,20 +341,25 @@ class TestScheduledFiring(RoutineCase):
         st, ticked = self.tick("2026-01-17T06:00:00-08:00")
         fired = [f for f in ticked["fired"] if f.get("routine_id") == "late-one"]
         self.assertEqual(1, len(fired), ticked)
-        self.assertEqual("2026-01-17T06:00:00-08:00", fired[0]["routine_firing_id"])
+        self.assertEqual("mara/late-one@2026-01-17T06:00:00-08:00", fired[0]["routine_firing_id"])
 
     def test_weekly_schedule_fires_on_its_weekday(self):
         # 2026-01-16 is a Friday (weekday 4).
         st, routine = self.create_routine(
             "weekly", schedule={"type": "weekly", "time": "06:00", "weekdays": [4]})
         self.assertEqual(201, st, routine)
+        # First tick is Saturday: Friday's occurrence is the latest due
+        # and fires (catch-up of one occurrence, never Saturday's).
         st, ticked = self.tick("2026-01-17T06:00:00-08:00")  # Saturday
-        self.assertEqual([], [f for f in ticked["fired"]
-                              if f.get("routine_id") == "weekly"], ticked)
+        fired = [f for f in ticked["fired"] if f.get("routine_id") == "weekly"]
+        self.assertEqual(1, len(fired), ticked)
+        self.assertEqual("mara/weekly@2026-01-16T06:00:00-08:00",
+                         fired[0]["routine_firing_id"])
         st, ticked = self.tick("2026-01-23T06:00:00-08:00")  # next Friday
         fired = [f for f in ticked["fired"] if f.get("routine_id") == "weekly"]
         self.assertEqual(1, len(fired), ticked)
-        self.assertEqual("2026-01-23T06:00:00-08:00", fired[0]["routine_firing_id"])
+        self.assertEqual("mara/weekly@2026-01-23T06:00:00-08:00",
+                         fired[0]["routine_firing_id"])
 
 
 class TestRoutineClientAndValidation(RoutineCase):
