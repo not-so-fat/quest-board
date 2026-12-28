@@ -287,6 +287,12 @@ def _seed_tokens_from_file(repo, path):
         rec = dict(tok)
         if "secret" in rec:
             rec["_secret"] = rec.pop("secret")
+        existing = repo.get_token(rec.get("id")) if rec.get("id") else None
+        # reseeding identical tokens on restart must not move the revision
+        if existing is not None and all(existing.get(k) == rec.get(k) for k in
+                                        ("_secret", "leader", "session", "run", "scopes", "label")) \
+                and not existing.get("revoked"):
+            continue
         repo.put_token(rec)
 
 
