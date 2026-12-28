@@ -21,15 +21,23 @@
 // repair-round-4 regressions (tests 16-17: a big int in a *known*
 // integer field (goal priority) stays exact and readable on memory
 // and SQLite (no 503), and the CLI stdout / fake-mode import paths
-// keep the same wire types). Run:
+// keep the same wire types), plus repair-round-5 follow-ups
+// (tests 18-19: the idempotency hash is Python's canonical
+// json.dumps(sort_keys=True) hash, so Python-written records
+// replay and float twins still conflict; fake-state and fixture
+// seeding keep staged-import big ints and integral floats exact). Run:
 //   node --test runtime/test/import.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteRepository } from '../src/sqlite_repository.mjs';
-import { OPENAPI_PATH, runCli, seedTwoLeaders, startService } from '../src/harness.mjs';
+import { MemoryRepository } from '../src/repository.mjs';
+import {
+  OPENAPI_PATH, TWO_LEADERS_PATH, loadFixtureFile, runCli, seedTwoLeaders, startService,
+} from '../src/harness.mjs';
 import { pythonJsonDumpsSorted } from '../src/import-staging.mjs';
 import { parsePythonJson } from '../src/python-json.mjs';
 import { loadOpenApi } from '../src/registry.mjs';
@@ -1071,6 +1079,106 @@ test('17 CLI stdout and fake-mode imports keep big ints and integral floats exac
     assert.equal(stored.payload.leaders.mara.objectives[0].big_seq, 9007199254740993n);
     const dumps = pythonJsonDumpsSorted(stored.payload.leaders.mara.objectives[0]);
     assert.ok(dumps.includes('"legacy_score": 2.0'), dumps);
+  } finally {
+    await fake.close();
+  }
+});
+
+test('18 idempotency hash is Python canonical json.dumps hash; Python-written records replay (repair round 5)', async () => {
+  // Python hashes json.dumps(body, sort_keys=True) of the
+  // json.loads payload. The Node hash must be that same canonical
+  // form — not an invented tagged encoding — so a record written
+  // by the Python store replays here (exact body), a float twin
+  // (1 -> 1.0) under the same key conflicts, and the stored hash
+  // matches an independently computed Python dumps hash.
+  const rawPayload = (oid, score) => '{"leaders":{"mara":{'
+    + '"goals":[{"id":"mara/G5","title":"Imported goal","state":"active"}],'
+    + '"quests":[{"id":"mara/G5/Q1","goal_id":"mara/G5","title":"Imported quest","state":"active"}],'
+    + `"objectives":[{"id":"${oid}","leader":"mara","title":"Title for ${oid}",`
+    + '"owner":"leader:mara","goal_id":"mara/G5","quest":"mara/G5/Q1","session":"claude:s1",'
+    + `"legacy_score":${score}}]}}}`;
+  const pyHash = (rawBody) => createHash('sha256')
+    .update(pyDumps(JSON.parse(rawBody))).digest('hex');
+  const svc = await serveSeeded();
+  try {
+    const adminId = svc.repo.listTokens().find((t) => t._secret === ADMIN).id;
+    const raw1 = `{"leader":"mara","payload":${rawPayload('mara/O94', '1')}}`;
+    const first = await svc.request('POST', '/v1/imports', {
+      body: raw1, token: ADMIN, headers: { 'Idempotency-Key': 'idem-pyhash-18' },
+    });
+    assert.equal(first.status, 201, first.text);
+    const stored = svc.repo.getIdempotency(`${adminId}|POST|/v1/imports|idem-pyhash-18`);
+    assert.ok(stored, 'idempotency record missing');
+    assert.equal(stored.hash, pyHash(raw1));
+
+    // A Python-written record (canonical hash + cached response)
+    // replays verbatim here instead of conflicting or re-staging.
+    const raw2 = `{"leader":"mara","payload":${rawPayload('mara/O95', '1')}}`;
+    const importsBefore = svc.repo.listImports().length;
+    svc.repo.putIdempotency(`${adminId}|POST|/v1/imports|idem-pyhash-18b`, {
+      hash: pyHash(raw2), status: 201,
+      body: {
+        id: 'imp-py-seeded', leader: 'mara', state: 'draft',
+        payload: {}, counts: {}, version: 1, extra: {},
+      },
+    });
+    const replay = await svc.request('POST', '/v1/imports', {
+      body: raw2, token: ADMIN, headers: { 'Idempotency-Key': 'idem-pyhash-18b' },
+    });
+    assert.equal(replay.status, 201, replay.text);
+    assert.equal(replay.body.id, 'imp-py-seeded');
+    assert.equal(svc.repo.listImports().length, importsBefore);
+    // The float twin of the Python-written body still conflicts.
+    const twin = await svc.request('POST', '/v1/imports', {
+      body: `{"leader":"mara","payload":${rawPayload('mara/O95', '1.0')}}`,
+      token: ADMIN, headers: { 'Idempotency-Key': 'idem-pyhash-18b' },
+    });
+    assert.equal(twin.status, 409, twin.text);
+    assert.equal(twin.body.code, 'payload_conflict');
+  } finally {
+    await svc.close();
+  }
+});
+
+test('19 fake-state and fixture seeding keep staged-import big ints and integral floats exact (repair round 5)', async () => {
+  // Python's fake load_state sees json.loads values, so an import
+  // seeded through /__fake/state (or the harness fixture loader)
+  // keeps arbitrary-precision ints exact and integral floats
+  // float-typed in its stored payload — a plain JSON.parse on
+  // either ingress would round 9007199254740993 to ...992.
+  const impRaw = '{"id":"imp-77","leader":"mara","state":"draft","version":1,'
+    + '"payload":{"leaders":{"mara":{"objectives":['
+    + '{"id":"mara/O96","big_seq":9007199254740993,"legacy_score":1.0}]}}},'
+    + '"counts":{},"extra":{}}';
+
+  const dir = mkdtempSync(join(tmpdir(), 'quest-import-seed-'));
+  try {
+    const fixturePath = join(dir, 'state.json');
+    writeFileSync(fixturePath, `{"imports":[${impRaw}]}`);
+    const repo = new MemoryRepository();
+    loadFixtureFile(repo, fixturePath);
+    const seeded = repo.getImport('imp-77').payload.leaders.mara.objectives[0];
+    assert.equal(seeded.big_seq, 9007199254740993n);
+    assert.ok(pythonJsonDumpsSorted(seeded).includes('"legacy_score": 1.0'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const fake = await startService({ mode: 'fake' });
+  seedTwoLeaders(fake.repo);
+  try {
+    const fixture = parsePythonJson(readFileSync(TWO_LEADERS_PATH, 'utf8'));
+    const loaded = await fake.request('PUT', '/__fake/state', {
+      body: `{"tokens":${pythonJsonDumpsSorted(fixture.tokens)},"imports":[${impRaw}]}`,
+    });
+    assert.equal(loaded.status, 200, loaded.text);
+    const stored = fake.repo.getImport('imp-77').payload.leaders.mara.objectives[0];
+    assert.equal(stored.big_seq, 9007199254740993n);
+    const read = await call(fake, 'GET', '/v1/imports/imp-77', { token: ADMIN });
+    assert.equal(read.status, 200, read.text);
+    assert.ok(read.text.includes('9007199254740993'), read.text);
+    assert.equal(read.text.includes('9007199254740992'), false, read.text);
+    assert.ok(read.text.includes('"legacy_score":1.0'), read.text);
   } finally {
     await fake.close();
   }

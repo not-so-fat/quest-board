@@ -12,7 +12,8 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
-import { parsePythonJson, pythonFloatRepr, stringifyPreservingPythonFloats } from './python-json.mjs';
+import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
+import { pythonJsonDumpsSorted } from './import-staging.mjs';
 import { createFakeControl } from './fake.mjs';
 import { SchemaValidator } from './validation.mjs';
 
@@ -114,35 +115,17 @@ function resolveEntityVersion(repo, opid, params) {
   return null;
 }
 
-// Typed stable stringify for the idempotency body hash. Python
-// hashes json.dumps of the json.loads payload, which keeps 1 and
-// 1.0 (and 0 and -0.0, and arbitrary-precision ints) distinct;
-// hashing the plain JSON.parse body would collapse all of them
-// and replay a cached response (with the first request's
-// original_bytes) for a float-typed twin instead of the Python
-// 409 payload_conflict. Values are tagged by Python type:
-// float:<python repr> for PythonFloat / cloned Number objects,
-// bigint:<digits> for big ints, plain numbers rendered as ints
-// the way Python dumps parsed ints (-0 normalizes to 0).
-function stableStringify(value) {
-  if (value === null) return 'null';
-  if (typeof value === 'bigint') return `bigint:${value.toString()}`;
-  if (value instanceof Number) return `float:${pythonFloatRepr(value.valueOf())}`;
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return `float:${value}`;
-    return Number.isInteger(value)
-      ? `int:${BigInt(value === 0 ? 0 : value)}`
-      : `float:${pythonFloatRepr(value)}`;
-  }
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
-  if (typeof value === 'object') {
-    const keys = Object.keys(value).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
-  }
-  return String(value);
-}
+// The idempotency body hash is Python's canonical form:
+// sha256(json.dumps(body, sort_keys=True)) over the json.loads
+// payload (http_api.py). Hashing that exact string — rendered
+// from the typed parse by pythonJsonDumpsSorted — keeps 1 and
+// 1.0 (and 0 and -0.0, and arbitrary-precision ints) distinct,
+// so a float-typed twin under one Idempotency-Key conflicts
+// (409 payload_conflict) instead of replaying the cached first
+// response, and a record written by the Python store replays
+// here verbatim. An invented tagged encoding would also
+// distinguish the twins in-process, but its hashes would never
+// match a Python-written record.
 
 export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' }) {
   if (!['fake', 'serve'].includes(mode)) {
@@ -210,10 +193,12 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
     const isWrite = method !== 'GET';
     const idemKey = headers['idempotency-key'];
-    // Hash the typed body (ctx.typedBody): Python's boundary hash
-    // sees json.loads types, so 1 vs 1.0 / 0 vs -0.0 / big ints
-    // are different payloads under one Idempotency-Key.
-    const bodyHash = createHash('sha256').update(stableStringify(typedBody ?? body ?? {})).digest('hex');
+    // Hash the typed body (ctx.typedBody) in Python's canonical
+    // dumps form: Python's boundary hash sees json.loads types,
+    // so 1 vs 1.0 / 0 vs -0.0 / big ints are different payloads
+    // under one Idempotency-Key, and Python-written records
+    // replay (see the canonical-hash note above).
+    const bodyHash = createHash('sha256').update(pythonJsonDumpsSorted(typedBody ?? body ?? {})).digest('hex');
     let idemScope = null;
     if (isWrite) {
       if (!idemKey) {
@@ -382,7 +367,19 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         // (_fake_control checks mode before _read_body), so a
         // malformed serve-mode body is 404, not 422.
         if (pathname.startsWith('/__fake/')) {
-          const fakeBody = mode === 'fake' && ['PUT', 'POST', 'DELETE'].includes(method) ? parseBody() : {};
+          // Typed parse, as Python's _read_body (json.loads): fake
+          // state seeding and scripted response bodies keep Python
+          // number types (big ints exact, 1.0/-0.0 floats), so a
+          // seeded import payload never rounds through JSON.parse.
+          // A typed-parse failure falls back to the plain parse,
+          // which raises the same 422 as before.
+          let fakeBody = {};
+          if (mode === 'fake' && ['PUT', 'POST', 'DELETE'].includes(method)) {
+            try {
+              const typed = parsePythonJson(rawBody);
+              fakeBody = (typed && typeof typed === 'object' && !Array.isArray(typed)) ? typed : { _value: typed };
+            } catch { fakeBody = parseBody(); }
+          }
           const [status, respBody] = fake.handle(method, pathname, fakeBody);
           send(status, respBody);
           return;

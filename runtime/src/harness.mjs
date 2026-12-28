@@ -19,7 +19,7 @@ import { MemoryRepository } from './repository.mjs';
 import { HandlerRegistry, loadOpenApi } from './registry.mjs';
 import { registerHandlers } from './handlers.mjs';
 import { createServiceServer } from './http.mjs';
-import { stringifyPreservingPythonFloats } from './python-json.mjs';
+import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RUNTIME_ROOT = resolve(here, '..');
@@ -40,7 +40,14 @@ export function loadState(repo, state) {
 }
 
 export function loadFixtureFile(repo, path) {
-  return loadState(repo, JSON.parse(readFileSync(path, 'utf8')));
+  // Typed parse, as Python's json.loads fixture load: big ints
+  // stay exact and integral floats stay floats in seeded
+  // records (a plain JSON.parse would round them). Fixtures the
+  // typed parser refuses fall back to plain JSON.parse.
+  const text = readFileSync(path, 'utf8');
+  let state;
+  try { state = parsePythonJson(text); } catch { state = JSON.parse(text); }
+  return loadState(repo, state);
 }
 
 export function makeService({ repo = new MemoryRepository(), clock = new FixedClock(FIXED_NOW), doc = null, mode = 'fake' } = {}) {

@@ -106,6 +106,23 @@ function pythonNumber(value) {
   return pythonFloatRepr(value);
 }
 
+// Python sort_keys orders strings by Unicode codepoint; JS's
+// default sort orders by UTF-16 code unit, which disagrees
+// when an astral character (lead surrogate below U+FFFD) meets
+// a high BMP character. Compare codepoint by codepoint so the
+// canonical dumps — original_bytes and the idempotency hash —
+// match CPython byte for byte on such keys too.
+function pythonKeyCompare(a, b) {
+  const ac = [...a];
+  const bc = [...b];
+  const n = Math.min(ac.length, bc.length);
+  for (let i = 0; i < n; i += 1) {
+    const d = ac[i].codePointAt(0) - bc[i].codePointAt(0);
+    if (d !== 0) return d;
+  }
+  return ac.length - bc.length;
+}
+
 // Python json.dumps(value, sort_keys=True, default=str) for the
 // JSON-shaped payloads an import carries: sorted keys, ", " /
 // ": " separators, ensure_ascii escaping.
@@ -122,7 +139,7 @@ export function pythonJsonDumpsSorted(value) {
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (Array.isArray(value)) return `[${value.map(pythonJsonDumpsSorted).join(', ')}]`;
   if (isPlainObject(value)) {
-    const parts = Object.keys(value).sort()
+    const parts = Object.keys(value).sort(pythonKeyCompare)
       .map((k) => `${pythonJsonString(k)}: ${pythonJsonDumpsSorted(value[k])}`);
     return `{${parts.join(', ')}}`;
   }
