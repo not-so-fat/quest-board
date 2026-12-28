@@ -7,9 +7,12 @@
 // FakeHandlers ports (they stamp the token session and emit the
 // created/updated event); in serve mode they stay explicit
 // notImplementedHandler stubs until the serve lifecycle port lands,
-// as do the remaining objective transitions, attempts, settlement
+// as do the remaining objective transitions, settlement
 // (submitResult/runEnd/record/closeQuest) and routines — enumerated
-// stubs (the frozen 501 shape), never silently missing.
+// stubs (the frozen 501 shape), never silently missing. Admission
+// and attempt transitions (NOT-1656) are implemented in serve mode
+// from attempt.mjs (work.py ServeHandlers); fake mode keeps them
+// stubbed, matching the frozen boundary's mode split.
 // Serve mode additionally enforces the ServiceHandlers scoped rules
 // for goals, quests and focus (leader ownership of the named goal /
 // quest / focus entries, quest-update mutability, and the owner
@@ -25,17 +28,27 @@
 
 import { randomBytes } from 'node:crypto';
 import { ApiError } from './errors.mjs';
+import { createAttemptHandlers } from './attempt.mjs';
 import { notImplementedHandler } from './registry.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
 
+// Admission + attempt transitions implemented in serve mode
+// (NOT-1656, attempt.mjs); fake mode stubs them.
+export const ATTEMPT_OPERATIONS = Object.freeze([
+  'acceptAttempt', 'claimObjective', 'completeAttempt', 'createAttempt',
+  'failAttempt', 'reconcileAttempt', 'uncertainAttempt',
+]);
+
+// Remaining serve-mode stubs (settlement, routines, objective
+// lifecycle writes/transitions).
 export const STUB_OPERATIONS = Object.freeze([
-  'acceptAttempt', 'acceptObjective', 'addEvidence', 'answerObjective',
-  'askObjective', 'claimObjective', 'closeQuest', 'completeAttempt',
-  'createAttempt', 'createObjective', 'createRoutine', 'failAttempt',
+  'acceptObjective', 'addEvidence', 'answerObjective',
+  'askObjective', 'closeQuest',
+  'createObjective', 'createRoutine',
   'fireRoutine', 'handoverObjective', 'holdObjective', 'listRoutines',
-  'pauseRoutine', 'recordObjective', 'reconcileAttempt', 'reportObjective',
+  'pauseRoutine', 'recordObjective', 'reportObjective',
   'resumeObjective', 'resumeRoutine', 'runEnd', 'submitResult',
-  'tickRoutines', 'uncertainAttempt', 'updateObjective',
+  'tickRoutines', 'updateObjective',
 ]);
 
 // In fake mode createObjective/updateObjective are implemented
@@ -128,11 +141,12 @@ function applyPatch(rec, body, fields) {
 const GOAL_FIELDS = new Set(['id', 'leader', 'title', 'why', 'priority', 'review_date', 'state', 'banner', 'color', 'version', 'revision', 'extra']);
 const QUEST_FIELDS = new Set(['id', 'leader', 'goal_id', 'title', 'summary', 'state', 'done_when', 'by', 'done', 'version', 'revision', 'extra']);
 
-// Operations stubbed in fake mode (serve mode additionally stubs
-// FAKE_IMPLEMENTED_OBJECTIVE_OPS).
-export const FAKE_STUB_OPERATIONS = Object.freeze(
-  STUB_OPERATIONS.filter((op) => !FAKE_IMPLEMENTED_OBJECTIVE_OPS.includes(op)),
-);
+// Operations stubbed in fake mode: the serve stubs (minus the two
+// fake-implemented objective writes) plus the serve-only attempt ops.
+export const FAKE_STUB_OPERATIONS = Object.freeze([
+  ...STUB_OPERATIONS.filter((op) => !FAKE_IMPLEMENTED_OBJECTIVE_OPS.includes(op)),
+  ...ATTEMPT_OPERATIONS,
+]);
 
 const PLACEHOLDERS = new Set(['', '?', '...', 'todo', 'tbd', 'wip', 'n/a', 'none', 'null']);
 
@@ -773,6 +787,8 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
     for (const opid of FAKE_IMPLEMENTED_OBJECTIVE_OPS) {
       handlers[opid] = notImplementedHandler(opid);
     }
+    // Admission + attempt transitions are serve-implemented (NOT-1656).
+    Object.assign(handlers, createAttemptHandlers(repo, clock));
   }
   return handlers;
 }
