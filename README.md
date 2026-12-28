@@ -66,6 +66,43 @@ optional `title` and `owner`, and `goals`. Each goal has `id`,
 `done`) and a `done` list. See the schema file and
 `tests/fixtures/snapshot.json` for the full shape.
 
+## Quest service contract and fake server
+
+`openapi/quest-service.openapi.json` is the contract for the quest
+service (goals, quests, objectives, attempts, claims, signals, stored
+results, tokens, imports; scopes and the error-code list included).
+`schema/agent-result-1.schema.json` is the canonical
+`agent-result/1` schema. The same package ships a typed domain model
+and client (`quest_service.domain`, `quest_service.client`), the
+`quest` command (thin HTTP client: token file, `--json`, exit 0 ok,
+1 refused, 2 error; `quest result submit [--check]` reads an
+`agent-result/1` object from stdin and `--check` validates it
+offline), and `quest-service serve|fake` sharing one HTTP layer
+(bearer scopes, `Idempotency-Key`, per-entity `If-Match`, injectable
+Pacific Time clock) over a `Repository` interface with an in-memory
+implementation. `serve` is a skeleton: every rule-bearing route
+answers 501 `not_implemented`. `fake` stores what it is given,
+validates every request and response against the OpenAPI document,
+and exposes a test control API: `PUT /__fake/state`,
+`POST /__fake/script`, `GET /__fake/requests`.
+
+Another repository installs this package at a pinned commit and
+starts the fake like this:
+
+```sh
+pip install "git+https://github.com/not-so-fat/quest-board@<commit>#egg=quest-board"
+quest-service fake --host 127.0.0.1 --port 8766
+# loads the packaged two-leader fixtures; or point at your own:
+# quest-service fake --host 127.0.0.1 --port 8766 --fixtures DIR
+quest --base-url http://127.0.0.1:8766 --token qs-fixture-mara-read board get --leader mara
+```
+
+Fixture tokens for the packaged two-leader fixtures live in
+`tests/fixtures/quest-service/two-leaders.json` (for example
+`qs-fixture-mara-read`, `qs-fixture-mara-write`). The fake validates
+loaded state and scripted responses against the document and rejects
+violations with the schema path.
+
 ## Tests
 
 ```sh

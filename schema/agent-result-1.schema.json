@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-result/1",
+  "title": "Agent run result, version 1",
+  "type": "object",
+  "required": ["schema", "run", "status", "summary"],
+  "properties": {
+    "schema": {"const": "agent-result/1"},
+    "run": {"type": "string", "minLength": 1},
+    "status": {"enum": ["complete", "failed", "uncertain"]},
+    "summary": {"type": "string", "minLength": 1},
+    "detail": {"type": ["string", "null"]},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "artifacts": {"type": "array", "items": {"type": "string"}}
+  },
+  "additionalProperties": true
+}
