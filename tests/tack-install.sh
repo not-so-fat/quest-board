@@ -25,10 +25,38 @@ fail() { echo "FAIL  $*"; fails=$((fails + 1)); }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/tack-install.XXXXXX")" || exit 2
 SERVE_PID=""
+# Stop the background server with a bounded wait. The shim forwards
+# SIGTERM to its Python child and exits when the child does; if that
+# ever stalls (a wedged child, a signal race on a loaded CI runner), a
+# bare `kill; wait` would hang here until the job timeout cancels the
+# whole run with no diagnostics. Escalate TERM (shim + children) ->
+# KILL after a grace period so shutdown always terminates.
+stop_serve() {
+  local pid="$1" tries kids
+  [ -n "$pid" ] || return 0
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid" 2>/dev/null || true
+    return 0
+  fi
+  kids="$(pgrep -P "$pid" 2>/dev/null || true)"
+  # shellcheck disable=SC2086 # kids is a space-separated pid list
+  kill "$pid" $kids 2>/dev/null || true
+  tries=0
+  while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 50 ]; do
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kids="$(pgrep -P "$pid" 2>/dev/null || true)"
+    # shellcheck disable=SC2086 # pid list, see above
+    kill -KILL "$pid" $kids 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+}
 cleanup() {
   if [ -n "$SERVE_PID" ]; then
-    kill "$SERVE_PID" 2>/dev/null || true
-    wait "$SERVE_PID" 2>/dev/null || true
+    stop_serve "$SERVE_PID"
+    SERVE_PID=""
   fi
   rm -rf "$WORK"
 }
@@ -316,8 +344,7 @@ else
   cat "$WORK/serve.err" >&2 2>/dev/null || true
 fi
 if [ -n "$SERVE_PID" ]; then
-  kill "$SERVE_PID" 2>/dev/null || true
-  wait "$SERVE_PID" 2>/dev/null || true
+  stop_serve "$SERVE_PID"
   SERVE_PID=""
 fi
 
