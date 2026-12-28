@@ -5,8 +5,13 @@ this module is the dependency-free validator the server runs on every
 snapshot it is handed, so a malformed document fails closed with a
 readable SnapshotError instead of a half-rendered page.
 """
+import http.client
+import json
 import shlex
 import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
 
 SNAPSHOT_SCHEMA = "quest-board-snapshot/1"
 GROUPS = ("needs-you", "left-to-do", "in-flight", "waiting", "done")
@@ -107,6 +112,107 @@ def _validate_quest(quest, where):
         not isinstance(evidence, list) or not all(isinstance(e, str) for e in evidence)
     ):
         raise SnapshotError(f"{where}: evidence must be an array of strings")
+
+
+def adapt_board(data):
+    """Translate a quest-service board document into snapshot shape.
+
+    The board *is* a quest-board-snapshot/1 document (schema const,
+    revision); only the goal-state vocabulary differs. Goal and Quest
+    records use ``active``/``inactive`` where the snapshot schema
+    allows ``active``/``paused``/``done``, so ``inactive`` maps to
+    ``paused`` and any other unknown state is dropped rather than
+    failing an otherwise healthy board. Rendered quests take their
+    status line from the quest record's ``state``. A board's
+    ``leader`` becomes the snapshot ``owner`` name when the board
+    carries no owner. Everything else is passed through untouched:
+    malformed or partial documents still fail validation below.
+    """
+    if not isinstance(data, dict):
+        raise SnapshotError("board: top level must be an object")
+    board = dict(data)
+    goals = board.get("goals")
+    if isinstance(goals, list):
+        adapted_goals = []
+        for goal in goals:
+            if not isinstance(goal, dict):
+                adapted_goals.append(goal)
+                continue
+            goal = dict(goal)
+            state = goal.get("state")
+            if state is not None and state not in GOAL_STATES:
+                if state == "inactive":
+                    goal["state"] = "paused"
+                else:
+                    del goal["state"]
+            quests = goal.get("quests")
+            if isinstance(quests, list):
+                adapted_quests = []
+                for quest in quests:
+                    if isinstance(quest, dict) and "status" not in quest \
+                            and isinstance(quest.get("state"), str):
+                        quest = dict(quest)
+                        quest["status"] = quest["state"]
+                    adapted_quests.append(quest)
+                goal["quests"] = adapted_quests
+            adapted_goals.append(goal)
+        board["goals"] = adapted_goals
+    owner = board.get("owner")
+    leader = board.get("leader")
+    if not (isinstance(owner, dict) and owner.get("name")) \
+            and isinstance(leader, str) and leader:
+        board["owner"] = {"name": leader}
+    return board
+
+
+def fetch_board_snapshot(quest_url, leader, token=None, timeout=5):
+    """GET ``<quest_url>/v1/leaders/<leader>/board`` and validate it.
+
+    One scoped read per call; nothing is cached, so the first load
+    after a service commit already shows it. Any transport failure,
+    timeout, non-200 answer, malformed JSON, or malformed/partial
+    board raises SnapshotError -- the caller answers an explicit
+    unavailable instead of an empty or stale page.
+    """
+    if not quest_url:
+        raise SnapshotError("quest URL is empty")
+    if not leader:
+        raise SnapshotError("leader is empty")
+    if timeout is None or timeout <= 0:
+        raise SnapshotError("board timeout must be positive")
+    path = "/v1/leaders/%s/board" % urllib.parse.quote(leader, safe="")
+    url = quest_url.rstrip("/") + path
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            body = exc.read().decode("utf-8", "replace").strip()
+            parsed = json.loads(body) if body else {}
+            if isinstance(parsed, dict) and parsed.get("message"):
+                detail = f": {str(parsed['message'])[:200]}"
+        except (ValueError, OSError):
+            pass
+        raise SnapshotError(
+            f"quest service board request failed with HTTP {exc.code}{detail}"
+        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError,
+            http.client.HTTPException) as exc:
+        raise SnapshotError(f"quest service board unavailable: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SnapshotError(f"quest service board was not UTF-8: {exc}") from exc
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SnapshotError(f"quest service board did not print JSON: {exc}") from exc
+    return validate_snapshot(adapt_board(data))
 
 
 def run_snapshot_cmd(cmd, timeout=10):
