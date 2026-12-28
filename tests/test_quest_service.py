@@ -123,6 +123,15 @@ class TestOpenAPIWalk(ServerCase):
                 self.assertNotRegex(path, r"/(quests|goals)(/\{id\})?$", path)
         self.assertGreaterEqual(len(ops), 40)
 
+    # NOT-1601 implements these in serve mode (see tests/test_work_view.py);
+    # every other route still answers 501 until NOT-1602/NOT-1608 land.
+    IMPLEMENTED_IN_SERVE = {
+        "getWork", "getObjectiveContext", "getAsks", "listClaims",
+        "claimObjective", "createAttempt", "acceptAttempt",
+        "uncertainAttempt", "failAttempt", "completeAttempt",
+        "reconcileAttempt", "runEnd", "putSignal", "putAutoStart",
+    }
+
     def test_every_route_answers_501_in_serve(self):
         # seed a serve repository token + fixture entities directly
         from quest_service.http_api import seed_token
@@ -166,6 +175,8 @@ class TestOpenAPIWalk(ServerCase):
         for path, methods in sorted(doc["paths"].items()):
             for method, operation in methods.items():
                 opid = operation["operationId"]
+                if opid in self.IMPLEMENTED_IN_SERVE:
+                    continue
                 concrete = (path.replace("{l}", "mara").replace("{id}", "mara/O1")
                             .replace("{aid}", "mara/O1/A1").replace("{run}", "run-x")
                             .replace("{kind}", "run").replace("{key}", "run-x"))

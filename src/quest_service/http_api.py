@@ -23,6 +23,7 @@ from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
 from .errors import ApiError
 from .repository import InMemoryRepository, merge_objective_fields
 from .validation import Validator
+from .work import ServeHandlers
 
 DATA_DIR = Path(__file__).parent / "data"
 OPENAPI = json.loads((DATA_DIR / "quest-service.openapi.json").read_text())
@@ -681,12 +682,13 @@ def load_fixtures_dir(repo, path):
 
 def _resolve_entity_version(repo, route, params):
     opid = route.opid
-    if opid in OBJECTIVE_OPS and "{id}" in route.template:
-        obj = repo.get_objective(params.get("id", ""))
-        return obj.get("version") if obj else None
+    # attempt transitions act on the attempt entity, not the objective
     if opid in ATTEMPT_STATE_BY_OP or opid == "reconcileAttempt":
         att = repo.get_attempt(params.get("aid", ""))
         return att.get("version") if att else None
+    if opid in OBJECTIVE_OPS and "{id}" in route.template:
+        obj = repo.get_objective(params.get("id", ""))
+        return obj.get("version") if obj else None
     if opid in ("updateQuest", "closeQuest"):
         q = repo.get_quest(params.get("id", ""))
         return q.get("version") if q else None
@@ -714,6 +716,7 @@ class QuestServer(ThreadingHTTPServer):
         self.mode = mode
         self.clock = clock
         self.handlers = FakeHandlers(repo, clock)
+        self.serve_handlers = ServeHandlers(repo, clock)
         self.fake_requests = []
         self.fake_scripts = []
         super().__init__(address, QuestHandler)
@@ -890,8 +893,23 @@ class QuestHandler(BaseHTTPRequestHandler):
                                f"invalid request at {e.path}: {e.message}", e.path)
         # handler
         if self.server.mode == "serve":
-            raise ApiError(501, "not_implemented",
-                           f"{route.opid} is not implemented in this skeleton", None)
+            serve_handler = getattr(self.server.serve_handlers, route.opid, None)
+            if serve_handler is None:
+                raise ApiError(501, "not_implemented",
+                               f"{route.opid} is not implemented yet", None)
+            status, resp_body, out_headers = serve_handler(ctx)
+            op_responses = route.op.get("responses", {})
+            resp_schema = (op_responses.get(str(status), {}).get("content", {})
+                           .get("application/json", {}).get("schema"))
+            if resp_schema is not None and status != 304:
+                errors = VALIDATOR.validate(resp_body, resp_schema)
+                if errors:
+                    e = errors[0]
+                    raise ApiError(503, "store_unavailable",
+                                   f"serve produced invalid response at {e.path}: {e.message}", e.path)
+            if status < 400 and idem_scope:
+                repo.put_idempotency(idem_scope, {"hash": body_hash, "status": status, "body": copy.deepcopy(resp_body)})
+            return status, resp_body, out_headers
         scripted = self._take_script(route, params)
         if scripted is not None:
             status, resp_body = scripted
