@@ -32,7 +32,7 @@ import { ApiError } from './errors.mjs';
 import { notImplementedHandler } from './registry.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
 import {
-  actionClassesFromDoc, importObjective, pythonJsonDumpsSorted, stageImport,
+  actionClassesFromDoc, importObjective, pythonJsonDumpsSorted, setOwn, stageImport,
 } from './import-staging.mjs';
 
 export const STUB_OPERATIONS = Object.freeze([
@@ -848,7 +848,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
               color: row.color ?? null, version: 1, extra: {},
             };
             for (const [k, v] of Object.entries(row)) {
-              if (!GOAL_FIELDS.has(k)) rec.extra[k] = structuredClone(v);
+              if (!GOAL_FIELDS.has(k)) setOwn(rec.extra, k, structuredClone(v));
             }
             repo.upsertGoal(rec);
           }
@@ -860,7 +860,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
               by: row.by ?? null, done: row.done ?? null, version: 1, extra: {},
             };
             for (const [k, v] of Object.entries(row)) {
-              if (!QUEST_FIELDS.has(k)) rec.extra[k] = structuredClone(v);
+              if (!QUEST_FIELDS.has(k)) setOwn(rec.extra, k, structuredClone(v));
             }
             repo.upsertQuest(rec);
           }

@@ -707,14 +707,17 @@ test('11 original_bytes matches Python json.dumps number formatting (repair)', a
   // Python float repr: exponent form below 1e-4 (decpt <= -4) with a
   // signed, at-least-two-digit exponent; JS JSON.stringify switches
   // at different thresholds (1e-6 -> "0.000001", 1e-7 -> "1e-7").
-  // Integers keep Python int formatting (JS has no int/float split,
-  // and integer manifest fields are ints in the Python oracle).
+  // Integers below 1e16 keep Python int formatting (JS has no
+  // int/float split, and integer manifest fields are ints in the
+  // Python oracle); at/above 1e16 the Python float exponent form
+  // wins, as no manifest int reaches that magnitude.
   const cases = [
     [1e-6, '1e-06'], [1e-5, '1e-05'], [2.5e-10, '2.5e-10'], [-1e-6, '-1e-06'],
     [0.0001, '0.0001'], [0.000123, '0.000123'], [0.0000123, '1.23e-05'],
     [1.5, '1.5'], [123.456, '123.456'], [0.1, '0.1'], [1 / 3, '0.3333333333333333'],
     [1234567890123456.8, '1234567890123456.8'],
     [5e-324, '5e-324'], [1.7976931348623157e308, '1.7976931348623157e+308'],
+    [1e16, '1e+16'], [1e20, '1e+20'],
     [3, '3'], [100, '100'], [0, '0'],
   ];
   for (const [value, expected] of cases) {
