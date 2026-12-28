@@ -134,6 +134,35 @@ PY
   fi
   kill "$SERVE_PID" 2>/dev/null || true
   wait "$SERVE_PID" 2>/dev/null || true
+  FAKE_PORT="$("$WORK/venv/bin/python" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+  "$WORK/venv/bin/quest-service" fake --host 127.0.0.1 --port "$FAKE_PORT" \
+    > "$WORK/fake.out" 2> "$WORK/fake.err" &
+  FAKE_PID=$!
+  if "$WORK/venv/bin/python" - "$FAKE_PORT" <<'PY'
+import json, sys, time, urllib.request
+port = sys.argv[1]
+deadline = time.time() + 15
+body = None
+headers = {"Authorization": "Bearer qs-fixture-mara-read"}
+while time.time() < deadline:
+    try:
+        r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/leaders/mara/board", headers=headers)
+        with urllib.request.urlopen(r, timeout=2) as resp:
+            body = json.loads(resp.read().decode())
+        break
+    except Exception:
+        time.sleep(0.2)
+assert body and body.get("schema") == "quest-board-snapshot/1", body
+print("quest-service fake smoke ok")
+PY
+  then
+    ok "installed quest-service fake answers board from packaged fixtures"
+  else
+    fail "installed quest-service fake smoke"
+    cat "$WORK/fake.err" || true
+  fi
+  kill "$FAKE_PID" 2>/dev/null || true
+  wait "$FAKE_PID" 2>/dev/null || true
 else
   fail "clean-environment install"
 fi
