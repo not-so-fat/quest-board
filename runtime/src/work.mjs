@@ -1020,11 +1020,23 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
   const focusSetting = snap.focusHistoryRec ?? {};
   const focusRec = snap.focusRec ?? {};
   const sigBy = new Map(signals.map((s) => [JSON.stringify([s.kind, s.key]), s]));
+  // Board signal states are freshness-aware like the work reads: a
+  // missing, stale or unobserved (no observed_at) signal reports
+  // 'unknown' instead of its stored state, so an old terminal
+  // signal never reads as current on the live board either.
+  const nowDt = parseDt(clock.nowIso());
+  const signalFresh = (sig) => {
+    if (!sig || !nowDt) return false;
+    const observed = parseDt(sig.observed_at);
+    if (!observed) return false;
+    const ageSeconds = (nowDt.getTime() - observed.getTime()) / 1000;
+    return ageSeconds >= 0 && ageSeconds <= RUN_SIGNAL_TTL_SECONDS;
+  };
 
   const signalState = (kind, key) => {
     if (!key) return 'unknown';
     const sig = sigBy.get(JSON.stringify([kind, key]));
-    if (sig == null) return 'unknown';
+    if (sig == null || !signalFresh(sig)) return 'unknown';
     const b = sig.body && typeof sig.body === 'object' ? sig.body : {};
     return String(b.state || b.status || 'known');
   };
@@ -1121,7 +1133,7 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
     focus: focusRec.focus ?? [],
     focus_diagnostics: focusSetting.diagnostics ?? [],
     signals: [],
-    signal_state: signals.length === 0 ? 'unknown' : 'known',
+    signal_state: signals.length === 0 || !signals.every(signalFresh) ? 'unknown' : 'known',
   };
   for (const sig of signals) {
     body.signals.push({

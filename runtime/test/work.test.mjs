@@ -582,6 +582,71 @@ test('7b signals: stale/missing dealer terminal stays unknown and cannot authori
   } finally { await c.svc.close(); }
 });
 
+test('7c signals: mixed/future/stale dealer signals stay unknown on work, context and board', async () => {
+  const c = await makeCase();
+  try {
+    const staleAt = '2026-01-01T12:00:00-08:00';
+    // Mixed matches: a fresh terminal on the dealer key plus a stale
+    // terminal matched by objective id must not clear the link.
+    c.addObj('mara/OD-mixed', { dealer_issue: 'dealer-mixed', title: 'Mixed dealer signals' });
+    c.signal('dealer-issue', 'dealer-mixed', { state: 'done' });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'mara/OD-mixed', leader: 'mara',
+      body: { state: 'done' }, observed_at: staleAt, version: 1, extra: {},
+    });
+    // A terminal signal observed in the future is unproven, not fresh.
+    c.addObj('mara/OD-future', { dealer_issue: 'dealer-future', title: 'Future dealer terminal' });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'dealer-future', leader: 'mara',
+      body: { state: 'done' }, observed_at: '2026-01-21T12:00:00-08:00', version: 1, extra: {},
+    });
+    // A stale needs_human is likewise unproven: it neither clears the
+    // link nor proves the dealer handed the work back.
+    c.addObj('mara/OD-stale-nh', { dealer_issue: 'dealer-stale-nh', title: 'Stale dealer needs_human' });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'dealer-stale-nh', leader: 'mara',
+      body: { state: 'needs_human' }, observed_at: staleAt, version: 1, extra: {},
+    });
+
+    const w = await c.work();
+    for (const oid of ['mara/OD-mixed', 'mara/OD-future', 'mara/OD-stale-nh']) {
+      assert.ok(!c.candIds(w).includes(oid), `${oid} cannot authorize dispatch on an unproven dealer signal`);
+      const blk = w.blocked.find((b) => b.objective_id === oid);
+      assert.ok(blk, `${oid} is blocked`);
+      assert.ok(blk.reasons.some((r) => r.includes('dealer')), `${oid} blocked for dealer link: ${blk.reasons}`);
+      assert.ok(blk.unknowns.includes('dealer-issue'), `${oid} dealer signal stays unknown`);
+      const ctx = await c.context(oid);
+      assert.equal(ctx.dispatchable, false, `${oid} context stays non-dispatchable`);
+      assert.ok(ctx.unknowns.includes('dealer-issue'), `${oid} context dealer signal stays unknown`);
+    }
+    assert.equal(w.signal_status['dealer-issue'], 'unknown');
+
+    // Board surface: a stale dealer terminal reports unknown, not its
+    // stored state, per-objective, per-signal and at the top level.
+    c.addObj('mara/OD-board', { dealer_issue: 'dealer-board', title: 'Board dealer work' });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'dealer-board', leader: 'mara',
+      body: { state: 'done' }, observed_at: staleAt, version: 1, extra: {},
+    });
+    let res = await c.board();
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const boardObj = res.body.goals.flatMap((g) => g.objectives)
+      .find((o) => o.id === 'mara/OD-board');
+    assert.ok(boardObj, 'dealer objective is on the board');
+    assert.equal(boardObj.signal_state, 'unknown', 'stale dealer terminal stays unknown on the board');
+    const boardSig = res.body.signals.find((s) => s.kind === 'dealer-issue' && s.key === 'dealer-board');
+    assert.equal(boardSig.state, 'unknown', 'stale dealer signal reports unknown in board signals');
+    assert.equal(res.body.signal_state, 'unknown', 'stale signals keep the board signal_state unknown');
+
+    // A fresh terminal dealer signal changes the next board read.
+    await c.putSignalApi('dealer-issue', 'dealer-board', { state: 'done' });
+    res = await c.board();
+    const boardObjAfter = res.body.goals.flatMap((g) => g.objectives)
+      .find((o) => o.id === 'mara/OD-board');
+    assert.equal(boardObjAfter.signal_state, 'done', 'fresh dealer terminal shows on the next board read');
+  } finally { await c.svc.close(); }
+});
+
 test('8 asks: only outstanding owner waits, answered/fresh/closed/cross-session rules', async () => {
   const c = await makeCase();
   try {

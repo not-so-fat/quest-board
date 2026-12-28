@@ -171,7 +171,9 @@ runtime/
   `signal_state`, mapped goal state, quest
   `status`/`group`/`signal_state`/`evidence`, objective
   `signal_state`, `done` summaries and the unlinked bucket for
-  goal-less objectives. Each serve read runs over one atomic
+  goal-less objectives. Board signal states are freshness-aware
+  like the work reads: a missing, stale or unobserved signal
+  reports `unknown` instead of its stored state. Each serve read runs over one atomic
   snapshot (`captureReadSnapshot` inside `repo.atomic`): the
   revision and every collection are captured first and all
   computation runs over those records, so a concurrent write
