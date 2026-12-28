@@ -44,9 +44,9 @@ metadata-host-commits: 9
 stated a smaller count, which was wrong). `metadata-host-commits`
 is the number of those 26 commits whose author or committer email
 domain is a local-network or tailnet hostname (category only; no
-address values are recorded). The fix that added this paragraph is
-a documentation-and-test-only commit on top of the reviewed SHA:
-27 commits are reachable from the final PR head, and
+address values are recorded). Commits after the reviewed SHA are
+documentation-and-test-only corrections; more commits than the
+26 at the reviewed SHA are reachable from the final PR head, and
 `tests/security-review-scan.sh` scans that head's full diff
 content, every commit message reachable from HEAD, and the
 author/committer mail-domain categories of every commit reachable

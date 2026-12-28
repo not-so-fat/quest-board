@@ -69,10 +69,19 @@ metadata_host_count() {
 messages_dirty() {
   # $1 = ref, $2 = repo dir (default "."); succeeds when any commit
   # message reachable from $1 carries a structural or
-  # credential-shaped pattern.
-  local ref="$1" dir="${2:-.}"
-  git -C "$dir" log --format='%s%n%b' "$ref" 2>/dev/null |
-    grep -q -E "$STRUCT_RE|$CRED_RE"
+  # credential-shaped pattern. Messages go through a temp file
+  # (not a `grep -q` pipe): with pipefail set, grep's early exit
+  # would SIGPIPE a large `git log` stream and mask a match.
+  local ref="$1" dir="${2:-.}" tmp rc
+  tmp="$(mktemp "${TMPDIR:-/tmp}/security-review-messages.XXXXXX")" || return 1
+  git -C "$dir" log --format='%s%n%b' "$ref" > "$tmp" 2>/dev/null || {
+    rm -f "$tmp"
+    return 1
+  }
+  grep -q -E "$STRUCT_RE|$CRED_RE" "$tmp"
+  rc=$?
+  rm -f "$tmp"
+  return $rc
 }
 
 # Returns nonzero (with FAIL lines) when the doc's recorded scope
