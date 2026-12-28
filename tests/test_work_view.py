@@ -1,0 +1,846 @@
+"""NOT-1601 rule tests: work view, claims and admission on serve mode
+over the in-memory repository.  One accepted and one refused/contrasting
+case per rule; see the ticket acceptance criteria."""
+import http.client
+import json
+import socket
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from quest_service.clock import FixedClock  # noqa: E402
+from quest_service.http_api import make_server, seed_token  # noqa: E402
+from quest_service.repository import InMemoryRepository  # noqa: E402
+
+MAIN = "claude:main-1"
+SIDE = "claude:side-1"
+JIN_SESS = "codex:jin-1"
+NOW = "2026-01-20T12:00:00-08:00"
+OLD = "2026-01-20T09:00:00-08:00"  # 3h before NOW: past the 3600s TTL
+
+MAIN_WRITE = "t-main-write"
+SIDE_WRITE = "t-side-write"
+MAIN_READ = "t-main-read"
+JIN_WRITE = "t-jin-write"
+SIGNALS = "t-signals"
+ADMIN = "t-admin"
+
+
+def req(port, method, path, body=None, token=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    h = {"Content-Type": "application/json"}
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    if headers:
+        h.update(headers)
+    conn.request(method, path, json.dumps(body) if body is not None else None, h)
+    resp = conn.getresponse()
+    raw = resp.read().decode()
+    conn.close()
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        parsed = {"raw": raw}
+    return resp.status, parsed
+
+
+def objective(oid, **over):
+    leader = oid.split("/")[0]
+    rec = {
+        "id": oid, "leader": leader, "title": oid, "label": None,
+        "owner": f"leader:{leader}", "session": MAIN, "raised_in": MAIN,
+        "status": "active", "waiting_on": "none", "check_by": None,
+        "goal_id": None, "quest": "misc", "no_goal_reason": "misc fixture",
+        "parent": None, "depends_on": [], "keys": [], "skip": False,
+        "action_class": "internal", "done_tier": None, "done_check": None,
+        "client": None, "wake": False, "handed_over": False,
+        "reported": False, "ask": None, "asked_at": None,
+        "proposal_ids": [], "recommendations": None, "dealer_issue": None,
+        "routine_id": None, "routine_firing_id": None, "form": "new",
+        "version": 1, "extra": {},
+    }
+    rec.update(over)
+    return rec
+
+
+class ServeCase(unittest.TestCase):
+    def setUp(self):
+        self.repo = InMemoryRepository()
+        seed_token(self.repo, secret=MAIN_WRITE, leader="mara",
+                   scopes=["write:mara", "read:mara"], session=MAIN)
+        seed_token(self.repo, secret=SIDE_WRITE, leader="mara",
+                   scopes=["write:mara", "read:mara"], session=SIDE)
+        seed_token(self.repo, secret=MAIN_READ, leader="mara",
+                   scopes=["read:mara"], session=MAIN)
+        seed_token(self.repo, secret=JIN_WRITE, leader="jin",
+                   scopes=["write:jin", "read:jin"], session=JIN_SESS)
+        seed_token(self.repo, secret=SIGNALS, leader=None,
+                   scopes=["signals"], session=None)
+        seed_token(self.repo, secret=ADMIN, leader=None,
+                   scopes=["admin", "signals"], session=None)
+        self.server = make_server("127.0.0.1", 0, self.repo, mode="serve",
+                                  clock=FixedClock(NOW))
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=lambda: self.server.serve_forever(poll_interval=0.01), daemon=True)
+        self.thread.start()
+        self._n = 0
+        self._n_lock = threading.Lock()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    # -- seeding helpers
+    def key(self, tag="k"):
+        with self._n_lock:
+            self._n += 1
+            return f"{tag}-{self._n}"
+
+    def add_obj(self, oid, **over):
+        return self.repo.upsert_objective(objective(oid, **over))
+
+    def add_goal(self, gid="mara/G1", **over):
+        rec = {"id": gid, "leader": gid.split("/")[0], "title": gid,
+               "why": None, "priority": 1, "review_date": None,
+               "state": "active", "banner": None, "color": None,
+               "version": 1, "extra": {}}
+        rec.update(over)
+        return self.repo.upsert_goal(rec)
+
+    def add_quest(self, qid="mara/G1/Q1", **over):
+        rec = {"id": qid, "leader": qid.split("/")[0],
+               "goal_id": "/".join(qid.split("/")[:2]), "title": qid,
+               "summary": None, "state": "active", "done_when": "done line",
+               "by": "2026-02-01", "done": None, "version": 1, "extra": {}}
+        rec.update(over)
+        return self.repo.upsert_quest(rec)
+
+    def signal(self, kind, key, body, leader="mara"):
+        return self.repo.put_signal({
+            "kind": kind, "key": key, "leader": leader, "body": body,
+            "observed_at": NOW, "version": 1, "extra": {}})
+
+    def evidence(self, oid):
+        self.repo.put_objective_event({
+            "id": f"{oid}/E1", "objective_id": oid, "leader": "mara",
+            "kind": "evidence", "body": "proof", "at": NOW})
+
+    # -- HTTP helpers
+    def work(self, leader="mara", token=MAIN_WRITE):
+        st, body = req(self.port, "GET", f"/v1/leaders/{leader}/work", token=token)
+        self.assertEqual(200, st, body)
+        return body
+
+    def cand_ids(self, w):
+        return [c["objective_id"] for c in w["candidates"]]
+
+    def blocked_reasons(self, w, oid):
+        for b in w["blocked"]:
+            if b["objective_id"] == oid:
+                return b["reasons"]
+        return []
+
+    def cand(self, w, oid):
+        for c in w["candidates"]:
+            if c["objective_id"] == oid:
+                return c
+        return None
+
+    def claim(self, oid, leader="mara", token=MAIN_WRITE, body=None, version=None):
+        if version is None:
+            o = self.repo.get_objective(oid)
+            version = o["version"] if o else 1
+        return req(self.port, "POST", f"/v1/leaders/{leader}/objectives/{oid}/claim",
+                   body or {}, token=token,
+                   headers={"Idempotency-Key": self.key("claim"),
+                            "If-Match": str(version)})
+
+    def create_attempt(self, oid, leader="mara", token=MAIN_WRITE, body=None):
+        o = self.repo.get_objective(oid)
+        return req(self.port, "POST", f"/v1/leaders/{leader}/objectives/{oid}/attempts",
+                   body or {}, token=token,
+                   headers={"Idempotency-Key": self.key("att"),
+                            "If-Match": str(o["version"] if o else 1)})
+
+    def transition(self, action, oid, aid, token=MAIN_WRITE, body=None, leader="mara"):
+        a = self.repo.get_attempt(aid)
+        ver = a["version"] if a else 1
+        return req(self.port, "POST",
+                   f"/v1/leaders/{leader}/objectives/{oid}/attempts/{aid}/{action}",
+                   body or {}, token=token,
+                   headers={"Idempotency-Key": self.key(action),
+                            "If-Match": str(ver)})
+
+    def put_signal_api(self, kind, key, body):
+        return req(self.port, "PUT", f"/v1/signals/{kind}/{key}",
+                   {"body": body}, token=SIGNALS,
+                   headers={"Idempotency-Key": self.key("sig")})
+
+    def put_auto_start(self, leader, enabled):
+        return req(self.port, "PUT", "/v1/auto-start",
+                   {"leader": leader, "enabled": enabled}, token=SIGNALS,
+                   headers={"Idempotency-Key": self.key("auto")})
+
+
+class TestWorkView(ServeCase):
+    def test_eligible_candidate_auto_and_client(self):
+        self.add_obj("mara/O1", keys=["k1"], title="Plain eligible work")
+        w = self.work()
+        c = self.cand(w, "mara/O1")
+        self.assertIsNotNone(c)
+        self.assertTrue(c["auto"], c)
+        self.assertEqual([], c["auto_reasons"])
+        self.assertEqual(3, c["tier"])
+        self.assertEqual("codex", c["assigned_client"])  # first fallback
+        self.assertIn("mara/O1",
+                      [e["objective_id"] for e in w["groups"]["left-to-do"]])
+
+    def test_missing_action_class_candidate_not_auto(self):
+        self.add_obj("mara/O1", action_class=None)
+        w = self.work()
+        c = self.cand(w, "mara/O1")
+        self.assertIsNotNone(c, "failing the auto gate never removes a candidate")
+        self.assertFalse(c["auto"])
+        self.assertIn("missing action_class", c["auto_reasons"])
+        self.assertIn("mara/O1", [m["objective_id"] for m in w["missing_action_class"]])
+
+    def test_non_internal_action_class_not_auto(self):
+        self.add_obj("mara/O1", action_class="money")
+        w = self.work()
+        c = self.cand(w, "mara/O1")
+        self.assertIsNotNone(c)
+        self.assertFalse(c["auto"])
+        self.assertTrue(any("money" in r for r in c["auto_reasons"]))
+        self.assertNotIn("mara/O1", [m["objective_id"] for m in w["missing_action_class"]])
+
+    def test_dependencies_done_with_evidence_accepted(self):
+        self.add_obj("mara/O0", status="done")
+        self.evidence("mara/O0")
+        self.add_obj("mara/O1", depends_on=["mara/O0"])
+        w = self.work()
+        self.assertIn("mara/O1", self.cand_ids(w))
+
+    def test_dependency_unfinished_missing_canceled_noevidence_cycle_blocked(self):
+        self.add_obj("mara/OA", status="done")  # done but no evidence
+        self.add_obj("mara/OB", status="active")
+        self.add_obj("mara/OX", status="canceled")
+        self.add_obj("mara/O1", depends_on=["mara/OB"])
+        self.add_obj("mara/O2", depends_on=["mara/GHOST"])
+        self.add_obj("mara/O3", depends_on=["mara/OX"])
+        self.add_obj("mara/O4", depends_on=["mara/OA"])
+        self.add_obj("mara/O5", depends_on=["mara/O6"])
+        self.add_obj("mara/O6", depends_on=["mara/O5"])
+        w = self.work()
+        self.assertIn("depends_on mara/OB not done", self.blocked_reasons(w, "mara/O1"))
+        self.assertIn("depends_on mara/GHOST missing", self.blocked_reasons(w, "mara/O2"))
+        self.assertTrue(any("mara/OX invalid" in r for r in self.blocked_reasons(w, "mara/O3")))
+        self.assertIn("depends_on mara/OA done without evidence",
+                      self.blocked_reasons(w, "mara/O4"))
+        self.assertTrue(any("cycle" in r for r in self.blocked_reasons(w, "mara/O5")))
+        for oid in ("mara/O1", "mara/O2", "mara/O3", "mara/O4", "mara/O5"):
+            self.assertNotIn(oid, self.cand_ids(w))
+
+    def test_hold_skip_waiting_and_inactive_goal_blocked(self):
+        self.add_goal()
+        self.add_goal("mara/G2", state="inactive")
+        self.add_obj("mara/O1", status="hold")
+        self.add_obj("mara/O2", skip=True)
+        self.add_obj("mara/O3", waiting_on="owner")
+        self.add_obj("mara/O4", goal_id="mara/G2", quest="misc")
+        self.add_obj("mara/O5")
+        w = self.work()
+        self.assertTrue(any("on hold" in r for r in self.blocked_reasons(w, "mara/O1")))
+        self.assertTrue(any("skipped for today" in r for r in self.blocked_reasons(w, "mara/O2")))
+        self.assertTrue(any("waiting_on: owner" in r for r in self.blocked_reasons(w, "mara/O3")))
+        self.assertTrue(any("not active" in r for r in self.blocked_reasons(w, "mara/O4")))
+        self.assertIn("mara/O5", self.cand_ids(w))
+
+    def test_closed_quest_blocks(self):
+        self.add_goal()
+        self.add_quest(state="done", done="2026-01-10")
+        self.add_obj("mara/O1", goal_id="mara/G1", quest="mara/G1/Q1")
+        w = self.work()
+        self.assertTrue(any("closed" in r for r in self.blocked_reasons(w, "mara/O1")))
+        self.assertNotIn("mara/O1", self.cand_ids(w))
+
+    def test_returned_review_and_due_checks_tier0(self):
+        self.add_obj("mara/O1", status="review", waiting_on="owner", title="Handle me")
+        self.add_obj("mara/O2", check_by="2026-01-19", title="Due check")
+        self.add_obj("mara/O3", check_by="2026-02-01", title="Not due")
+        w = self.work()
+        self.assertIn("mara/O1", [o["id"] for o in w["returned"]])
+        self.assertIn("mara/O2", [o["id"] for o in w["due_checks"]])
+        self.assertNotIn("mara/O3", [o["id"] for o in w["due_checks"]])
+        self.assertEqual(0, self.cand(w, "mara/O1")["tier"])
+        self.assertIsNone(self.cand(w, "mara/O1")["assigned_client"],
+                          "a handle row takes no client")
+        self.assertEqual(0, self.cand(w, "mara/O2")["tier"])
+
+    def test_session_scope_unknown_never_released_blank_main_only(self):
+        self.signal("session", MAIN, {"state": "live", "main": True})
+        self.add_obj("mara/O1", session=SIDE, title="Side session work")
+        self.add_obj("mara/O2", session=None, raised_in=None, title="Blank work")
+        self.add_obj("mara/O3", session=MAIN, title="Main work")
+        w = self.work(token=MAIN_WRITE)
+        ids = self.cand_ids(w) + [b["objective_id"] for b in w["blocked"]]
+        self.assertNotIn("mara/O1", ids, "unknown liveness never releases to main")
+        self.assertIn("mara/O2", self.cand_ids(w), "blank goes to verified main")
+        self.assertIn("mara/O3", self.cand_ids(w))
+        # side (not main) sees its own, not the blank one
+        w_side = self.work(token=SIDE_WRITE)
+        self.assertIn("mara/O1", self.cand_ids(w_side))
+        self.assertNotIn("mara/O2", self.cand_ids(w_side))
+        # confirmed gone releases the side item to main
+        self.signal("session", SIDE, {"state": "confirmed_gone"})
+        w2 = self.work(token=MAIN_WRITE)
+        self.assertIn("mara/O1", self.cand_ids(w2))
+
+    def test_dealer_linked_no_fresh_start_return_still_listed(self):
+        self.add_obj("mara/O1", status="review", waiting_on="owner",
+                     dealer_issue="dealer-1", title="Returned dealer work")
+        self.signal("dealer-issue", "dealer-1", {"state": "live"})
+        self.add_obj("mara/O2", dealer_issue="dealer-2", title="Queued dealer work")
+        self.signal("dealer-issue", "dealer-2", {"state": "queued"})
+        self.add_obj("mara/O3", title="Free work")
+        w = self.work()
+        self.assertIn("mara/O1", [o["id"] for o in w["returned"]])
+        self.assertNotIn("mara/O1", self.cand_ids(w))
+        self.assertNotIn("mara/O2", self.cand_ids(w))
+        self.assertTrue(any("dealer" in r for r in self.blocked_reasons(w, "mara/O2")))
+        self.assertIn("mara/O3", self.cand_ids(w))
+
+    def test_client_caps_fallback_and_any(self):
+        self.signal("client-cap", "codex", {"until": "2026-01-21T00:00:00-08:00"})
+        self.add_obj("mara/O1", client="codex", title="Wants codex")
+        self.add_obj("mara/O2", client="any", title="Any client")
+        self.add_obj("mara/O3", client=None, title="Default client")
+        w = self.work()
+        self.assertEqual("cursor", self.cand(w, "mara/O1")["assigned_client"])
+        self.assertEqual("claude", self.cand(w, "mara/O2")["assigned_client"],
+                         "any takes codex then claude; codex capped -> claude")
+        self.assertEqual("cursor", self.cand(w, "mara/O3")["assigned_client"])
+
+    def test_stale_client_cap_past_until_ignored(self):
+        self.signal("client-cap", "cursor", {"until": "2026-01-19T00:00:00-08:00"})
+        self.add_obj("mara/O1", client="cursor")
+        w = self.work()
+        self.assertEqual("cursor", self.cand(w, "mara/O1")["assigned_client"])
+        self.assertEqual("known", w["signal_status"]["client-cap"])
+
+    def test_unknown_signals_marked_and_linked_run_inflight(self):
+        # no session signal for MAIN, no run signal for the linked run
+        self.add_obj("mara/O1", title="Running work")
+        self.repo.upsert_attempt({
+            "id": "mara/O1/A1", "objective_id": "mara/O1", "leader": "mara",
+            "kind": "manual", "state": "accepted", "run": "run-1",
+            "version": 1, "created_at": NOW, "updated_at": NOW, "extra": {}})
+        w = self.work()
+        self.assertNotIn("mara/O1", self.cand_ids(w))
+        reasons = self.blocked_reasons(w, "mara/O1")
+        self.assertTrue(any("run-1 in flight" in r and "unknown" in r for r in reasons), reasons)
+        self.assertEqual("unknown", w["signal_status"]["session"])
+        self.assertEqual("unknown", w["signal_status"]["run"])
+        self.assertIn("session", w["unknown_inputs"])
+        self.assertIn("run", w["unknown_inputs"])
+        blk = next(b for b in w["blocked"] if b["objective_id"] == "mara/O1")
+        self.assertIn("run", blk["unknowns"])
+        # a terminal run signal clears the inflight block (attempt still
+        # unresolved, so still blocked, but no longer as unknown-run)
+        self.signal("run", "run-1", {"state": "complete"})
+        w2 = self.work()
+        blk2 = next(b for b in w2["blocked"] if b["objective_id"] == "mara/O1")
+        self.assertNotIn("run", blk2["unknowns"])
+
+    def test_groups_stale_flag(self):
+        self.add_obj("mara/O1", waiting_on="owner", ask="which colour?",
+                     asked_at="2026-01-01T00:00:00-08:00", check_by="2026-01-01")
+        self.add_obj("mara/O2", status="review", waiting_on="owner", title="Verify me")
+        self.add_obj("mara/O3", title="Fresh candidate")
+        w = self.work()
+        g = w["groups"]
+        self.assertIn("mara/O1", [e["objective_id"] for e in g["needs-me"]])
+        self.assertIn("mara/O2", [e["objective_id"] for e in g["needs-verification"]])
+        self.assertIn("mara/O3", [e["objective_id"] for e in g["left-to-do"]])
+        stale_entry = next(e for e in g["needs-me"] if e["objective_id"] == "mara/O1")
+        self.assertTrue(stale_entry["stale"], "older than 7 days is stale")
+        fresh = next(e for e in g["left-to-do"] if e["objective_id"] == "mara/O3")
+        self.assertFalse(fresh["stale"])
+
+    def test_handovers_misc_and_asks(self):
+        self.add_obj("mara/O1", handed_over=True, title="Handed to me")
+        self.add_obj("mara/O2", quest="misc", title="Misc work")
+        self.add_obj("mara/O3", ask="Which colour?", label="colour",
+                     reported=False, asked_at="2026-01-19T00:00:00-08:00")
+        self.add_obj("mara/O4", ask="Already told?", label="done-ask",
+                     reported=True, asked_at="2026-01-18T00:00:00-08:00")
+        self.add_obj("mara/O5", ask="Closed ask", status="done", reported=False)
+        w = self.work()
+        self.assertIn("mara/O1", [o["id"] for o in w["handovers_to_accept"]])
+        self.assertIn("mara/O2", [o["id"] for o in w["miscellaneous"]])
+        st, asks = req(self.port, "GET", "/v1/leaders/mara/asks", token=MAIN_READ)
+        self.assertEqual(200, st, asks)
+        by_id = {a["objective_id"]: a for a in asks["asks"]}
+        self.assertEqual("Which colour?", by_id["mara/O3"]["ask"])
+        self.assertEqual("colour", by_id["mara/O3"]["label"])
+        self.assertTrue(by_id["mara/O3"]["not_yet_reported"])
+        self.assertFalse(by_id["mara/O4"]["not_yet_reported"])
+        self.assertNotIn("mara/O5", by_id)
+
+    def test_auto_start_state_in_work(self):
+        self.add_obj("mara/O1")
+        st, body = self.put_auto_start("mara", False)
+        self.assertEqual(200, st, body)
+        w = self.work()
+        self.assertTrue(w["auto_start"]["stopped"])
+        c = self.cand(w, "mara/O1")
+        self.assertFalse(c["auto"])
+        self.assertIn("auto-start stopped", c["auto_reasons"])
+        self.put_auto_start("mara", True)
+        w2 = self.work()
+        self.assertFalse(w2["auto_start"]["stopped"])
+        self.assertTrue(self.cand(w2, "mara/O1")["auto"])
+
+    def test_context_dispatchable_verdict(self):
+        self.add_goal()
+        self.add_quest()
+        self.add_obj("mara/O0", status="done", goal_id="mara/G1", quest="mara/G1/Q1")
+        self.evidence("mara/O0")
+        self.add_obj("mara/O1", goal_id="mara/G1", quest="mara/G1/Q1",
+                     parent="mara/O0", depends_on=["mara/O0"],
+                     done_check="jig record", title="Context work")
+        self.add_obj("mara/O2", goal_id="mara/G1", quest="mara/G1/Q1",
+                     depends_on=["mara/O1"], title="Blocked context work")
+        st, ctx = req(self.port, "GET", "/v1/leaders/mara/objectives/mara/O1/context",
+                      token=MAIN_READ)
+        self.assertEqual(200, st, ctx)
+        self.assertTrue(ctx["dispatchable"], ctx)
+        self.assertEqual([], ctx["dispatchable_reasons"])
+        self.assertEqual("mara/G1", ctx["goal"]["id"])
+        self.assertEqual("done line", ctx["quest"]["done_when"])
+        self.assertEqual("done line", ctx["finish_line"])
+        self.assertEqual("2026-02-01", ctx["deadline"])
+        self.assertEqual("jig record", ctx["objective"]["done_check"])
+        self.assertEqual("mara/O0", ctx["parent"]["id"])
+        self.assertEqual(["mara/O0"], [d["id"] for d in ctx["depends_on"]])
+        st, ctx2 = req(self.port, "GET", "/v1/leaders/mara/objectives/mara/O2/context",
+                       token=MAIN_READ)
+        self.assertEqual(200, st, ctx2)
+        self.assertFalse(ctx2["dispatchable"])
+        self.assertTrue(any("not done" in r for r in ctx2["dispatchable_reasons"]))
+
+    def test_ranking_all_tiers_focus_order_ties_and_capped_client(self):
+        self.add_goal("mara/G1", priority=2, review_date="2026-03-01")
+        self.add_quest("mara/G1/Q1")
+        self.add_quest("mara/G1/Q2")
+        self.repo.set_focus("mara", ["mara/G1/Q2", "mara/G1/Q1"])
+        self.add_quest("mara/G1/Q3")  # unfocused: tier 3 unless tier 0/1
+        self.signal("client-cap", "codex", {"until": "2026-01-21T00:00:00-08:00"})
+        unfocused = {"goal_id": "mara/G1", "quest": "mara/G1/Q3"}
+        focused1 = {"goal_id": "mara/G1", "quest": "mara/G1/Q1"}
+        self.add_obj("mara/Orev", status="review", waiting_on="owner",
+                     title="Returned", **unfocused)
+        self.add_obj("mara/Odue", check_by="2026-01-19", title="Due", **unfocused)
+        self.add_obj("mara/Oup", keys=["box:uptime"], title="Plain", **unfocused)
+        self.add_obj("mara/Of2", quest="mara/G1/Q2", goal_id="mara/G1",
+                     title="Focused second quest")
+        self.add_obj("mara/Of1", title="Focused first quest", **focused1)
+        # tier 3 pair tied on check_by: oldest ID date wins (2026-01-02 < 2026-01-05)
+        self.add_obj("mara/2026-01-05-zlate", check_by="2026-02-01",
+                     client="any", title="Late id", **unfocused)
+        self.add_obj("mara/2026-01-02-aearly", check_by="2026-02-01",
+                     client="codex", title="Early id", **unfocused)
+        w = self.work()
+        order = self.cand_ids(w)
+        # within tier 0 the documented date order applies: the due check
+        # (2026-01-19) precedes the return (goal review date 2026-03-01)
+        self.assertEqual(
+            ["mara/Odue", "mara/Orev", "mara/Oup", "mara/Of2", "mara/Of1",
+             "mara/2026-01-02-aearly", "mara/2026-01-05-zlate"], order, order)
+        tiers = {c["objective_id"]: c["tier"] for c in w["candidates"]}
+        self.assertEqual([0, 0, 1, 2, 2, 3, 3],
+                         [tiers[i] for i in order])
+        # capped codex: specific codex falls back to cursor; any -> claude
+        self.assertEqual("cursor", self.cand(w, "mara/2026-01-02-aearly")["assigned_client"])
+        self.assertEqual("claude", self.cand(w, "mara/2026-01-05-zlate")["assigned_client"])
+        for _ in range(9):  # ten identical reads in total
+            self.assertEqual(order, self.cand_ids(self.work()))
+
+    def test_work_view_shape_no_quarantine_quest_close_empty(self):
+        self.add_obj("mara/O1")
+        w = self.work()
+        for field in ("returned", "due_checks", "candidates", "blocked",
+                      "missing_action_class", "handovers_to_accept",
+                      "miscellaneous", "groups", "auto_start", "quest_close",
+                      "objectives", "claims", "attempts"):
+            self.assertIn(field, w)
+        self.assertNotIn("quarantined", w)
+        self.assertEqual([], w["quest_close"])
+
+
+class TestClaims(ServeCase):
+    def test_manual_claim_opens_attempt_and_takes_all_keys(self):
+        self.add_obj("mara/O1", keys=["k1", "k2"])
+        st, body = self.claim("mara/O1")
+        self.assertEqual(200, st, body)
+        self.assertEqual("k1", body["key"])
+        att = self.repo.get_attempt(body["attempt_id"])
+        self.assertEqual("manual", att["kind"])
+        self.assertEqual("pending", att["state"])
+        self.assertEqual("mara/O1", self.repo.get_claim("k2")["objective_id"])
+
+    def test_claim_cross_leader_race_one_winner_409_names_holder(self):
+        self.add_obj("mara/O1", keys=["shared-key"], title="Mara shared")
+        self.add_obj("jin/O1", session=JIN_SESS, raised_in=JIN_SESS,
+                     keys=["shared-key"], title="Jin shared")
+        results = {}
+
+        def run(name, fn):
+            results[name] = fn()
+
+        threads = [
+            threading.Thread(target=run, args=("mara", lambda: self.claim("mara/O1"))),
+            threading.Thread(target=run, args=("jin", lambda: self.claim(
+                "jin/O1", leader="jin", token=JIN_WRITE))),
+        ]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        statuses = sorted(r[0] for r in results.values())
+        self.assertEqual([200, 409], statuses, results)
+        loser = next(r for r in results.values() if r[0] == 409)
+        winner_oid = "jin/O1" if results["mara"][0] == 409 else "mara/O1"
+        self.assertEqual("key_conflict", loser[1]["code"])
+        self.assertIn(winner_oid, loser[1]["message"])
+
+    def test_claim_override_reason_stored(self):
+        self.add_obj("mara/O1", keys=["shared"], title="First holder")
+        self.add_obj("jin/O1", session=JIN_SESS, raised_in=JIN_SESS,
+                     keys=["shared"], title="Second claimant")
+        st1, _ = self.claim("mara/O1")
+        self.assertEqual(200, st1)
+        st2, body2 = self.claim("jin/O1", leader="jin", token=JIN_WRITE,
+                                body={"override_reason": "owner approved the switch"})
+        self.assertEqual(200, st2, body2)
+        claim = self.repo.get_claim("shared")
+        self.assertEqual("owner approved the switch",
+                         claim["extra"]["override_reason"])
+        att = self.repo.get_attempt(body2["attempt_id"])
+        self.assertEqual("owner approved the switch",
+                         att["extra"]["override_reason"])
+
+    def test_hold_and_closed_quest_ignore_both_overrides(self):
+        self.add_goal()
+        self.add_quest(state="done", done="2026-01-10")
+        self.add_obj("mara/O1", status="hold", keys=["k1"])
+        st, body = self.claim("mara/O1", body={
+            "override_reason": "try anyway", "session_override": "try anyway"})
+        self.assertEqual((422, "on_hold"), (st, body.get("code")), body)
+        self.add_obj("mara/O2", goal_id="mara/G1", quest="mara/G1/Q1", keys=["k2"])
+        st, body = self.claim("mara/O2", body={
+            "override_reason": "try anyway", "session_override": "try anyway"})
+        self.assertEqual((422, "closed_quest"), (st, body.get("code")), body)
+
+    def test_claim_dependency_and_session_refusals(self):
+        self.signal("session", SIDE, {"state": "live"})
+        self.add_obj("mara/O0", status="active")
+        self.add_obj("mara/O1", depends_on=["mara/O0"], keys=["k1"])
+        st, body = self.claim("mara/O1")
+        self.assertEqual((422, "blocked_dependency"), (st, body.get("code")), body)
+        # naming another live session: refused without override, stored with
+        self.add_obj("mara/O2", session=SIDE, keys=["k2"])
+        st, body = self.claim("mara/O2")
+        self.assertEqual((409, "other_session"), (st, body.get("code")), body)
+        st, body = self.claim("mara/O2", body={"session_override": "side session handed over"})
+        self.assertEqual(200, st, body)
+        att = self.repo.get_attempt(body["attempt_id"])
+        self.assertEqual("side session handed over", att["extra"]["session_override"])
+
+    def test_claim_other_session_title_overlap(self):
+        self.signal("session", SIDE, {"state": "live"})
+        self.add_obj("mara/O1", session=SIDE, title="Fix the paint colour picker")
+        self.add_obj("mara/O2", session=MAIN, keys=["k9"],
+                     title="Fix the paint colour picker now")
+        st, body = self.claim("mara/O2")
+        self.assertEqual((409, "other_session"), (st, body.get("code")), body)
+        st, body = self.claim("mara/O2", body={"session_override": "coordinated with side"})
+        self.assertEqual(200, st, body)
+
+    def test_key_free_after_attempt_fails(self):
+        self.add_obj("mara/O1", keys=["k1"])
+        self.add_obj("mara/O2", keys=["k1"])
+        st, body = self.claim("mara/O1")
+        self.assertEqual(200, st, body)
+        st, _ = self.transition("fail", "mara/O1", body["attempt_id"])
+        self.assertEqual(200, st)
+        self.assertIsNone(self.repo.get_claim("k1"))
+        st, body2 = self.claim("mara/O2")
+        self.assertEqual(200, st, body2)
+
+    def test_key_free_after_attempt_expires_unaccepted(self):
+        self.add_obj("mara/O1", keys=["k1"])
+        self.add_obj("mara/O2", keys=["k1"])
+        self.repo.upsert_attempt({
+            "id": "mara/O1/A1", "objective_id": "mara/O1", "leader": "mara",
+            "kind": "manual", "state": "pending", "run": None, "version": 1,
+            "created_at": OLD, "updated_at": OLD, "extra": {}})
+        self.repo.upsert_claim({
+            "key": "k1", "leader": "mara", "objective_id": "mara/O1",
+            "attempt_id": "mara/O1/A1", "run": None, "version": 1,
+            "created_at": OLD, "extra": {}})
+        st, body = self.claim("mara/O2")
+        self.assertEqual(200, st, body)
+        old = self.repo.get_attempt("mara/O1/A1")
+        self.assertEqual("failed", old["state"])
+        self.assertTrue(old["extra"].get("expired"))
+
+    def test_key_free_after_run_ends(self):
+        self.add_obj("mara/O1", keys=["k1"])
+        self.add_obj("mara/O2", keys=["k1"])
+        st, body = self.claim("mara/O1")
+        st, acc = self.transition("accept", "mara/O1", body["attempt_id"],
+                                  body={"run": "run-9"})
+        self.assertEqual(200, st, acc)
+        o = self.repo.get_objective("mara/O1")
+        st, ended = req(self.port, "POST", "/v1/leaders/mara/objectives/mara/O1/run-end",
+                        {"run": "run-9", "state": "complete"}, token=SIGNALS,
+                        headers={"Idempotency-Key": self.key("runend"),
+                                 "If-Match": str(o["version"])})
+        self.assertEqual(200, st, ended)
+        self.assertIsNone(self.repo.get_claim("k1"))
+        self.assertEqual("complete", self.repo.get_attempt(body["attempt_id"])["state"])
+        st, body2 = self.claim("mara/O2")
+        self.assertEqual(200, st, body2)
+
+    def test_key_free_after_item_closes(self):
+        self.add_obj("mara/O1", keys=["k1"])
+        self.add_obj("mara/O2", keys=["k1"])
+        st, body = self.claim("mara/O1")
+        self.assertEqual(200, st, body)
+        rec = dict(self.repo.get_objective("mara/O1"))
+        rec["status"] = "done"  # close itself is NOT-1602's job; simulate it
+        self.repo.upsert_objective(rec)
+        st, body2 = self.claim("mara/O2")
+        self.assertEqual(200, st, body2)
+
+    def test_key_still_held_while_run_live_however_long(self):
+        self.add_obj("mara/O1", keys=["k1"])
+        self.add_obj("mara/O2", keys=["k1"])
+        st, body = self.claim("mara/O1")
+        st, acc = self.transition("accept", "mara/O1", body["attempt_id"],
+                                  body={"run": "run-live"})
+        self.assertEqual(200, st, acc)
+        att = dict(self.repo.get_attempt(body["attempt_id"]))
+        att["created_at"] = "2026-01-01T00:00:00-08:00"  # ancient, but accepted
+        self.repo.upsert_attempt(att)
+        self.signal("run", "run-live", {"state": "running"})
+        st, refused = self.claim("mara/O2")
+        self.assertEqual(409, st, refused)
+        self.assertEqual("key_conflict", refused["code"])
+        self.assertIn("mara/O1", refused["message"])
+
+    def test_list_claims_by_key(self):
+        self.add_obj("mara/O1", keys=["k1"])
+        st, _ = self.claim("mara/O1")
+        self.assertEqual(200, st)
+        st, body = req(self.port, "GET", "/v1/claims?key=k1", token=MAIN_READ)
+        self.assertEqual(200, st, body)
+        self.assertEqual(["mara/O1"], [c["objective_id"] for c in body["items"]])
+        st, body = req(self.port, "GET", "/v1/claims?key=nope", token=MAIN_READ)
+        self.assertEqual([], body["items"])
+
+
+class TestAttempts(ServeCase):
+    def eligible(self, oid="mara/O1", **over):
+        over.setdefault("keys", ["k1"])
+        return self.add_obj(oid, **over)
+
+    def test_automatic_attempt_accepted_claims_and_idempotency_key(self):
+        self.eligible()
+        st, body = self.create_attempt("mara/O1")
+        self.assertEqual(201, st, body)
+        self.assertEqual("automatic", body["kind"])
+        self.assertEqual("pending", body["state"])
+        self.assertEqual(body["id"], body["extra"]["idempotency_key"],
+                         "caller uses the attempt ID as Runner idempotency key")
+        self.assertEqual("mara/O1", self.repo.get_claim("k1")["objective_id"])
+        self.assertEqual(body["id"], self.repo.get_claim("k1")["attempt_id"])
+
+    def test_attempt_refused_missing_action_class_but_manual_claim_ok(self):
+        self.eligible(action_class=None)
+        st, body = self.create_attempt("mara/O1")
+        self.assertEqual((422, "not_auto_startable"), (st, body.get("code")), body)
+        w = self.work()
+        self.assertIn("mara/O1", self.cand_ids(w))
+
+    def test_attempt_refused_when_stopped_and_accepted_when_enabled(self):
+        self.eligible()
+        self.put_auto_start("mara", False)
+        st, body = self.create_attempt("mara/O1")
+        self.assertEqual((409, "auto_start_stopped"), (st, body.get("code")), body)
+        self.put_auto_start("mara", True)
+        st, body = self.create_attempt("mara/O1")
+        self.assertEqual(201, st, body)
+
+    def test_attempt_refused_other_session_and_second_unresolved(self):
+        self.add_obj("mara/O1", session=SIDE, keys=["k1"])
+        st, body = self.create_attempt("mara/O1")
+        self.assertEqual((409, "other_session"), (st, body.get("code")), body)
+        self.eligible("mara/O2", keys=["k2"])
+        st, body = self.create_attempt("mara/O2")
+        self.assertEqual(201, st, body)
+        st, body = self.create_attempt("mara/O2")
+        self.assertEqual((409, "attempt_unresolved"), (st, body.get("code")), body)
+
+    def test_attempt_refused_dealer_dependency_and_shared_key(self):
+        self.add_obj("mara/O0", status="active")
+        self.eligible("mara/O1", keys=["k1"], depends_on=["mara/O0"])
+        st, body = self.create_attempt("mara/O1")
+        self.assertEqual((422, "blocked_dependency"), (st, body.get("code")), body)
+        self.eligible("mara/O2", keys=["k2"], dealer_issue="dealer-1")
+        self.signal("dealer-issue", "dealer-1", {"state": "live"})
+        st, body = self.create_attempt("mara/O2")
+        self.assertEqual((422, "not_auto_startable"), (st, body.get("code")), body)
+        self.eligible("mara/O3", keys=["shared"])
+        self.eligible("mara/O4", keys=["shared"])
+        st, body = self.create_attempt("mara/O3")
+        self.assertEqual((409, "key_conflict"), (st, body.get("code")), body)
+
+    def test_twenty_concurrent_attempts_exactly_one(self):
+        self.eligible()
+        results = []
+        lock = threading.Lock()
+
+        def run():
+            st, body = self.create_attempt("mara/O1")
+            with lock:
+                results.append((st, body.get("code")))
+
+        threads = [threading.Thread(target=run) for _ in range(20)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(1, [r[0] for r in results].count(201), results)
+        self.assertEqual(19, [r for r in results if r == (409, "attempt_unresolved")].__len__())
+        self.assertEqual(1, len(self.repo.list_attempts("mara/O1")))
+
+    def test_accept_records_run_once_replay_and_conflict(self):
+        self.eligible()
+        st, att = self.create_attempt("mara/O1")
+        aid = att["id"]
+        st, acc = self.transition("accept", "mara/O1", aid, body={"run": "run-1"})
+        self.assertEqual(200, st, acc)
+        self.assertEqual(("accepted", "run-1"), (acc["state"], acc["run"]))
+        self.assertEqual("run-1", self.repo.get_claim("k1")["run"])
+        st, replay = self.transition("accept", "mara/O1", aid, body={"run": "run-1"})
+        self.assertEqual(200, st, replay)
+        self.assertEqual(acc["version"], replay["version"], "replay returns stored result")
+        st, conflict = self.transition("accept", "mara/O1", aid, body={"run": "run-2"})
+        self.assertEqual(422, st, conflict)
+
+    def test_uncertain_keeps_claims_reconcile_none_stays_uncertain(self):
+        self.eligible()
+        st, att = self.create_attempt("mara/O1")
+        st, unc = self.transition("uncertain", "mara/O1", att["id"])
+        self.assertEqual(200, st, unc)
+        self.assertEqual("uncertain", unc["state"])
+        self.assertIsNotNone(self.repo.get_claim("k1"), "uncertain keeps the claims")
+        st, rec = self.transition("reconcile", "mara/O1", att["id"])
+        self.assertEqual(200, st, rec)
+        self.assertEqual("uncertain", rec["state"], "no Runner row: stays uncertain")
+
+    def test_reconcile_matching_runner_row_accepts_once(self):
+        self.eligible()
+        st, att = self.create_attempt("mara/O1")
+        self.transition("uncertain", "mara/O1", att["id"])
+        self.repo.put_result({
+            "run": "runner-9", "leader": "mara",
+            "result": {"schema": "agent-result/1", "run": "runner-9",
+                       "status": "complete", "summary": "did it"},
+            "received_at": NOW, "extra": {"idempotency_key": att["id"]}})
+        st, rec = self.transition("reconcile", "mara/O1", att["id"])
+        self.assertEqual(200, st, rec)
+        self.assertEqual(("accepted", "runner-9"), (rec["state"], rec["run"]))
+        self.assertEqual("runner-9", self.repo.get_claim("k1")["run"])
+        st, replay = self.transition("reconcile", "mara/O1", att["id"])
+        self.assertEqual(200, st, replay)
+        self.assertEqual(rec["version"], replay["version"])
+
+    def test_expired_attempt_accept_refused_and_claims_gone(self):
+        self.eligible()
+        st, att = self.create_attempt("mara/O1")
+        self.assertEqual(201, st, att)
+        rec = dict(self.repo.get_attempt(att["id"]))
+        rec["created_at"] = OLD
+        self.repo.upsert_attempt(rec)
+        st, refused = self.transition("accept", "mara/O1", att["id"],
+                                      body={"run": "run-late"})
+        self.assertEqual((422, "attempt_expired"), (st, refused.get("code")), refused)
+        after = self.repo.get_attempt(att["id"])
+        self.assertEqual("failed", after["state"])
+        self.assertIsNone(self.repo.get_claim("k1"))
+
+    def test_fail_and_complete_release_claims(self):
+        self.eligible("mara/O1", keys=["k1"])
+        st, att = self.create_attempt("mara/O1")
+        st, done = self.transition("fail", "mara/O1", att["id"])
+        self.assertEqual(200, st, done)
+        self.assertIsNone(self.repo.get_claim("k1"))
+        self.eligible("mara/O2", keys=["k2"])
+        st, att2 = self.create_attempt("mara/O2")
+        self.transition("accept", "mara/O2", att2["id"], body={"run": "run-c"})
+        st, comp = self.transition("complete", "mara/O2", att2["id"])
+        self.assertEqual(200, st, comp)
+        self.assertIsNone(self.repo.get_claim("k2"))
+
+
+class TestSignals(ServeCase):
+    def test_put_each_signal_kind_and_unknown_kind_refused(self):
+        for kind, key, body in (
+                ("run", "run-1", {"state": "running"}),
+                ("session", MAIN, {"state": "live", "main": True}),
+                ("dealer-issue", "dealer-1", {"state": "queued"}),
+                ("client-cap", "codex", {"until": "2026-01-21T00:00:00-08:00"})):
+            st, resp = self.put_signal_api(kind, key, body)
+            self.assertEqual(200, st, resp)
+            self.assertEqual(kind, resp["kind"])
+            stored = self.repo.get_signal(kind, key)
+            self.assertEqual(body["state"] if "state" in body else body["until"],
+                             (stored["body"].get("state") or stored["body"].get("until")))
+        st, resp = self.put_signal_api("bogus", "x", {"state": "live"})
+        self.assertEqual(422, st, resp)
+        self.assertEqual("validation_failed", resp["code"])
+
+
+class TestPerformance(ServeCase):
+    def test_work_150_objectives_under_200ms_no_outbound(self):
+        for i in range(150):
+            self.add_obj(f"mara/O{i:03d}", title=f"Bulk work {i}",
+                         keys=[f"bulk-{i}"])
+        original_connect = socket.socket.connect
+        seen = []
+
+        def trap(sock, address):
+            seen.append(address)
+            if address != ("127.0.0.1", self.port):
+                raise AssertionError(f"outbound connection attempted: {address!r}")
+            return original_connect(sock, address)
+
+        socket.socket.connect = trap
+        try:
+            start = time.perf_counter()
+            w = self.work()
+            elapsed = time.perf_counter() - start
+        finally:
+            socket.socket.connect = original_connect
+        self.assertEqual(150, len(w["candidates"]))
+        self.assertLess(elapsed, 0.2, f"GET /work took {elapsed:.3f}s")
+        self.assertTrue(seen, "trap saw the loopback test connection")
+        self.assertTrue(all(a == ("127.0.0.1", self.port) for a in seen), seen)
+
+
+if __name__ == "__main__":
+    unittest.main()
