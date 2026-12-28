@@ -37,6 +37,12 @@ def _collect_body(args):
         body["enabled"] = True
     if getattr(args, "hosted_scheduler", None):
         body["hosted_scheduler"] = True
+    # routine creation names the routine in the body (there is no
+    # service-generated routine id); other commands target by --id only
+    if getattr(args, "group", None) == "routines" \
+            and getattr(args, "action", None) == "create" \
+            and getattr(args, "id", None):
+        body["id"] = args.id
     if getattr(args, "focus", None):
         body["focus"] = list(args.focus)
     for scope in getattr(args, "scope", None) or []:

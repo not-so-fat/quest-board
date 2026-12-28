@@ -17,6 +17,8 @@ ModuleNotFoundError for a new module.
 """
 import http.client
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -175,6 +177,30 @@ class TestScheduledFiring(RoutineServerCase):
         resumed = c.resumeRoutine("mara", "morning-check",
                                   expected_version=paused["version"])
         self.assertTrue(resumed["enabled"])
+
+    def test_cli_create_list_pause(self):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src")
+
+        def quest_cli(*args):
+            proc = subprocess.run(
+                [sys.executable, "-m", "quest_service.cli", "quest",
+                 "--base-url", f"http://127.0.0.1:{self.port}",
+                 "--token", WRITE, "--json", *args],
+                capture_output=True, text=True, env=env, cwd=str(ROOT))
+            self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)
+
+        created = quest_cli(
+            "routines", "create", "--leader", "mara", "--id", "morning-check",
+            "--title", "Morning check", "--schedule", "daily 06:00",
+            "--timezone", TZ, "--instructions", "Run the morning check.")
+        self.assertEqual("morning-check", created["id"])
+        listed = quest_cli("routines", "list", "--leader", "mara")
+        self.assertEqual(["morning-check"], [r["id"] for r in listed["items"]])
+        paused = quest_cli("routines", "pause", "--leader", "mara",
+                           "--id", "morning-check", "--if-match", "1")
+        self.assertFalse(paused["enabled"])
 
     def test_refusals_bad_schedule_timezone_instructions_and_conflict(self):
         c = self.client()
