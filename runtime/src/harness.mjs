@@ -18,6 +18,7 @@ import { MemoryRepository } from './repository.mjs';
 import { HandlerRegistry, loadOpenApi } from './registry.mjs';
 import { registerHandlers } from './handlers.mjs';
 import { createServiceServer } from './http.mjs';
+import { parseJsonText, stringifyJson } from './wireJson.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RUNTIME_ROOT = resolve(here, '..');
@@ -70,7 +71,7 @@ export function loadState(repo, state) {
 }
 
 export function loadFixtureFile(repo, path) {
-  return loadState(repo, JSON.parse(readFileSync(path, 'utf8')));
+  return loadState(repo, parseJsonText(readFileSync(path, 'utf8')));
 }
 
 export function makeService({ repo = new MemoryRepository(), clock = new FixedClock(FIXED_NOW), doc = null, mode = 'fake' } = {}) {
@@ -96,11 +97,11 @@ export async function startService(options = {}) {
       const res = await fetch(`${baseUrl}${path}`, {
         method,
         headers: h,
-        body: body == null ? undefined : JSON.stringify(body),
+        body: body == null ? undefined : stringifyJson(body),
       });
       const text = await res.text();
       let json = null;
-      try { json = text ? JSON.parse(text) : null; } catch { json = { raw: text }; }
+      try { json = text ? parseJsonText(text) : null; } catch { json = { raw: text }; }
       const hdrs = {};
       res.headers.forEach((v, k) => { hdrs[k] = v; });
       return { status: res.status, body: json, headers: hdrs, text };

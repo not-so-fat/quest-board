@@ -12,6 +12,7 @@ import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 import { canonicalJson, floatPathsFromJsonText } from './lifecycle.mjs';
+import { parseJsonText, stringifyJson } from './wireJson.mjs';
 import { SchemaValidator } from './validation.mjs';
 
 export const OBJECTIVE_OPS = new Set([
@@ -118,6 +119,20 @@ function resolveEntityVersion(repo, opid, params) {
 // of returning the cached response.
 function stableStringify(value, floatPaths = null) {
   return canonicalJson(value ?? {}, floatPaths);
+}
+
+// A non-object top-level body is wrapped as {_value: ...} for the
+// handlers; re-root the recorded wire paths under that key so the
+// idempotency hash (and any handler hash) still follows the wire.
+function prefixPaths(floatPaths, prefix) {
+  if (!floatPaths) return floatPaths;
+  const out = new Set([...floatPaths].map((p) => JSON.stringify([prefix, ...JSON.parse(p)])));
+  const lexemes = new Map();
+  for (const [p, lexeme] of floatPaths.intLexemes ?? []) {
+    lexemes.set(JSON.stringify([prefix, ...JSON.parse(p)]), lexeme);
+  }
+  out.intLexemes = lexemes;
+  return out;
 }
 
 export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' }) {
@@ -272,7 +287,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
   const server = createServer((req, res) => {
     const send = (status, body, outHeaders = {}) => {
-      const raw = body == null ? '' : JSON.stringify(body);
+      const raw = body == null ? '' : stringifyJson(body);
       res.writeHead(status, {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(raw),
@@ -300,9 +315,17 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         if (method !== 'GET' || hasBody) {
           if (hasBody) {
             try {
-              const parsed = JSON.parse(rawBody);
-              body = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
+              // Wire-faithful parse (Python json semantics): unsafe
+              // integers keep their exact digits as BigInt instead
+              // of collapsing to one Number, and duplicate keys are
+              // last-wins — so stored values, responses and both
+              // hashes (idempotency here, create_hash in lifecycle)
+              // all follow the wire payload.
+              const parsed = parseJsonText(rawBody);
+              const isObject = parsed && typeof parsed === 'object' && !Array.isArray(parsed);
+              body = isObject ? parsed : { _value: parsed };
               floatPaths = floatPathsFromJsonText(rawBody);
+              if (!isObject) floatPaths = prefixPaths(floatPaths, '_value');
             } catch {
               throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
             }

@@ -14,6 +14,8 @@ import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
 
+export { parseJsonText, stringifyJson } from './wireJson.mjs';
+
 const err = (status, code, message, field = null) =>
   new ApiError(status, code, message, field);
 
@@ -143,10 +145,13 @@ export function pyFloatRepr(v) {
 // Duplicate keys are last-wins, as in Python json.loads: a later
 // occurrence replaces the recorded wire type of its whole subtree.
 // The returned set also carries `intLexemes` (path -> lexeme) for
-// integer values: JSON.parse collapses integers beyond
+// integer values: a plain JSON.parse collapses integers beyond
 // Number.MAX_SAFE_INTEGER to one Number, but Python keeps them
 // distinct, so canonicalJson renders the recorded lexeme and
 // neighbour payloads (9007199254740992 vs ...93) never replay.
+// The HTTP boundary itself parses with wireJson.parseJsonText,
+// which preserves those integers as BigInts, so the lexeme path
+// also covers direct callers handing in JSON.parse'd bodies.
 export function floatPathsFromJsonText(text) {
   const paths = new Set();
   const intLexemes = new Map();

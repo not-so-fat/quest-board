@@ -6,7 +6,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startService } from '../src/harness.mjs';
-import { insertRoutineObjective, createServeLifecycleHandlers, readable, canonicalJson, floatPathsFromJsonText, sha256Hex } from '../src/lifecycle.mjs';
+import { insertRoutineObjective, createServeLifecycleHandlers, readable, canonicalJson, floatPathsFromJsonText, sha256Hex, parseJsonText, stringifyJson } from '../src/lifecycle.mjs';
+import { SqliteRepository } from '../src/sqlite_repository.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { FixedClock } from '../src/clock.mjs';
 
 const CLOCK_ISO = '2026-01-15T12:00:00-08:00';
@@ -806,6 +810,43 @@ test('16 duplicate JSON keys are last-wins; unsafe integers keep distinct wire i
       canonicalJson({ meta: [JSON.parse('-9007199254740993')] }, floatPathsFromJsonText('{"meta":[-9007199254740993]}')),
       '{"meta": [-9007199254740993]}');
 
+    // The wire parser itself keeps Python value semantics: unsafe
+    // integers are exact BigInts (values, not just hashes), safe
+    // integers stay Numbers, floats stay Numbers, duplicate keys
+    // are last-wins at every depth (including escaped spellings),
+    // and "__proto__" is an ordinary own property.
+    assert.equal(parseJsonText('{"effort":9007199254740993}').effort, 9007199254740993n);
+    assert.equal(parseJsonText('{"effort":9007199254740992}').effort, 9007199254740992n);
+    assert.notEqual(parseJsonText('{"effort":9007199254740993}').effort, parseJsonText('{"effort":9007199254740992}').effort);
+    assert.equal(parseJsonText('{"effort":1000000000000000000000000000001}').effort, 1000000000000000000000000000001n);
+    assert.equal(parseJsonText('{"effort":-0}').effort, 0);
+    assert.equal(parseJsonText('{"effort":42}').effort, 42);
+    assert.equal(parseJsonText('{"effort":1.0}').effort, 1);
+    assert.equal(parseJsonText('{"effort":1.0,"effort":9007199254740993}').effort, 9007199254740993n);
+    assert.equal(parseJsonText('{"effort":9007199254740993,"eff\\u006frt":1.0}').effort, 1);
+    assert.equal(parseJsonText('{"meta":{"score":2.0},"meta":{"score":9007199254740993}}').meta.score, 9007199254740993n);
+    assert.deepEqual(parseJsonText('{"meta":[1,9007199254740993]}').meta, [1, 9007199254740993n]);
+    const protoBody = parseJsonText('{"__proto__":{"polluted":true}}');
+    assert.deepEqual(Object.keys(protoBody), ['__proto__']);
+    assert.equal({}.polluted, undefined);
+    assert.equal(stringifyJson({ effort: 9007199254740993n, meta: [1n + 9007199254740992n] }), '{"effort":9007199254740993,"meta":[9007199254740993]}');
+    assert.equal(stringifyJson({ a: undefined, b: 1 }), '{"b":1}');
+    assert.throws(() => parseJsonText('{"a":}'), /position/);
+    assert.throws(() => parseJsonText('{"a":01}'), /position/);
+
+    // The SQLite store round-trips the exact digits on disk too:
+    // written once, read back after close/reopen as the same BigInt.
+    const dbDir = mkdtempSync(join(tmpdir(), 'quest-bigint-'));
+    try {
+      const dbPath = join(dbDir, 'store.db');
+      const direct = new SqliteRepository(dbPath);
+      direct.upsertObjective(fullObjective('mara/OBIG', 'mara', { extra: { effort: 9007199254740993n } }));
+      direct.close();
+      const reopened = new SqliteRepository(dbPath);
+      assert.equal(reopened.getObjective('mara/OBIG').extra.effort, 9007199254740993n);
+      reopened.close();
+    } finally { rmSync(dbDir, { recursive: true, force: true }); }
+
     const rawPost = async (raw, key) => {
       const res = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
         method: 'POST',
@@ -815,7 +856,8 @@ test('16 duplicate JSON keys are last-wins; unsafe integers keep distinct wire i
         },
         body: raw,
       });
-      return { status: res.status, body: await res.json() };
+      const text = await res.text();
+      return { status: res.status, body: text ? JSON.parse(text) : null, text };
     };
 
     // Float-created, then a duplicate-key body whose final effort is
@@ -849,5 +891,32 @@ test('16 duplicate JSON keys are last-wins; unsafe integers keep distinct wire i
     const bigReplay = await rawPost(`{${bigBase},"effort":9007199254740992}`, 'rf12-replay');
     assert.equal(bigReplay.status, 200, JSON.stringify(bigReplay.body));
     assert.equal(repo.revision, revBig);
+
+    // The wire identity is the VALUE, not only the hash: a creation
+    // with ...93 must answer and persist ...93 exactly (Python int),
+    // never the collapsed JS Number ...92, and a duplicate-key body
+    // whose final occurrence is ...93 creates that value, replays
+    // against plain ...93 and conflicts against ...92.
+    const big93Base = '"id":"mara/RF13","form":"request","title":"Big int exact request","quest":"misc"';
+    const exactCreated = await rawPost(`{${big93Base},"effort":9007199254740993}`, 'rf13');
+    assert.equal(exactCreated.status, 201, exactCreated.text);
+    assert.ok(exactCreated.text.includes('"effort":9007199254740993'), exactCreated.text);
+    assert.equal(repo.getObjective('mara/RF13').extra.effort, 9007199254740993n);
+    const revExact = repo.revision;
+    assert.equal((await rawPost(`{${big93Base},"effort":9007199254740993}`, 'rf13-replay')).status, 200);
+    assertRefused(await rawPost(`{${big93Base},"effort":9007199254740992}`, 'rf13-next'), 409, 'payload_conflict', 'id');
+    assertRefused(await rawPost(`{${big93Base},"effort":9007199254740992}`, 'rf13'), 409, 'payload_conflict', 'Idempotency-Key');
+    assert.equal(repo.revision, revExact);
+
+    const dupBigBase = '"id":"mara/RF14","form":"request","title":"Dup big int request","quest":"misc"';
+    const dupBigCreated = await rawPost(`{${dupBigBase},"effort":9007199254740992,"effort":9007199254740993}`, 'rf14');
+    assert.equal(dupBigCreated.status, 201, dupBigCreated.text);
+    assert.ok(dupBigCreated.text.includes('"effort":9007199254740993'), dupBigCreated.text);
+    assert.equal(repo.getObjective('mara/RF14').extra.effort, 9007199254740993n);
+    const revDupBig = repo.revision;
+    assert.equal((await rawPost(`{${dupBigBase},"effort":9007199254740993}`, 'rf14-replay')).status, 200);
+    assertRefused(await rawPost(`{${dupBigBase},"effort":9007199254740992}`, 'rf14-next'), 409, 'payload_conflict', 'id');
+    assertRefused(await rawPost(`{${dupBigBase},"effort":9007199254740992}`, 'rf14'), 409, 'payload_conflict', 'Idempotency-Key');
+    assert.equal(repo.revision, revDupBig);
   } finally { await svc.close(); }
 });

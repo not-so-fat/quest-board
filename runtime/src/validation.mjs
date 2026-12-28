@@ -14,18 +14,28 @@ function pyTypeName(value) {
   if (typeof value === 'boolean') return 'bool';
   if (typeof value === 'string') return 'str';
   if (typeof value === 'number') return Number.isInteger(value) ? 'int' : 'float';
+  if (typeof value === 'bigint') return 'int';
   return 'dict';
 }
 
 function typeOk(instance, t) {
   if (t === 'null') return instance === null;
   if (t === 'boolean') return typeof instance === 'boolean';
-  if (t === 'integer') return typeof instance === 'number' && Number.isInteger(instance);
-  if (t === 'number') return typeof instance === 'number' && !Number.isNaN(instance);
+  if (t === 'integer') return (typeof instance === 'number' && Number.isInteger(instance)) || typeof instance === 'bigint';
+  if (t === 'number') return (typeof instance === 'number' && !Number.isNaN(instance)) || typeof instance === 'bigint';
   if (t === 'string') return typeof instance === 'string';
   if (t === 'array') return Array.isArray(instance);
   if (t === 'object') return instance !== null && typeof instance === 'object' && !Array.isArray(instance);
   return true;
+}
+
+// BigInt wire integers compare equal to the same integer schema
+// value held as a Number (and vice versa).
+function jsonValueEqual(a, b) {
+  if (a === b) return true;
+  if (typeof a === 'bigint' && typeof b === 'number' && Number.isInteger(b)) return a === BigInt(b);
+  if (typeof b === 'bigint' && typeof a === 'number' && Number.isInteger(a)) return BigInt(a) === b;
+  return false;
 }
 
 function validDate(s) {
@@ -85,10 +95,10 @@ export class SchemaValidator {
       const ok = schema.oneOf.filter((s) => this.validate(instance, s, path).length === 0).length;
       if (ok !== 1) err(path, `matches ${ok} of oneOf, want 1`);
     }
-    if ('const' in schema && instance !== schema.const) {
+    if ('const' in schema && !jsonValueEqual(instance, schema.const)) {
       err(path, `must equal ${pyRepr(schema.const)}`);
     }
-    if ('enum' in schema && !schema.enum.includes(instance)) {
+    if ('enum' in schema && !schema.enum.some((e) => jsonValueEqual(instance, e))) {
       err(path, `${pyRepr(instance)} not in ${pyListRepr(schema.enum)}`);
     }
     const expected = schema.type;
@@ -108,7 +118,7 @@ export class SchemaValidator {
       if (schema.format === 'date' && !validDate(instance)) err(path, 'not a YYYY-MM-DD date');
       else if (schema.format === 'date-time' && !validDateTime(instance)) err(path, 'not an ISO date-time');
     }
-    if (typeof instance === 'number' && !Number.isNaN(instance)) {
+    if ((typeof instance === 'number' && !Number.isNaN(instance)) || typeof instance === 'bigint') {
       if (schema.minimum !== undefined && instance < schema.minimum) err(path, 'below minimum');
     }
     if (Array.isArray(instance)) {

@@ -8,6 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseJsonText, stringifyJson } from './wireJson.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RESULT_SCHEMA_PATH = resolve(here, '../../schema/agent-result-1.schema.json');
@@ -77,7 +78,7 @@ function collectBody(flags, group, action) {
     const eq = item.indexOf('=');
     const key = item.slice(0, eq);
     const raw = item.slice(eq + 1);
-    try { body[key] = JSON.parse(raw); } catch { body[key] = raw; }
+    try { body[key] = parseJsonText(raw); } catch { body[key] = raw; }
   }
   if (flags['if-match'] != null) body._ifMatch = flags['if-match'];
   return body;
@@ -150,7 +151,7 @@ async function callApi({ baseUrl, token, method, path, body, flags, fetchImpl })
   let res;
   try {
     res = await fetchImpl(`${baseUrl}${path}`, {
-      method, headers, body: body == null ? undefined : JSON.stringify(body),
+      method, headers, body: body == null ? undefined : stringifyJson(body),
     });
   } catch (err) {
     const wrapped = new Error(err?.cause?.message ?? err?.message ?? String(err));
@@ -159,7 +160,7 @@ async function callApi({ baseUrl, token, method, path, body, flags, fetchImpl })
   }
   const text = await res.text();
   let parsed = null;
-  try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
+  try { parsed = text ? parseJsonText(text) : null; } catch { parsed = null; }
   if (res.status >= 400) {
     throw new ApiErrorInfo(res.status, parsed?.code ?? 'unknown', parsed?.message ?? '', parsed?.field ?? null);
   }
@@ -308,7 +309,7 @@ export async function runQuest(argv, {
     }
     let payload;
     try {
-      payload = JSON.parse(raw);
+      payload = parseJsonText(raw);
     } catch {
       writeStderr('invalid agent-result/1 at /: input is not valid JSON\n');
       return 2;
@@ -329,7 +330,7 @@ export async function runQuest(argv, {
         baseUrl, token, method: 'POST', path: `/v1/runs/${encodeURIComponent(run)}/result`,
         body: payload, flags, fetchImpl,
       });
-      writeStdout(`${JSON.stringify(result)}\n`);
+      writeStdout(`${stringifyJson(result)}\n`);
       return 0;
     } catch (err) {
       if (err.transport) { writeStderr(`quest: ${err.message}\n`); return 2; }
@@ -347,7 +348,7 @@ export async function runQuest(argv, {
   }
   try {
     const result = await callApi({ baseUrl, token, ...request, flags, fetchImpl });
-    writeStdout(`${JSON.stringify(result)}\n`);
+    writeStdout(`${stringifyJson(result)}\n`);
     return 0;
   } catch (err) {
     if (err.transport) { writeStderr(`quest: ${err.message}\n`); return 2; }
