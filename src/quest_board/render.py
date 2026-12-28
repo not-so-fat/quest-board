@@ -1,5 +1,7 @@
 """Server-side rendering of a validated snapshot to one HTML page."""
 import html
+import time
+from datetime import datetime, timezone
 
 GROUP_LABELS = [
     ("needs-you", "Needs you"),
@@ -11,6 +13,65 @@ GROUP_LABELS = [
 
 def _esc(value):
     return html.escape(str(value), quote=True)
+
+
+def _parse_epoch(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def format_age(seconds):
+    total = max(0, int(seconds))
+    if total < 5:
+        return "just now"
+    if total < 60:
+        return f"{total} sec ago"
+    if total < 3600:
+        return f"{total // 60} min ago"
+    if total < 86400:
+        return f"{total // 3600} hr ago"
+    days = total // 86400
+    return "1 day ago" if days == 1 else f"{days} days ago"
+
+
+def _metadata_line(snapshot, fetched_at=None, now=None, age_seconds=None):
+    generated = snapshot.get("generated_at", "") or ""
+    gen_epoch = _parse_epoch(generated)
+    phrase = None
+    from_generation = False
+    if age_seconds is not None:
+        phrase = format_age(age_seconds)
+        from_generation = gen_epoch is not None
+    elif now is not None and gen_epoch is not None:
+        phrase = format_age(now - gen_epoch)
+        from_generation = True
+    elif fetched_at is not None and now is not None:
+        phrase = format_age(now - fetched_at)
+    elif gen_epoch is not None:
+        phrase = format_age(time.time() - gen_epoch)
+        from_generation = True
+    if phrase is not None and from_generation:
+        return (
+            f"Snapshot generated {_esc(generated)} · {_esc(phrase)}"
+            " · refreshes every 300 seconds"
+        )
+    if phrase is not None:
+        return f"Cached {_esc(phrase)} · refreshes every 300 seconds"
+    if generated:
+        return (
+            f"Snapshot generated {_esc(generated)} · refreshes every 300 seconds"
+        )
+    return "refreshes every 300 seconds"
 
 
 def _quest_card(goal_id, quest):
@@ -85,8 +146,13 @@ def _goal_section(goal):
     return "\n".join(parts)
 
 
-def render_page(snapshot):
-    """Render a validated snapshot dict to a full HTML page."""
+def render_page(snapshot, *, fetched_at=None, now=None, age_seconds=None):
+    """Render a validated snapshot dict to a full HTML page.
+
+    ``now``/``fetched_at`` are epoch seconds (the server passes its clock);
+    when the snapshot's ``generated_at`` parses, the metadata line ages
+    from generation time, otherwise it is labelled as cache age.
+    """
     title = snapshot.get("title") or "Quest Board"
     owner = (snapshot.get("owner") or {}).get("name", "")
     needs = sum(
@@ -111,7 +177,7 @@ def render_page(snapshot):
 <header>
 <h1>{_esc(title)}</h1>
 {owner_line}
-<p class="meta">Snapshot generated {_esc(snapshot.get("generated_at", ""))} · refreshes every 300 seconds</p>
+<p class="meta">{_metadata_line(snapshot, fetched_at=fetched_at, now=now, age_seconds=age_seconds)}</p>
 <p class="needs" data-count="{needs}">Needs you ({needs})</p>
 </header>
 {sections}
