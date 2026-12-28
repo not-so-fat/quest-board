@@ -3,15 +3,138 @@
   "$id": "agent-result/1",
   "title": "Agent run result, version 1",
   "type": "object",
-  "required": ["schema", "run", "status", "summary"],
+  "required": [
+    "schema",
+    "run",
+    "status",
+    "summary"
+  ],
   "properties": {
-    "schema": {"const": "agent-result/1"},
-    "run": {"type": "string", "minLength": 1},
-    "status": {"enum": ["complete", "failed", "uncertain"]},
-    "summary": {"type": "string", "minLength": 1},
-    "detail": {"type": ["string", "null"]},
-    "evidence": {"type": "array", "items": {"type": "string"}},
-    "artifacts": {"type": "array", "items": {"type": "string"}}
+    "schema": {
+      "const": "agent-result/1"
+    },
+    "run": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "complete",
+        "failed",
+        "uncertain"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "detail": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "ledger": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "outcome": {
+      "enum": [
+        "done",
+        "partial",
+        "blocked",
+        "failed",
+        null
+      ]
+    },
+    "verified": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "claim",
+          "failed_first",
+          "passes_now"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "claim": {
+            "type": "string",
+            "minLength": 3
+          },
+          "failed_first": {
+            "type": "string",
+            "minLength": 3
+          },
+          "passes_now": {
+            "type": "string",
+            "minLength": 3
+          }
+        }
+      }
+    },
+    "unverified": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "claim",
+          "because"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "claim": {
+            "type": "string",
+            "minLength": 3
+          },
+          "because": {
+            "type": "string",
+            "minLength": 3
+          }
+        }
+      }
+    },
+    "excluded": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "scope",
+          "because"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "scope": {
+            "type": "string",
+            "minLength": 3
+          },
+          "because": {
+            "type": "string",
+            "minLength": 3
+          }
+        }
+      }
+    },
+    "leftovers": {
+      "type": "array"
+    },
+    "kept": {
+      "type": "array"
+    }
   },
   "additionalProperties": true
 }

@@ -105,9 +105,10 @@ and client (`quest_service.domain`, `quest_service.client`), the
 `agent-result/1` object from stdin and `--check` validates it
 offline), and `quest-service serve|fake` sharing one HTTP layer
 (bearer scopes, `Idempotency-Key`, per-entity `If-Match`, injectable
-Pacific Time clock) over a `Repository` interface with an in-memory
-implementation. `serve` is a skeleton: every rule-bearing route
-answers 501 `not_implemented`. `fake` stores what it is given,
+Pacific Time clock) over in-memory and SQLite repositories.
+`serve` handles the objective lifecycle, board, work view, claims,
+admission, run settlement, recording, grading, quest closure and result
+submission. The in-memory `fake` shares the settlement rules,
 validates every request and response against the OpenAPI document,
 and exposes a test control API: `PUT /__fake/state`,
 `POST /__fake/script`, `GET /__fake/requests`.

@@ -123,24 +123,7 @@ class TestOpenAPIWalk(ServerCase):
                 self.assertNotRegex(path, r"/(quests|goals)(/\{id\})?$", path)
         self.assertGreaterEqual(len(ops), 40)
 
-    # NOT-1601 (work view/claims/admission) and NOT-1608 (lifecycle,
-    # board, tokens, imports) implement these in serve mode; the rest
-    # (NOT-1602 settle/record/grading/close) still answers 501.
-    IMPLEMENTED_IN_SERVE = {
-        "abortImport", "acceptAttempt", "acceptObjective", "activateImport",
-        "addEvidence", "answerObjective", "askObjective", "changeGoal",
-        "claimObjective", "completeAttempt", "createAttempt", "createGoal",
-        "createImport", "createObjective", "createQuest", "createToken",
-        "deleteToken", "failAttempt", "getAsks", "getBoard", "getImport",
-        "getObjective", "getObjectiveContext", "getWork",
-        "handoverObjective", "holdObjective", "listClaims", "listEvents",
-        "listGoals", "listObjectives", "listQuests", "putAutoStart",
-        "putSignal", "reconcileAttempt", "reportObjective",
-        "resumeObjective", "runEnd", "setFocus", "uncertainAttempt",
-        "updateImport", "updateObjective", "updateQuest",
-    }
-
-    def test_serve_routes_implemented_or_501_in_serve(self):
+    def test_all_serve_routes_have_handlers(self):
         # seed a serve repository token + fixture entities directly
         from quest_service.http_api import seed_token
         seed_token(self.repo, secret="qs-serve-write", leader="mara",
@@ -179,18 +162,11 @@ class TestOpenAPIWalk(ServerCase):
             if opid == "handoverObjective":
                 return {"to": "leader:mara"}
             return {}
-        # NOT-1608 (lifecycle/reads/board/tokens/imports) and NOT-1601
-        # (work view/claims/admission) are implemented in serve mode;
-        # NOT-1602 routes keep the 501 answer.
-        out_of_scope = {
-            "getRunResult", "submitResult", "recordObjective", "closeQuest",
-        }
         failures = []
         for path, methods in sorted(doc["paths"].items()):
             for method, operation in methods.items():
                 opid = operation["operationId"]
-                if opid in self.IMPLEMENTED_IN_SERVE:
-                    continue
+                self.assertTrue(callable(self.server.serve_handler(opid)), opid)
                 concrete = (path.replace("{l}", "mara").replace("{id}", "mara/O1")
                             .replace("{aid}", "mara/O1/A1").replace("{run}", "run-x")
                             .replace("{kind}", "run").replace("{key}", "run-x"))
@@ -202,10 +178,7 @@ class TestOpenAPIWalk(ServerCase):
                 status, body, _ = req(self.port, method.upper(), concrete,
                                       body_for(opid) if method.upper() != "GET" else None,
                                       token=token, headers=headers)
-                if opid in out_of_scope:
-                    if status != 501 or body.get("code") != "not_implemented":
-                        failures.append(f"{method.upper()} {path} ({opid}) -> {status} {body}")
-                elif status == 501:
+                if status == 501:
                     failures.append(f"{method.upper()} {path} ({opid}) unexpectedly 501 {body}")
         self.assertEqual([], failures)
 

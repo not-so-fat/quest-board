@@ -3,11 +3,9 @@
 Routing table is generated from openapi/quest-service.openapi.json.
 Cross-cutting rules (bearer auth + scopes, write session requirement,
 Idempotency-Key, per-entity If-Match, error rendering, injectable PT
-clock) live here. In serve mode every rule-bearing route answers
-501 not_implemented; the three service tickets replace the handlers.
-Fake mode serves the same layer over the in-memory repository with no
-business rules: it stores what it is given, validates requests and
-responses against the document, and exposes /__fake/* control APIs.
+clock) live here. Serve mode dispatches to lifecycle, work and settle
+handlers. Fake mode shares settlement rules, supports scripted responses
+and exposes /__fake/* control APIs over the in-memory repository.
 """
 import copy
 import hashlib
@@ -22,6 +20,7 @@ from .clock import PTClock
 from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
 from .errors import ApiError
 from .repository import InMemoryRepository, merge_objective_fields
+from .settle import ServiceHandlers as SettleHandlers, quest_close_rows, validate_merged_check
 from .validation import Validator
 from .work import ServeHandlers
 
@@ -162,6 +161,9 @@ class FakeHandlers:
     def __init__(self, repo, clock):
         self.repo = repo
         self.clock = clock
+        # NOT-1602: settle/record/grading/quest-close rules are shared
+        # with serve mode; the fake delegates for those operations.
+        self.settle = SettleHandlers(repo, clock)
 
     # reads
     def listGoals(self, ctx):
@@ -207,13 +209,16 @@ class FakeHandlers:
         leader = ctx["params"]["l"]
         override = self.repo.get_setting("work", leader)
         if override:
-            return 200, _clean_record(override), {}
+            body = _clean_record(override)
+            body.setdefault("quest_close", quest_close_rows(self.repo, leader, self.clock.today_iso()))
+            return 200, body, {}
         objs = [o for o in self.repo.list_objectives(leader) if o.get("status") not in ("done", "canceled")]
         body = {
             "leader": leader, "revision": self.repo.revision,
             "objectives": [_clean_record(o) for o in objs],
             "claims": [_clean_record(c) for c in self.repo.list_claims(leader)],
             "attempts": [_clean_record(a) for a in self.repo.list_attempts() if a.get("leader") == leader],
+            "quest_close": quest_close_rows(self.repo, leader, self.clock.today_iso()),
         }
         return 200, body, {}
 
@@ -302,7 +307,7 @@ class FakeHandlers:
         _event(self.repo, self.clock, "objective.created", leader, oid, {"form": body.get("form")})
         return 201, _clean_record(saved), {}
 
-    def _update_objective(self, ctx, mutate=None):
+    def _update_objective(self, ctx, mutate=None, validate_merged=False):
         obj = _objective_or_404(self.repo, ctx["params"]["id"])
         patch = dict(ctx["body"] or {})
         if mutate:
@@ -310,11 +315,13 @@ class FakeHandlers:
         merged = merge_objective_fields(obj, patch)
         merged["session"] = obj.get("session")
         merged["raised_in"] = obj.get("raised_in")
+        if validate_merged:
+            validate_merged_check(merged)
         saved = self.repo.upsert_objective(merged)
         return saved
 
     def updateObjective(self, ctx):
-        saved = self._update_objective(ctx)
+        saved = self._update_objective(ctx, validate_merged=True)
         _event(self.repo, self.clock, "objective.updated", ctx["params"]["l"], saved["id"])
         return 200, _clean_record(saved), {}
 
@@ -435,34 +442,14 @@ class FakeHandlers:
     def reconcileAttempt(self, ctx): return self._attempt_transition(ctx, None)
 
     def runEnd(self, ctx):
-        body = ctx["body"] or {}
-        def mut(obj, patch):
-            patch["last_run_end"] = {"run": body.get("run"), "state": body.get("state"),
-                                     "scratch_flagged": body.get("scratch_flagged") or []}
-        saved = self._update_objective(ctx, mut)
-        return 200, _clean_record(saved), {}
+        return self.settle.runEnd(ctx)
 
     def recordObjective(self, ctx):
-        body = ctx["body"] or {}
-        def mut(obj, patch):
-            patch["last_record"] = {"source": body.get("source"), "probes": body.get("probes") or []}
-        saved = self._update_objective(ctx, mut)
-        return 200, _clean_record(saved), {}
+        return self.settle.recordObjective(ctx)
 
     # results
     def submitResult(self, ctx):
-        run = ctx["params"]["run"]
-        body = ctx["body"] or {}
-        if body.get("run") != run:
-            raise ApiError(422, "result_invalid", "body run does not match path run", "/run")
-        rec = {
-            "run": run, "leader": ctx["token"].get("leader"),
-            "result": copy.deepcopy(body), "received_at": self.clock.now_iso(),
-        }
-        saved = self.repo.put_result(rec)
-        saved["revision"] = self.repo.revision
-        _event(self.repo, self.clock, "run.result", ctx["token"].get("leader"), run, {"status": body.get("status")})
-        return 201, _clean_record(saved), {}
+        return self.settle.submitResult(ctx)
 
     # goals / quests / focus
     def createQuest(self, ctx):
@@ -494,13 +481,7 @@ class FakeHandlers:
         return 200, _clean_record(self.repo.upsert_quest(rec)), {}
 
     def closeQuest(self, ctx):
-        quest = self.repo.get_quest(ctx["params"]["id"])
-        if quest is None:
-            raise ApiError(404, "not_found", "quest not found", "id")
-        rec = copy.deepcopy(quest)
-        rec["state"] = "done"
-        rec["done"] = (ctx["body"] or {}).get("done") or self.clock.today_iso()
-        return 200, _clean_record(self.repo.upsert_quest(rec)), {}
+        return self.settle.closeQuest(ctx)
 
     def createGoal(self, ctx):
         leader, body = ctx["params"]["l"], ctx["body"] or {}
@@ -723,6 +704,20 @@ class QuestServer(ThreadingHTTPServer):
         self.fake_scripts = []
         super().__init__(address, QuestHandler)
 
+    def serve_handler(self, opid):
+        # Settle owns run-end, including the signal consumed by the work view.
+        if opid in {"runEnd", "recordObjective", "submitResult", "getRunResult", "closeQuest"}:
+            return getattr(self.handlers.settle, opid)
+        if opid in ServeHandlers.__dict__:
+            return getattr(self.serve_handlers, opid)
+        # Lifecycle updates enforce field and merged-tier checks. Only these
+        # inherited reads may fall through to the shared fake implementation.
+        if opid in type(self.service_handlers).__dict__ or opid in {
+            "listGoals", "listQuests", "listObjectives", "getObjective", "listEvents"
+        }:
+            return getattr(self.service_handlers, opid)
+        return None
+
 
 class QuestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -859,18 +854,12 @@ class QuestHandler(BaseHTTPRequestHandler):
                         raise ApiError(422, "immutable_field",
                                        f"{bad} is stamped by the service from the caller's token", bad)
         ctx = {"params": params, "query": query, "body": body, "token": token, "headers": headers}
-        # serve: routes neither the lifecycle service (NOT-1608) nor the
-        # work-view service (NOT-1601) defines yet answer 501 before
-        # idempotency/version checks can mask that.
-        if self.server.mode == "serve":
-            from .service import ServiceHandlers as _SH
-            _reads = {"listGoals", "listQuests", "listObjectives",
-                      "getObjective", "getAsks", "listEvents"}
-            if route.opid not in _SH.__dict__ and route.opid not in _reads \
-                    and route.opid not in ServeHandlers.__dict__:
-                raise ApiError(501, "not_implemented",
-                               f"{route.opid} is not implemented yet", None)
-        # idempotency (fake layer; serve stores nothing because handlers 501)
+        handler = (self.server.serve_handler(route.opid) if self.server.mode == "serve"
+                   else getattr(self.server.handlers, route.opid, None))
+        if handler is None:
+            raise ApiError(501, "not_implemented",
+                           f"{route.opid} is not implemented yet", None)
+        # Idempotency
         is_write = self.command not in ("GET",)
         idem_key = headers.get("idempotency-key")
         canonical = json.dumps(body or {}, sort_keys=True)
@@ -921,37 +910,16 @@ class QuestHandler(BaseHTTPRequestHandler):
                 e = errors[0]
                 raise ApiError(422, "validation_failed",
                                f"invalid request at {e.path}: {e.message}", e.path)
-        # handler dispatch: fake mode uses FakeHandlers; serve mode uses
-        # the lifecycle service (NOT-1608, ServiceHandlers) for its routes
-        # and inherited reads, and the work-view service (NOT-1601,
-        # ServeHandlers) for its routes. The two overlapping reads
-        # (getAsks, getObjectiveContext) stay with NOT-1601, whose
-        # session-visibility and dispatchable verdicts they carry.
-        handler = getattr(self.server.handlers, route.opid, None)
-        if self.server.mode == "serve":
-            from .service import ServiceHandlers
-            inherited_reads = {"listGoals", "listQuests", "listObjectives",
-                               "getObjective", "listEvents"}
-            if route.opid in ("getAsks", "getObjectiveContext"):
-                handler = getattr(self.server.serve_handlers, route.opid, None)
-            elif route.opid in ServiceHandlers.__dict__ or route.opid in inherited_reads:
-                handler = getattr(self.server.service_handlers, route.opid, None)
-            elif route.opid in ServeHandlers.__dict__:
-                handler = getattr(self.server.serve_handlers, route.opid, None)
-            else:
-                handler = None
-        if self.server.mode == "serve" and handler is None:
-            raise ApiError(501, "not_implemented",
-                           f"{route.opid} is not implemented yet", None)
         scripted = self._take_script(route, params) if self.server.mode == "fake" else None
         if scripted is not None:
             status, resp_body = scripted
             if status < 400 and idem_scope:
                 repo.put_idempotency(idem_scope, {"hash": body_hash, "status": status, "body": resp_body})
             return status, resp_body, {}
-        if handler is None:
-            raise ApiError(501, "not_implemented", f"no fake handler for {route.opid}", None)
         status, resp_body, out_headers = handler(ctx)
+        if self.server.mode == "serve" and route.opid == "getWork" and status == 200:
+            resp_body = dict(resp_body)
+            resp_body["quest_close"] = quest_close_rows(repo, params["l"], clock.today_iso())
         # response validation (fake validates every response against the document)
         op_responses = route.op.get("responses", {})
         resp_schema = (op_responses.get(str(status), {}).get("content", {})
@@ -961,7 +929,7 @@ class QuestHandler(BaseHTTPRequestHandler):
             if errors:
                 e = errors[0]
                 raise ApiError(503, "store_unavailable",
-                               f"fake produced invalid response at {e.path}: {e.message}", e.path)
+                               f"{self.server.mode} produced invalid response at {e.path}: {e.message}", e.path)
         if status < 400 and idem_scope:
             repo.put_idempotency(idem_scope, {"hash": body_hash, "status": status, "body": copy.deepcopy(resp_body)})
         return status, resp_body, out_headers

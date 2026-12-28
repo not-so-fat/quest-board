@@ -1,9 +1,8 @@
 """Real quest-service rules over the Repository interface (NOT-1608).
 
 Serve-mode handlers for goals, quests, focus, the objective state
-lifecycle, reads/board, tokens and imports. Work-view/claims and
-settle/record/grading routes (NOT-1601/NOT-1602) are deliberately not
-defined here, so they keep answering 501 in serve mode.
+lifecycle, reads/board, tokens and imports. The HTTP layer routes work and claims
+to work.py and run settlement, recording and grading to settle.py.
 """
 import copy
 import hashlib

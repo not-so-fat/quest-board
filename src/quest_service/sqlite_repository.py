@@ -280,7 +280,10 @@ class SQLiteRepository(Repository):
         with self.atomic():
             rec = copy.deepcopy(record)
             rec["revision"] = self._bump()
-            rec["seq"] = rec["revision"]
+            # A single record transaction can emit child and parent events
+            # at the same revision. Keep their pagination cursors distinct.
+            last = self._conn.execute("SELECT MAX(seq) FROM events").fetchone()[0]
+            rec["seq"] = max(rec["revision"], (last or 0) + 1)
             self._conn.execute(
                 "INSERT INTO events (seq, revision, type, leader, entity_id, record) VALUES (?,?,?,?,?,?)",
                 (rec["seq"], rec["revision"], rec.get("type"), rec.get("leader"),
