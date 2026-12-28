@@ -1,0 +1,577 @@
+// NOT-1653 focused scenarios (budget: 12) replaying the lifecycle
+// cases of tests/test_quest_service_store.py against the Node serve
+// handlers in runtime/src/lifecycle.mjs. Synthetic fixtures only,
+// isolated in-memory state, fixed clock 2026-01-15T12:00:00-08:00.
+// Run: node --test runtime/test/state.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { startService } from '../src/harness.mjs';
+import { insertRoutineObjective } from '../src/lifecycle.mjs';
+import { FixedClock } from '../src/clock.mjs';
+
+const CLOCK_ISO = '2026-01-15T12:00:00-08:00';
+const ADMIN = 'adm-secret';
+const WRITE = 'wr-secret'; // mara, claude:s1
+const WRITE2 = 'wr2-secret'; // mara, claude:s2
+const REQUEST = 'req-secret'; // mara request, claude:s3
+const ROUTINE = 'rou-secret'; // mara routine, no session
+const WRITE_NOSESSION = 'wrns-secret'; // mara write, no session
+const JINWRITE = 'jin-write-secret'; // jin, claude:j1
+
+function fullObjective(oid, leader = 'mara', over = {}) {
+  return {
+    id: oid, leader, title: `Title for ${oid}`, label: null,
+    owner: `leader:${leader}`, session: 'claude:s1', raised_in: 'claude:s1',
+    status: 'active', waiting_on: 'none', check_by: null,
+    goal_id: `${leader}/G1`, quest: `${leader}/G1/Q1`, no_goal_reason: null,
+    parent: null, depends_on: [], keys: [], skip: false,
+    action_class: null, done_tier: null, done_check: null, client: null,
+    wake: false, handed_over: false, reported: false, ask: null,
+    asked_at: null, proposal_ids: [], recommendations: null,
+    dealer_issue: null, routine_id: null, routine_firing_id: null,
+    form: 'new', version: 1, extra: {},
+    ...over,
+  };
+}
+
+function seed(repo) {
+  const tok = (id, secret, leader, scopes, session = null) =>
+    repo.putToken({ id, _secret: secret, leader, scopes, session, run: null, revoked: false, version: 1, label: id });
+  tok('tok-admin', ADMIN, null, ['admin']);
+  tok('tok-write', WRITE, 'mara', ['write:mara', 'read:mara'], 'claude:s1');
+  tok('tok-write2', WRITE2, 'mara', ['write:mara', 'read:mara'], 'claude:s2');
+  tok('tok-writens', WRITE_NOSESSION, 'mara', ['write:mara', 'read:mara']);
+  tok('tok-request', REQUEST, 'mara', ['request:mara'], 'claude:s3');
+  tok('tok-routine', ROUTINE, 'mara', ['routine:mara']);
+  tok('tok-jin-write', JINWRITE, 'jin', ['write:jin', 'read:jin'], 'claude:j1');
+  repo.upsertGoal({ id: 'mara/G1', leader: 'mara', title: 'Goal one', state: 'active', why: 'w', priority: 1 });
+  repo.upsertGoal({ id: 'mara/G2', leader: 'mara', title: 'Goal two', state: 'inactive' });
+  repo.upsertGoal({ id: 'jin/G1', leader: 'jin', title: 'Jin goal', state: 'active' });
+  repo.upsertQuest({ id: 'mara/G1/Q1', leader: 'mara', goal_id: 'mara/G1', title: 'Quest one', state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01' });
+  repo.upsertQuest({ id: 'mara/G1/Q2', leader: 'mara', goal_id: 'mara/G1', title: 'Quest two', state: 'active' });
+  repo.upsertQuest({ id: 'mara/G1/Q3', leader: 'mara', goal_id: 'mara/G1', title: 'Quest done', state: 'done', done: '2026-01-10', done_when: 'dw' });
+  repo.upsertQuest({ id: 'mara/G2/Q1', leader: 'mara', goal_id: 'mara/G2', title: 'Quest inactive goal', state: 'active' });
+  repo.upsertQuest({ id: 'jin/G1/Q1', leader: 'jin', goal_id: 'jin/G1', title: 'Jin quest', state: 'active' });
+  repo.upsertObjective(fullObjective('mara/O1', 'mara', { dealer_issue: 'dealer:ISSUE-7' }));
+  repo.upsertObjective(fullObjective('mara/O2', 'mara', {
+    status: 'waiting', waiting_on: 'owner', ask: 'Which colour?',
+    asked_at: CLOCK_ISO, check_by: '2026-01-20',
+  }));
+  repo.upsertObjective(fullObjective('mara/O3', 'mara', { status: 'done' }));
+  repo.upsertObjective(fullObjective('mara/O4', 'mara', { status: 'canceled' }));
+  repo.upsertObjective(fullObjective('jin/O1', 'jin', { session: 'claude:j1', raised_in: 'claude:j1' }));
+}
+
+async function serve() {
+  const svc = await startService({ mode: 'serve' });
+  seed(svc.repo);
+  let k = 0;
+  const call = async (method, path, body = null, { token = WRITE, version = null, key = null } = {}) => {
+    k += 1;
+    const headers = {};
+    if (method !== 'GET') headers['Idempotency-Key'] = key ?? `k-${k}`;
+    if (version != null) headers['If-Match'] = String(version);
+    return svc.request(method, path, { body, token, headers });
+  };
+  const versionOf = (oid) => svc.repo.getObjective(oid)?.version;
+  const fresh = (oid, over = {}) => svc.repo.upsertObjective(fullObjective(oid, 'mara', over));
+  return { svc, repo: svc.repo, call, versionOf, fresh };
+}
+
+function assertRefused(res, status, code, field) {
+  assert.equal(res.status, status, JSON.stringify(res.body));
+  assert.equal(res.body.code, code, JSON.stringify(res.body));
+  if (field !== undefined) assert.equal(res.body.field, field, JSON.stringify(res.body));
+  return res.body;
+}
+
+test('1 create new: session stamped, label-only, advisories, created event', async () => {
+  const { svc, repo, call } = await serve();
+  try {
+    const res = await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'new', title: 'Fresh objective', owner: 'leader:mara',
+      goal_id: 'mara/G1', quest: 'mara/G1/Q1',
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.equal(res.body.session, 'claude:s1');
+    assert.equal(res.body.raised_in, 'claude:s1');
+    assert.ok(res.body.warnings.includes('missing_done_check: add done_tier and done_check'));
+    assert.equal(repo.getObjective(res.body.id).title, 'Fresh objective');
+    assert.ok(repo.listEvents(0).some((e) => e.type === 'objective.created' && e.entity_id === res.body.id));
+
+    const labelOnly = await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'new', label: 'Label only title', owner: 'leader:mara',
+      goal_id: 'none', quest: 'misc', no_goal_reason: 'one-off chore',
+    });
+    assert.equal(labelOnly.status, 201, JSON.stringify(labelOnly.body));
+    assert.equal(labelOnly.body.title, 'Label only title');
+
+    const dealer = await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'new', title: 'Dealer work', goal_id: 'mara/G1', quest: 'mara/G1/Q1',
+      dealer_issue: 'dealer:ISSUE-9',
+    });
+    assert.equal(dealer.status, 201, JSON.stringify(dealer.body));
+    assert.ok(!dealer.body.warnings.includes('missing_done_check: add done_tier and done_check'));
+
+    // A write token bound to no session cannot drive transitions.
+    const rev = repo.revision;
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'new', title: 'No session title', owner: 'leader:mara', quest: 'misc',
+    }, { token: WRITE_NOSESSION }), 422, 'session_required', 'session');
+    assert.equal(repo.revision, rev);
+  } finally { await svc.close(); }
+});
+
+test('2 create new refused: title, closed/inactive/wrong links, goal-none reason; no writes', async () => {
+  const { svc, repo, call } = await serve();
+  try {
+    const rev = repo.revision;
+    const count = repo.listObjectives('mara').length;
+    const cases = [
+      [{ form: 'new', title: '', owner: 'leader:mara', quest: 'misc' }, 422, 'title_required', 'title'],
+      [{ form: 'new', title: 'Good title', owner: 'mara', quest: 'misc' }, 422, 'validation_failed', '/owner'],
+      [{ form: 'new', title: 'Good title', owner: 'leader:mara', goal_id: 'mara/G1', quest: 'mara/G1/Q3' }, 422, 'closed_quest', 'quest'],
+      [{ form: 'new', title: 'Good title', owner: 'leader:mara', goal_id: 'mara/G2', quest: 'mara/G2/Q1' }, 422, 'invalid_quest', 'goal_id'],
+      [{ form: 'new', title: 'Good title', owner: 'leader:mara', goal_id: 'mara/G2', quest: 'mara/G1/Q1' }, 422, 'invalid_quest', 'goal_id'],
+      [{ form: 'new', title: 'Good title', owner: 'leader:mara', goal_id: 'mara/G1', quest: 'mara/G9/Q9' }, 422, 'invalid_quest', 'quest'],
+      [{ form: 'new', title: 'Good title', owner: 'leader:mara', goal_id: 'jin/G1', quest: 'jin/G1/Q1' }, 422, 'invalid_quest', 'quest'],
+      [{ form: 'new', title: 'Good title', owner: 'leader:mara', goal_id: 'none', quest: 'misc' }, 422, 'validation_failed', 'no_goal_reason'],
+    ];
+    for (const [payload, status, code, field] of cases) {
+      const res = await call('POST', '/v1/leaders/mara/objectives', payload);
+      assertRefused(res, status, code, field);
+      assert.equal(repo.revision, rev, code);
+      assert.equal(repo.listObjectives('mara').length, count, code);
+    }
+  } finally { await svc.close(); }
+});
+
+test('3 child copies parent links, dealer link session rule, explicit-id conflict', async () => {
+  const { svc, repo, call, versionOf } = await serve();
+  try {
+    const parentV = versionOf('mara/O1');
+    const res = await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'child', title: 'Child item', parent: 'mara/O1',
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.equal(res.body.parent, 'mara/O1');
+    assert.equal(versionOf('mara/O1'), parentV);
+    assert.equal(res.body.goal_id, 'mara/G1');
+    assert.equal(res.body.quest, 'mara/G1/Q1');
+    assert.equal(res.body.owner, 'leader:mara');
+    assert.equal(res.body.dealer_issue, null);
+
+    const rev = repo.revision;
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'child', title: 'Child item', parent: 'mara/O1', dealer_issue: 'dealer:ISSUE-7',
+    }, { token: WRITE2 }), 422, 'other_session', 'dealer_issue');
+    assert.equal(repo.revision, rev);
+
+    const ok = await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'child', title: 'Child item', parent: 'mara/O1', dealer_issue: 'dealer:ISSUE-7',
+    });
+    assert.equal(ok.status, 201, JSON.stringify(ok.body));
+    assert.equal(ok.body.dealer_issue, 'dealer:ISSUE-7');
+
+    const dup = await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'child', id: 'mara/split-child', title: 'Split child', parent: 'mara/O1',
+    });
+    assert.equal(dup.status, 201, JSON.stringify(dup.body));
+    const rev2 = repo.revision;
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'child', id: 'mara/split-child', title: 'Again', parent: 'mara/O1',
+    }), 409, 'payload_conflict', 'id');
+    assert.equal(repo.revision, rev2);
+  } finally { await svc.close(); }
+});
+
+test('4 leftover on done anchor files in caller session; canceled/missing anchor refused', async () => {
+  const { svc, repo, call } = await serve();
+  try {
+    const res = await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'leftover', title: 'Leftover item', parent: 'mara/O3',
+    }, { token: WRITE2 });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.equal(res.body.session, 'claude:s2');
+    assert.equal(res.body.raised_in, 'claude:s2');
+    assert.equal(res.body.parent, 'mara/O3');
+    assert.equal(res.body.goal_id, 'mara/G1');
+
+    const rev = repo.revision;
+    for (const form of ['child', 'leftover']) {
+      assertRefused(await call('POST', '/v1/leaders/mara/objectives', {
+        form, title: 'Follow up', parent: 'mara/O4',
+      }), 422, 'canceled_anchor', 'parent');
+    }
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'child', title: 'No parent',
+    }), 422, 'invalid_parent', 'parent');
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'child', title: 'Foreign parent', parent: 'jin/O1',
+    }), 422, 'invalid_parent', 'parent');
+    assert.equal(repo.revision, rev);
+  } finally { await svc.close(); }
+});
+
+test('5 request/routine duplicate identity reuses one objective; different payload conflicts', async () => {
+  const { svc, repo, call } = await serve();
+  try {
+    const payload = { id: 'mara/R1', form: 'request', title: 'Please do the thing', owner: 'leader:mara', quest: 'misc' };
+    const first = await call('POST', '/v1/leaders/mara/objectives', payload, { token: REQUEST });
+    assert.equal(first.status, 201, JSON.stringify(first.body));
+    // create_hash is the Python canonical-JSON sha256 (sort_keys,
+    // default separators) — the same stamp Python writes.
+    assert.equal(repo.getObjective('mara/R1').extra.create_hash,
+      'bd10df0209ebe5ee3338c9d9f91928feae9612ea7b35537e6385f36b50aca8a9');
+    const rev = repo.revision;
+    const replay = await call('POST', '/v1/leaders/mara/objectives', payload, { token: REQUEST });
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(replay.body.id, first.body.id);
+    assert.equal(repo.revision, rev);
+    assert.equal(repo.listObjectives('mara').filter((o) => o.id === 'mara/R1').length, 1);
+
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives',
+      { ...payload, title: 'Different thing' }, { token: REQUEST }), 409, 'payload_conflict', 'id');
+    assert.equal(repo.revision, rev);
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'request', title: 'Missing id', quest: 'misc',
+    }, { token: REQUEST }), 422, 'validation_failed', 'id');
+
+    const rp = { id: 'mara/RU1', form: 'routine', title: 'Nightly routine', quest: 'misc', routine_id: 'nightly', routine_firing_id: 'f-1' };
+    const r1 = await call('POST', '/v1/leaders/mara/objectives', rp, { token: ROUTINE });
+    assert.equal(r1.status, 201, JSON.stringify(r1.body));
+    const r2 = await call('POST', '/v1/leaders/mara/objectives', rp, { token: ROUTINE });
+    assert.equal(r2.status, 200, JSON.stringify(r2.body));
+
+    // Form restriction: request/routine tokens may only create their
+    // own form (boundary rule, before the handler).
+    const rev2 = repo.revision;
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives',
+      { form: 'new', title: 'Wrong form title', quest: 'misc' }, { token: REQUEST }),
+      403, 'forbidden', 'form');
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives',
+      { form: 'request', id: 'mara/RQ2', title: 'Wrong routine', quest: 'misc' }, { token: ROUTINE }),
+      403, 'forbidden', 'form');
+    assert.equal(repo.revision, rev2);
+  } finally { await svc.close(); }
+});
+
+test('6 update: accepted and null clears; refused fields write nothing', async () => {
+  const { svc, repo, call, versionOf, fresh } = await serve();
+  try {
+    fresh('mara/O1', { label: 'old label' });
+    const res = await call('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+      title: 'Renamed objective', label: null,
+    }, { version: versionOf('mara/O1') });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.title, 'Renamed objective');
+    assert.equal(res.body.label, null);
+    assert.equal(repo.getObjective('mara/O1').session, 'claude:s1');
+
+    const cases = [
+      [{ id: 'mara/O99' }, 'immutable_field', 'id'],
+      [{ status: 'done' }, 'direct_close', 'status'],
+      [{ status: 'canceled' }, 'direct_close', 'status'],
+      [{ handed_over: true }, 'immutable_field', 'handed_over'],
+      [{ evidence: 'smuggled' }, 'immutable_field', 'evidence'],
+      [{ form: 'child' }, 'immutable_field', 'form'],
+    ];
+    for (const [patch, code, field] of cases) {
+      const rev = repo.revision;
+      const v = versionOf('mara/O1');
+      assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/O1/update', patch, { version: v }), 422, code, field);
+      assert.equal(repo.revision, rev, code);
+      assert.equal(versionOf('mara/O1'), v, code);
+    }
+  } finally { await svc.close(); }
+});
+
+test('7 merged-record revalidation and waiting rules via ask then update', async () => {
+  const { svc, repo, call, versionOf, fresh } = await serve();
+  try {
+    fresh('mara/H9', { status: 'hold', waiting_on: 'run', check_by: '2026-01-30' });
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/H9/update', {}, { version: versionOf('mara/H9') }),
+      422, 'validation_failed', 'waiting_on');
+    fresh('mara/Q9', { quest: null });
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/Q9/update', {}, { version: versionOf('mara/Q9') }),
+      422, 'invalid_quest', 'quest');
+    fresh('mara/A9', {
+      ask: 'Approve the plan?', asked_at: '2026-01-10T00:00:00-08:00', waiting_on: 'owner',
+      check_by: '2026-01-20', extra: { answers: [{ date: '2026-01-12', text: 'Ship it anyway.' }] },
+    });
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/A9/update', {}, { version: versionOf('mara/A9') }),
+      422, 'stale_ask', 'ask');
+
+    fresh('mara/W1');
+    const rev = repo.revision;
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/W1/update', { waiting_on: 'owner' }, { version: versionOf('mara/W1') }),
+      422, 'check_by_required', 'check_by');
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/W1/update', { waiting_on: 'other' }, { version: versionOf('mara/W1') }),
+      422, 'check_by_required', 'check_by');
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/W1/update',
+      { waiting_on: 'owner', check_by: '2026-01-22' }, { version: versionOf('mara/W1') }), 422, 'ask_required', 'ask');
+    assert.equal(repo.revision, rev);
+
+    const asked = await call('POST', '/v1/leaders/mara/objectives/mara/W1/ask',
+      { ask: 'Which fixture colour?', check_by: '2026-01-22' }, { version: versionOf('mara/W1') });
+    assert.equal(asked.status, 200, JSON.stringify(asked.body));
+    assert.equal(asked.body.asked_at, CLOCK_ISO);
+    const waited = await call('POST', '/v1/leaders/mara/objectives/mara/W1/update',
+      { waiting_on: 'owner', check_by: '2026-01-22' }, { version: versionOf('mara/W1') });
+    assert.equal(waited.status, 200, JSON.stringify(waited.body));
+    assert.equal(waited.body.waiting_on, 'owner');
+    assert.ok(repo.listEvents(0).some((e) => e.type === 'objective.asked' && e.entity_id === 'mara/W1'));
+  } finally { await svc.close(); }
+});
+
+test('8 proposal_ids and merged-tier rules', async () => {
+  const { svc, repo, call, versionOf, fresh } = await serve();
+  try {
+    fresh('mara/P1');
+    const asked = await call('POST', '/v1/leaders/mara/objectives/mara/P1/ask',
+      { ask: 'Approve proposals P1 and P2 from the review?', check_by: '2026-01-22' }, { version: versionOf('mara/P1') });
+    assert.equal(asked.status, 200, JSON.stringify(asked.body));
+    const ok = await call('POST', '/v1/leaders/mara/objectives/mara/P1/update',
+      { proposal_ids: ['P1', 'P2'] }, { version: versionOf('mara/P1') });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    const rev = repo.revision;
+    const bad = [
+      [{ proposal_ids: ['P1', 'P1'] }, 'proposal_ids'],
+      [{ proposal_ids: ['P9'] }, 'proposal_ids'],
+      [{ proposal_ids: ['P1'], asked_at: '2026-01-15T12:00:00' }, 'asked_at'],
+    ];
+    for (const [patch, field] of bad) {
+      assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/P1/update', patch, { version: versionOf('mara/P1') }),
+        422, 'proposal_ids_invalid', field);
+    }
+    assert.equal(repo.revision, rev);
+
+    fresh('mara/M1');
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/M1/update',
+      { done_tier: 'merged', done_check: 'looks fine to me' }, { version: versionOf('mara/M1') }),
+      422, 'merged_check_unresolvable', 'done_check');
+    const merged = await call('POST', '/v1/leaders/mara/objectives/mara/M1/update',
+      { done_tier: 'merged', done_check: 'Lands with NOT-1608' }, { version: versionOf('mara/M1') });
+    assert.equal(merged.status, 200, JSON.stringify(merged.body));
+    assert.equal(repo.getObjective('mara/M1').done_tier, 'merged');
+  } finally { await svc.close(); }
+});
+
+test('9 evidence service timestamp, owner answer clears ask, reported flag', async () => {
+  const { svc, repo, call, versionOf, fresh } = await serve();
+  try {
+    const ev = await call('POST', '/v1/leaders/mara/objectives/mara/O1/evidence',
+      { body: 'bench log line', at: '2000-01-01T00:00:00-08:00' }, { version: versionOf('mara/O1') });
+    assert.equal(ev.status, 200, JSON.stringify(ev.body));
+    assert.equal(ev.body.at, CLOCK_ISO);
+    assert.equal(ev.body.id, 'mara/O1/E1');
+    const ctxRes = await call('GET', '/v1/leaders/mara/objectives/mara/O1/context', null, { token: WRITE });
+    assert.equal(ctxRes.status, 200, JSON.stringify(ctxRes.body));
+    assert.deepEqual(ctxRes.body.evidence.map((e) => e.body), ['bench log line']);
+
+    fresh('mara/A1', { waiting_on: 'owner', check_by: '2026-01-22', ask: 'Which colour?', asked_at: CLOCK_ISO });
+    const ans = await call('POST', '/v1/leaders/mara/objectives/mara/A1/answer',
+      { body: 'Use the matte finish', deferred: true }, { version: versionOf('mara/A1') });
+    assert.equal(ans.status, 200, JSON.stringify(ans.body));
+    assert.equal(ans.body.extra?.date, '2026-01-15');
+    assert.equal(ans.body.extra?.deferred, true);
+    let stored = repo.getObjective('mara/A1');
+    assert.equal(stored.ask, null);
+    assert.equal(stored.waiting_on, 'none');
+    assert.equal(stored.extra.ask_updated, '2026-01-15');
+    assert.deepEqual(stored.proposal_ids, []);
+
+    const rev = repo.revision;
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/A1/answer',
+      { text: 'line one\nline two' }, { version: versionOf('mara/A1') }), 422, 'validation_failed', 'body');
+    assert.equal(repo.revision, rev);
+
+    const corr = await call('POST', '/v1/leaders/mara/objectives/mara/A1/answer',
+      { text: 'Use the matte finish', correction: 'matte, not gloss' }, { version: versionOf('mara/A1') });
+    assert.equal(corr.status, 200, JSON.stringify(corr.body));
+    assert.equal(corr.body.extra.correction, 'matte, not gloss');
+    stored = repo.getObjective('mara/A1');
+    assert.equal(stored.ask, null);
+
+    const reported = await call('POST', '/v1/leaders/mara/objectives/mara/O1/reported',
+      { reported: true }, { version: versionOf('mara/O1') });
+    assert.equal(reported.status, 200, JSON.stringify(reported.body));
+    assert.equal(reported.body.reported, true);
+    assert.equal(repo.getObjective('mara/O1').reported, true);
+  } finally { await svc.close(); }
+});
+
+test('10 hold/resume: owner words required, only held resumes, closed refused, wrong leader 404', async () => {
+  const { svc, repo, call, versionOf, fresh } = await serve();
+  try {
+    fresh('mara/H1', { ask: 'Pending question?', waiting_on: 'owner', check_by: '2026-01-22', asked_at: CLOCK_ISO });
+    const held = await call('POST', '/v1/leaders/mara/objectives/mara/H1/hold', {}, { version: versionOf('mara/H1') });
+    assert.equal(held.status, 200, JSON.stringify(held.body));
+    assert.equal(held.body.status, 'hold');
+    assert.equal(held.body.waiting_on, 'none');
+    assert.equal(held.body.ask, null);
+
+    let rev = repo.revision;
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/H1/resume', {}, { version: versionOf('mara/H1') }),
+      422, 'owner_quote_required', 'owner_quote');
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/H1/resume',
+      { owner_quote: 'resume it' }, { version: versionOf('mara/H1') }), 422, 'owner_quote_required', 'source');
+    assert.equal(repo.revision, rev);
+    assert.equal(repo.getObjective('mara/H1').status, 'hold');
+
+    const resumed = await call('POST', '/v1/leaders/mara/objectives/mara/H1/resume',
+      { owner_quote: 'resume it', source: 'owner chat' }, { version: versionOf('mara/H1') });
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+    assert.equal(resumed.body.status, 'active');
+    const hist = resumed.body.extra.history;
+    assert.equal(hist.at(-1).action, 'resume');
+    assert.equal(hist.at(-1).owner_quote, 'resume it');
+    assert.equal(hist.at(-1).source, 'owner chat');
+    assert.equal(repo.getObjective('mara/H1').extra.history.at(-1).owner_quote, 'resume it');
+
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/H1/resume',
+      { owner_quote: 'again', source: 'owner chat' }, { version: versionOf('mara/H1') }),
+      409, 'validation_failed', 'status');
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/O3/hold', {}, { version: versionOf('mara/O3') }),
+      422, 'validation_failed', 'status');
+
+    rev = repo.revision;
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/jin/O1/resume',
+      { owner_quote: 'resume it', source: 'owner chat' }, { token: ADMIN, version: repo.getObjective('jin/O1').version }),
+      404, 'not_found', 'id');
+    assert.equal(repo.revision, rev);
+    assert.equal(repo.getObjective('jin/O1').status, 'active');
+  } finally { await svc.close(); }
+});
+
+test('11 handover/accept allowed and refused actors, persisted fields compared', async () => {
+  const { svc, repo, call, versionOf, fresh } = await serve();
+  try {
+    fresh('mara/H2');
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/H2/accept', {}, { version: versionOf('mara/H2') }),
+      409, 'not_handed_over', 'handed_over');
+
+    const handed = await call('POST', '/v1/leaders/mara/objectives/mara/H2/handover',
+      { to: 'leader:mara', note: 'your turn' }, { version: versionOf('mara/H2') });
+    assert.equal(handed.status, 200, JSON.stringify(handed.body));
+    assert.equal(handed.body.handed_over, true);
+    assert.equal(handed.body.owner, 'leader:mara');
+    assert.equal(repo.getObjective('mara/H2').extra.history.at(-1).action, 'handover');
+    assert.equal(repo.getObjective('mara/H2').extra.history.at(-1).note, 'your turn');
+
+    const accepted = await call('POST', '/v1/leaders/mara/objectives/mara/H2/accept', {}, { version: versionOf('mara/H2') });
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+    assert.equal(accepted.body.handed_over, false);
+    assert.equal(accepted.body.extra.accepted_at, CLOCK_ISO);
+    assert.equal(repo.getObjective('mara/H2').extra.history.at(-1).action, 'accept');
+    assert.ok(repo.listEvents(0).some((e) => e.type === 'objective.accepted' && e.entity_id === 'mara/H2'));
+
+    // Non-leader handover target is recorded, owner unchanged.
+    const to = await call('POST', '/v1/leaders/mara/objectives/mara/H2/handover',
+      { to: 'claude:s2', note: 'session swap' }, { version: versionOf('mara/H2') });
+    assert.equal(to.status, 200, JSON.stringify(to.body));
+    assert.equal(repo.getObjective('mara/H2').extra.handed_to, 'claude:s2');
+    assert.equal(repo.getObjective('mara/H2').owner, 'leader:mara');
+    const reaccepted = await call('POST', '/v1/leaders/mara/objectives/mara/H2/accept', {}, { version: versionOf('mara/H2') });
+    assert.equal(reaccepted.status, 200, JSON.stringify(reaccepted.body));
+
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/O4/handover',
+      { to: 'leader:mara' }, { version: versionOf('mara/O4') }), 422, 'validation_failed', 'status');
+
+    // Wrong-leader actors write nothing: a jin-bound token is 403 at
+    // the boundary, and an admin editing jin/O1 under mara's path is 404.
+    const rev = repo.revision;
+    const foreign = await call('POST', '/v1/leaders/mara/objectives/mara/H2/handover',
+      { to: 'leader:jin' }, { token: JINWRITE, version: versionOf('mara/H2') });
+    assert.equal(foreign.status, 403, JSON.stringify(foreign.body));
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/jin/O1/handover',
+      { to: 'leader:mara' }, { token: ADMIN, version: repo.getObjective('jin/O1').version }),
+      404, 'not_found', 'id');
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/jin/O1/update',
+      { title: 'Hijacked' }, { token: ADMIN, version: repo.getObjective('jin/O1').version }),
+      404, 'not_found', 'id');
+    assert.equal(repo.revision, rev);
+    assert.equal(repo.getObjective('jin/O1').handed_over, false);
+    assert.equal(repo.getObjective('jin/O1').title, 'Title for jin/O1');
+  } finally { await svc.close(); }
+});
+
+test('12 unmet dependencies permit creation; goal/quest/focus owner rules; routine insertion exposed', async () => {
+  const { svc, repo, call, versionOf } = await serve();
+  try {
+    const dep = await call('POST', '/v1/leaders/mara/objectives', {
+      form: 'new', title: 'Blocked work waits', owner: 'leader:mara',
+      goal_id: 'mara/G1', quest: 'mara/G1/Q1', depends_on: ['mara/O1'],
+    });
+    assert.equal(dep.status, 201, JSON.stringify(dep.body));
+    assert.deepEqual(dep.body.depends_on, ['mara/O1']);
+    assert.equal(repo.getObjective(dep.body.id).status, 'active');
+
+    // Goal owner words + source, and cross-leader change writes nothing.
+    let rev = repo.revision;
+    assertRefused(await call('POST', '/v1/leaders/mara/goals', { title: 'No quote' }),
+      422, 'owner_quote_required', 'owner_quote');
+    assert.equal(repo.revision, rev);
+    const goal = await call('POST', '/v1/leaders/mara/goals',
+      { title: 'Quoted goal', owner_quote: 'build it', source: 'owner' });
+    assert.equal(goal.status, 201, JSON.stringify(goal.body));
+    assert.equal(goal.body.extra.history[0].owner_quote, 'build it');
+    const gid = goal.body.id;
+    assertRefused(await call('POST', '/v1/leaders/jin/goals/jin/G1/change',
+      { title: 'Silent rename' }, { token: ADMIN, version: repo.getGoal('jin/G1').version }), 422, 'owner_quote_required', 'owner_quote');
+    rev = repo.revision;
+    assertRefused(await call('POST', '/v1/leaders/mara/goals/jin/G1/change',
+      { title: 'Hijack', owner_quote: 'rename it', source: 'owner' },
+      { token: ADMIN, version: repo.getGoal('jin/G1').version }), 404, 'not_found', 'id');
+    assert.equal(repo.revision, rev);
+    assert.equal(repo.getGoal('jin/G1').title, 'Jin goal');
+
+    // Quest links: goal must belong to the path leader; state immutable.
+    assertRefused(await call('POST', '/v1/leaders/mara/quests', { goal_id: 'jin/G1', title: 'Foreign quest' }),
+      422, 'invalid_quest', 'goal_id');
+    const quest = await call('POST', '/v1/leaders/mara/quests',
+      { goal_id: 'mara/G1', title: 'New quest', summary: 's', done_when: 'dw', by: '2026-03-01' });
+    assert.equal(quest.status, 201, JSON.stringify(quest.body));
+    const qid = quest.body.id;
+    const updated = await call('POST', `/v1/leaders/mara/quests/${qid}/update`,
+      { summary: null, done_when: 'new dw' }, { version: repo.getQuest(qid).version });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    assert.equal(updated.body.summary, null);
+    assertRefused(await call('POST', `/v1/leaders/mara/quests/${qid}/update`,
+      { state: 'done' }, { version: repo.getQuest(qid).version }), 422, 'immutable_field', 'state');
+
+    // Focus: owner words, diagnostics for closed/foreign quests, cap.
+    assertRefused(await call('PUT', '/v1/leaders/mara/focus', { focus: ['mara/G1/Q1'] }),
+      422, 'owner_quote_required', 'owner_quote');
+    const focus = await call('PUT', '/v1/leaders/mara/focus', {
+      focus: ['mara/G1/Q1', 'mara/G1/Q9', 'mara/G1/Q3'], owner_quote: 'focus here', source: 'owner',
+    });
+    assert.equal(focus.status, 200, JSON.stringify(focus.body));
+    assert.deepEqual(focus.body.focus, ['mara/G1/Q1']);
+    assert.deepEqual(new Set(focus.body.diagnostics.map((d) => d.code)), new Set(['invalid_quest', 'closed_quest']));
+    assert.equal(focus.body.history.at(-1).owner_quote, 'focus here');
+    assert.deepEqual(repo.getFocus('mara').focus, ['mara/G1/Q1']);
+    const board = await call('GET', '/v1/leaders/mara/board', null, { token: WRITE });
+    assert.equal(board.status, 200);
+    assert.equal(board.body.focus_diagnostics.length, 2);
+
+    // The routine creation path is exported for the routine port:
+    // same payload replays (200, created=false), different conflicts.
+    const clock = new FixedClock(CLOCK_ISO);
+    const body = { id: 'mara/RUX', form: 'routine', title: 'Exported routine work', quest: 'misc' };
+    const [s1, rec1, created1] = repo.atomic(() => insertRoutineObjective(repo, clock, 'mara', body, null));
+    assert.equal(s1, 201);
+    assert.equal(created1, true);
+    const [s2, rec2, created2] = repo.atomic(() => insertRoutineObjective(repo, clock, 'mara', body, null));
+    assert.equal(s2, 200);
+    assert.equal(created2, false);
+    assert.equal(rec2.id, rec1.id);
+    assert.equal(rec1.extra.create_hash.length, 64);
+    assert.throws(
+      () => repo.atomic(() => insertRoutineObjective(repo, clock, 'mara', { ...body, title: 'Other' }, null)),
+      (e) => e.status === 409 && e.code === 'payload_conflict' && e.field === 'id',
+    );
+    assert.equal(repo.getObjective('mara/RUX').title, 'Exported routine work');
+    void versionOf;
+  } finally { await svc.close(); }
+});

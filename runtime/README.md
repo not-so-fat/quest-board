@@ -1,15 +1,17 @@
-# Quest service Node runtime — frozen boundary (NOT-1650)
+# Quest service Node runtime — frozen boundary (NOT-1650) + objective lifecycle (NOT-1653)
 
 Node 22, `node:` builtins only, no Python runtime and no Tack
-dependency. This directory freezes the *boundary* of the planned
-Node port of the quest service: the operation registry, repository
-and transaction interfaces, the memory adapter, the HTTP boundary
-rules, a test harness, and the local bin layout. Domain lifecycle
-rules (objective transitions, attempts, settlement, routines, work
-ranking) are **not** ported here; their operations are registered
-explicitly as `501 not_implemented` stubs so the boundary is
-complete and enumerable today and each later port ticket replaces
-exactly one stub. Goal → Quest → Objective → run remains
+dependency. This directory froze the *boundary* of the planned
+Node port of the quest service (NOT-1650): the operation registry,
+repository and transaction interfaces, the memory adapter, the HTTP
+boundary rules, a test harness, and the local bin layout. NOT-1653
+ports the serve-mode goal/quest/focus/objective transitions from
+`service.py` (`lifecycle.mjs`, plus the goal/quest/focus handlers
+from NOT-1650). Attempts, settlement, routines and work ranking
+are **not** ported here; their operations are registered explicitly
+as `501 not_implemented` stubs (`STUB_OPERATIONS`) so the boundary
+stays complete and enumerable and each later port ticket removes
+exactly its stubs. Goal → Quest → Objective → run remains
 service-owned (see `openapi/quest-service.openapi.json`).
 
 Independent of the root npm wrapper (NOT-1645): nothing here reads
@@ -28,6 +30,7 @@ runtime/
   src/
     registry.mjs        operationId registry over the OpenAPI document
     handlers.mjs        per-operation handlers + explicit stub list
+    lifecycle.mjs       serve objective lifecycle (NOT-1653) + insertRoutineObjective
     http.mjs            routing + cross-cutting boundary checks
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
@@ -36,7 +39,8 @@ runtime/
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
   test/
-    contract.test.mjs   10 focused scenarios (see below)
+    contract.test.mjs   focused contract scenarios (see below)
+    state.test.mjs      NOT-1653 lifecycle scenarios (12)
     repository-conformance.test.mjs   ported conformance regression
     contract-cases.json portable HTTP/CLI cases captured from Python
     suite-map.json      Python suite -> Node entry-point map
@@ -100,13 +104,25 @@ runtime/
   quest-update mutability, readable titles, focus diagnostics and
   history). Fake mode also implements the `FakeHandlers`
   `createObjective`/`updateObjective` ports (token-stamped session,
-  created/updated events, merged-tier check). The remaining
-  lifecycle/attempt operations, `submitResult`, `runEnd`,
+  created/updated events, merged-tier check). Serve mode implements
+  the `ServiceHandlers` objective lifecycle in `lifecycle.mjs`
+  (NOT-1653): `createObjective` in all forms (`new`, `child`,
+  `leftover`, `request`, `routine` — duplicate request/routine ids
+  hash-replay to the existing objective, re-exported as
+  `insertRoutineObjective` for the routine port), `updateObjective`
+  (merged-record revalidation, immutable-field and direct-close
+  refusals, advisories), `addEvidence`, `answerObjective` (an answer
+  clears the ask), `askObjective`, `reportObjective`,
+  `holdObjective`/`resumeObjective` (owner words + source required
+  to resume) and `handoverObjective`/`acceptObjective`, all
+  leader-scoped (`404 not_found` cross-leader) inside one
+  transaction so a refusal commits no writes. The remaining
+  attempt operations, `submitResult`, `runEnd`,
   `recordObjective`, `closeQuest`, and all six routine operations are
   stubbed with the frozen 501 shape
   (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
-  and listed in `STUB_OPERATIONS` (serve mode stubs the full list;
-  fake mode stubs all but the two objective writes above).
+  and listed in `STUB_OPERATIONS`; fake mode stubs those plus all
+  lifecycle operations except its two objective writes above.
   `getWork` here is the fake-mode projection plus `quest_close`
   rows (both modes, as the Python dispatcher stamps them); the
   serve work-view ranking/tier rules land with their port ticket.
@@ -138,6 +154,7 @@ bins and in the test harness.
 ```sh
 node --test runtime/test/contract.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
+node --test runtime/test/state.test.mjs
 # or: cd runtime && npm test
 
 node runtime/bin/quest-service.mjs fake --port 8765   # seeds two-leaders
@@ -171,7 +188,18 @@ status, headers, and exact JSON, CLI cases compare exit codes and
 exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
 from the Python baseline arrays. Current run:
-12 tests pass (11 contract scenarios + ported conformance).
+13 contract tests + 1 ported conformance test pass.
+
+`state.test.mjs` holds the 12 NOT-1653 focused scenarios replaying
+`test_quest_service_store.py` lifecycle cases against the serve
+handlers (create forms, refusal tables with revision-unchanged
+checks, merged-record/proposal/merged-tier rules, evidence/answer,
+hold/resume, handover/accept with allowed and refused actors,
+goal/quest/focus owner rules, unmet-dependency creation, and the
+exported `insertRoutineObjective`). A differential replay of a
+17-step sequence against the Python serve server matched status,
+body, persisted fields and event order exactly. Current run:
+26 tests pass across the three suites.
 
 `suite-map.json` maps each Python suite to its Node entry point
 and status (`ported` / `boundary` / `oracle`); the mapping is

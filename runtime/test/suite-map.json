@@ -15,9 +15,9 @@
     },
     {
       "python": "tests/test_quest_service_store.py",
-      "node": "runtime/test/contract.test.mjs",
-      "status": "boundary",
-      "covers": "Atomic commit / injected-failure / ordered-events scenario over the memory adapter. The node:sqlite store port is a follow-up ticket; its suite maps there."
+      "node": "runtime/test/state.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1653: the LifecycleMixin cases (create forms, update/merged validation, evidence/answer/ask, hold/resume, handover/accept, goal/quest/focus owner rules) replay against the Node serve handlers in runtime/src/lifecycle.mjs. The SQLite-only classes (restart/backup/CLI serve) remain Python oracles until the node:sqlite adapter lands."
     },
     {
       "python": "tests/test_quest_service_settle.py",
