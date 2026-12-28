@@ -539,9 +539,12 @@ class ServeHandlers:
         elif obj.get("quest") and obj.get("quest") != "misc" and quest is None:
             block("invalid_quest", f"quest {obj.get('quest')} is missing")
         if goal_id:
+            # A no-goal reason makes a misc row import-valid; it does not
+            # establish membership of an active goal, so it never bypasses
+            # missing-goal eligibility (NOT-1622). The row stays visible
+            # (e.g. miscellaneous) with its reason preserved.
             if goal is None:
-                if not (obj.get("quest") == "misc" and obj.get("no_goal_reason")):
-                    block("invalid_quest", f"goal {goal_id} is missing")
+                block("invalid_quest", f"goal {goal_id} is missing")
             elif goal.get("state") != "active":
                 block("invalid_quest", f"goal {goal_id} is not active")
 
