@@ -377,7 +377,62 @@ test('10 terminal item close and shared releaseRunClaims free only the correct k
   } finally { await h.svc.close(); }
 });
 
-test('11 attempt transitions are scoped to the path leader: a foreign leader cannot fail Jin\'s attempt', async () => {
+test('11 automatic admission checks the requested body.key against live claims before writing', async () => {
+  const h = await setup();
+  try {
+    // Jin holds a live claim on 'shared' via a pending manual attempt.
+    h.addObj('jin/O1', {
+      session: JIN_SESS, raised_in: JIN_SESS, keys: ['shared'], title: 'Jin shared work',
+    });
+    const jinClaim = await h.claim('jin/O1', { leader: 'jin', token: 't-jin-write' });
+    assert.equal(jinClaim.status, 200, JSON.stringify(jinClaim.body));
+    const jinAttemptId = jinClaim.body.attempt_id;
+    assert.equal(h.repo.getClaim('shared').attempt_id, jinAttemptId);
+    // Mara's objective declares no keys, so evaluate() sees no conflict;
+    // her requested key must still be checked against Jin's live claim.
+    h.addObj('mara/O1', { keys: [], title: 'Mara no-key work' });
+    const res = await h.createAttempt('mara/O1', { body: { key: 'shared' } });
+    assert.equal(res.status, 409, JSON.stringify(res.body));
+    assert.equal(res.body.code, 'key_conflict');
+    assert.ok(res.body.message.includes('shared'), res.body.message);
+    assert.ok(res.body.message.includes('jin/O1'), res.body.message);
+    // Jin's claim and attempt are untouched; Mara wrote nothing.
+    const shared = h.repo.getClaim('shared');
+    assert.equal(shared.objective_id, 'jin/O1', 'live claim not replaced');
+    assert.equal(shared.attempt_id, jinAttemptId, 'live claim attempt not replaced');
+    assert.equal(h.repo.getAttempt(jinAttemptId).state, 'pending', 'Jin attempt still pending');
+    assert.equal(h.repo.getAttempt(jinAttemptId).leader, 'jin');
+    assert.equal(h.repo.listAttempts('mara/O1').length, 0, 'refused admission created no attempt');
+    assert.equal(
+      h.repo.listClaims().filter((c) => c.objective_id === 'mara/O1').length, 0,
+      'refused admission wrote no claims',
+    );
+    // Same refusal when the foreign key is held only as a live claim
+    // (holder's objective does not declare it in keys).
+    h.addObj('jin/O2', {
+      session: JIN_SESS, raised_in: JIN_SESS, keys: [], title: 'Jin claimed-only work',
+    });
+    const jin2 = await h.claim('jin/O2', {
+      leader: 'jin', token: 't-jin-write', body: { key: 'claimed-only' },
+    });
+    assert.equal(jin2.status, 200, JSON.stringify(jin2.body));
+    h.addObj('mara/O3', { keys: [], title: 'Mara claimed-only work' });
+    const res2 = await h.createAttempt('mara/O3', { body: { key: 'claimed-only' } });
+    assert.equal(res2.status, 409, JSON.stringify(res2.body));
+    assert.equal(res2.body.code, 'key_conflict');
+    assert.ok(res2.body.message.includes('jin/O2'), res2.body.message);
+    assert.equal(h.repo.getClaim('claimed-only').objective_id, 'jin/O2');
+    assert.equal(h.repo.listAttempts('mara/O3').length, 0);
+    // A requested key with no live claim still admits on the automatic path.
+    h.addObj('mara/O2', { keys: [], title: 'Mara free-key work' });
+    const ok = await h.createAttempt('mara/O2', { body: { key: 'free-key' } });
+    assert.equal(ok.status, 201, JSON.stringify(ok.body));
+    assert.equal(h.repo.getClaim('free-key').objective_id, 'mara/O2');
+    assert.equal(h.repo.getClaim('free-key').attempt_id, ok.body.id);
+  } finally { await h.svc.close(); }
+});
+
+test('12 attempt transitions are scoped to the path leader: a foreign leader cannot fail Jin\'s attempt', async () => {
   const h = await setup();
   try {
     h.addObj('jin/O1', {

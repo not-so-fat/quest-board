@@ -729,6 +729,39 @@ function updateClaimRuns(repo, attemptId, run) {
   }
 }
 
+// Refuse when any effective key (the objective's keys, or a caller-
+// requested body.key replacing them) is held by another open objective
+// or covered by another objective's active claim. evaluate() only sees
+// obj.keys, so automatic admission must re-check the keys it is about
+// to write — otherwise a requested key could upsert-replace a live
+// foreign claim while its attempt stays pending. All-or-none: every
+// key is checked before any claim is written.
+function assertKeysFree(repo, clock, obj, keys) {
+  if (!keys.length) return;
+  const fresh = buildContext(repo, clock);
+  const effective = new Set(keys);
+  for (const other of fresh.objectives) {
+    if (other.id === obj.id) continue;
+    if (['done', 'canceled'].includes(other.status)) continue;
+    const shared = [...effective].filter((k) => (other.keys ?? []).includes(k)).sort();
+    if (shared.length) {
+      throw new ApiError(409, 'key_conflict', `key ${shared[0]} held by ${other.id}`, 'key');
+    }
+  }
+  for (const k of effective) {
+    for (const claim of fresh.claims) {
+      if (claim.key !== k || claim.objective_id === obj.id) continue;
+      if (claimActive(fresh, claim)) {
+        throw new ApiError(
+          409, 'key_conflict',
+          `key ${k} is claimed by ${claim.objective_id} (leader ${claim.leader}, attempt ${claim.attempt_id})`,
+          'key',
+        );
+      }
+    }
+  }
+}
+
 function attemptOr404(repo, ctx) {
   const oid = ctx.params.id;
   const aid = ctx.params.aid;
@@ -879,8 +912,13 @@ export function createAttemptHandlers(repo, clock) {
 
     const requested = body.key;
     const keys = requested ? [requested] : [...(obj.keys ?? [])];
+    // Check the effective keys (requested body.key included) before
+    // writing any claim; re-checked inside the commit so a claim
+    // landing between the check and the write cannot be replaced.
+    assertKeysFree(repo, clock, obj, keys);
     const attemptExtra = body.runtime ? { runtime: body.runtime } : null;
     return repo.atomic(() => {
+      assertKeysFree(repo, clock, obj, keys);
       const attempt = createAttemptRecord(repo, clock, obj, 'automatic', body.run ?? null, attemptExtra);
       if (keys.length) takeClaims(repo, clock, obj, attempt, keys);
       appendAttemptEvent(repo, clock, leader, attempt, 'automatic', oid, keys);
