@@ -12,7 +12,8 @@ import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { ApiError } from './errors.mjs';
+import { loadState as loadStateImpl } from './fake.mjs';
+import { SchemaValidator } from './validation.mjs';
 import { FixedClock } from './clock.mjs';
 import { MemoryRepository } from './repository.mjs';
 import { HandlerRegistry, loadOpenApi } from './registry.mjs';
@@ -27,47 +28,15 @@ export const OPENAPI_PATH = resolve(REPO_ROOT, 'openapi/quest-service.openapi.js
 export const TWO_LEADERS_PATH = resolve(REPO_ROOT, 'tests/fixtures/quest-service/two-leaders.json');
 export const FIXED_NOW = '2026-01-15T12:00:00-08:00';
 
+// State loading lives in fake.mjs (shared with the /__fake/state
+// control); the harness supplies the FakeStateRequest validator so
+// seeding validates exactly like the Python fake, before clearing.
+const stateDoc = loadOpenApi(OPENAPI_PATH);
+const stateValidator = new SchemaValidator(stateDoc);
+const fakeStateSchema = stateDoc.components?.schemas?.FakeStateRequest ?? null;
+
 export function loadState(repo, state) {
-  repo.clear();
-  for (const tok of state.tokens ?? []) {
-    if (!tok.id || !tok.secret) {
-      throw new ApiError(400, 'validation_failed', 'invalid state at /tokens: token needs id and secret', '/tokens');
-    }
-    const rec = structuredClone(tok);
-    rec._secret = rec.secret;
-    delete rec.secret;
-    repo.putToken(rec);
-  }
-  for (const g of state.goals ?? []) repo.upsertGoal(structuredClone(g));
-  for (const q of state.quests ?? []) repo.upsertQuest(structuredClone(q));
-  for (const [leader, focus] of Object.entries(state.focus ?? {})) repo.setFocus(leader, focus);
-  for (const o of state.objectives ?? []) repo.upsertObjective(structuredClone(o));
-  for (const a of state.attempts ?? []) repo.upsertAttempt(structuredClone(a));
-  for (const c of state.claims ?? []) repo.upsertClaim(structuredClone(c));
-  for (const ev of state.evidence ?? []) repo.putObjectiveEvent(structuredClone(ev));
-  for (const s of state.signals ?? []) repo.putSignal(structuredClone(s));
-  for (const r of state.results ?? []) repo.putResult(structuredClone(r));
-  for (const imp of state.imports ?? []) repo.upsertImport(structuredClone(imp));
-  for (const r of state.routines ?? []) repo.upsertRoutine(structuredClone(r));
-  for (const f of state.routine_firings ?? []) repo.putRoutineFiring(structuredClone(f));
-  for (const e of state.events ?? []) repo.appendEvent(structuredClone(e));
-  for (const [leader, rec0] of Object.entries(state.auto_start ?? {})) {
-    const rec = structuredClone(rec0);
-    rec.leader ??= leader;
-    repo.putSetting('auto_start', leader, rec);
-  }
-  if (state.board) {
-    repo.putSetting('board', state.board.leader ?? '', structuredClone(state.board));
-  }
-  for (const [leader, b0] of Object.entries(state.boards ?? {})) {
-    const b = structuredClone(b0);
-    b.leader ??= leader;
-    repo.putSetting('board', leader, b);
-  }
-  if (state.work) {
-    repo.putSetting('work', state.work.leader ?? '', structuredClone(state.work));
-  }
-  return repo;
+  return loadStateImpl(repo, state, { validator: stateValidator, schema: fakeStateSchema });
 }
 
 export function loadFixtureFile(repo, path) {
@@ -79,7 +48,10 @@ export function makeService({ repo = new MemoryRepository(), clock = new FixedCl
   const registry = new HandlerRegistry(openapi);
   registerHandlers(registry, repo, clock, { mode });
   const server = createServiceServer({ repo, clock, registry, doc: openapi, mode });
-  return { repo, clock, registry, server, doc: openapi, mode };
+  return {
+    repo, clock, registry, server, doc: openapi, mode,
+    fakeControl: server.fakeControl, fakeRequests: server.fakeRequests, fakeScripts: server.fakeScripts,
+  };
 }
 
 export async function startService(options = {}) {
@@ -91,13 +63,17 @@ export async function startService(options = {}) {
     ...svc,
     port,
     baseUrl,
-    async request(method, path, { body = null, token = null, headers = {} } = {}) {
+    async request(method, path, { body = null, token = null, headers = {}, rawBody = null } = {}) {
       const h = { 'Content-Type': 'application/json', ...headers };
       if (token) h.Authorization = `Bearer ${token}`;
       const res = await fetch(`${baseUrl}${path}`, {
         method,
         headers: h,
+<<<<<<< HEAD
         body: body == null ? undefined : stringifyJson(body),
+=======
+        body: rawBody ?? (body == null ? undefined : JSON.stringify(body)),
+>>>>>>> origin/main
       });
       const text = await res.text();
       let json = null;
