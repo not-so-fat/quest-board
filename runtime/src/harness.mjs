@@ -12,7 +12,8 @@ import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { ApiError } from './errors.mjs';
+import { loadState as loadStateImpl } from './fake.mjs';
+import { SchemaValidator } from './validation.mjs';
 import { FixedClock } from './clock.mjs';
 import { MemoryRepository } from './repository.mjs';
 import { HandlerRegistry, loadOpenApi } from './registry.mjs';
@@ -29,6 +30,20 @@ export const OPENAPI_PATH = resolve(REPO_ROOT, 'openapi/quest-service.openapi.js
 export const TWO_LEADERS_PATH = resolve(REPO_ROOT, 'tests/fixtures/quest-service/two-leaders.json');
 export const FIXED_NOW = '2026-01-15T12:00:00-08:00';
 
+<<<<<<< HEAD
+=======
+// State loading lives in fake.mjs (shared with the /__fake/state
+// control); the harness supplies the FakeStateRequest validator so
+// seeding validates exactly like the Python fake, before clearing.
+const stateDoc = loadOpenApi(OPENAPI_PATH);
+const stateValidator = new SchemaValidator(stateDoc);
+const fakeStateSchema = stateDoc.components?.schemas?.FakeStateRequest ?? null;
+
+export function loadState(repo, state) {
+  return loadStateImpl(repo, state, { validator: stateValidator, schema: fakeStateSchema });
+}
+
+>>>>>>> origin/main
 export function loadFixtureFile(repo, path) {
   return loadState(repo, JSON.parse(readFileSync(path, 'utf8')));
 }
@@ -38,7 +53,10 @@ export function makeService({ repo = new MemoryRepository(), clock = new FixedCl
   const registry = new HandlerRegistry(openapi);
   registerHandlers(registry, repo, clock, { mode });
   const server = createServiceServer({ repo, clock, registry, doc: openapi, mode });
-  return { repo, clock, registry, server, doc: openapi, mode };
+  return {
+    repo, clock, registry, server, doc: openapi, mode,
+    fakeControl: server.fakeControl, fakeRequests: server.fakeRequests, fakeScripts: server.fakeScripts,
+  };
 }
 
 export async function startService(options = {}) {
@@ -50,13 +68,13 @@ export async function startService(options = {}) {
     ...svc,
     port,
     baseUrl,
-    async request(method, path, { body = null, token = null, headers = {} } = {}) {
+    async request(method, path, { body = null, token = null, headers = {}, rawBody = null } = {}) {
       const h = { 'Content-Type': 'application/json', ...headers };
       if (token) h.Authorization = `Bearer ${token}`;
       const res = await fetch(`${baseUrl}${path}`, {
         method,
         headers: h,
-        body: body == null ? undefined : JSON.stringify(body),
+        body: rawBody ?? (body == null ? undefined : JSON.stringify(body)),
       });
       const text = await res.text();
       let json = null;

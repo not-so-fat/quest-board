@@ -2,7 +2,8 @@
 // the cross-cutting rules, in the same order as http_api.py —
 // bearer auth + scopes, leader/run token binding, request/routine
 // form restriction, write-session requirement, body session
-// immutability, Idempotency-Key, per-entity If-Match, then the
+// immutability, Idempotency-Key, per-entity If-Match, request
+// validation, fake-mode scripted responses (fake.mjs), then the
 // operation handler from the registry, then OpenAPI response
 // validation (an invalid success body becomes 503 store_unavailable
 // before any idempotency store, as in Python). Error rendering and the
@@ -11,6 +12,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
+import { createFakeControl } from './fake.mjs';
 import { SchemaValidator } from './validation.mjs';
 import { loadState } from './state.mjs';
 
@@ -125,6 +127,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   }
   const routes = buildRoutes(doc);
   const validator = new SchemaValidator(doc);
+<<<<<<< HEAD
   // Fake-mode control state (port of the Python fake's
   // fake_requests / fake_scripts): recorded requests have their
   // Authorization header redacted, exactly as in Python.
@@ -222,6 +225,11 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
     }
     throw new ApiError(404, 'not_found', `no fake control route ${pathname}`, 'path');
   }
+=======
+  // /__fake/* controls + request recording (fake mode only; serve
+  // mode rejects every control call and records nothing).
+  const fake = createFakeControl({ repo, mode, routes, validator, doc });
+>>>>>>> origin/main
 
   function serveRoute(route, params, query, headers, body, method, pathname) {
     const auth = headers.authorization ?? '';
@@ -332,6 +340,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
+<<<<<<< HEAD
     // Scripted fake responses are taken after request validation
     // and before the handler, as in Python; a scripted success is
     // stored for idempotency replay like a handler success.
@@ -345,6 +354,22 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
           });
         }
         return [status, respBody, {}];
+=======
+    // Fake-mode scripted responses: taken after idempotency,
+    // If-Match and request validation, before the handler, exactly
+    // as in Python. A scripted success is stored for idempotency
+    // replay; the body was schema-validated when queued.
+    if (mode === 'fake') {
+      const scripted = fake.takeScript(route, pathname);
+      if (scripted) {
+        const [scriptedStatus, scriptedBody] = scripted;
+        if (scriptedStatus < 400 && idemScope) {
+          repo.putIdempotency(idemScope, {
+            hash: bodyHash, status: scriptedStatus, body: structuredClone(scriptedBody),
+          });
+        }
+        return [scriptedStatus, scriptedBody, {}];
+>>>>>>> origin/main
       }
     }
 
@@ -395,6 +420,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
+<<<<<<< HEAD
       let recordOpid = null;
       let recordBody = {};
       let recordQuery = {};
@@ -416,17 +442,48 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         recordHeaders = headers;
 
         let body = {};
+=======
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const pathname = url.pathname;
+      const query = {};
+      for (const [k, v] of url.searchParams.entries()) {
+        (query[k] ??= []).push(v);
+      }
+      const headers = {};
+      for (const [k, v] of Object.entries(req.headers)) headers[k.toLowerCase()] = v;
+      const method = req.method.toUpperCase();
+      let body = {};
+      let opid = null;
+      try {
+>>>>>>> origin/main
         const rawBody = Buffer.concat(chunks).toString('utf8');
         const hasBody = rawBody.length > 0;
-        if (method !== 'GET' || hasBody) {
-          if (hasBody) {
-            try {
-              const parsed = JSON.parse(rawBody);
-              body = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
-            } catch {
-              throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
-            }
+        const parseBody = () => {
+          if (!hasBody) return {};
+          try {
+            const parsed = JSON.parse(rawBody);
+            return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
+          } catch {
+            throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
           }
+        };
+
+        // Fake controls: dispatched before routing/auth, and a
+        // successful control call is never request-recorded (an
+        // ApiError refusal is, with the dispatch body still {} —
+        // Python parity). Serve mode rejects every control call
+        // before its body is read/parsed, as in Python
+        // (_fake_control checks mode before _read_body), so a
+        // malformed serve-mode body is 404, not 422.
+        if (pathname.startsWith('/__fake/')) {
+          const fakeBody = mode === 'fake' && ['PUT', 'POST', 'DELETE'].includes(method) ? parseBody() : {};
+          const [status, respBody] = fake.handle(method, pathname, fakeBody);
+          send(status, respBody);
+          return;
+        }
+
+        if (method !== 'GET' || hasBody) {
+          body = parseBody();
         }
         recordBody = body;
 
@@ -446,16 +503,36 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         if (!route) {
           throw new ApiError(404, 'not_found', `no route ${method} ${pathname}`, 'path');
         }
+<<<<<<< HEAD
         recordOpid = route.opid;
+=======
+        opid = route.opid;
+>>>>>>> origin/main
         for (const k of Object.keys(params)) {
           try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
         }
         const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname);
+<<<<<<< HEAD
         recordFakeRequest(method, pathname, query, headers, body, status, route.opid);
         send(status, status === 304 ? null : respBody, outHeaders);
       } catch (err) {
         if (err instanceof ApiError) {
           recordFakeRequest(recordMethod, recordPath, recordQuery, recordHeaders, recordBody, err.status, recordOpid);
+=======
+        // Python _dispatch records the response body for a
+        // successful GET and the (original) request body otherwise
+        // (`body if command == "GET" else _last_body`); refusals
+        // below record the request body.
+        fake.record({
+          method, path: pathname, query, headers,
+          body: method === 'GET' ? respBody : body,
+          status, operationId: opid,
+        });
+        send(status, status === 304 ? null : respBody, outHeaders);
+      } catch (err) {
+        if (err instanceof ApiError) {
+          fake.record({ method, path: pathname, query, headers, body, status: err.status, operationId: opid });
+>>>>>>> origin/main
           send(err.status, err.body());
         } else {
           recordFakeRequest(recordMethod, recordPath, recordQuery, recordHeaders, recordBody, 503, recordOpid);
@@ -470,10 +547,16 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   server.clock = clock;
   server.mode = mode;
   server.registry = registry;
+<<<<<<< HEAD
   server.fakeRequests = fakeRequests;
   server.fake_requests = fakeRequests;
   server.fakeScripts = fakeScripts;
   server.fake_scripts = fakeScripts;
+=======
+  server.fakeControl = fake;
+  server.fakeRequests = fake.requests;
+  server.fakeScripts = fake.scripts;
+>>>>>>> origin/main
   server.serveHandler = (opid) => registry.handler(opid);
   return server;
 }
