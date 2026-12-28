@@ -96,7 +96,10 @@ export async function startService(options = {}) {
       const res = await fetch(`${baseUrl}${path}`, {
         method,
         headers: h,
-        body: body == null ? undefined : JSON.stringify(body),
+        // A string body is sent verbatim (raw wire JSON), so tests can
+        // put literals like 1.0 on the wire that a JS object cannot
+        // distinguish from 1.
+        body: body == null ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
       });
       const text = await res.text();
       let json = null;

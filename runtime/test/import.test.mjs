@@ -10,9 +10,10 @@
 // its fixes and rejected rows, leave every read unchanged on abort,
 // and expose the valid batch atomically on activation.
 //
-// Budget: 9 focused scenarios, plus 2 repair-round regressions
-// (tests 10-11: a `__proto__` leader key and Python float formatting
-// in original_bytes). Run:
+// Budget: 9 focused scenarios, plus 3 repair-round regressions
+// (tests 10-12: a `__proto__` leader key, Python float formatting
+// in original_bytes, and integral-valued float preservation through
+// the HTTP parser). Run:
 //   node --test runtime/test/import.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -741,6 +742,50 @@ test('11 original_bytes matches Python json.dumps number formatting (repair)', a
     assert.ok(originalBytes.includes('"ratio": 1.5'), originalBytes);
     assert.ok(originalBytes.includes('"seq": 3'), originalBytes);
     assert.equal(originalBytes.includes('0.000001'), false, originalBytes);
+  } finally {
+    await svc.close();
+  }
+});
+
+test('12 integral-valued JSON floats keep Python type in original_bytes end to end (repair)', async () => {
+  // Python json.loads keeps 1.0 / -0.0 / 1e2 as floats and
+  // json.dumps(sort_keys=True) records 1.0 / -0.0 / 100.0, while a
+  // plain JS JSON.parse collapses all three to the integer-valued
+  // numbers 1 / -0 / 100. The literals must survive the HTTP parser
+  // (sent here as raw wire text, exactly as a legacy manifest file
+  // carries them) so the staged original_bytes store value is the
+  // Python one, on create and on update.
+  const rawPayload = (oid, score) => '{"leaders":{"mara":{'
+    + '"goals":[{"id":"mara/G5","title":"Imported goal","state":"active"}],'
+    + '"quests":[{"id":"mara/G5/Q1","goal_id":"mara/G5","title":"Imported quest","state":"active"}],'
+    + `"objectives":[{"id":"${oid}","leader":"mara","title":"Title for ${oid}",`
+    + '"owner":"leader:mara","goal_id":"mara/G5","quest":"mara/G5/Q1","session":"claude:s1",'
+    + `"legacy_score":${score},"neg_zero":-0.0,"exp_score":1e2,"seq":3}]}}}`;
+  const svc = await serveSeeded();
+  try {
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: `{"leader":"mara","payload":${rawPayload('mara/O61', '1.0')}}`, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    let originalBytes = created.body.extra.original_bytes;
+    assert.ok(originalBytes.includes('"legacy_score": 1.0'), originalBytes);
+    assert.ok(originalBytes.includes('"neg_zero": -0.0'), originalBytes);
+    assert.ok(originalBytes.includes('"exp_score": 100.0'), originalBytes);
+    assert.ok(originalBytes.includes('"seq": 3'), originalBytes);
+    assert.equal(originalBytes.includes('"legacy_score": 1,'), false, originalBytes);
+    assert.equal(originalBytes.includes('"neg_zero": 0,'), false, originalBytes);
+    assert.equal(originalBytes.includes('"exp_score": 100,'), false, originalBytes);
+
+    const updated = await call(svc, 'PUT', `/v1/imports/${created.body.id}`, {
+      body: `{"payload":${rawPayload('mara/O62', '2.0')}}`,
+      token: ADMIN, version: created.body.version,
+    });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    originalBytes = updated.body.extra.original_bytes;
+    assert.ok(originalBytes.includes('"legacy_score": 2.0'), originalBytes);
+    assert.ok(originalBytes.includes('"neg_zero": -0.0'), originalBytes);
+    assert.ok(originalBytes.includes('"exp_score": 100.0'), originalBytes);
+    assert.ok(originalBytes.includes('"seq": 3'), originalBytes);
   } finally {
     await svc.close();
   }
