@@ -237,6 +237,25 @@ export function floatPathsFromJsonText(text) {
   return paths;
 }
 
+// Python's sort_keys orders strings by Unicode code point, while
+// JavaScript's default sort orders UTF-16 code units: U+E000 must
+// come before U+10000, even though the latter's surrogate pair
+// starts at U+D800. Iterating a string yields code points (lone
+// surrogates as single units, matching Python's escaped forms).
+export function compareCodePoints(a, b) {
+  const ia = a[Symbol.iterator]();
+  const ib = b[Symbol.iterator]();
+  for (;;) {
+    const na = ia.next();
+    const nb = ib.next();
+    if (na.done) return nb.done ? 0 : -1;
+    if (nb.done) return 1;
+    const ca = na.value.codePointAt(0);
+    const cb = nb.value.codePointAt(0);
+    if (ca !== cb) return ca - cb;
+  }
+}
+
 // Canonical JSON for the create_hash stamp. `floatPaths` (from
 // floatPathsFromJsonText) marks wire-float numbers. Without it
 // (a direct in-memory caller) a number renders as JSON.stringify
@@ -263,7 +282,7 @@ export function canonicalJson(value, floatPaths = null, path = []) {
   }
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (Array.isArray(value)) return `[${value.map((v, idx) => canonicalJson(v, floatPaths, [...path, idx])).join(', ')}]`;
-  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
+  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort(compareCodePoints);
   return `{${keys.map((k) => `${pyJsonString(k)}: ${canonicalJson(value[k], floatPaths, [...path, k])}`).join(', ')}}`;
 }
 
@@ -322,7 +341,13 @@ function clean(rec) {
   if (rec == null) return rec;
   const out = {};
   for (const [k, v] of Object.entries(structuredClone(rec))) {
-    if (!k.startsWith('_')) out[k] = v;
+    if (!k.startsWith('_')) {
+      // defineProperty, not assignment, so a "__proto__" key stays
+      // an ordinary own data property in the response.
+      Object.defineProperty(out, k, {
+        value: v, enumerable: true, configurable: true, writable: true,
+      });
+    }
   }
   return out;
 }
