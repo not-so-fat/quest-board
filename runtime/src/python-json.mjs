@@ -68,16 +68,11 @@ export class PythonObject {
 }
 
 function assignDataProperty(target, key, value) {
-  // A "__proto__" key must stay an own property, as in JSON.parse
-  // output and Python dicts alike; a plain assignment would
-  // retarget the prototype and silently drop the entry.
-  if (key === '__proto__') {
-    Object.defineProperty(target, key, {
-      value, writable: true, enumerable: true, configurable: true,
-    });
-  } else {
-    target[key] = value;
-  }
+  // JSON keys are own data properties even when a prototype supplies
+  // a setter (__proto__) or a read-only getter (PythonObject.entries).
+  Object.defineProperty(target, key, {
+    value, writable: true, enumerable: true, configurable: true,
+  });
 }
 
 // Entries of a PythonObject or plain object, in wire/insertion

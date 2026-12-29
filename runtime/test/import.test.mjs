@@ -835,8 +835,9 @@ test('13 integral floats and big ints survive typed-object harness bodies and th
     + '"quests":[{"id":"mara/G5/Q1","goal_id":"mara/G5","title":"Imported quest","state":"active"}],'
     + `"objectives":[{"id":"${oid}","leader":"mara","title":"Title for ${oid}",`
     + '"owner":"leader:mara","goal_id":"mara/G5","quest":"mara/G5/Q1","session":"claude:s1",'
-    + `"legacy_score":${score},"neg_zero":-0.0,"exp_score":1e2,"seq":3,"big_seq":9007199254740993}]}}}`;
+    + `"entries":[],"legacy_score":${score},"neg_zero":-0.0,"exp_score":1e2,"seq":3,"big_seq":9007199254740993}]}}}`;
   const assertOriginalBytes = (originalBytes, score) => {
+    assert.ok(originalBytes.includes('"entries": []'), originalBytes);
     assert.ok(originalBytes.includes(`"legacy_score": ${score}`), originalBytes);
     assert.ok(originalBytes.includes('"neg_zero": -0.0'), originalBytes);
     assert.ok(originalBytes.includes('"exp_score": 100.0'), originalBytes);
