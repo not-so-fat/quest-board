@@ -36,8 +36,12 @@ const str = (v) => (typeof v === 'string' ? v.trim() : '');
 const RAW_ID = String.raw`(?:\b[A-Z]{2,}-\d+\b|\br?run-[0-9A-Za-z-]{6,}|#\d+\b|\b[0-9a-f]{7,40}\b|\b(?:claude|codex|orca)(?:-rc)?:[0-9a-f-]{8,})`;
 const RAW_PAREN = new RegExp(String.raw`\s*\((?=[^()]*${RAW_ID})[^()]*\)`, 'g');
 const RAW_LEAD = /^(?:[A-Z]{2,}-\d+(?:\/\d+)*[:,]?\s+)+/;
-export function readable(text) {
+function cleanLabel(text) {
   const t = str(text).replace(RAW_PAREN, '').replace(RAW_LEAD, '').replace(/\s{2,}/g, ' ').trim();
+  return t || str(text);
+}
+export function readable(text) {
+  const t = cleanLabel(text);
   return t ? t[0].toUpperCase() + t.slice(1) : str(text);
 }
 const rev = (o) => Number(o && o.revision) || 0;
@@ -75,7 +79,7 @@ function workerOf(o, owner) {
 function task(o, owner) {
   return {
     id: String(o.id),
-    label: readable(str(o.label) || str(o.title)),
+    label: cleanLabel(str(o.label) || str(o.title)),
     ask: isAsk(o) ? str(o.ask) : '',
     live: isLive(o),
     planned: isPlanned(o),
