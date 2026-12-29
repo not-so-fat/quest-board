@@ -36,7 +36,13 @@ tree_of() {
   gh api "repos/$REPO/commits/$1" 2>/dev/null | python3 -I -c '
 import json, sys
 try:
-    print(json.load(sys.stdin)["commit"]["tree"]["sha"])
+    commit = json.load(sys.stdin)
+    # An identical tree cannot prove that the reviewed SHA and metadata
+    # counts match the history after merge. Recheck a changed review.
+    files = commit["files"]
+    if len(files) >= 300 or any(f["filename"] == "docs/SECURITY-REVIEW.md" for f in files):
+        sys.exit(0)
+    print(commit["commit"]["tree"]["sha"])
 except Exception:
     print("")
 '
