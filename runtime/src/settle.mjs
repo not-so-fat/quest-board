@@ -12,8 +12,6 @@
 // NOT-1656 primitive.
 
 import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { ApiError } from './errors.mjs';
 import { ptDateOfTimestamp } from './clock.mjs';
 import { releaseRunClaims } from './attempt.mjs';
@@ -21,11 +19,12 @@ import { SchemaValidator, pyRepr } from './validation.mjs';
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
 import { stringifyPreservingPythonFloats } from './python-json.mjs';
 
-const here = dirname(fileURLToPath(import.meta.url));
+import { RESULT_SCHEMA_PATH } from './paths.mjs';
+
 let RESULT_SCHEMA = {};
 try {
   RESULT_SCHEMA = JSON.parse(
-    readFileSync(resolve(here, '../../schema/agent-result-1.schema.json'), 'utf8'),
+    readFileSync(RESULT_SCHEMA_PATH, 'utf8'),
   );
 } catch {
   RESULT_SCHEMA = {};

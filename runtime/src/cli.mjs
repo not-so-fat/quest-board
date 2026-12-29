@@ -12,8 +12,6 @@
 // validation.py. All HTTP goes through QuestClient (client.mjs).
 
 import { readFileSync } from 'node:fs';
-import { resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { QuestApiError, QuestClient, QuestTransportError } from './client.mjs';
 import { SchemaValidator } from './validation.mjs';
 import {
@@ -21,8 +19,8 @@ import {
   PythonObject, pythonJsonDumps, setObjectValue,
 } from './python-json.mjs';
 
-const here = dirname(fileURLToPath(import.meta.url));
-export const RESULT_SCHEMA_PATH = resolve(here, '../../schema/agent-result-1.schema.json');
+import { RESULT_SCHEMA_PATH } from './paths.mjs';
+export { RESULT_SCHEMA_PATH };
 
 export const GROUPS = {
   goals: ['list', 'create', 'change'],
