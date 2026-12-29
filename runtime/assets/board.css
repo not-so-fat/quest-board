@@ -95,6 +95,8 @@ h1 {
 }
 @media (max-width: 480px) {
   .board { padding: 0.75rem 0.85rem 2.5rem; }
+  .topbar { flex-direction: column; }
+  .needs-you { align-self: flex-end; }
   h1 { font-size: 1.6rem; }
   .objective-title { font-size: 1rem; }
 }
