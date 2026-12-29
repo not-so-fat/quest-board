@@ -7347,7 +7347,7 @@
             }
           }
         },
-        "description": "Pre-resume grading of one interrupted (lost, failed or capped) attempt, keyed by objective and attempt. Reuses done-check grading semantics without requiring a successful run result and without settlement side effects beyond the single durable grade: a pass closes the objective done with check evidence; an unmet, unavailable or invalid check lands in review with an explicit review reason. Grading the same attempt again replays the stored grade (replayed=true) with no new evidence, no new attempt and no further status change. A superseded (non-latest) attempt is refused 409 not_latest_attempt; Dealer-linked objectives are graded from merge evidence alone, never from probes or a run result."
+        "description": "Pre-resume grading of one interrupted (lost, failed or capped) attempt, keyed by objective and attempt. Reuses done-check grading semantics without requiring a successful run result and without settlement side effects beyond the single durable grade: a pass closes the objective done with check evidence; an unmet, unavailable or invalid check lands in review with an explicit review reason. Grading the same latest attempt again replays the stored grade (replayed=true) with no new evidence, no new attempt and no further status change; the latest-attempt check runs before any replay, so a superseded (non-latest) attempt is refused 409 not_latest_attempt even when a grade is already stored for it; Dealer-linked objectives are graded from merge evidence alone, never from probes or a run result."
       }
     },
     "/v1/leaders/{l}/objectives/{id}/run-end": {

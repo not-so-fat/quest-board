@@ -10,6 +10,7 @@
 // grade-interrupted yet), not by a missing-module error.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -119,11 +120,42 @@ test('1 kill after the fixture effect lands: grade twice, one pass with check ev
       key: 'key-1', leader: 'mara', objective_id: 'mara/O1',
       attempt_id: 'mara/O1/A1', run: 'run-1', version: 1,
     });
-    // The fixture effect lands (the probe observation), then the
-    // run is killed: run-end lost, and no result was ever stored.
+    // Start the fixture run as a real process: it lands its effect
+    // (writes the output file a file-tier check probes) and then
+    // stays alive. Only once the effect is observably on disk do we
+    // kill the process (SIGKILL, so no result can be posted) and
+    // wait for its exit. The supervisor then reports the run lost;
+    // no result was ever stored. The probe below is taken from the
+    // post-kill filesystem, not from the fixture's own claim.
     const effect = join(dir, 'fixture-output.txt');
-    writeFileSync(effect, 'effect landed\n');
+    const fixtureScript = join(dir, 'fixture-runner.mjs');
+    writeFileSync(fixtureScript,
+      "import { writeFileSync } from 'node:fs';\n"
+      + "writeFileSync(process.argv[2], 'effect landed\\n');\n"
+      + 'setInterval(() => {}, 1000);\n');
+    const fixture = spawn(process.execPath, [fixtureScript, effect], { stdio: 'ignore' });
+    assert.ok(Number.isInteger(fixture.pid) && fixture.pid > 0, 'fixture run started');
+    try {
+      const deadline = Date.now() + 5000;
+      while (!existsSync(effect)) {
+        assert.equal(fixture.exitCode, null, 'fixture run exited before its effect landed');
+        assert.ok(Date.now() < deadline, 'fixture effect never landed');
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => { setTimeout(resolve, 20); });
+      }
+      fixture.kill('SIGKILL');
+      const [code, signal] = await new Promise((resolve) => {
+        fixture.once('exit', (c, s) => resolve([c, s]));
+      });
+      assert.equal(signal, 'SIGKILL', `fixture run killed after its effect landed (exit code ${code})`);
+      assert.equal(fixture.exitCode, null);
+      assert.ok(fixture.signalCode === 'SIGKILL' || signal === 'SIGKILL');
+    } catch (err) {
+      if (fixture.exitCode === null && fixture.signalCode === null) fixture.kill('SIGKILL');
+      throw err;
+    }
     const probes = [{ file_exists: existsSync(effect) }];
+    assert.deepEqual(probes, [{ file_exists: true }], 'effect survived the kill');
     const lost = await h.postObj('mara/O1', 'run-end', { run: 'run-1', state: 'lost', node: 'node-a' });
     assert.equal(lost.status, 200, JSON.stringify(lost.body));
     assert.equal(lost.body.status, 'review');
@@ -279,6 +311,37 @@ test('4 stale attempts refuse without mutation: superseded attempt and stale If-
     assert.equal(foreign.status, 404, JSON.stringify(foreign.body));
     assert.deepEqual(h.repo.getObjective('mara/O1'), before);
     assert.deepEqual(h.attemptsOf(), ['mara/O1/A1', 'mara/O1/A2'], 'no new attempt from refusals');
+
+    // A stored grade does not rescue a superseded attempt: grade A1
+    // (an unmet review), supersede it with a newer attempt A2, then
+    // grading A1 again must be the stale 409 — not a 200 replay of
+    // the prior grade — and must mutate nothing.
+    h.repo.upsertObjective(objective('mara/O9', {
+      done_tier: 'file', done_check: 'fixture output file exists',
+    }));
+    h.repo.upsertAttempt(mkAttempt('mara/O9/A1', 'run-9a', { state: 'failed' }));
+    const graded = await h.grade('mara/O9/A1', { probes: [{ file_exists: false }] }, { oid: 'mara/O9' });
+    assert.equal(graded.status, 200, JSON.stringify(graded.body));
+    assert.equal(graded.body.grade.state, 'unmet');
+    assert.equal(graded.body.outcome, 'review');
+    assert.equal(graded.body.replayed, false);
+    const afterGrade = structuredClone(h.repo.getObjective('mara/O9'));
+    const evidenceAfterGrade = h.evidence('mara/O9');
+    h.repo.upsertAttempt(mkAttempt('mara/O9/A2', 'run-9b', { state: 'failed' }));
+    const supersededReplay = await h.grade('mara/O9/A1', { probes: [{ file_exists: true }] }, { oid: 'mara/O9' });
+    assert.equal(supersededReplay.status, 409, JSON.stringify(supersededReplay.body));
+    assert.equal(supersededReplay.body.code, 'not_latest_attempt');
+    assert.equal(supersededReplay.body.field, 'aid');
+    assert.deepEqual(h.repo.getObjective('mara/O9'), afterGrade,
+      'grading a superseded attempt with a stored grade mutates nothing');
+    assert.deepEqual(h.evidence('mara/O9'), evidenceAfterGrade);
+    assert.deepEqual(Object.keys(h.interruptedGrades('mara/O9')), ['mara/O9/A1'],
+      'the durable grade record stays, but is not replayed');
+    assert.deepEqual(h.attemptsOf('mara/O9'), ['mara/O9/A1', 'mara/O9/A2']);
+    // The newer attempt stays gradeable.
+    const latest = await h.grade('mara/O9/A2', { probes: [{ file_exists: true }] }, { oid: 'mara/O9' });
+    assert.equal(latest.status, 200, JSON.stringify(latest.body));
+    assert.equal(latest.body.grade.state, 'pass');
   } finally { await h.svc.close(); }
 });
 

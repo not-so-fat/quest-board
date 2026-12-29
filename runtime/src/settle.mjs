@@ -640,8 +640,10 @@ export function createSettleHandlers(repo, clock) {
   // other grade lands in review with an explicit review reason.
   // The grade is durable exactly once per attempt: replaying
   // returns the stored grade (replayed) with no new evidence, no
-  // new attempt and no further status change. A superseded attempt
-  // is refused 409 not_latest_attempt and mutates nothing.
+  // new attempt and no further status change. The latest-attempt
+  // check runs first, so a superseded attempt is refused 409
+  // not_latest_attempt — never a replay of its stored grade — and
+  // mutates nothing.
   function gradeInterruptedAttempt(ctx) {
     return repo.atomic(() => {
       const obj = objectiveOr404(repo, ctx.params.id);
@@ -655,16 +657,16 @@ export function createSettleHandlers(repo, clock) {
         || (leader && attempt.leader !== leader)) {
         throw err(404, 'not_found', `attempt ${pyFmt(aid)} not found`, 'aid');
       }
+      const attempts = repo.listAttempts(obj.id);
+      if (!attempts.length || attempts[attempts.length - 1].id !== aid) {
+        throw err(409, 'not_latest_attempt',
+          `attempt ${aid} is not the latest attempt of ${obj.id}`, 'aid');
+      }
       const priorGrades = obj.extra?.interrupted_grades ?? {};
       if (Object.hasOwn(priorGrades, aid)) {
         const out = structuredClone(priorGrades[aid]);
         out.replayed = true;
         return [200, out, {}];
-      }
-      const attempts = repo.listAttempts(obj.id);
-      if (!attempts.length || attempts[attempts.length - 1].id !== aid) {
-        throw err(409, 'not_latest_attempt',
-          `attempt ${aid} is not the latest attempt of ${obj.id}`, 'aid');
       }
       const state = attempt.state ?? null;
       if (!INTERRUPTED_ATTEMPT_STATES.has(state)) {

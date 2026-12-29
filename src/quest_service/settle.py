@@ -641,8 +641,10 @@ class ServiceHandlers:
         explicit review reason. The grade is durable exactly once
         per attempt: replaying returns the stored grade
         (``replayed``) with no new evidence, no new attempt and no
-        further status change. A superseded attempt is refused
-        409 ``not_latest_attempt`` and mutates nothing."""
+        further status change. The latest-attempt check runs first,
+        so a superseded attempt is refused 409
+        ``not_latest_attempt`` — never a replay of its stored
+        grade — and mutates nothing."""
         repo, clock = self.repo, self.clock
         with repo.atomic():
             obj = _objective_or_404(repo, ctx["params"]["id"])
@@ -656,17 +658,18 @@ class ServiceHandlers:
                     or (leader and attempt.get("leader") != leader):
                 raise ApiError(404, "not_found", f"attempt {aid} not found", "aid")
 
+            attempts = _attempts_for(repo, obj["id"])
+            if not attempts or attempts[-1].get("id") != aid:
+                raise ApiError(409, "not_latest_attempt",
+                               f"attempt {aid} is not the latest attempt of {obj['id']}",
+                               "aid")
+
             prior = (_extra(obj).get("interrupted_grades") or {}).get(aid)
             if prior is not None:
                 out = copy.deepcopy(prior)
                 out["replayed"] = True
                 return 200, out, {}
 
-            attempts = _attempts_for(repo, obj["id"])
-            if not attempts or attempts[-1].get("id") != aid:
-                raise ApiError(409, "not_latest_attempt",
-                               f"attempt {aid} is not the latest attempt of {obj['id']}",
-                               "aid")
             state = attempt.get("state")
             if state not in INTERRUPTED_ATTEMPT_STATES:
                 raise ApiError(422, "validation_failed",

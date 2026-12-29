@@ -53,7 +53,7 @@
       "python": "src/quest_service/settle.py gradeInterruptedAttempt (NOT-1678)",
       "node": "runtime/test/interrupted-grade.test.mjs",
       "status": "ported",
-      "covers": "NOT-1678: gradeInterruptedAttempt keyed by objective + attempt over HTTP in serve mode: lost run killed after its fixture effect lands grades pass twice as one durable grade with check evidence (no duplicated settlement, no new attempt); failed and capped attempts and unmet/unavailable/missing checks land in review with explicit reasons and no false success; superseded attempts (409 not_latest_attempt), stale If-Match (412) and unauthorized scopes (401/403) mutate nothing; Dealer-linked objectives grade from merge evidence alone, never from probes. The Python handler in settle.py is the shared-rules original wired through FakeHandlers and the serve dispatcher."
+      "covers": "NOT-1678: gradeInterruptedAttempt keyed by objective + attempt over HTTP in serve mode: lost run killed after its fixture effect lands grades pass twice as one durable grade with check evidence (no duplicated settlement, no new attempt); failed and capped attempts and unmet/unavailable/missing checks land in review with explicit reasons and no false success; superseded attempts (409 not_latest_attempt, checked before any stored-grade replay so a graded-then-superseded attempt is refused, not replayed), stale If-Match (412) and unauthorized scopes (401/403) mutate nothing; Dealer-linked objectives grade from merge evidence alone, never from probes. The Python handler in settle.py is the shared-rules original wired through FakeHandlers and the serve dispatcher."
     },
     {
       "python": "tests/test_work_view.py",
