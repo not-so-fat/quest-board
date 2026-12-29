@@ -3043,6 +3043,18 @@
             "title": "QS12 valid naive datetime",
             "goal_id": "mara/G1",
             "done_when": "q12 done"
+          },
+          {
+            "id": "mara/G1/QS13",
+            "title": "QS13 malformed zoned update",
+            "goal_id": "mara/G1",
+            "done_when": "q13 done"
+          },
+          {
+            "id": "mara/G1/QS14",
+            "title": "QS14 malformed zoned imported update",
+            "goal_id": "mara/G1",
+            "done_when": "q14 done"
           }
         ],
         "objectives": [
@@ -3148,6 +3160,24 @@
             "goal_id": "mara/G1",
             "quest": "mara/G1/QS12",
             "updated_at": "2026-12-01T12:00:00"
+          },
+          {
+            "id": "mara/malformed-zoned-13",
+            "title": "malformed zoned update suppresses despite overdue check",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS13",
+            "check_by": "2026-12-01",
+            "updated_at": "2026-02-30T12:00:00-08:00"
+          },
+          {
+            "id": "mara/malformed-zoned-14",
+            "title": "malformed zoned imported update suppresses despite overdue check",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS14",
+            "check_by": "2026-12-01",
+            "extra": {
+              "updated_at": "2026-04-31T12:00:00Z"
+            }
           }
         ]
       },
