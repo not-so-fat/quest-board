@@ -1116,3 +1116,143 @@ test('18 direct handler new/child/leftover/update surfaces persist exact big int
   assert.equal(repo.getObjective(rec1.id).extra.effort, 9007199254740993n);
   assert.equal(repo.getObjective(rec1.id).extra.meta.score, -9007199254740993n);
 });
+
+test('19 canonical keys sort by Unicode code point (Python sort_keys), request and routine replay', async () => {
+  const { svc, repo, fresh } = await serve();
+  try {
+    // Python json.dumps(..., sort_keys=True) orders strings by code
+    // point: U+E000 (57344) before U+10000 (65536). JavaScript's
+    // default sort orders UTF-16 code units, where the surrogate
+    // pair for U+10000 starts at U+D800 and would come first.
+    assert.equal(
+      canonicalJson(parseJsonText('{"meta":{"\ue000":3,"\u{10000}":4}}')),
+      '{"meta": {"\\ue000": 3, "\\ud800\\udc00": 4}}',
+    );
+    // Python fixtures: json.dumps(body, sort_keys=True) + sha256.
+    const pyRequestHash = '342d51c662f645dc4055b234d065572f3836ce170c7f6e6e3b5c57199b03f310';
+    const pyRoutineHash = '0e564701c4cd7f5670fe71faf6a9231782e8a288ef3cfe9bfa6dd56a05267f69';
+    assert.equal(
+      sha256Hex('{"form": "request", "id": "mara/RU1", "quest": "misc", "title": "Unicode keys request", "\\ue000": 1, "\\ud800\\udc00": 2}'),
+      pyRequestHash,
+    );
+    // Objectives as the Python service would have stamped them.
+    fresh('mara/RU1', { form: 'request', quest: 'misc', extra: { create_hash: pyRequestHash } });
+    fresh('mara/RU2', { form: 'routine', quest: 'misc', extra: { create_hash: pyRoutineHash } });
+
+    const rawPost = async (raw, key) => {
+      const res = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json', Authorization: `Bearer ${REQUEST}`,
+          'Idempotency-Key': key,
+        },
+        body: raw,
+      });
+      return { status: res.status, body: await res.json() };
+    };
+    const rev = repo.revision;
+    const replay = await rawPost(
+      '{"id":"mara/RU1","form":"request","title":"Unicode keys request","quest":"misc","\ue000":1,"\u{10000}":2}',
+      'ru1',
+    );
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(replay.body.id, 'mara/RU1');
+    assert.equal(repo.revision, rev);
+
+    // A fresh Node creation stamps the Python (code-point) hash.
+    const created = await rawPost(
+      '{"id":"mara/RU3","form":"request","title":"Unicode keys request","quest":"misc","\ue000":1,"\u{10000}":2}',
+      'ru3',
+    );
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.equal(repo.getObjective('mara/RU3').extra.create_hash,
+      sha256Hex('{"form": "request", "id": "mara/RU3", "quest": "misc", "title": "Unicode keys request", "\\ue000": 1, "\\ud800\\udc00": 2}'));
+    assert.equal(repo.getObjective('mara/RU3').extra['\ue000'], 1);
+    assert.equal(repo.getObjective('mara/RU3').extra['\u{10000}'], 2);
+
+    // The routine surface replays a Python-stamped hash too, nested
+    // supplementary keys included, instead of answering 409.
+    const clock = new FixedClock(CLOCK_ISO);
+    const routineBody = parseJsonText(
+      '{"id":"mara/RU2","form":"routine","title":"Unicode routine","quest":"misc","meta":{"\ue000":3,"\u{10000}":4},"\ue000":1,"\u{10000}":2}',
+    );
+    const [status, , createdFlag] = repo.atomic(
+      () => insertRoutineObjective(repo, clock, 'mara', routineBody, null),
+    );
+    assert.equal(status, 200);
+    assert.equal(createdFlag, false);
+  } finally {
+    await svc.close();
+  }
+});
+
+test('20 objective creation preserves a __proto__ extra key as own data, prototype unchanged', async () => {
+  const { svc, repo } = await serve();
+  try {
+    const rawPost = async (raw, key) => {
+      const res = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json', Authorization: `Bearer ${REQUEST}`,
+          'Idempotency-Key': key,
+        },
+        body: raw,
+      });
+      const text = await res.text();
+      return { status: res.status, body: text ? JSON.parse(text) : null, text };
+    };
+    const raw = '{"id":"mara/RP1","form":"request","title":"Proto key request","quest":"misc","__proto__":{"polluted":"yes"}}';
+    const created = await rawPost(raw, 'rp1');
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    // Response carries the key as data, verbatim.
+    assert.ok(created.text.includes('"__proto__":{"polluted":"yes"}'), created.text);
+    assert.equal(Object.getPrototypeOf(created.body.extra), Object.prototype);
+    assert.equal({}.polluted, undefined);
+
+    // Persisted record: own data property, prototype untouched.
+    const stored = repo.getObjective('mara/RP1');
+    assert.ok(Object.prototype.hasOwnProperty.call(stored.extra, '__proto__'));
+    assert.deepEqual(stored.extra['__proto__'], { polluted: 'yes' });
+    assert.equal(Object.getPrototypeOf(stored.extra), Object.prototype);
+    assert.equal(Object.getPrototypeOf(stored), Object.prototype);
+    assert.equal({}.polluted, undefined);
+
+    // Replay of the same payload finds the same record (the hash
+    // includes the key) and still carries it.
+    const replay = await rawPost(raw, 'rp1-replay');
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.ok(Object.prototype.hasOwnProperty.call(replay.body.extra, '__proto__'));
+
+    // The SQLite store round-trips it as own data too.
+    const dbDir = mkdtempSync(join(tmpdir(), 'quest-proto-'));
+    try {
+      const dbPath = join(dbDir, 'store.db');
+      const direct = new SqliteRepository(dbPath);
+      direct.upsertObjective(stored);
+      direct.close();
+      const reopened = new SqliteRepository(dbPath);
+      const round = reopened.getObjective('mara/RP1');
+      assert.ok(Object.prototype.hasOwnProperty.call(round.extra, '__proto__'));
+      assert.deepEqual(round.extra['__proto__'], { polluted: 'yes' });
+      assert.equal(Object.getPrototypeOf(round.extra), Object.prototype);
+      reopened.close();
+    } finally { rmSync(dbDir, { recursive: true, force: true }); }
+    assert.equal({}.polluted, undefined);
+
+    // The same merge path on update preserves a replacement value.
+    const handlers = createServeLifecycleHandlers(repo, new FixedClock(CLOCK_ISO));
+    const [updStatus, updated] = handlers.updateObjective({
+      params: { l: 'mara', id: 'mara/RP1' }, query: {}, headers: {},
+      body: parseJsonText('{"__proto__":{"polluted":"updated"}}'),
+      token: { session: 'claude:s3', scopes: ['write:mara'] },
+    });
+    assert.equal(updStatus, 200);
+    assert.ok(Object.prototype.hasOwnProperty.call(updated.extra, '__proto__'));
+    assert.deepEqual(updated.extra['__proto__'], { polluted: 'updated' });
+    assert.equal(Object.getPrototypeOf(updated.extra), Object.prototype);
+    assert.deepEqual(repo.getObjective('mara/RP1').extra['__proto__'], { polluted: 'updated' });
+    assert.equal({}.polluted, undefined);
+  } finally {
+    await svc.close();
+  }
+});
