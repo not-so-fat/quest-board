@@ -143,6 +143,7 @@ const clock = new PTClock();
 const mode = command === 'serve' ? 'serve' : 'fake';
 const { server, registry } = makeService({ repo, clock, mode });
 registry.assertComplete();
+server.warmReads();
 // In-process routine ticker (serve only, as in cli.py): a positive
 // --routine-tick-interval ticks every leader's due routines on
 // that interval; 0/absent disables it and creates nothing.

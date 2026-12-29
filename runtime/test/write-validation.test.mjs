@@ -312,3 +312,29 @@ test('activateImport with a schema-invalid objective is refused 422 and stores n
     assert.equal(repo.getObjective('mara/OIMP')?.reported, true);
   } finally { await svc.close(); }
 });
+
+test('SQLite signal PUT validates side effects without listing unrelated rows', async (t) => {
+  const { SqliteRepository } = await import('../src/sqlite_repository.mjs');
+  const repo = new SqliteRepository(':memory:');
+  const svc = await startService({ mode: 'serve', repo });
+  t.after(async () => { await svc.close(); repo.close(); });
+  repo.putToken({ id: 'admin', _secret: ADMIN, scopes: ['admin', 'signals'] });
+  const put = () => svc.request('PUT', '/v1/signals/run/test', {
+    token: ADMIN, headers: { 'Idempotency-Key': 'signal-test' },
+    body: { leader: 'mara', observed_at: '2026-01-20T12:00:00-08:00', body: { state: 'done' } },
+  });
+  const list = repo.listObjectives.bind(repo);
+  let scans = 0;
+  repo.listObjectives = (...args) => { scans++; return list(...args); };
+  const original = repo.putSignal.bind(repo);
+  repo.putSignal = (record) => {
+    repo.upsertObjective(fullObjective('mara/bad', 'mara', { reported: 'oops' }));
+    return original(record);
+  };
+  assert.equal((await put()).status, 422);
+  assert.equal(repo.getObjective('mara/bad'), null);
+  assert.equal(repo.getSignal('run', 'test'), null);
+  repo.putSignal = original;
+  assert.equal((await put()).status, 200);
+  assert.equal(scans, 0);
+});

@@ -124,6 +124,7 @@ function serializeStoredRecord(record) {
 }
 
 function snapshotStoredRecords(repo) {
+  if (repo.changedRows) return { revision: repo.revision };
   const snapshot = new Map();
   for (const [kind, list, idOf] of WRITE_VALIDATED_KINDS) {
     const byId = new Map();
@@ -149,10 +150,13 @@ function snapshotStoredRecords(repo) {
 function firstInvalidChangedStoredRecord(repo, before, validator, { tolerateQuestlessObjective = false } = {}) {
   for (const [kind, list, idOf] of WRITE_VALIDATED_KINDS) {
     let records;
-    try { records = list(repo) ?? []; } catch { continue; }
-    const beforeById = before.get(kind);
+    if (repo.changedRows) records = repo.changedRows(kind, before.revision);
+    else {
+      try { records = list(repo) ?? []; } catch { continue; }
+    }
+    const beforeById = before.get?.(kind);
     for (const record of records) {
-      if (beforeById?.get(idOf(record)) === serializeStoredRecord(record)) continue;
+      if (beforeById && beforeById.get(idOf(record)) === serializeStoredRecord(record)) continue;
       let errors = storedRowErrors(kind, record, validator);
       // Goal/Quest id patterns are the internal id-naming
       // convention, not a stored-data invariant: imports carry
@@ -403,6 +407,13 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
+    const floatPaths = rawBody ? floatPathsFromJsonText(rawBody) : null;
+    const ctx = { params, query, body, typedBody, rawBody, token, headers, mode, floatPaths };
+    return dispatch(route, handler, ctx, isWrite, idemScope, bodyHash);
+  }
+
+  function dispatch(route, handler, ctx, isWrite, idemScope, bodyHash) {
+    const { params: { l: leader }, query, headers } = ctx;
     const cacheable = mode === 'serve' && repo.readStamp
       && (route.opid === 'getBoard' || route.opid === 'listObjectives');
     const key = cacheable && JSON.stringify([leader, query, repo.readStamp()]);
@@ -415,8 +426,6 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       return [200, null, cached.headers, cached.encode(now)];
     }
 
-    const floatPaths = rawBody ? floatPathsFromJsonText(rawBody) : null;
-    const ctx = { params, query, body, typedBody, rawBody, token, headers, mode, floatPaths };
     // NOT-1709 (P-05): a write runs inside one repository transaction
     // and its resulting object is validated against the operation's
     // response schema BEFORE commit. A success body that fails the
@@ -650,6 +659,27 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
     });
   });
 
+  // Build only the largest leader's two caller-independent projections
+  // before listening. Use the same handler and schema checks as a miss.
+  // No synthetic credentials or network requests, and no periodic work.
+  server.warmReads = () => {
+    if (mode !== 'serve') return;
+    const leader = repo.largestLeader?.();
+    if (!leader) return;
+    for (const opid of ['getBoard', 'listObjectives']) {
+      const route = routes.find((r) => r.opid === opid && r.method === 'GET');
+      if (!route) continue;
+      try {
+        dispatch(route, registry.handler(opid), {
+          params: { l: leader }, query: {}, headers: {}, mode,
+        }, false, null, null);
+      } catch {
+        // A malformed projection must not prevent unrelated operations
+        // from starting. Normal requests retry and report the error.
+        console.warn('quest-service: could not warm %s', opid);
+      }
+    }
+  };
   server.repo = repo;
   server.clock = clock;
   server.mode = mode;

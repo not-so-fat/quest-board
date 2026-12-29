@@ -205,6 +205,12 @@ function removeFileAndSidecars(path) {
   }
 }
 
+const validatedTables = new Map(Object.entries({
+  goal: 'goals', quest: 'quests', objective: 'objectives', claim: 'claims',
+  attempt: 'attempts', signal: 'signals', import: 'imports', routine: 'routines',
+  routineFiring: 'routine_firings',
+}));
+
 export class SqliteRepository {
   constructor(path) {
     this.path = String(path);
@@ -247,6 +253,9 @@ export class SqliteRepository {
       }
       this.revision = revision;
       this._initReplayExpiry();
+      for (const table of validatedTables.values()) {
+        conn.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_revision ON ${table}(revision)`);
+      }
     } catch (err) {
       try { conn.close(); } catch { /* best effort */ }
       this._conn = null;
@@ -353,6 +362,8 @@ export class SqliteRepository {
     this._txnSavedRevision = this.revision;
     let result;
     try {
+      this._syncExternalWrites();
+      this._txnSavedRevision = this.revision;
       result = fn(this);
     } catch (err) {
       this._txnDepth = 0;
@@ -464,6 +475,12 @@ export class SqliteRepository {
     return row ? parseRecord(row.record) : null;
   }
 
+  largestLeader() {
+    return this._ensure().prepare(
+      'SELECT leader FROM objectives GROUP BY leader ORDER BY count(*) DESC, leader LIMIT 1',
+    ).get()?.leader;
+  }
+
   // Also catches non-revision writes (objective events), other connections
   // and a reopen at the same revision.
   readStamp() {
@@ -472,10 +489,16 @@ export class SqliteRepository {
       conn.prepare('PRAGMA data_version').get().data_version];
   }
 
-  // Internal, read-only rows for projections. Keep one snapshot per
-  // collection so a signal PUT does not evict thousands of objectives.
-  // Ordinary repository list methods still return independent values.
-  projectionRows(table) {
+  // Each Node upsert stamps a new revision inside BEGIN IMMEDIATE.
+  // Validate the final state of every changed row, including side effects.
+  changedRows(kind, since) {
+    const table = validatedTables.get(kind);
+    if (!table || !this._txnDepth) throw new Error('invalid change query');
+    const rows = this._list(table, { where: 'revision > ?', params: [since] });
+    return table === 'objectives' ? rows.map(cleanAskedAt) : rows;
+  }
+
+  _syncExternalWrites() {
     const conn = this._ensure();
     const version = conn.prepare('PRAGMA data_version').get().data_version;
     if (version !== this._dataVersion) {
@@ -483,6 +506,13 @@ export class SqliteRepository {
       this._dataVersion = version;
       this.revision = Number(conn.prepare("SELECT value FROM meta WHERE key = 'revision'").get().value);
     }
+  }
+
+  // Internal, read-only rows for projections. Keep one snapshot per
+  // collection so a signal PUT does not evict thousands of objectives.
+  // Ordinary repository list methods still return independent values.
+  projectionRows(table) {
+    if (!this._txnDepth) this._syncExternalWrites();
     if (!this._views.has(table)) {
       if (!['objectives', 'attempts', 'claims', 'results', 'signals', 'objective_events'].includes(table)) {
         throw new Error('unsupported read projection');

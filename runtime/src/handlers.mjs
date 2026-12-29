@@ -223,14 +223,14 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     listGoals(ctx) {
       const leader = ctx.params.l;
       const { valid, diagnostics } = partitionStoredRows('goal', repo.listGoals(leader));
-      const body = { leader, items: valid.map(cleanRecord), revision: repo.revision };
+      const body = { leader, items: valid.map(clean), revision: repo.revision };
       if (diagnostics.length) body.diagnostics = diagnostics;
       return [200, body, {}];
     },
     listQuests(ctx) {
       const leader = ctx.params.l;
       const { valid, diagnostics } = partitionStoredRows('quest', repo.listQuests(leader));
-      const body = { leader, items: valid.map(cleanRecord), revision: repo.revision };
+      const body = { leader, items: valid.map(clean), revision: repo.revision };
       if (diagnostics.length) body.diagnostics = diagnostics;
       return [200, body, {}];
     },

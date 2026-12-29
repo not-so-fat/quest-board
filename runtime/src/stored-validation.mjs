@@ -11,6 +11,7 @@
 // entity schema and diagnostics for the rest. List projections omit
 // the invalid rows and report them under a `diagnostics` field
 // naming the row id, so one bad stored row cannot break a list.
+import { isImmutableRecord } from './python-json.mjs';
 import { OPENAPI_PATH } from './paths.mjs';
 import { loadOpenApi } from './registry.mjs';
 import { SchemaValidator } from './validation.mjs';
@@ -30,6 +31,7 @@ export const STORED_KIND_SCHEMAS = Object.freeze({
 });
 
 let cached = null;
+const validStoredRows = new WeakMap();
 
 function defaultValidator() {
   if (cached == null) {
@@ -60,7 +62,10 @@ export function schemaErrorsByName(schemaName, record, validator = null) {
   const schema = v.root?.components?.schemas?.[schemaName];
   if (!schema) return [];
   try {
-    return v.validate(cleanForValidation(record), schema);
+    if (isImmutableRecord(record) && validStoredRows.get(record) === schema) return [];
+    const errors = v.validate(cleanForValidation(record), schema);
+    if (!errors.length && isImmutableRecord(record)) validStoredRows.set(record, schema);
+    return errors;
   } catch {
     // A record the validator itself cannot walk (exotic values) is
     // judged invalid rather than allowed to break the list: report

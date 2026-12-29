@@ -662,7 +662,8 @@ The Node SQLite service keeps immutable projection rows in memory. Local
 writes replace the affected row or invalidate its collection, rollback
 discards snapshots, and SQLite data_version detects other writers. The
 HTTP layer retains one validated board and one objective list, keyed by
-leader, query and store state. Authorization runs on every request. Board
+leader, query and store state. Serve prepares these two responses for the
+leader with the most objectives before listening. Authorization runs on every request. Board
 generation time advances on hits and a signal crossing its freshness
 window forces a refresh. Work remains caller- and clock-specific.
 
