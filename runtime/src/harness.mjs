@@ -10,7 +10,8 @@
 
 import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
 import { loadState as loadStateImpl } from './fake.mjs';
 import { SchemaValidator } from './validation.mjs';
 import { FixedClock } from './clock.mjs';
@@ -21,8 +22,11 @@ import { createServiceServer } from './http.mjs';
 import { parseJsonText } from './wireJson.mjs';
 import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
 
-import { OPENAPI_PATH, RUNTIME_ROOT, REPO_ROOT, TWO_LEADERS_PATH } from './paths.mjs';
-export { OPENAPI_PATH, RUNTIME_ROOT, REPO_ROOT, TWO_LEADERS_PATH };
+const here = dirname(fileURLToPath(import.meta.url));
+export const RUNTIME_ROOT = resolve(here, '..');
+export const REPO_ROOT = resolve(RUNTIME_ROOT, '..');
+export const OPENAPI_PATH = resolve(REPO_ROOT, 'openapi/quest-service.openapi.json');
+export const TWO_LEADERS_PATH = resolve(REPO_ROOT, 'tests/fixtures/quest-service/two-leaders.json');
 export const FIXED_NOW = '2026-01-15T12:00:00-08:00';
 
 // State loading lives in fake.mjs (shared with the /__fake/state

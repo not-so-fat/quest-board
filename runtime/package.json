@@ -1,8 +1,8 @@
 {
   "name": "quest-service-runtime",
-  "version": "0.2.0",
+  "version": "0.1.0",
   "private": true,
-  "description": "Node 22 runtime boundary for the quest service (NOT-1661: self-contained quest-service serve|fake|tick|backup, quest CLI, quest-board). Independent of the root npm wrapper; no Python runtime.",
+  "description": "Node 22 runtime boundary for the quest service (NOT-1650, NOT-1652). Independent of the root npm wrapper; no Python runtime.",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -13,7 +13,6 @@
     "quest-board": "./bin/quest-board"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "test:browser": "node scripts/browser-perf.mjs --target serve --out browser-timings-serve.json --screenshot browser-board-serve.png && node scripts/browser-perf.mjs --target fake --out browser-timings-fake.json --screenshot browser-board-fake.png"
+    "test": "node --test test/contract.test.mjs test/http.test.mjs test/repository-conformance.test.mjs test/import.test.mjs test/state.test.mjs test/attempt.test.mjs test/routine.test.mjs test/view.test.mjs test/journal.test.mjs test/store.test.mjs test/cli.test.mjs test/work.test.mjs test/settle.test.mjs"
   }
 }

@@ -71,19 +71,19 @@
       "python": "tests/test_board.py",
       "node": "runtime/test/view.test.mjs",
       "status": "ported",
-      "covers": "Snapshot validation messages, render + escaping, legacy snapshot-cmd server (page/snapshot.json/healthz/exact asset bytes), action envelope and refusals, broken-snapshot 502, CLI --version/validate/serve source rules \u2014 scenarios 1-7, 11-12 of view.test.mjs. getBoard projection + ETag/304 contract cases remain in contract.test.mjs. Live board reads (signals, unlinked bucket, done entries, quest evidence, focus diagnostics) are also covered in runtime/test/work.test.mjs scenario 12."
+      "covers": "Snapshot validation messages, render + escaping, legacy snapshot-cmd server (page/snapshot.json/healthz/exact asset bytes), action envelope and refusals, broken-snapshot 502, CLI --version/validate/serve source rules — scenarios 1-7, 11-12 of view.test.mjs. getBoard projection + ETag/304 contract cases remain in contract.test.mjs. Live board reads (signals, unlinked bucket, done entries, quest evidence, focus diagnostics) are also covered in runtime/test/work.test.mjs scenario 12."
     },
     {
       "python": "tests/test_live_board.py",
       "node": "tests/live-board.test.mjs",
       "status": "ported",
-      "covers": "Live board served directly from the quest service: 150 objectives timed, revision-moving record/answer, scripted-503 and malformed-board 502+recovery, action envelope \u2014 now spawning the Node quest-service fake and Node quest-board bins (no Python). Live failure modes (timeout/bad-JSON/partial/unreachable) and exactly-one-scoped-fetch checks are scenarios 8-10 of runtime/test/view.test.mjs."
+      "covers": "Live board served directly from the quest service: 150 objectives timed, revision-moving record/answer, scripted-503 and malformed-board 502+recovery, action envelope — now spawning the Node quest-service fake and Node quest-board bins (no Python). Live failure modes (timeout/bad-JSON/partial/unreachable) and exactly-one-scoped-fetch checks are scenarios 8-10 of runtime/test/view.test.mjs."
     },
     {
       "python": "tests/test_parity_replay.py",
-      "node": "runtime/test/parity.test.mjs",
-      "status": "ported",
-      "covers": "NOT-1661: tests/parity/replay.py ported to runtime/src/parity-replay.mjs and replayed against real Node HTTP over node:sqlite (serve mode, import seeding, fixed case clock). All 133 vendored cases pass with the unchanged mapping.json/coverage.json and an empty accepted-differences.json; a deliberately changed expected result and the disabled-hold regression fail by name (runtime/test/parity.test.mjs)."
+      "node": "runtime/test/contract.test.mjs",
+      "status": "boundary",
+      "covers": "Parity cases (tests/parity/cases) replay against lifecycle rules; enumerated here, replayed once handlers land."
     }
   ]
 }
