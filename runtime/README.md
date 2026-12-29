@@ -1,4 +1,4 @@
-# Quest service Node runtime — frozen boundary (NOT-1650) + objective lifecycle (NOT-1653) + board (NOT-1660) + routines (NOT-1658)
+# Quest service Node runtime — frozen boundary (NOT-1650) + objective lifecycle (NOT-1653) + board (NOT-1660) + routines (NOT-1658) + Python-free bundle gate (NOT-1661)
 
 Node 22, `node:` builtins only, no Python runtime and no Tack
 dependency. This directory froze the *boundary* of the planned
@@ -28,9 +28,9 @@ development oracles.
 runtime/
   package.json          private, type=module, bin: quest / quest-service / quest-board
   bin/
-    quest                     symlink to quest.mjs (the `quest` command)
+    quest                     executable `quest` command (same entry as quest.mjs)
     quest.mjs           thin HTTP client CLI (exit 0/1/2 contract)
-    quest-service.mjs   serve|fake server commands
+    quest-service.mjs   serve|fake|tick|backup server commands
     quest-board         board page server + validator (NOT-1660)
     quest-board.mjs     same entry point, .mjs spelling
   src/
@@ -55,6 +55,11 @@ runtime/
     board-server.mjs    board HTTP server: live fetch, legacy modes, actions
     board-cli.mjs       quest-board CLI: --version, serve, validate
     work.mjs            serve-mode read projections (work.py + getBoard)
+  openapi/               vendored quest-service.openapi.json (byte-identical to repo root)
+  schema/                vendored agent-result-1.schema.json (byte-identical)
+  fixtures/              vendored two-leaders.json fake seed (byte-identical)
+  scripts/
+    browser-perf.mjs    Chromium gate: 500-objective two-leader store, 5 cold loads < 2000 ms
   assets/
     board.css           journal styles (goal bar, rows, bands)
     board.js            NEEDS YOU cycling + POST /actions wiring
@@ -72,6 +77,8 @@ runtime/
     view.test.mjs       board scenarios: ported test_board/test_live_board (NOT-1660)
     store.test.mjs      NOT-1651 node:sqlite store scenarios (10)
     contract-cases.json portable HTTP/CLI cases captured from Python
+    parity.test.mjs     NOT-1661: all vendored tests/parity cases over Node HTTP + node:sqlite
+    bundle.test.mjs     NOT-1661: clean-tree gate with Python/uv/Tack absent from PATH
     suite-map.json      Python suite -> Node entry-point map
 ```
 
@@ -354,6 +361,7 @@ node runtime/bin/quest-service.mjs fake --port 8765   # seeds two-leaders
 node runtime/bin/quest-service.mjs serve --db quest-service.db --port 1913
 node runtime/bin/quest-service.mjs serve --db quest-service.db --port 1913 --routine-tick-interval 60
 node runtime/bin/quest-service.mjs backup --db quest-service.db --out backup.db
+node runtime/bin/quest-service.mjs tick --db quest-service.db   # one-shot scheduled tick
 node runtime/bin/quest.mjs goals list --leader mara --token qs-fixture-mara-read
 printf '{"schema":"agent-result/1","run":"r1","status":"complete","summary":"ok"}' \
   | node runtime/bin/quest.mjs result submit --check
@@ -558,3 +566,35 @@ touching rows; a v1-only file migrates in place; an online
 backup taken over uncheckpointed WAL writes restores the same
 revision; the real `serve --db` / `backup` CLI round-trips; and a
 closed store surfaces `503 store_unavailable` until `reopen()`.
+
+## Bundle gate (NOT-1661)
+
+`runtime/` is self-contained and versioned (package version
+0.2.0): the OpenAPI document, agent-result schema and
+two-leaders fixture are vendored byte-identically under
+`openapi/`, `schema/` and `fixtures/` (`src/paths.mjs` resolves
+them first, falling back to the repo root), and the three
+launchers (`bin/quest`, `bin/quest-service.mjs`,
+`bin/quest-board`) are real executables. `quest-service`
+composes every handler: `serve`, `fake`, the scheduled tick
+(`--routine-tick-interval` in-process, or the one-shot `tick`
+command) and `backup`.
+
+- `test/bundle.test.mjs` copies `runtime/` alone, removes
+  Python/uv/Tack from PATH (only a node symlink remains),
+  starts both servers from the clean tree, exercises quest
+  write/read, fake, restart, backup, tick and board reload,
+  and traces descendants asserting zero Python processes.
+- `test/parity.test.mjs` replays every vendored
+  `tests/parity/cases` case against real Node HTTP over
+  `node:sqlite` (`src/parity-replay.mjs`, port of
+  `tests/parity/replay.py`) with the unchanged mapping,
+  coverage and empty accepted-differences; a deliberately
+  changed expected result fails by name.
+- `scripts/browser-perf.mjs` is the Chromium gate (CI:
+  `.github/workflows/quest-runtime.yml`, a separate workflow;
+  the root npm wrapper, root CI and publication files are
+  untouched): seeded two-leader store of 500 objectives,
+  five cold navigation-to-visible-populated-board times each
+  below 2000 ms against both `serve` and `fake` targets, a
+  write visible on the next reload, timings JSON + screenshot.
