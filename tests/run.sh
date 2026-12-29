@@ -60,8 +60,8 @@ cat > "$WORK/bin/gh" <<'EOF'
 case "$*" in
   *"/pulls"*) cat "$GH_STUB_DIR/pulls.json" ;;
   *"check-runs"*) cat "$GH_STUB_DIR/checks.json" ;;
-  *"/commits/$MERGE_SHA"*) printf '{"commit":{"tree":{"sha":"%s"}}}\n' "$MERGE_TREE" ;;
-  *"/commits/$HEAD_SHA"*) printf '{"commit":{"tree":{"sha":"%s"}}}\n' "$HEAD_TREE" ;;
+  *"/commits/$MERGE_SHA"*) printf '{"commit":{"tree":{"sha":"%s"}},"files":[{"filename":"%s"}]}\n' "$MERGE_TREE" "$MERGE_FILE" ;;
+  *"/commits/$HEAD_SHA"*) printf '{"commit":{"tree":{"sha":"%s"}},"files":[]}\n' "$HEAD_TREE" ;;
   *) echo '{}' ;;
 esac
 EOF
@@ -81,6 +81,12 @@ if [ "$out" = "reuse=true" ]; then
   ok "reuse guard: green PR result on identical tree reuses"
 else
   fail "reuse guard green case: got $out"
+fi
+out="$(MERGE_FILE=docs/SECURITY-REVIEW.md reuse_out push)"
+if [ "$out" = "reuse=false" ]; then
+  ok "reuse guard: a changed history review requires testing the merged commits"
+else
+  fail "reuse guard history review case: got $out"
 fi
 export HEAD_TREE=tree999
 out="$(reuse_out push)"
