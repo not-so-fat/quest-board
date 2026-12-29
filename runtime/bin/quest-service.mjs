@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// quest-service serve|fake|backup — local bin layout for the Node runtime.
+// quest-service serve|fake|tick|backup — local bin layout for the Node runtime.
 // serve boots over the node:sqlite store when --db (or QUEST_SERVICE_DB)
 // is given, opening existing quest databases in place; without --db it
 // stays in-memory as in the frozen boundary. fake always boots over
@@ -11,6 +11,10 @@
 // Tack/hosted scheduler) is ever contacted.
 // backup --db PATH --out PATH prints {"out": PATH, "revision": N},
 // the same JSON shape as the Python backup command.
+// tick --db PATH fires every leader's due routines once (the same
+// in-process engine serve's --routine-tick-interval drives, exposed
+// as a one-shot command for a host scheduler/cron) and prints
+// {"leaders": [{leader, now, fired, skipped}, ...]}.
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { PTClock } from '../src/clock.mjs';
@@ -53,8 +57,29 @@ if (command === 'backup') {
   }
   process.exit(0);
 }
+if (command === 'tick') {
+  if (!flags.db && !process.env.QUEST_SERVICE_DB) {
+    process.stderr.write('usage: quest-service tick --db PATH\n');
+    process.exit(2);
+  }
+  let repo;
+  try {
+    repo = new SqliteRepository(String(flags.db ?? process.env.QUEST_SERVICE_DB));
+    const clock = new PTClock();
+    const leaders = createRoutineHandlers(repo, clock).tickAllLeaders();
+    process.stdout.write(`${JSON.stringify({ leaders })}\n`);
+  } catch (err) {
+    process.stderr.write(`quest-service tick: ${err.message}\n`);
+    process.exit(2);
+  } finally {
+    repo?.close();
+  }
+  process.exit(0);
+}
 if (command !== 'serve' && command !== 'fake') {
   process.stderr.write('usage: quest-service serve|fake [--host H] [--port N] [--db PATH] [--fixtures PATH] [--token-file PATH] [--routine-tick-interval SECONDS]\n');
+  process.stderr.write('usage: quest-service tick --db PATH\n');
+  process.stderr.write('usage: quest-service backup --db PATH --out PATH\n');
   process.exit(2);
 }
 

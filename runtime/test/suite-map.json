@@ -93,9 +93,9 @@
     },
     {
       "python": "tests/test_parity_replay.py",
-      "node": "runtime/test/contract.test.mjs",
-      "status": "boundary",
-      "covers": "Parity cases (tests/parity/cases) replay against lifecycle rules; enumerated here, replayed once handlers land."
+      "node": "runtime/test/parity.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1661: tests/parity/replay.py ported to runtime/src/parity-replay.mjs and replayed against real Node HTTP over node:sqlite (serve mode, import seeding, fixed case clock). All 133 vendored cases pass with the unchanged mapping.json/coverage.json and an empty accepted-differences.json; a deliberately changed expected result and the disabled-hold regression fail by name (runtime/test/parity.test.mjs)."
     }
   ]
 }
