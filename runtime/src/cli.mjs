@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { QuestApiError, QuestClient, QuestTransportError } from './client.mjs';
 import { SchemaValidator } from './validation.mjs';
 import {
-  deleteObjectValue, mergeObjects, objectGet, parsePythonJson, PythonFloat,
+  deleteObjectValue, mergeObjects, objectEntries, objectGet, parsePythonJson, PythonFloat,
   PythonObject, pythonJsonDumps, setObjectValue,
 } from './python-json.mjs';
 
@@ -314,6 +314,31 @@ function scrubCredentialText(text, values) {
   return redactCredentials(String(text), live);
 }
 
+// Scrub the live credential from a printable refusal value of any JSON
+// shape (code/field can echo upstream text verbatim): strings are
+// redacted in place, arrays and objects recurse (keys included), and
+// numbers/booleans/null/PythonFloats pass through unchanged.
+function scrubCredentialValue(value, values) {
+  if (typeof value === 'string') return scrubCredentialText(value, values);
+  if (Array.isArray(value)) return value.map((item) => scrubCredentialValue(item, values));
+  if (value instanceof PythonObject) {
+    return new PythonObject(objectEntries(value).map(([key, item]) => [
+      scrubCredentialText(String(key), values), scrubCredentialValue(item, values),
+    ]));
+  }
+  if (value !== null && typeof value === 'object' && !(value instanceof PythonFloat)) {
+    const out = {};
+    for (const [key, item] of objectEntries(value)) {
+      Object.defineProperty(out, scrubCredentialText(String(key), values), {
+        value: scrubCredentialValue(item, values),
+        enumerable: true, writable: true, configurable: true,
+      });
+    }
+    return out;
+  }
+  return value;
+}
+
 // CPython int() syntax: surrounding whitespace, an optional sign,
 // single underscores between digits, and any Unicode decimal digit
 // (Nd ranges below are the code points whose digit value is 0; each
@@ -416,7 +441,11 @@ function parseFlagSegment(argv, start, ctx, mode) {
     if (isHelpShort(token)) throw new HelpRequested(ctx.helpText);
     if (token === '--') {
       if (mode === 'leaf') {
-        unrecognized.push(...argv.slice(i));
+        // Consume the terminator once: option parsing stops here and
+        // every remaining token is a trailing operand, validated
+        // exactly like any other positional (no leaf takes one, so a
+        // trailing operand is unrecognized without the `--` echo).
+        unrecognized.push(...argv.slice(i + 1));
         return { flags, index: argv.length, unrecognized };
       }
       if (i + 1 < argv.length) return { flags, index: i + 1, unrecognized };
@@ -771,9 +800,12 @@ export async function runQuest(argv, {
     } catch (err) {
       if (err instanceof QuestApiError) {
         // Documented refusal shape on stdout, exit 1 — with any echoed
-        // credential scrubbed from the service message.
+        // credential scrubbed from every printable field (code,
+        // message and field alike), never just the message.
         const message = scrubCredentialText(err.message, secrets);
-        writeStdout(`${pythonJsonDumps({ code: err.code, message, field: err.field ?? null })}\n`);
+        const code = scrubCredentialValue(err.code, secrets);
+        const field = scrubCredentialValue(err.field ?? null, secrets);
+        writeStdout(`${pythonJsonDumps({ code, message, field })}\n`);
         return 1;
       }
       if (err instanceof QuestTransportError || err.transport) {

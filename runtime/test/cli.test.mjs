@@ -809,3 +809,81 @@ test('12 stdin is decided by parsing argv first: abbreviations, --input, --help'
   assert.equal(missingValue.stdout, '');
   assert.ok(missingValue.stderr.endsWith('quest result submit: error: argument --input: expected one argument\n'), missingValue.stderr);
 });
+
+test('13 leaf -- terminator consumed once; refusal code and field scrubbed', async () => {
+  // A trailing leaf `--` is consumed (once) and option parsing stops:
+  // the request is made exactly as without it, on any leaf command.
+  const ok = await runFixture(
+    ['--token', SECRET, 'goals', 'list', '--leader', 'mara', '--'],
+    { status: 200, body: { items: [], leader: 'mara' } });
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(ok.stdout, '{"items": [], "leader": "mara"}\n');
+  assert.equal(ok.stderr, '');
+  assert.ok(!ok.stdout.includes(SECRET) && !ok.stderr.includes(SECRET));
+  assert.equal(ok.requests.length, 1);
+  assert.equal(ok.requests[0].method, 'GET');
+  assert.equal(pathOf(ok.requests[0]), '/v1/leaders/mara/goals');
+  assert.equal(ok.requests[0].headers.Authorization, `Bearer ${SECRET}`);
+  const bare = await runFixture(
+    ['goals', 'list', '--leader', 'mara', '--'],
+    { status: 200, body: { items: [], leader: 'mara' } });
+  assert.equal(bare.code, 0, bare.stderr);
+  assert.equal(bare.stdout, ok.stdout);
+  assert.deepEqual(bare.requests.map(pathOf), [pathOf(ok.requests[0])]);
+  const events = await runFixture(
+    ['events', 'list', '--after', '2', '--'],
+    { status: 200, body: { items: [] } });
+  assert.equal(events.code, 0, events.stderr);
+  assert.equal(events.stdout, '{"items": []}\n');
+  assert.equal(events.requests.length, 1);
+  assert.equal(pathOf(events.requests[0]), '/v1/events?after=2');
+  // Operands after `--` are still validated as unrecognized positionals
+  // (the consumed `--` itself is not echoed, and later `--`/flags are
+  // plain operands, never parsed as options or help).
+  const unrecognized = (args) => `${TOP_USAGE}\nquest: error: unrecognized arguments: ${args}\n`;
+  const trailingCases = [
+    [['goals', 'list', '--leader', 'mara', '--', 'extra'], unrecognized('extra')],
+    [['goals', 'list', '--', '--leader', 'mara'], unrecognized('--leader mara')],
+    [['goals', 'list', '--leader', 'mara', '--', 'extra', '--'], unrecognized('extra --')],
+    [['goals', 'list', '--', '--help'], unrecognized('--help')],
+    [['goals', 'list', '--bogus', '--'], unrecognized('--bogus')],
+  ];
+  for (const [argv, expectedStderr] of trailingCases) {
+    const r = await runFixture(argv, { status: 200, body: { ok: true } });
+    assert.equal(r.code, 2, `${JSON.stringify(argv)} -> ${r.code} ${r.stdout} ${r.stderr}`);
+    assert.equal(r.stdout, '', JSON.stringify(argv));
+    assert.equal(r.stderr, expectedStderr, JSON.stringify(argv));
+    assert.equal(r.requests.length, 0, JSON.stringify(argv));
+  }
+  // A value flag directly before `--` still expects its argument.
+  const missingValue = await runFixture(
+    ['goals', 'list', '--leader', '--'], { status: 200, body: { ok: true } });
+  assert.equal(missingValue.code, 2);
+  assert.equal(missingValue.stdout, '');
+  assert.equal(missingValue.stderr,
+    `${GOALS_LIST_USAGE}\nquest goals list: error: argument --leader: expected one argument\n`);
+  assert.equal(missingValue.requests.length, 0);
+  // Every printable refusal field is scrubbed: a recorded response
+  // echoing the active credential in code, message or field must not
+  // leak it on stdout (or stderr), keeping exit 1 and the error shape.
+  const leaky = await runFixture(
+    ['--token', SECRET, 'goals', 'list', '--leader', 'mara'],
+    { status: 401, body: { code: `bad-${SECRET}`, message: `bad credential ${SECRET}`, field: `Authorization ${SECRET}` } });
+  assert.equal(leaky.code, 1);
+  assert.equal(leaky.stderr, '');
+  assert.ok(!leaky.stdout.includes(SECRET), leaky.stdout);
+  assert.ok(!leaky.stderr.includes(SECRET), leaky.stderr);
+  assert.equal(leaky.stdout,
+    '{"code": "bad-<redacted>", "message": "bad credential <redacted>", "field": "Authorization <redacted>"}\n');
+  assert.equal(leaky.requests.length, 1);
+  // Same scrubbing when the active credential comes from the env.
+  const leakyEnv = await runFixture(
+    ['goals', 'list', '--leader', 'mara'],
+    { status: 401, body: { code: SECRET, message: 'no', field: SECRET } },
+    { env: { QUEST_SERVICE_TOKEN: SECRET } });
+  assert.equal(leakyEnv.code, 1);
+  assert.equal(leakyEnv.stderr, '');
+  assert.ok(!leakyEnv.stdout.includes(SECRET), leakyEnv.stdout);
+  assert.equal(leakyEnv.stdout,
+    '{"code": "<redacted>", "message": "no", "field": "<redacted>"}\n');
+});
