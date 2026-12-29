@@ -14,6 +14,12 @@
       "covers": "Loopback replay of the Python transport cases (NOT-1652): /__fake/state load and schema-invalid refusal, scripted responses across template/concrete/result/sub-action routes with queue-time schema validation, request recording with redacted auth, unknown routes, malformed bodies, objectives/events pagination and board ETag, scopes and form limits, revoked tokens, session/immutable-field/stale-version refusals leaving state unchanged, idempotency replay/conflict with independent-entity commits, and serve-mode rejection of every fake control."
     },
     {
+      "python": "tests/test_quest_service.py (CLI/client matrix)",
+      "node": "runtime/test/cli.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1659 replay of the Python CLI matrix through a fixture transport: argv scopes and invalid flags, raw-slash paths and query encoding, headers incl. retry/Idempotency-Key and If-Match rules, bodies incl. --set and special run-end/token/auto-start shapes, token sources (flag/env/plain-text token-file), result submit stdin/--check/--input, imports/events/claims, stdout/stderr/exit codes for success, field refusals and unavailable service, plus the QuestClient method-per-operation drift check."
+    },
+    {
       "python": "src/quest_service/conformance.py via tests/test_quest_service.py::TestRepository",
       "node": "runtime/test/repository-conformance.test.mjs",
       "status": "ported",
