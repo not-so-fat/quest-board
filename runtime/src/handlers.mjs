@@ -52,7 +52,7 @@ import {
 } from './import-staging.mjs';
 import { parsePythonJson } from './python-json.mjs';
 import { hasExplicitSession, isValidSessionLabel, sessionLabelOf } from './session-label.mjs';
-import { questLeadOf, withQuestHistoryEntry } from './quest-lead.mjs';
+import { parseIfMatchHeader, questLeadOf, withQuestHistoryEntry } from './quest-lead.mjs';
 
 // The payload as parsed from the wire with Python number types
 // intact (float literals as PythonFloat, big ints as BigInt), for
@@ -169,12 +169,6 @@ function leadHistoryEntry(clock, from, to, by) {
   return {
     action: 'lead_change', from, to, lead: to, by: by ?? null, at: clock.nowIso(),
   };
-}
-
-function parseIfMatchHeader(value) {
-  if (value == null) return null;
-  const v = String(value).trim().replace(/^(W\/)?"?/, '').replace(/"$/, '');
-  return /^-?\d+$/.test(v) ? Number(v) : null;
 }
 
 // Operations stubbed in fake mode: the serve stubs plus the eight

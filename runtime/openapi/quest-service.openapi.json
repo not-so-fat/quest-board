@@ -272,7 +272,7 @@
               "null"
             ],
             "pattern": "^[^\\s:]+:\\S+$",
-            "description": "Plain runtime:id routing hint naming the chat that currently leads this Quest (NOT-1689); null routes work to the leader main session. Absent on legacy rows."
+            "description": "Plain runtime:id routing hint after the Objective override. Empty or ended falls back to main."
           },
           "version": {
             "type": "integer",
@@ -569,6 +569,14 @@
           },
           "extra": {
             "type": "object"
+          },
+          "lead": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$",
+            "description": "Optional runtime:id override. If null or ended, use the live Quest lead, otherwise main. Updates require If-Match."
           }
         }
       },
@@ -1643,6 +1651,14 @@
               "null"
             ],
             "pattern": "^[^\\s:]+:\\S+$"
+          },
+          "lead": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$",
+            "description": "Optional runtime:id override. If null or ended, use the live Quest lead, otherwise main. Updates require If-Match."
           }
         }
       },
@@ -1791,6 +1807,14 @@
               "null"
             ],
             "pattern": "^[^\\s:]+:\\S+$"
+          },
+          "lead": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$",
+            "description": "Optional runtime:id override. If null or ended, use the live Quest lead, otherwise main. Updates require If-Match."
           }
         }
       },

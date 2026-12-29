@@ -18,7 +18,7 @@
 // automatic admission.
 
 import { ApiError } from './errors.mjs';
-import { questLeadOf, maybeLogQuestTakeover, routeForLead } from './quest-lead.mjs';
+import { workLeadOf, maybeLogQuestTakeover, routeForLead } from './quest-lead.mjs';
 import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
@@ -571,16 +571,9 @@ export function callerInfo(ctx, token, body = null) {
   };
 }
 
-// NOT-1689 effective route for one Objective: when its Quest carries
-// a `lead` hint, admission follows the hint (the live lead chat, or
-// the leader's main session when the hint is empty / its chat is
-// confirmed ended) instead of the Objective's own session — the
-// leader owns the Quest, so a different chat of the same leader can
-// finish the Objective the previous chat started. Quests without
-// the hint keep the legacy session scope below.
 export function questRouteFor(ctx, obj, caller) {
   const quest = obj.quest ? ctx.quests.get(obj.quest) : null;
-  const { present, lead } = questLeadOf(quest);
+  const { present, lead } = workLeadOf(obj, quest, id => sessionConfirmedGone(ctx, id), caller.explicitMode);
   return routeForLead({
     present, lead,
     leadEnded: lead ? sessionConfirmedGone(ctx, lead) : false,

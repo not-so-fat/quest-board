@@ -18,7 +18,7 @@
 
 import { ApiError } from './errors.mjs';
 import { isValidSessionLabel } from './session-label.mjs';
-import { questLeadOf, routeForLead } from './quest-lead.mjs';
+import { workLeadOf, routeForLead } from './quest-lead.mjs';
 import { isStaleByUpdatedAt } from './settle.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
@@ -516,17 +516,9 @@ function legacyVisible(ectx, obj, caller) {
   return Boolean(caller.isMain && ectx.sessionConfirmedGone(target));
 }
 
-// NOT-1689 effective route: when the Objective's Quest carries a
-// `lead` hint, selection follows the hint (live lead chat only, or
-// the leader's main session when the hint is empty / its chat is
-// confirmed ended by the board Sessions lifecycle) INSTEAD of the
-// Objective's own session gate — that is what lets a different chat
-// of the same leader finish the Objective, and keeps main from
-// receiving duplicate work while a live lead exists. Quests without
-// the hint (legacy rows, misc) keep the legacy session visibility.
 function questRoute(ectx, obj, caller) {
   const quest = obj.quest ? ectx.quests.get(obj.quest) : null;
-  const { present, lead } = questLeadOf(quest);
+  const { present, lead } = workLeadOf(obj, quest, id => ectx.sessionConfirmedGone(id), caller.explicitMode);
   return routeForLead({
     present, lead,
     leadEnded: lead ? ectx.sessionConfirmedGone(lead) : false,

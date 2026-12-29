@@ -462,3 +462,43 @@ test('pending sources survive reads, reopened sqlite and a failed record; replay
   await runScenario(() => new SqliteRepository(dbPath), true);
   rmSync(dir, { recursive: true, force: true });
 });
+
+for (const [name, ended] of [
+  ['objective_lead_overrides_quest_lead', false],
+  ['ended_objective_lead_falls_back_to_quest_lead', true],
+]) {
+  test(name, async () => {
+    const h = await setup();
+    try {
+      mainLive(h);
+      h.addQuest(CHAT_A);
+      h.signal('session', CHAT_A, { state: 'live' });
+      h.signal('session', CHAT_B, { state: 'live' });
+      const id = 'personal/O-route';
+      const sibling = 'personal/O-sibling';
+      for (const oid of [id, sibling]) h.repo.upsertObjective(fullObjective(oid));
+      const path = '/v1/leaders/personal/objectives/' + id;
+      const update = (lead, version) => h.call('POST', path + '/update', { lead }, { version });
+      const saved = await update(CHAT_B, 1);
+      assert.equal(saved.status, 200, JSON.stringify(saved.body));
+      assert.equal(saved.body.lead, CHAT_B);
+      assert.equal((await update(null, 1)).status, 409);
+      assert.equal((await update('invalid', 2)).status, 422);
+      assert.equal(h.repo.getObjective(id).lead, CHAT_B);
+      if (ended) h.signal('session', CHAT_B, { state: 'ended' });
+      const target = ended ? CHAT_A : CHAT_B;
+      for (const session of [CHAT_A, CHAT_B, MAIN]) {
+        const ids = h.candIds(await h.workAs(session));
+        assert.equal(ids.includes(id), session === target);
+        assert.equal(ids.includes(sibling), session === CHAT_A);
+        if (session !== target) {
+          const denied = await h.call('POST', path + '/attempts', { session }, { version: 2 });
+          assert.equal(denied.status, 409, JSON.stringify(denied.body));
+        }
+      }
+      const launched = await h.call('POST', path + '/attempts', { session: target }, { version: 2 });
+      assert.equal(launched.status, 201, JSON.stringify(launched.body));
+      assert.deepEqual(h.takeovers(), []);
+    } finally { await h.svc.close(); }
+  });
+}

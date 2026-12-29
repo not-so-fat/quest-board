@@ -16,7 +16,7 @@ import { ApiError } from './errors.mjs';
 import { ptDateOfTimestamp } from './clock.mjs';
 import { releaseRunClaims } from './attempt.mjs';
 import {
-  maybeLogQuestTakeover, questLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
+  maybeLogQuestTakeover, workLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
 } from './quest-lead.mjs';
 import { ledgerMatchesObjective, sessionLabelOf } from './session-label.mjs';
 import { SchemaValidator, pyRepr } from './validation.mjs';
@@ -973,7 +973,8 @@ export function createSettleHandlers(repo, clock) {
       // Replays dedupe on the same (lead, main) pair in the helper.
       if (childLabel && obj.quest && obj.quest !== 'misc'
         && sessionIsMainInRepo(repo, childLabel)) {
-        const { present, lead } = questLeadOf(repo.getQuest(obj.quest));
+        const { present, lead } = workLeadOf(obj, repo.getQuest(obj.quest),
+          id => sessionConfirmedGoneInRepo(repo, id));
         if (present && (!lead || sessionConfirmedGoneInRepo(repo, lead))) {
           maybeLogQuestTakeover(repo, clock, obj.quest, childLabel, 'record');
         }

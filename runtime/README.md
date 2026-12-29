@@ -68,7 +68,7 @@ runtime/
   test/
     contract.test.mjs   focused boundary/contract scenarios (see below)
     attempt.test.mjs    13 focused admission/attempt scenarios (NOT-1656)
-    quest-owner.test.mjs  NOT-1689 Quest lead routing + main takeover (5 scenarios)
+    quest-owner.test.mjs  NOT-1689 Quest lead routing + main takeover (7 scenarios)
     routine.test.mjs    8 focused routine-scheduler scenarios (NOT-1658)
     work.test.mjs       ported work-view/board scenarios (NOT-1655)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
@@ -476,7 +476,13 @@ live-claimed requested/declared keys under string-normalized
 comparison (numeric recorded key vs string request and vice
 versa), re-checked inside the claim's atomic commit.
 
-`quest-owner.test.mjs` (NOT-1689) holds 5 scenarios: (1) two lead
+Each Objective can override its Quest with a plain `lead` label. Set or
+clear it with the Objective update and `If-Match` (409 on stale version).
+Work and attempts choose the first non-ended label on the Objective,
+then the Quest, then fall back to main. Tests `objective_lead_overrides_quest_lead`
+and `ended_objective_lead_falls_back_to_quest_lead` cover the two overrides.
+
+`quest-owner.test.mjs` (NOT-1689) holds 7 scenarios: (1) two lead
 writes raced at one Quest version through the repository conditional
 write — one succeeds, the other is `409 version_conflict`, a reread
 and change succeeds, both successful labels are preserved in Quest

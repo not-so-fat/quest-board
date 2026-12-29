@@ -12,6 +12,7 @@
 
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
+import { parseIfMatchHeader } from './quest-lead.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
 import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
 
@@ -721,6 +722,10 @@ export function createServeLifecycleHandlers(repo, clock) {
       const patch = { ...restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null) };
       return repo.atomic(() => {
         const obj = objectiveInLeader(ctx);
+        // Compare inside the write transaction (BEGIN IMMEDIATE on SQLite).
+        if ('lead' in patch && parseIfMatchHeader(ctx.headers?.['if-match']) !== obj.version) {
+          throw err(409, 'version_conflict', 'Objective version changed', 'If-Match');
+        }
         for (const bad of ['handed_over', 'evidence', 'answers', 'answer']) {
           if (bad in patch) throw err(422, 'immutable_field', `${bad} cannot change via update`, bad);
         }
@@ -753,7 +758,10 @@ export function createServeLifecycleHandlers(repo, clock) {
         }
         validateMergedObjective(repo, merged);
         const saved = repo.upsertObjective(merged);
-        appendEvent('objective.updated', leader, saved.id, { fields: Object.keys(patch).sort() });
+        appendEvent('objective.updated', leader, saved.id, {
+          fields: Object.keys(patch).sort(),
+          ...('lead' in patch ? { lead_from: obj.lead ?? null, lead_to: saved.lead } : {}),
+        });
         return [200, withAdvisories(saved), {}];
       });
     },

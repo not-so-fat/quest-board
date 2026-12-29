@@ -1,26 +1,5 @@
-// NOT-1689 Quest lead routing.
-//
-// The leader (one credential, leader-scoped token) owns every Quest;
-// a chat is a plain opaque `runtime:id` label and the Quest's `lead`
-// field is only a routing hint naming the chat that currently leads
-// the Quest. Effective route for a Quest's work:
-// - `lead` present and naming a chat the existing board Sessions
-//   lifecycle does NOT confirm ended -> that chat only (the live
-//   lead). Main and earlier chats get no duplicate work.
-// - `lead` present but empty (null/'') or naming an ended chat
-//   (session signal gone/dead/confirmed_gone/ended/canceled) ->
-//   the leader's main session. Main continues automatically; the
-//   first mutating main action (dispatch or record) logs a takeover
-//   in Quest history even when the label stays unchanged.
-// - `lead` absent entirely (legacy Quest rows seeded/imported before
-//   this field existed) -> the legacy Objective-session visibility
-//   rules apply unchanged, so pre-NOT-1689 rows read exactly as they
-//   did under NOT-1695.
-// No heartbeat, token actor, generation, lease, expiry or renewal is
-// introduced: liveness is only the stored session signal the board
-// already carries, and absence of that evidence never releases work
-// from a named lead to main.
-
+// Routing labels select a chat under one leader credential. Only
+// existing Sessions evidence can disqualify a named chat.
 import { isValidSessionLabel } from './session-label.mjs';
 
 const GONE_STATES = new Set([
@@ -45,6 +24,20 @@ export function questLeadOf(quest) {
     return { present: true, lead: normalizeLead(quest.extra.lead) };
   }
   return { present: false, lead: null };
+}
+
+export function workLeadOf(obj, quest, ended, explicitMode = true) {
+  if (obj?.lead && !ended(obj.lead)) return { present: true, lead: obj.lead };
+  const hint = questLeadOf(quest);
+  // Preserve pre-routing token-bound clients on unlabelled legacy rows.
+  const present = hint.present || Boolean(obj?.lead) || (explicitMode && Boolean(quest));
+  return { present, lead: hint.lead };
+}
+
+export function parseIfMatchHeader(value) {
+  if (value == null) return null;
+  const v = String(value).trim().replace(/^(W\/)?"?/, '').replace(/"$/, '');
+  return /^-?\d+$/.test(v) ? Number(v) : null;
 }
 
 export function validateLeadValue(value, field = 'lead') {
@@ -152,8 +145,7 @@ export function maybeLogQuestTakeover(repo, clock, questId, mainSession, actionK
   if (!questId || !mainSession) return false;
   const quest = repo.getQuest(questId);
   if (!quest) return false;
-  const { present, lead } = questLeadOf(quest);
-  if (!present) return false;
+  const { lead } = questLeadOf(quest);
   if (lead && !sessionConfirmedGoneInRepo(repo, lead)) return false;
   const already = questHistoryOf(quest).some((e) => e
     && e.action === 'takeover' && e.by === mainSession && e.lead === lead);

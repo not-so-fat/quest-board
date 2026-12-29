@@ -201,6 +201,10 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
+    if (['createObjective', 'updateObjective'].includes(route.opid)
+        && body?.lead != null && !isValidSessionLabel(body.lead)) {
+      throw new ApiError(422, 'validation_failed', 'lead must be a runtime:id label or null', 'lead');
+    }
     const handler = registry.handler(route.opid);
     if (!handler) {
       throw new ApiError(501, 'not_implemented', `${route.opid} is not implemented yet`, null);
@@ -254,11 +258,12 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
     }
 
     if (isWrite && IF_MATCH_REQUIRED_OPS.has(route.opid)) {
-      // NOT-1689: a lead-bearing quest update performs its version
+      // NOT-1689: a lead-bearing update performs its version
       // check as the handler's single conditional write (409
       // version_conflict on a lost race), so the boundary pre-check
       // stands down for exactly those writes.
-      const leadConditional = route.opid === 'updateQuest'
+      const leadConditional = (route.opid === 'updateQuest'
+        || (mode === 'serve' && route.opid === 'updateObjective'))
         && body && typeof body === 'object' && 'lead' in body;
       const current = leadConditional ? null : resolveEntityVersion(repo, route.opid, params);
       if (current != null) {

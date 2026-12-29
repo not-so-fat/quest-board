@@ -34,7 +34,7 @@ export const REPOSITORY_METHODS = Object.freeze([
 // Field sets checked against openapi schemas by the drift scenario;
 // mirrors domain.py dataclass fields.
 export const OBJECTIVE_FIELDS = new Set([
-  'id', 'leader', 'title', 'label', 'owner', 'session', 'raised_in',
+  'id', 'leader', 'title', 'label', 'owner', 'lead', 'session', 'raised_in',
   'status', 'waiting_on', 'check_by', 'goal_id', 'quest', 'no_goal_reason',
   'parent', 'depends_on', 'keys', 'skip', 'action_class', 'done_tier',
   'done_check', 'client', 'wake', 'handed_over', 'reported', 'ask',
