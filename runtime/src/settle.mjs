@@ -1,0 +1,869 @@
+// Run-end settle, record, grading and quest close (NOT-1657), ported
+// from src/quest_service/settle.py against the repository interface.
+// One repository transaction per handler; a refusal commits no
+// writes, events or revision move. Settlement is shared by both
+// modes in Python (FakeHandlers delegates to the same settle
+// handlers), so this module is wired in fake and serve alike.
+// Its work-view half (quest_close rows) and merged-tier update
+// check are reused, not duplicated: serve getWork is the work.py
+// port in work.mjs, serve updateObjective is the lifecycle.mjs
+// port, and the fake update consumes validateMergedCheck here.
+// Claim release reuses attempt.mjs (releaseRunClaims), the shared
+// NOT-1656 primitive.
+
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ApiError } from './errors.mjs';
+import { releaseRunClaims } from './attempt.mjs';
+import { SchemaValidator, pyRepr } from './validation.mjs';
+import { pythonJsonDumpsSorted } from './import-staging.mjs';
+import { stringifyPreservingPythonFloats } from './python-json.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+let RESULT_SCHEMA = {};
+try {
+  RESULT_SCHEMA = JSON.parse(
+    readFileSync(resolve(here, '../../schema/agent-result-1.schema.json'), 'utf8'),
+  );
+} catch {
+  RESULT_SCHEMA = {};
+}
+const RESULT_VALIDATOR = new SchemaValidator(RESULT_SCHEMA);
+
+export const TERMINAL_RUN_STATES = new Set(['complete', 'failed', 'uncertain', 'lost']);
+const ATTEMPT_STATES = new Set(['pending', 'accepted', 'uncertain', 'failed', 'complete']);
+export const OUTCOME_TO_STATUS = Object.freeze({
+  done: 'done', partial: 'review', blocked: 'review', failed: 'review',
+});
+const ENTRY_FIELDS = {
+  verified: ['claim', 'failed_first', 'passes_now'],
+  unverified: ['claim', 'because'],
+  excluded: ['scope', 'because'],
+};
+
+const err = (status, code, message, field = null) =>
+  new ApiError(status, code, message, field);
+
+export function clean(record) {
+  if (record == null) return record;
+  const out = {};
+  for (const [k, v] of Object.entries(structuredClone(record))) {
+    if (!k.startsWith('_')) out[k] = v;
+  }
+  return out;
+}
+
+// Python f-string interpolation of a scalar: None/True/False spell
+// out, everything else is str(value).
+function pyFmt(value) {
+  if (value == null) return 'None';
+  if (value === true) return 'True';
+  if (value === false) return 'False';
+  return String(value);
+}
+
+function pyTruthy(value) {
+  if (value == null || value === false) return false;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'bigint') return value !== 0n;
+  if (typeof value === 'string') return value.length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') return Object.keys(value).length > 0;
+  return Boolean(value);
+}
+
+function objectiveOr404(repo, oid) {
+  const obj = repo.getObjective(oid);
+  if (!obj) throw err(404, 'not_found', `objective ${oid} not found`, 'id');
+  return obj;
+}
+
+function appendEvidence(repo, clock, obj, text, kind = 'evidence') {
+  const existing = repo.listObjectiveEvents(obj.id);
+  const ev = {
+    id: `${obj.id}/E${existing.length + 1}`, objective_id: obj.id,
+    leader: obj.leader ?? null, kind, body: text, at: clock.nowIso(),
+  };
+  repo.appendEvent({
+    type: `objective.${kind}`, leader: obj.leader ?? null,
+    entity_id: obj.id, at: clock.nowIso(), body: { body: text },
+  });
+  ev.seq = repo.revision;
+  ev.revision = repo.revision;
+  repo.putObjectiveEvent(ev);
+  return ev;
+}
+
+function evidenceLines(repo, objectiveId, kind = null) {
+  return repo.listObjectiveEvents(objectiveId, kind)
+    .map((e) => e.body).filter((b) => typeof b === 'string');
+}
+
+export function slugify(text) {
+  let slug = String(text ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  slug = slug.slice(0, 60).replace(/-+$/g, '');
+  return slug || 'item';
+}
+
+// ---------- dealer link / merge evidence ----------
+
+const REF_RE = /([A-Z][A-Z0-9]{1,9}-\d+|#\d+|https?:\/\/\S+)/g;
+const REF_RE_ONE = /([A-Z][A-Z0-9]{1,9}-\d+|#\d+|https?:\/\/\S+)/;
+
+export function extractRefs(text) {
+  return [...String(text ?? '').matchAll(REF_RE)].map((m) => m[1]);
+}
+
+export function hasNamedLink(text, dealerIssue = null) {
+  if (dealerIssue) return true;
+  const t = String(text ?? '');
+  if (REF_RE_ONE.test(t)) return true;
+  return /\b(pull request|PR|dealer)\b/i.test(t) && /[A-Za-z0-9]/.test(t);
+}
+
+export function dealerIssueId(obj) {
+  const raw = (obj ?? {}).dealer_issue;
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    if (Object.keys(raw).length === 0) return null;
+    for (const key of ['issue', 'id', 'key', 'ticket', 'ref', 'url', 'dealer_issue']) {
+      const val = raw[key];
+      if (pyTruthy(val)) {
+        const refs = extractRefs(String(val));
+        return refs.length ? refs[0] : pyFmt(val);
+      }
+    }
+    return pythonJsonDumpsSorted(raw);
+  }
+  const refs = extractRefs(pyFmt(raw));
+  return refs.length ? refs[0] : pyFmt(raw);
+}
+
+function mergeDetail(repo, obj, refs) {
+  const wanted = refs.filter(Boolean).map((r) => String(r).toLowerCase());
+  for (const sig of repo.listSignals('dealer-issue')) {
+    const blob = (stringifyPreservingPythonFloats(sig.body ?? {}) ?? '').toLowerCase();
+    const key = String(sig.key ?? '').toLowerCase();
+    if (wanted.length && !wanted.some((w) => key.includes(w) || blob.includes(w))) {
+      continue;
+    }
+    const body = sig.body ?? {};
+    const state = String(body.state || body.status || body.result || '').toLowerCase();
+    if (body.merged === true || ['merged', 'closed', 'done', 'complete'].includes(state)) {
+      return [true, `dealer-issue signal ${sig.key} shows ${state || 'merged'}`];
+    }
+  }
+  for (const line of evidenceLines(repo, obj.id, 'evidence')) {
+    const low = line.toLowerCase();
+    if (wanted.length && !wanted.some((w) => low.includes(w))) continue;
+    if (low.includes('merg')) return [true, line.slice(0, 160)];
+  }
+  return [false, 'no merge evidence'];
+}
+
+export function mergeEvidence(repo, obj) {
+  const refs = [];
+  const did = dealerIssueId(obj);
+  if (did) refs.push(did);
+  refs.push(...extractRefs(obj.done_check));
+  const seen = new Set();
+  const out = [];
+  for (const r of refs) {
+    const low = String(r).toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      out.push(r);
+    }
+  }
+  return mergeDetail(repo, obj, out);
+}
+
+export function validateMergedCheck(record) {
+  if (['done', 'canceled'].includes(record?.status)) return;
+  if (record?.done_tier !== 'merged') return;
+  if (record?.dealer_issue) return;
+  if (!hasNamedLink(record?.done_check)) {
+    throw err(422, 'merged_check_unresolvable',
+      'done_check for a merged-tier objective must name a ticket, pull request or Dealer link',
+      'done_check');
+  }
+}
+
+// ---------- result validation (R46 / R49) ----------
+
+function fieldOk(value) {
+  if (typeof value === 'boolean') return value === true;
+  return typeof value === 'string' && value.trim().length >= 3;
+}
+
+export function validateResultEntries(result) {
+  const errors = [];
+  if (result === null || typeof result !== 'object' || Array.isArray(result)) {
+    return [['/result', 'result must be an object']];
+  }
+  for (const [section, fields] of Object.entries(ENTRY_FIELDS)) {
+    const entries = result[section];
+    if (entries == null) continue;
+    if (!Array.isArray(entries)) {
+      errors.push([`/${section}`, `${section} must be a list`]);
+      continue;
+    }
+    entries.forEach((entry, i) => {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        errors.push([`/${section}/${i}`, `${section} entry must be an object`]);
+        return;
+      }
+      for (const fname of fields) {
+        if (!fieldOk(entry[fname])) {
+          errors.push([`/${section}/${i}/${fname}`,
+            `${section} entry ${i} needs a ${fname} of at least 3 characters`]);
+        }
+      }
+    });
+  }
+  const outcome = result.outcome;
+  if (outcome != null && !(outcome in OUTCOME_TO_STATUS)) {
+    errors.push(['/outcome', `outcome ${pyRepr(outcome)} is not one of done/partial/blocked/failed`]);
+  }
+  return errors;
+}
+
+export function validateResultObject(result, expectedRun = null, expectedLedger = null) {
+  const errors = [];
+  if (Object.keys(RESULT_SCHEMA).length) {
+    for (const e of RESULT_VALIDATOR.validate(result, RESULT_SCHEMA)) {
+      errors.push([e.path || '/', e.message]);
+    }
+  }
+  if (result !== null && typeof result === 'object' && !Array.isArray(result)) {
+    if (expectedRun != null && result.run != null && result.run !== expectedRun) {
+      errors.push(['/run', 'result run does not match the path run']);
+    }
+    if (expectedLedger != null && result.ledger != null && result.ledger !== expectedLedger) {
+      errors.push(['/ledger', "result ledger does not match the run's objective"]);
+    }
+    errors.push(...validateResultEntries(result));
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of errors) {
+    const k = JSON.stringify(item);
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function storedResultObj(repo, run) {
+  const rec = run ? repo.getResult(run) : null;
+  if (rec == null) return [null, null];
+  let result = rec.result ?? null;
+  if (result == null && rec.schema) result = rec;
+  return [rec, result];
+}
+
+function runObjectiveId(repo, run) {
+  for (const att of repo.listAttempts()) {
+    if (att.run === run) return att.objective_id;
+  }
+  return null;
+}
+
+function resultLocked(repo, run) {
+  for (const obj of repo.listObjectives()) {
+    if ((obj.extra?.recorded_sources ?? []).includes(run)) return true;
+  }
+  return false;
+}
+
+// ---------- leftovers / scratch children (R47 / R48) ----------
+
+function parseLeftover(entry) {
+  if (typeof entry === 'string') return { title: entry, id: null, link: null };
+  if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+    const title = entry.title || entry.text || entry.summary || entry.name;
+    const pid = entry.id || entry.proposed_id;
+    return { title, id: pid ?? null, link: entry.link ?? null };
+  }
+  return { title: null, id: null, link: null };
+}
+
+function keptPaths(result) {
+  const kept = new Set();
+  for (const item of (result?.kept ?? [])) {
+    if (typeof item === 'string') kept.add(item);
+    else if (item !== null && typeof item === 'object') {
+      const p = item.path || item.file;
+      if (p) kept.add(p);
+    }
+  }
+  return kept;
+}
+
+function childRecord(parent, cid, title, session, form = 'leftover') {
+  const sess = session || parent.session || parent.raised_in || 'claude:quest-service';
+  return {
+    id: cid, leader: parent.leader ?? null, title, label: null,
+    owner: `leader:${parent.leader}`, session: sess,
+    raised_in: parent.raised_in || sess, status: 'active',
+    waiting_on: 'none', check_by: null, goal_id: parent.goal_id ?? null,
+    quest: parent.quest || 'misc', no_goal_reason: parent.no_goal_reason ?? null,
+    parent: parent.id, depends_on: [], keys: [], skip: false,
+    action_class: null, done_tier: null, done_check: null, client: null,
+    wake: false, handed_over: false, reported: false, ask: null,
+    asked_at: null, proposal_ids: [], recommendations: null,
+    dealer_issue: null, routine_id: null, routine_firing_id: null,
+    form, version: 1, extra: {},
+  };
+}
+
+function planChildren(repo, obj, result, scratchPaths, session) {
+  const plan = [];
+  const seenIds = new Set();
+  const leftovers = result?.leftovers ?? [];
+  if (!Array.isArray(leftovers)) {
+    throw err(422, 'result_invalid', 'leftovers must be a list', '/leftovers');
+  }
+  leftovers.forEach((entry, i) => {
+    const parsed = parseLeftover(entry);
+    if (parsed.link) return;
+    const title = parsed.title;
+    if (!title || !String(title).trim()) {
+      throw err(422, 'result_invalid', `leftover ${i} needs a title`, `/leftovers/${i}/title`);
+    }
+    const cid = parsed.id || `${obj.id}-${slugify(title)}`;
+    if (seenIds.has(cid)) return;
+    seenIds.add(cid);
+    plan.push([cid, String(title), 'leftover']);
+  });
+  const kept = keptPaths(result);
+  for (const path of scratchPaths ?? []) {
+    if (kept.has(path)) continue;
+    const cid = `${obj.id}-cleanup-${slugify(path)}`;
+    if (seenIds.has(cid)) continue;
+    seenIds.add(cid);
+    plan.push([cid, `Clean up scratch leftover ${path}`, 'leftover']);
+  }
+  for (const [cid, title] of plan) {
+    const existing = repo.getObjective(cid);
+    if (existing != null && existing.title !== title) {
+      throw err(409, 'key_conflict',
+        `objective ${cid} already exists with a different title`, 'id');
+    }
+  }
+  return plan;
+}
+
+// ---------- done-check grading (R50 / R51) ----------
+
+function normalizeProbes(probes) {
+  if (probes !== null && typeof probes === 'object' && !Array.isArray(probes)) {
+    return [probes];
+  }
+  if (Array.isArray(probes)) {
+    return probes.filter((p) => p !== null && typeof p === 'object' && !Array.isArray(p));
+  }
+  return [];
+}
+
+function probeValue(probes, ...keys) {
+  for (const probe of normalizeProbes(probes)) {
+    for (const key of keys) {
+      if (Object.prototype.hasOwnProperty.call(probe, key)) return [true, probe[key]];
+    }
+  }
+  return [false, null];
+}
+
+function truthy(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number' || typeof value === 'bigint') return value != 0; // noqa: loose numeric compare across int/float
+  if (typeof value === 'string') {
+    return ['true', 'yes', 'ok', 'pass', 'passed', 'exists']
+      .includes(value.trim().toLowerCase());
+  }
+  return pyTruthy(value);
+}
+
+export function gradeDoneCheck(repo, obj, result, probes, source) {
+  const tier = obj.done_tier || 'none';
+  const dealerId = dealerIssueId(obj);
+  if (dealerId) {
+    const [hasMerge, detail] = mergeEvidence(repo, obj);
+    return {
+      state: hasMerge ? 'pass' : 'unmet', tier,
+      detail: `dealer-linked from merge evidence alone: ${detail}`, source,
+    };
+  }
+  if (tier === 'none') {
+    return { state: 'missing', tier, detail: 'no done tier recorded', source };
+  }
+  if (tier === 'merged') {
+    if (!obj.done_check) {
+      return { state: 'missing', tier, detail: 'no done check recorded', source };
+    }
+    const [hasMerge, detail] = mergeEvidence(repo, obj);
+    return { state: hasMerge ? 'pass' : 'unmet', tier, detail, source };
+  }
+  if (tier === 'verified') {
+    if (result == null) {
+      return { state: 'missing', tier, detail: 'no stored result to verify against', source };
+    }
+    const verified = Array.isArray(result.verified) ? result.verified : [];
+    if (!verified.length) {
+      return { state: 'unmet', tier, detail: 'result has no verified entries', source };
+    }
+    const ok = verified
+      .filter((e) => e !== null && typeof e === 'object' && !Array.isArray(e))
+      .every((e) => fieldOk(e.passes_now) && e.passes_now !== false);
+    return {
+      state: ok ? 'pass' : 'unmet', tier,
+      detail: `${verified.length} verified entr${verified.length === 1 ? 'y' : 'ies'} pass now`,
+      source,
+    };
+  }
+  if (tier === 'owner') {
+    const answers = repo.listObjectiveEvents(obj.id, 'answer')
+      .map((e) => e.body)
+      .filter((b) => typeof b === 'string' && b.trim());
+    if (answers.length) {
+      return {
+        state: 'pass', tier,
+        detail: `newest answer: ${answers[answers.length - 1].slice(0, 160)}`, source,
+      };
+    }
+    return { state: 'unmet', tier, detail: 'no owner answer recorded', source };
+  }
+  if (tier === 'file') {
+    let [found, value] = probeValue(probes, 'file_exists');
+    if (!found) [found, value] = probeValue(probes, 'exists');
+    if (!found) {
+      return { state: 'ungraded', tier, detail: 'no file_exists probe supplied', source };
+    }
+    if (truthy(value)) {
+      return { state: 'pass', tier, detail: 'probe file_exists', source };
+    }
+    if (value === false
+      || (typeof value === 'string' && ['false', 'no', 'missing'].includes(value.trim().toLowerCase()))) {
+      return { state: 'unmet', tier, detail: 'probe reports file missing', source };
+    }
+    return {
+      state: 'invalid', tier,
+      detail: `unusable file_exists probe value ${pyRepr(value)}`, source,
+    };
+  }
+  if (tier === 'url') {
+    let [found, value] = probeValue(probes, 'url_status');
+    if (!found) [found, value] = probeValue(probes, 'status');
+    if (!found) {
+      return { state: 'ungraded', tier, detail: 'no url_status probe supplied', source };
+    }
+    let code = null;
+    if (typeof value === 'number' && Number.isInteger(value) && typeof value !== 'boolean') {
+      code = value;
+    } else if (typeof value === 'bigint') {
+      code = Number(value);
+    } else if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+      code = Number.parseInt(value.trim(), 10);
+    }
+    if (code !== null) {
+      return {
+        state: code >= 200 && code < 400 ? 'pass' : 'unmet', tier,
+        detail: `probe url_status ${code}`, source,
+      };
+    }
+    if (typeof value === 'string'
+      && ['ok', 'pass', 'passed'].includes(value.trim().toLowerCase())) {
+      return { state: 'pass', tier, detail: 'probe url_status ok', source };
+    }
+    return {
+      state: 'invalid', tier,
+      detail: `unusable url_status probe value ${pyRepr(value)}`, source,
+    };
+  }
+  return { state: 'invalid', tier, detail: `unknown done tier ${pyRepr(tier)}`, source };
+}
+
+// ---------- quest_close rows for GET /work (R36) ----------
+
+export function questCloseRows(repo, leader, today = '') {
+  const rows = [];
+  const objectives = repo.listObjectives(leader);
+  for (const quest of repo.listQuests(leader)) {
+    const qid = quest.id;
+    if (!qid || qid === 'misc' || quest.state !== 'active') continue;
+    const inQuest = objectives.filter((o) => o.quest === qid);
+    const open = inQuest.filter((o) => !['done', 'canceled'].includes(o.status));
+    let reason;
+    if (!open.length) reason = 'no_open';
+    else if (open.every((o) => today && o.check_by && String(o.check_by) < String(today))) {
+      reason = 'stale';
+    } else if (open.every((o) => o.status === 'review')) reason = 'verification';
+    else continue;
+    rows.push({
+      id: qid, quest_id: qid, quest: qid, leader,
+      state: quest.state ?? null, reason,
+      done_when: quest.done_when ?? null,
+      objective_ids: inQuest.map((o) => o.id),
+      open_objective_ids: open.map((o) => o.id),
+    });
+  }
+  return rows;
+}
+
+// ---------- handlers ----------
+
+export function createSettleHandlers(repo, clock) {
+  const appendEvent = (type, leader, entityId, body = {}) =>
+    repo.appendEvent({ type, leader, entity_id: entityId, at: clock.nowIso(), body });
+  const ptStamp = () => `${clock.nowIso().slice(0, 16).replace('T', ' ')} PT`;
+  const asArray = (v) => (Array.isArray(v) ? v : []);
+
+  function submitResult(ctx) {
+    const run = ctx.params.run;
+    const body = ctx.body ?? {};
+    return repo.atomic(() => {
+      if (resultLocked(repo, run)) {
+        throw err(409, 'result_locked',
+          'a verdict has been recorded for this run; its result is locked', 'run');
+      }
+      const expectedLedger = runObjectiveId(repo, run);
+      const errors = validateResultObject(body, run, expectedLedger);
+      if (errors.length) {
+        const [field, message] = errors[0];
+        throw err(422, 'result_invalid', message, field);
+      }
+      const token = ctx.token ?? {};
+      let leader = token.leader ?? null;
+      if (!leader && expectedLedger) {
+        const obj = repo.getObjective(expectedLedger);
+        leader = obj ? (obj.leader ?? null) : null;
+      }
+      const rec = {
+        run, leader, result: structuredClone(body), received_at: clock.nowIso(),
+      };
+      const saved = repo.putResult(rec);
+      saved.revision = repo.revision;
+      appendEvent('run.result', leader, run, { status: body.status ?? null });
+      return [201, clean(saved), {}];
+    });
+  }
+
+  function getRunResult(ctx) {
+    const [rec] = storedResultObj(repo, ctx.params.run);
+    if (rec == null) {
+      throw err(404, 'result_missing', `no stored result for run ${ctx.params.run}`, 'run');
+    }
+    return [200, clean(rec), {}];
+  }
+
+  function runEnd(ctx) {
+    return repo.atomic(() => {
+      const obj = objectiveOr404(repo, ctx.params.id);
+      const body = ctx.body ?? {};
+      const run = body.run ?? null;
+      const state = body.state ?? null;
+      const attempts = repo.listAttempts(obj.id).filter((a) => a.run === run);
+      if (!attempts.length) {
+        throw err(404, 'not_found',
+          `run ${pyFmt(run)} is not linked to objective ${obj.id}`, 'run');
+      }
+      if (!TERMINAL_RUN_STATES.has(state)) {
+        throw err(422, 'validation_failed',
+          `run-end state ${pyRepr(state)} is not terminal`, 'state');
+      }
+      const existing = evidenceLines(repo, obj.id, 'evidence');
+      if (existing.some((line) => line.includes(`run-end ${pyFmt(run)}:`))) {
+        return [200, clean(obj), {}];
+      }
+      if (['done', 'canceled'].includes(obj.status)) {
+        return [200, clean(obj), {}];
+      }
+      for (const att of attempts) {
+        const rec = structuredClone(att);
+        rec.state = ATTEMPT_STATES.has(state) ? state : 'complete';
+        rec.updated_at = clock.nowIso();
+        repo.upsertAttempt(rec);
+      }
+      const flagged = asArray(body.scratch_flagged);
+      const existingSig = run ? repo.getSignal('run', run) : null;
+      const sigBody = { ...structuredClone(existingSig?.body ?? {}) };
+      sigBody.state = state;
+      if (existingSig) {
+        const sigRec = structuredClone(existingSig);
+        sigRec.body = sigBody;
+        sigRec.observed_at = clock.nowIso();
+        repo.putSignal(sigRec);
+      } else if (run) {
+        repo.putSignal({
+          kind: 'run', key: run, leader: obj.leader ?? null,
+          body: sigBody, observed_at: clock.nowIso(), version: 1, extra: {},
+        });
+      }
+      const extra = structuredClone(obj.extra ?? {});
+      const pending = [...(extra.pending_scratch ?? [])];
+      pending.push({ run, paths: [...flagged] });
+      extra.pending_scratch = pending;
+      extra.last_run_end = {
+        run, state, scratch_flagged: [...flagged], at: clock.nowIso(),
+      };
+      const rec = structuredClone(obj);
+      rec.status = 'review';
+      rec.waiting_on = 'none';
+      rec.extra = extra;
+      const saved = repo.upsertObjective(rec);
+      const node = body.node || body.host || body.worker;
+      let line = `${ptStamp()} run-end ${pyFmt(run)}: ${state}`;
+      if (state === 'lost') line += node ? ` (lost on ${node})` : ' (lost)';
+      appendEvidence(repo, clock, obj, line);
+      releaseRunClaims(repo, { objectiveId: obj.id, run });
+      appendEvent('objective.run_end', obj.leader ?? null, obj.id, { run, state });
+      return [200, clean(saved), {}];
+    });
+  }
+
+  function recordObjective(ctx) {
+    const token = ctx.token ?? {};
+    return repo.atomic(() => {
+      const obj = objectiveOr404(repo, ctx.params.id);
+      const body = ctx.body ?? {};
+      const source = body.source ?? null;
+      const statusReq = body.status ?? null;
+      const waitingReq = body.waiting_on ?? null;
+      const askReq = 'ask' in body ? (body.ask ?? null) : null;
+      const probes = body.probes ?? [];
+
+      const dealerId = dealerIssueId(obj);
+      const dealerLinked = dealerId !== null;
+
+      const attempts = repo.listAttempts(obj.id);
+      const linkedRuns = attempts.map((a) => a.run).filter(Boolean);
+      const [storedRec, storedResult] = storedResultObj(repo, source);
+      let result = storedResult;
+      const signalRun = source ? repo.getSignal('run', source) : null;
+      const claimRun = repo.listClaims()
+        .some((c) => c.run === source && c.objective_id === obj.id);
+      const isRunSource = Boolean(
+        linkedRuns.includes(source) || storedRec != null || signalRun || claimRun,
+      );
+      const latestRun = linkedRuns.length ? linkedRuns[linkedRuns.length - 1] : null;
+      if (isRunSource && linkedRuns.length && latestRun !== source) {
+        throw err(409, 'not_latest_run',
+          `source ${pyFmt(source)} is not the latest run of ${obj.id}`, 'source');
+      }
+
+      if (dealerLinked) result = null;
+
+      let finalStatus;
+      if (statusReq) {
+        finalStatus = statusReq;
+      } else if (isRunSource && result != null
+        && typeof result === 'object' && !Array.isArray(result)) {
+        const outcome = result.outcome;
+        if (outcome in OUTCOME_TO_STATUS) finalStatus = OUTCOME_TO_STATUS[outcome];
+        else if (result.status === 'complete') finalStatus = 'done';
+        else if (['failed', 'uncertain'].includes(result.status)) finalStatus = 'review';
+        else finalStatus = obj.status ?? null;
+      } else {
+        finalStatus = obj.status ?? null;
+      }
+
+      if (finalStatus === 'done' && isRunSource && !dealerLinked && storedRec == null) {
+        throw err(422, 'result_missing', `no stored result for run ${pyFmt(source)}`, 'source');
+      }
+
+      if (isRunSource && result != null && !dealerLinked
+        && typeof result === 'object' && !Array.isArray(result)) {
+        const errors = [];
+        if (result.run != null && result.run !== source) {
+          errors.push(['/run', 'stored result run does not match the source run']);
+        }
+        if (result.ledger != null && result.ledger !== obj.id) {
+          errors.push(['/ledger', 'stored result ledger does not match this objective']);
+        }
+        const entryErrors = validateResultEntries(result);
+        errors.push(...entryErrors.filter(([f]) => f !== '/outcome'));
+        errors.push(...entryErrors.filter(([f]) => f === '/outcome'));
+        if (errors.length) {
+          const [field, message] = errors[0];
+          throw err(422, 'result_invalid', message, field);
+        }
+      }
+
+      if (dealerLinked && finalStatus === 'done') {
+        let [hasMerge, detail] = mergeEvidence(repo, obj);
+        if (!hasMerge && typeof body.summary === 'string'
+          && body.summary.toLowerCase().includes('merg')) {
+          hasMerge = true;
+          detail = 'record summary states the merge';
+        }
+        if (!hasMerge) {
+          throw err(422, 'merged_check_unresolvable',
+            `dealer-linked objective may not record done without merge evidence: ${detail}`,
+            'source');
+        }
+      }
+
+      const effectiveAsk = askReq || (obj.ask ?? null);
+      let finalWaiting;
+      if (waitingReq) finalWaiting = waitingReq;
+      else if (askReq) finalWaiting = 'owner';
+      else finalWaiting = obj.waiting_on || 'none';
+      if (askReq) finalWaiting = 'owner';
+      if (finalWaiting === 'owner' || waitingReq === 'owner') {
+        if (!(typeof effectiveAsk === 'string' && effectiveAsk.trim())) {
+          throw err(422, 'ask_required', 'waiting_on owner needs a concrete ask', 'ask');
+        }
+      }
+      if (isRunSource && !dealerLinked && !askReq && !waitingReq) {
+        finalWaiting = 'none';
+      }
+
+      let summary;
+      if (isRunSource && result != null
+        && typeof result === 'object' && !Array.isArray(result)) {
+        summary = result.summary || `recorded ${finalStatus}`;
+      } else if (body.summary) summary = body.summary;
+      else if (dealerLinked) summary = `dealer ${pyFmt(source)} recorded ${finalStatus}`;
+      else summary = `recorded ${finalStatus}`;
+
+      const extraIn = structuredClone(obj.extra ?? {});
+      const scratchPaths = [];
+      for (const pending of extraIn.pending_scratch ?? []) {
+        scratchPaths.push(...asArray(pending?.paths));
+      }
+      scratchPaths.push(...asArray(body.scratch_flagged));
+      const effectiveResult = isRunSource && !dealerLinked ? result : null;
+      const plan = planChildren(repo, obj, effectiveResult, scratchPaths, token.session ?? null);
+
+      let grade = null;
+      if (finalStatus === 'done') {
+        grade = gradeDoneCheck(repo, obj, effectiveResult, probes, source);
+      }
+
+      const createdIds = [];
+      for (const [cid, title, form] of plan) {
+        if (repo.getObjective(cid) == null) {
+          repo.upsertObjective(childRecord(obj, cid, title, token.session ?? null, form));
+          createdIds.push(cid);
+        }
+      }
+      const current = repo.getObjective(obj.id) ?? obj;
+      const extra = structuredClone(current.extra ?? {});
+      const recorded = [...(extra.recorded_sources ?? [])];
+      if (!recorded.includes(source)) recorded.push(source);
+      extra.recorded_sources = recorded;
+      extra.last_record = {
+        source, status: finalStatus, waiting_on: finalWaiting,
+        probes: structuredClone(probes),
+      };
+      if (grade !== null) {
+        const grades = { ...(extra.done_grades ?? {}) };
+        Object.defineProperty(grades, String(source), {
+          value: structuredClone(grade), enumerable: true, configurable: true, writable: true,
+        });
+        extra.done_grades = grades;
+      }
+      const pendingLeft = (extra.pending_scratch ?? [])
+        .filter((p) => !(isRunSource && p?.run === source));
+      if (pendingLeft.length) extra.pending_scratch = pendingLeft;
+      else if ('pending_scratch' in extra) extra.pending_scratch = [];
+
+      const rec = structuredClone(current);
+      rec.status = finalStatus;
+      rec.waiting_on = finalWaiting;
+      if (askReq) {
+        rec.ask = askReq;
+        rec.asked_at = clock.nowIso();
+        rec.reported = true;
+      } else if ('ask' in body && askReq == null && waitingReq !== 'owner') {
+        rec.ask = null;
+      }
+      rec.extra = extra;
+      const saved = repo.upsertObjective(rec);
+
+      const core = `automated ${pyFmt(source)}: ${summary}`;
+      if (!evidenceLines(repo, obj.id, 'evidence').some((l) => l.includes(core))) {
+        appendEvidence(repo, clock, obj, `${ptStamp()} ${core}`);
+      }
+
+      if (grade !== null && !dealerLinked) {
+        const tag = `source ${pyFmt(source)}`;
+        const already = evidenceLines(repo, obj.id, 'evidence')
+          .some((l) => l.startsWith('done check ') && l.includes(tag));
+        if (!already) {
+          appendEvidence(repo, clock, obj,
+            `done check ${grade.state} (${grade.tier}): source ${pyFmt(source)}: ${grade.detail}`);
+        }
+      }
+
+      if (['done', 'canceled'].includes(finalStatus)) {
+        if (isRunSource) releaseRunClaims(repo, { objectiveId: obj.id, run: source });
+        else releaseRunClaims(repo, { objectiveId: obj.id, run: null });
+      }
+
+      appendEvent('objective.recorded', obj.leader ?? null, obj.id,
+        { source, status: finalStatus });
+
+      const out = clean(saved);
+      out.recorded_source = source;
+      out.children = plan.map(([cid]) => cid);
+      out.created_children = createdIds;
+      if (grade !== null) {
+        out.done_check_grade = grade;
+        out.grade = grade;
+      }
+      out.unverified = finalStatus === 'done' && effectiveResult != null
+        && typeof effectiveResult === 'object'
+        ? structuredClone(effectiveResult.unverified || [])
+        : [];
+      return [200, out, {}];
+    });
+  }
+
+  function closeQuest(ctx) {
+    return repo.atomic(() => {
+      const quest = repo.getQuest(ctx.params.id);
+      if (quest == null) throw err(404, 'not_found', 'quest not found', 'id');
+      if (quest.state === 'done') return [200, clean(quest), {}];
+      const body = ctx.body ?? {};
+      let evidence = body.evidence ?? null;
+      if (!(typeof evidence === 'string' && evidence.trim())) {
+        if (!body.done) {
+          throw err(422, 'validation_failed', 'quest close needs an evidence statement', 'evidence');
+        }
+        evidence = body.done;
+      }
+      const open = repo.listObjectives(quest.leader ?? null)
+        .filter((o) => o.quest === quest.id && !['done', 'canceled'].includes(o.status));
+      if (open.length) {
+        throw err(409, 'open_objectives', `quest ${quest.id} still has open objectives`, 'id');
+      }
+      if (!quest.done_when) {
+        throw err(422, 'done_when_missing', 'quest has no done_when finish line', 'done_when');
+      }
+      const rec = structuredClone(quest);
+      rec.state = 'done';
+      rec.done = body.done || clock.todayIso();
+      rec.evidence = evidence;
+      const extra = { ...(rec.extra ?? {}) };
+      extra.close_evidence = evidence;
+      rec.extra = extra;
+      const saved = repo.upsertQuest(rec);
+      appendEvent('quest.closed', quest.leader ?? null, quest.id, { evidence });
+      return [200, clean(saved), {}];
+    });
+  }
+
+  return Object.freeze({
+    submitResult, getRunResult, runEnd, recordObjective, closeQuest,
+  });
+}
+
+export const SETTLE_OPERATIONS = Object.freeze([
+  'closeQuest', 'getRunResult', 'recordObjective', 'runEnd', 'submitResult',
+]);
