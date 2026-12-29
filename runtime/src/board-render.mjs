@@ -131,9 +131,18 @@ function sortQuests(quests) {
     .map((q, i) => [q, i])
     .sort(([a, ai], [b, bi]) => {
       if (active(a) !== active(b)) return active(a) ? -1 : 1;
-      const au = typeof a.updated === 'string' ? a.updated : '';
-      const bu = typeof b.updated === 'string' ? b.updated : '';
-      if (au !== bu) return au < bu ? 1 : -1;
+      // Compare activity as instants, not strings: board stamps may
+      // carry different UTC offsets for the same wall-clock day, and
+      // lexicographic order would then misrank them.
+      const at = Date.parse(a.updated || '');
+      const bt = Date.parse(b.updated || '');
+      if (!Number.isNaN(at) && !Number.isNaN(bt)) {
+        if (at !== bt) return bt - at;
+      } else {
+        const au = typeof a.updated === 'string' ? a.updated : '';
+        const bu = typeof b.updated === 'string' ? b.updated : '';
+        if (au !== bu) return au < bu ? 1 : -1;
+      }
       return ai - bi;
     })
     .map(([q]) => q);

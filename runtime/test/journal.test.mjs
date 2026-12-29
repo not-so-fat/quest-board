@@ -68,6 +68,7 @@ function journalBoard(answer = 'Use the matte finish') {
     ],
     signals: [
       { kind: 'session', key: 'claude:s1', state: 'live', memory: '512 MB', observed_at: '2026-01-15T12:00:00Z' },
+      { kind: 'session', key: 'claude:s3' },
       { kind: 'run', key: 'run-9', state: 'unknown', observed_at: null },
     ],
     signal_state: 'unknown',
@@ -98,6 +99,20 @@ test('journal: latest active quest first, n/m done per quest', () => {
   assert.ok(latest < older, 'latest active quest first');
   assert.ok(older < finished, 'done quest after active quests');
   assert.ok(page.includes('1/5 done'), 'Qnew holds 5 objectives, 1 done');
+});
+
+test('journal: latest-activity order compares instants across timezone offsets', () => {
+  const board = journalBoard();
+  // Qzulu at 16:00Z is earlier than Qoffset at 09:00-08:00 (=17:00Z),
+  // even though the offset stamp sorts lower lexicographically.
+  board.goals[0].quests = [
+    { id: `${LEADER}/G1/Qzulu`, title: 'Zulu quest work', status: 'active', group: 'left-to-do', updated: '2026-01-20T16:00:00Z', evidence: [] },
+    { id: `${LEADER}/G1/Qoffset`, title: 'Offset quest work', status: 'active', group: 'left-to-do', updated: '2026-01-20T09:00:00-08:00', evidence: [] },
+  ];
+  board.goals[0].objectives = [];
+  const page = renderPage(board);
+  assert.ok(page.indexOf('Offset quest work') < page.indexOf('Zulu quest work'),
+    'quest with the later instant (17:00Z) listed first despite lexicographic order');
 });
 
 test('journal: filled mark for running, hollow for planned, closed detail with answer+continue', () => {
@@ -139,6 +154,10 @@ test('journal: sessions listed below quests, lifecycle and memory shown (unknown
   // literal "unknown", in their own spans (not a stray word elsewhere).
   assert.ok(/claude:s2[\s\S]*?session-state">unknown</.test(tail), 'unknown lifecycle for s2');
   assert.ok(/claude:s2[\s\S]*?session-memory">memory unknown</.test(tail), 'unknown memory for s2');
+  // A session signal carrying neither state nor memory also renders
+  // both as the literal "unknown".
+  assert.ok(/claude:s3[\s\S]*?session-state">unknown</.test(tail), 'unknown lifecycle for bare session signal s3');
+  assert.ok(/claude:s3[\s\S]*?session-memory">memory unknown</.test(tail), 'unknown memory for bare session signal s3');
 });
 
 test('journal: waiting objective offers an Answer control carrying the typed value', () => {
@@ -156,6 +175,7 @@ test('journal: waiting objective offers an Answer control carrying the typed val
   assert.ok(detail.includes('data-objective-id="mara/O4"'), 'objective id on the answer control');
   const js = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.js'), 'utf8');
   assert.ok(js.includes('data-answer-input'), 'JS reads the typed answer value');
+  assert.ok(js.includes('[data-answer-input="'), 'JS scopes the answer field to this objective');
   assert.ok(js.includes('payload.answer'), 'JS puts the answer value in the POST payload');
 });
 
@@ -205,7 +225,10 @@ test('journal: live /board projection carries quest updated + session memory (no
     routine_id: null, routine_firing_id: null, form: 'new', version: 1,
     extra: {}, ...over,
   });
-  repo.upsertObjective(objective('mara/Oold', 'mara/G1/Qold', { asked_at: '2026-01-10T09:00:00-08:00' }));
+  repo.upsertObjective(objective('mara/Oold', 'mara/G1/Qold', {
+    asked_at: '2026-01-10T09:00:00-08:00',
+    extra: { answers: [{ date: '2026-01-12', body: 'Later answer' }] },
+  }));
   repo.upsertObjective(objective('mara/Onew', 'mara/G1/Qnew'));
   repo.putObjectiveEvent({
     id: 'mara/Onew/A1', objective_id: 'mara/Onew', leader: 'mara', kind: 'answer',
@@ -227,8 +250,8 @@ test('journal: live /board projection carries quest updated + session memory (no
   assert.ok(qold && qnew, 'both quests on the live board');
   assert.ok(typeof qnew.updated === 'string' && qnew.updated.startsWith('2026-01-20'),
     `live board carries Qnew updated/activity, got ${JSON.stringify(qnew.updated)}`);
-  assert.ok(typeof qold.updated === 'string' && qold.updated.startsWith('2026-01-10'),
-    `live board carries Qold updated/activity, got ${JSON.stringify(qold.updated)}`);
+  assert.ok(typeof qold.updated === 'string' && qold.updated.startsWith('2026-01-12'),
+    `live board carries Qold updated/activity (latest answer stamp), got ${JSON.stringify(qold.updated)}`);
   const s1 = board.signals.find((s) => s.kind === 'session' && s.key === 'claude:s1');
   assert.equal(s1?.memory, '512 MB', 'live board carries session memory from the signal body');
 

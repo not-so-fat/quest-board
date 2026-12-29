@@ -32,8 +32,13 @@
     };
     if (button.dataset.objectiveId) payload.objective_id = button.dataset.objectiveId;
     if (button.dataset.action === 'answer') {
-      const input = container.querySelector('[data-answer-input]')
-        || document.querySelector('[data-answer-input]');
+      // Read the answer field belonging to this objective, not just
+      // the first answer field on the page.
+      const selector = button.dataset.objectiveId
+        ? '[data-answer-input="' + button.dataset.objectiveId + '"]'
+        : '[data-answer-input]';
+      const input = container.querySelector(selector)
+        || document.querySelector(selector);
       const value = input ? input.value.trim() : '';
       if (!value) {
         if (result) result.textContent = 'Write an answer first';

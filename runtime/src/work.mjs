@@ -1114,8 +1114,13 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
     for (const obj of objectives) {
       if (obj.quest !== quest.id) continue;
       push(obj.asked_at);
+      push(obj.updated);
+      push(obj.updated_at);
       push(obj.extra?.ask_updated);
       push(obj.extra?.done_date);
+      for (const ans of [...(obj.extra?.answers ?? []), ...(obj.answers ?? [])]) {
+        if (ans && typeof ans === 'object') push(ans.date || ans.at);
+      }
       for (const at of activityByObjective.get(obj.id) ?? []) push(at);
     }
     if (!stamps.length) return null;
