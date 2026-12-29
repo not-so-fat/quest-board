@@ -2222,6 +2222,721 @@
           }
         }
       ]
+    },
+    {
+      "name": "serve-work-nested-dependency-blocks-siblings",
+      "mode": "serve",
+      "seedWorkRanking": {
+        "clock": "2026-12-01T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-nested",
+            "secret": "qs-nested-write",
+            "leader": "mara",
+            "scopes": [
+              "read:mara",
+              "write:mara"
+            ],
+            "session": "claude:main-1"
+          }
+        ],
+        "evidence": [
+          "mara/parent"
+        ],
+        "objectives": [
+          {
+            "id": "mara/child",
+            "title": "mara/child",
+            "status": "done"
+          },
+          {
+            "id": "mara/parent",
+            "title": "mara/parent",
+            "status": "done",
+            "depends_on": [
+              "mara/child"
+            ]
+          },
+          {
+            "id": "mara/sib-a",
+            "title": "mara/sib-a",
+            "depends_on": [
+              "mara/parent"
+            ]
+          },
+          {
+            "id": "mara/sib-b",
+            "title": "mara/sib-b",
+            "depends_on": [
+              "mara/parent"
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-nested-write"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [],
+              "blocked[].objective_id": [
+                "mara/sib-a",
+                "mara/sib-b"
+              ],
+              "blocked[].blockers[].code": [
+                [
+                  "blocked_dependency"
+                ],
+                [
+                  "blocked_dependency"
+                ]
+              ],
+              "blocked[].reasons": [
+                [
+                  "depends_on mara/child done without evidence"
+                ],
+                [
+                  "depends_on mara/child done without evidence"
+                ]
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/objectives/mara/sib-a/context",
+            "token": "qs-nested-write"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "dispatchable": false,
+              "dispatchable_reasons": [
+                "depends_on mara/child done without evidence"
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/leaders/mara/objectives/mara/sib-a/attempts",
+            "token": "qs-nested-write",
+            "headers": {
+              "Idempotency-Key": "nested-att-a",
+              "If-Match": "1"
+            },
+            "body": {}
+          },
+          "expect": {
+            "status": 422,
+            "json": {
+              "code": "blocked_dependency",
+              "message": "depends_on mara/child done without evidence",
+              "field": "depends_on"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/leaders/mara/objectives/mara/sib-b/claim",
+            "token": "qs-nested-write",
+            "headers": {
+              "Idempotency-Key": "nested-claim-b",
+              "If-Match": "1"
+            },
+            "body": {}
+          },
+          "expect": {
+            "status": 422,
+            "json": {
+              "code": "blocked_dependency",
+              "message": "depends_on mara/child done without evidence",
+              "field": "depends_on"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/claims",
+            "token": "qs-nested-write"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "items[].key": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "serve-work-nested-dependency-evidence-releases-siblings",
+      "mode": "serve",
+      "seedWorkRanking": {
+        "clock": "2026-12-01T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-nested",
+            "secret": "qs-nested-write",
+            "leader": "mara",
+            "scopes": [
+              "read:mara",
+              "write:mara"
+            ],
+            "session": "claude:main-1"
+          }
+        ],
+        "evidence": [
+          "mara/parent",
+          "mara/child"
+        ],
+        "objectives": [
+          {
+            "id": "mara/child",
+            "title": "mara/child",
+            "status": "done"
+          },
+          {
+            "id": "mara/parent",
+            "title": "mara/parent",
+            "status": "done",
+            "depends_on": [
+              "mara/child"
+            ]
+          },
+          {
+            "id": "mara/sib-a",
+            "title": "mara/sib-a",
+            "depends_on": [
+              "mara/parent"
+            ]
+          },
+          {
+            "id": "mara/sib-b",
+            "title": "mara/sib-b",
+            "depends_on": [
+              "mara/parent"
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-nested-write"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [
+                "mara/sib-a",
+                "mara/sib-b"
+              ],
+              "candidates[].tier": [
+                3,
+                3
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/objectives/mara/sib-b/context",
+            "token": "qs-nested-write"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "dispatchable": true,
+              "dispatchable_reasons": []
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/leaders/mara/objectives/mara/sib-a/attempts",
+            "token": "qs-nested-write",
+            "headers": {
+              "Idempotency-Key": "nested-release-a",
+              "If-Match": "1"
+            },
+            "body": {}
+          },
+          "expect": {
+            "status": 201,
+            "jsonPick": {
+              "id": "mara/sib-a/A1",
+              "state": "pending",
+              "kind": "automatic"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "serve-work-nested-dependency-variants-fail-closed",
+      "mode": "serve",
+      "seedWorkRanking": {
+        "clock": "2026-12-01T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-nested",
+            "secret": "qs-nested-write",
+            "leader": "mara",
+            "scopes": [
+              "read:mara",
+              "write:mara"
+            ],
+            "session": "claude:main-1"
+          }
+        ],
+        "evidence": [
+          "mara/miss-parent",
+          "mara/unfin-parent",
+          "mara/canc-parent",
+          "mara/cyc-a",
+          "mara/cyc-b"
+        ],
+        "objectives": [
+          {
+            "id": "mara/miss-parent",
+            "title": "mara/miss-parent",
+            "status": "done",
+            "depends_on": [
+              "mara/ghost-child"
+            ]
+          },
+          {
+            "id": "mara/sib-miss",
+            "title": "mara/sib-miss",
+            "depends_on": [
+              "mara/miss-parent"
+            ]
+          },
+          {
+            "id": "mara/unfin-child",
+            "title": "mara/unfin-child",
+            "status": "active",
+            "waiting_on": "owner"
+          },
+          {
+            "id": "mara/unfin-parent",
+            "title": "mara/unfin-parent",
+            "status": "done",
+            "depends_on": [
+              "mara/unfin-child"
+            ]
+          },
+          {
+            "id": "mara/sib-unfin",
+            "title": "mara/sib-unfin",
+            "depends_on": [
+              "mara/unfin-parent"
+            ]
+          },
+          {
+            "id": "mara/canc-child",
+            "title": "mara/canc-child",
+            "status": "canceled"
+          },
+          {
+            "id": "mara/canc-parent",
+            "title": "mara/canc-parent",
+            "status": "done",
+            "depends_on": [
+              "mara/canc-child"
+            ]
+          },
+          {
+            "id": "mara/sib-canc",
+            "title": "mara/sib-canc",
+            "depends_on": [
+              "mara/canc-parent"
+            ]
+          },
+          {
+            "id": "mara/cyc-a",
+            "title": "mara/cyc-a",
+            "status": "done",
+            "depends_on": [
+              "mara/cyc-b"
+            ]
+          },
+          {
+            "id": "mara/cyc-b",
+            "title": "mara/cyc-b",
+            "status": "done",
+            "depends_on": [
+              "mara/cyc-a"
+            ]
+          },
+          {
+            "id": "mara/sib-cyc",
+            "title": "mara/sib-cyc",
+            "depends_on": [
+              "mara/cyc-a"
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-nested-write"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [],
+              "blocked[].objective_id": [
+                "mara/sib-canc",
+                "mara/sib-cyc",
+                "mara/sib-miss",
+                "mara/sib-unfin",
+                "mara/unfin-child"
+              ],
+              "blocked[].reasons": [
+                [
+                  "depends_on mara/canc-child invalid (canceled)"
+                ],
+                [
+                  "depends_on cycle detected at mara/cyc-a"
+                ],
+                [
+                  "depends_on mara/ghost-child missing"
+                ],
+                [
+                  "depends_on mara/unfin-child not done"
+                ],
+                [
+                  "waiting_on: owner"
+                ]
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/leaders/mara/objectives/mara/sib-unfin/attempts",
+            "token": "qs-nested-write",
+            "headers": {
+              "Idempotency-Key": "nested-unfin-att",
+              "If-Match": "1"
+            },
+            "body": {}
+          },
+          "expect": {
+            "status": 422,
+            "json": {
+              "code": "blocked_dependency",
+              "message": "depends_on mara/unfin-child not done",
+              "field": "depends_on"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "serve-work-implicit-none-blocks-tier2-and-tier3",
+      "mode": "serve",
+      "seedWorkRanking": {
+        "clock": "2026-12-01T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-nested",
+            "secret": "qs-nested-write",
+            "leader": "mara",
+            "scopes": [
+              "read:mara",
+              "write:mara"
+            ],
+            "session": "claude:main-1"
+          }
+        ],
+        "focus": [
+          "mara/G1/QF"
+        ],
+        "goals": [
+          {
+            "id": "mara/G1",
+            "title": "mara/G1",
+            "priority": 1
+          }
+        ],
+        "quests": [
+          {
+            "id": "mara/G1/QF",
+            "title": "mara/G1/QF",
+            "goal_id": "mara/G1"
+          },
+          {
+            "id": "mara/G1/QN",
+            "title": "mara/G1/QN",
+            "goal_id": "mara/G1"
+          }
+        ],
+        "objectives": [
+          {
+            "id": "mara/implicit-focused",
+            "title": "mara/implicit-focused",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QF",
+            "waiting_on": "none",
+            "extra": {
+              "waiting_on_implicit": true
+            }
+          },
+          {
+            "id": "mara/implicit-plain",
+            "title": "mara/implicit-plain",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QN",
+            "waiting_on": "none",
+            "extra": {
+              "waiting_on_implicit": true
+            }
+          },
+          {
+            "id": "mara/returned-implicit",
+            "title": "mara/returned-implicit",
+            "status": "review",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QN",
+            "waiting_on": "none",
+            "extra": {
+              "waiting_on_implicit": true
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-nested-write"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [
+                "mara/returned-implicit"
+              ],
+              "candidates[].tier": [
+                0
+              ],
+              "blocked[].objective_id": [
+                "mara/implicit-focused",
+                "mara/implicit-plain"
+              ],
+              "blocked[].blockers[].code": [
+                [
+                  "not_auto_startable"
+                ],
+                [
+                  "not_auto_startable"
+                ]
+              ],
+              "blocked[].reasons": [
+                [
+                  "waiting_on: none (implicit)"
+                ],
+                [
+                  "waiting_on: none (implicit)"
+                ]
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/objectives/mara/implicit-plain/context",
+            "token": "qs-nested-write"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "dispatchable": false,
+              "dispatchable_reasons": [
+                "waiting_on: none (implicit)"
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/leaders/mara/objectives/mara/implicit-focused/attempts",
+            "token": "qs-nested-write",
+            "headers": {
+              "Idempotency-Key": "implicit-att",
+              "If-Match": "1"
+            },
+            "body": {}
+          },
+          "expect": {
+            "status": 422,
+            "json": {
+              "code": "not_auto_startable",
+              "message": "waiting_on: none (implicit)",
+              "field": "waiting_on"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/leaders/mara/objectives/mara/implicit-plain/claim",
+            "token": "qs-nested-write",
+            "headers": {
+              "Idempotency-Key": "implicit-claim",
+              "If-Match": "1"
+            },
+            "body": {}
+          },
+          "expect": {
+            "status": 422,
+            "json": {
+              "code": "not_auto_startable",
+              "message": "waiting_on: none (implicit)",
+              "field": "waiting_on"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "serve-work-explicit-none-restores-tier2-and-tier3",
+      "mode": "serve",
+      "seedWorkRanking": {
+        "clock": "2026-12-01T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-nested",
+            "secret": "qs-nested-write",
+            "leader": "mara",
+            "scopes": [
+              "read:mara",
+              "write:mara"
+            ],
+            "session": "claude:main-1"
+          }
+        ],
+        "focus": [
+          "mara/G1/QF"
+        ],
+        "goals": [
+          {
+            "id": "mara/G1",
+            "title": "mara/G1",
+            "priority": 1
+          }
+        ],
+        "quests": [
+          {
+            "id": "mara/G1/QF",
+            "title": "mara/G1/QF",
+            "goal_id": "mara/G1"
+          },
+          {
+            "id": "mara/G1/QN",
+            "title": "mara/G1/QN",
+            "goal_id": "mara/G1"
+          }
+        ],
+        "objectives": [
+          {
+            "id": "mara/explicit-focused",
+            "title": "mara/explicit-focused",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QF",
+            "waiting_on": "none",
+            "extra": {
+              "waiting_on_implicit": false
+            }
+          },
+          {
+            "id": "mara/explicit-plain",
+            "title": "mara/explicit-plain",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QN",
+            "waiting_on": "none"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-nested-write"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "candidates[].objective_id": [
+                "mara/explicit-focused",
+                "mara/explicit-plain"
+              ],
+              "candidates[].tier": [
+                2,
+                3
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/objectives/mara/explicit-plain/context",
+            "token": "qs-nested-write"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "dispatchable": true,
+              "dispatchable_reasons": []
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/leaders/mara/objectives/mara/explicit-plain/attempts",
+            "token": "qs-nested-write",
+            "headers": {
+              "Idempotency-Key": "explicit-att",
+              "If-Match": "1"
+            },
+            "body": {}
+          },
+          "expect": {
+            "status": 201,
+            "jsonPick": {
+              "id": "mara/explicit-plain/A1",
+              "state": "pending",
+              "kind": "automatic"
+            }
+          }
+        }
+      ]
     }
   ]
 }

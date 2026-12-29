@@ -715,6 +715,10 @@ IF_MATCH_REQUIRED_OPS = OBJECTIVE_OPS | {
 
 class QuestServer(ThreadingHTTPServer):
     daemon_threads = True
+    # socketserver's default listen backlog (5) resets burst clients
+    # (e.g. 20 concurrent attempt creates) before the accept loop drains
+    # the queue; those clients never receive a response.
+    request_queue_size = 128
 
     def server_bind(self):
         # Skip http.server.HTTPServer.server_bind's socket.getfqdn()

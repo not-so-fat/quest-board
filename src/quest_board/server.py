@@ -159,6 +159,10 @@ class BoardHandler(BaseHTTPRequestHandler):
 
 
 class BoardServer(ThreadingHTTPServer):
+    # socketserver's default listen backlog (5) resets burst clients
+    # before the accept loop drains the queue.
+    request_queue_size = 128
+
     def server_bind(self):
         # Skip http.server.HTTPServer.server_bind's socket.getfqdn()
         # call: a reverse-DNS lookup that can stall startup for tens
