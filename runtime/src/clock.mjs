@@ -57,6 +57,11 @@ export function systemClock() { return new PTClock(); }
 // epoch seconds (the parseDt convention in work.mjs).
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TZ_SUFFIX_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+// A naive datetime must be a complete, well-formed time after the
+// date: YYYY-MM-DD[T ]HH:MM[:SS[.fraction]]. Anything else trailing
+// the date (e.g. "2026-12-01-not-a-timestamp") is unparseable and
+// yields no date, so callers treat the update as unknown.
+const NAIVE_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
 
 export function ptDateOfTimestamp(value) {
   if (value == null) return null;
@@ -81,7 +86,15 @@ export function ptDateOfTimestamp(value) {
   }
   const zoned = text.replace(/^(\d{4}-\d{2}-\d{2})[ ]/, '$1T');
   if (!TZ_SUFFIX_RE.test(zoned)) {
-    // Naive datetime: its date part is the PT wall-clock date.
+    // Naive datetime: its date part is the PT wall-clock date, but
+    // only when the remainder is a valid time. A malformed remainder
+    // must not fall back to the leading date alone.
+    const naive = NAIVE_DATETIME_RE.exec(zoned);
+    if (!naive) return null;
+    const hour = Number(naive[4]);
+    const minute = Number(naive[5]);
+    const second = naive[6] === undefined ? 0 : Number(naive[6]);
+    if (hour > 23 || minute > 59 || second > 59) return null;
     return ptDateOfTimestamp(zoned.slice(0, 10));
   }
   const ms = Date.parse(zoned);
