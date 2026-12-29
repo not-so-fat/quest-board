@@ -219,7 +219,10 @@ async function launchChrome(chrome) {
     cdp.pending.set(id, { resolvePromise, reject });
     ws.send(JSON.stringify({ id, sessionId, method, params }));
   });
-  return { child, ws, session, cdp, sessionId, cleanup: () => rmSync(userDataDir, { recursive: true, force: true }) };
+  return {
+    child, ws, session, cdp, sessionId,
+    cleanup: () => rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }),
+  };
 }
 
 async function evalJs(session, expression) {
@@ -354,8 +357,17 @@ async function main() {
     chromeChild.kill('SIGKILL');
     service.kill('SIGTERM');
     board.kill('SIGTERM');
-    cleanup();
-    rmSync(scratch, { recursive: true, force: true });
+    // A just-killed Chrome can still be flushing its profile; removing
+    // the user-data dir before it exits races (ENOTEMPTY on macOS) and
+    // would mask the gate result recorded above. Wait for the exit,
+    // then clean up best-effort: a leftover temp dir must never fail
+    // a gate whose timings were already measured.
+    await new Promise((resolvePromise) => {
+      const timer = setTimeout(resolvePromise, 5000);
+      chromeChild.once('exit', () => { clearTimeout(timer); resolvePromise(); });
+    });
+    try { cleanup(); } catch { /* best-effort temp cleanup */ }
+    try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* best-effort */ }
   }
   result.maxMs = Math.max(...timings);
   result.pass = timings.length === runs && timings.every((ms) => ms < thresholdMs)
