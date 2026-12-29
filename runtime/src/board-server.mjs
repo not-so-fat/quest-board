@@ -41,10 +41,12 @@ const ACTION_NAME_RE = /^[a-z][a-z0-9-]*$/;
 export const ASSETS = {
   'board.css': 'text/css; charset=utf-8',
   'board.js': 'text/javascript; charset=utf-8',
+  'favicon.svg': 'image/svg+xml; charset=utf-8',
 };
 
 const here = dirname(fileURLToPath(import.meta.url));
-const DEFAULT_ASSETS_DIR = resolve(here, '..', '..', 'src', 'quest_board', 'assets');
+// Journal assets ship with the Node runtime (runtime/assets/).
+const DEFAULT_ASSETS_DIR = resolve(here, '..', 'assets');
 
 // Python json.dumps() defaults: ', ' / ': ' separators and
 // ensure_ascii=True. Numbers that JSON.parse cannot distinguish
