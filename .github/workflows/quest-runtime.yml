@@ -43,7 +43,7 @@ jobs:
       - name: Run runtime suite (Node 22, node:sqlite)
         run: |
           node --version
-          node --test runtime/test/*.test.mjs
+          npm --prefix runtime test
           node --test tests/live-board.test.mjs
 
   browser-perf:
