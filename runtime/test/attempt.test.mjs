@@ -509,7 +509,18 @@ test('11 automatic admission checks the requested body.key against live claims b
     h.addObj('jin/O6', {
       session: JIN_SESS, raised_in: JIN_SESS, keys: [456], title: 'Jin numeric-key work',
     });
-    await h.claim('jin/O6', { leader: 'jin', token: 't-jin-write' });
+    // NOT-1709: claiming key 456 through the API is now refused 422
+    // before commit (the numeric key fails the Claim schema), so
+    // the live numeric claim is seeded directly at the store layer,
+    // as a pre-fix row would already exist.
+    h.repo.upsertAttempt({
+      id: 'jin/O6/A1', objective_id: 'jin/O6', leader: 'jin', kind: 'manual',
+      state: 'pending', run: null, version: 1, created_at: NOW, updated_at: NOW, extra: {},
+    });
+    h.repo.upsertClaim({
+      key: 456, leader: 'jin', objective_id: 'jin/O6', attempt_id: 'jin/O6/A1',
+      run: null, version: 1, created_at: NOW, extra: {},
+    });
     assert.ok(
       h.repo.listClaims().some((c) => String(c.key) === '456' && c.objective_id === 'jin/O6'),
       'Jin numeric claim recorded',
@@ -599,12 +610,19 @@ test('13 automatic requested key cannot replace a live foreign claim (numeric ke
     h.addObj('jin/O1', {
       session: JIN_SESS, raised_in: JIN_SESS, keys: [789], title: 'Jin numeric work',
     });
-    // Note: no status assert on Jin's numeric-key claim itself — the
-    // manual response carries the numeric key, which response-schema
-    // validation surfaces as 503 after the write (existing behavior,
-    // cf. test 11's jin/O6); the recorded claim is what matters here.
-    const jinClaim = await h.claim('jin/O1', { leader: 'jin', token: 't-jin-write' });
-    void jinClaim;
+    // NOT-1709: Jin's numeric-key claim can no longer be created
+    // through the API — the manual response carries the numeric
+    // key, which now refuses 422 before commit instead of the old
+    // 503-after-write (cf. test 11's jin/O6) — so the live numeric
+    // claim is seeded directly at the store layer.
+    h.repo.upsertAttempt({
+      id: 'jin/O1/A1', objective_id: 'jin/O1', leader: 'jin', kind: 'manual',
+      state: 'pending', run: null, version: 1, created_at: NOW, updated_at: NOW, extra: {},
+    });
+    h.repo.upsertClaim({
+      key: 789, leader: 'jin', objective_id: 'jin/O1', attempt_id: 'jin/O1/A1',
+      run: null, version: 1, created_at: NOW, extra: {},
+    });
     const jinAttemptId = h.repo.listClaims()
       .find((c) => String(c.key) === '789' && c.objective_id === 'jin/O1')?.attempt_id;
     assert.ok(jinAttemptId, 'Jin numeric claim recorded with attempt');

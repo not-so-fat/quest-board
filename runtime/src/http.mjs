@@ -6,9 +6,9 @@
 // request/routine form restriction, raised_in immutability (stamped
 // once on create from the resolved label), Idempotency-Key,
 // per-entity If-Match, request validation, fake-mode scripted
-// responses (fake.mjs), then the operation handler from the registry,
-// then OpenAPI response validation (an invalid success body becomes
-// 503 store_unavailable before any idempotency store, as in Python).
+// responses (fake.mjs), then the operation handler from the registry
+// inside the response-schema check — writes validate their resulting
+// object inside the transaction, before commit (NOT-1709).
 // Error rendering and the 503 store_unavailable fallback match the
 // Python wire shape.
 
@@ -21,6 +21,7 @@ import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
 import { createFakeControl } from './fake.mjs';
 import { SchemaValidator } from './validation.mjs';
+import { storedRowErrors } from './stored-validation.mjs';
 import { isValidSessionLabel } from './session-label.mjs';
 
 export const OBJECTIVE_OPS = new Set([
@@ -88,6 +89,85 @@ function parseIfMatch(value) {
   if (value == null) return null;
   const v = String(value).trim().replace(/^(W\/)?"?/, '').replace(/"$/, '');
   return /^-?\d+$/.test(v) ? Number(v) : -1;
+}
+
+// NOT-1709: entity stores with a global list method, validated as
+// the records they would store before a write commits. The route
+// response is not the whole write — createAttempt returns only the
+// Attempt while also storing Claims — so every record created or
+// changed during the transaction is schema-checked, not just the
+// response body. Stores without a global list (objective events,
+// results, settings, tokens, idempotency) are not diffed here;
+// objective-event writes return the event as their response.
+const WRITE_VALIDATED_KINDS = [
+  ['goal', (r) => r.listGoals(null), (rec) => String(rec?.id)],
+  ['quest', (r) => r.listQuests(null), (rec) => String(rec?.id)],
+  ['objective', (r) => r.listObjectives(null), (rec) => String(rec?.id)],
+  ['claim', (r) => r.listClaims(null), (rec) => String(rec?.key)],
+  ['attempt', (r) => r.listAttempts(null), (rec) => String(rec?.id)],
+  ['signal', (r) => r.listSignals(null), (rec) => JSON.stringify([rec?.kind, rec?.key])],
+  ['import', (r) => r.listImports(null), (rec) => String(rec?.id)],
+  ['routine', (r) => r.listRoutines(null), (rec) => JSON.stringify([rec?.leader, rec?.id])],
+  ['routineFiring', (r) => r.listRoutineFirings(null), (rec) => String(rec?.key)],
+];
+
+function serializeStoredRecord(record) {
+  try {
+    const text = stringifyPreservingPythonFloats(record);
+    if (text != null) return text;
+  } catch { /* fall through */ }
+  try {
+    return JSON.stringify(record, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)) ?? '';
+  } catch {
+    return `${record?.version}:${record?.revision}`;
+  }
+}
+
+function snapshotStoredRecords(repo) {
+  const snapshot = new Map();
+  for (const [kind, list, idOf] of WRITE_VALIDATED_KINDS) {
+    const byId = new Map();
+    try {
+      for (const record of list(repo) ?? []) {
+        byId.set(idOf(record), serializeStoredRecord(record));
+      }
+    } catch { /* a store the adapter cannot list is not diffed */ }
+    snapshot.set(kind, byId);
+  }
+  return snapshot;
+}
+
+// The first created/changed stored record failing its entity
+// schema, or null. Records untouched by the transaction — including
+// pre-existing invalid rows — are never judged here.
+// `tolerateQuestlessObjective` (import activation only) excuses a
+// null objective quest: a questless imported objective is a
+// given state the downstream ledger check exists to refuse
+// (parity R37 seeds exactly that and expects activation to
+// commit it), while every other schema failure — a reported of
+// 'true', a numeric ask, a bogus status — still refuses.
+function firstInvalidChangedStoredRecord(repo, before, validator, { tolerateQuestlessObjective = false } = {}) {
+  for (const [kind, list, idOf] of WRITE_VALIDATED_KINDS) {
+    let records;
+    try { records = list(repo) ?? []; } catch { continue; }
+    const beforeById = before.get(kind);
+    for (const record of records) {
+      if (beforeById?.get(idOf(record)) === serializeStoredRecord(record)) continue;
+      let errors = storedRowErrors(kind, record, validator);
+      // Goal/Quest id patterns are the internal id-naming
+      // convention, not a stored-data invariant: imports carry
+      // external ids (mara/GA, mara/GA/QA) that the board renders.
+      // Every other schema failure still refuses the write.
+      if (kind === 'goal' || kind === 'quest') {
+        errors = errors.filter((e) => !(e.path === '/id' && /does not match/.test(e.message)));
+      }
+      if (kind === 'objective' && tolerateQuestlessObjective && record?.quest == null) {
+        errors = errors.filter((e) => e.path !== '/quest');
+      }
+      if (errors.length) return { kind, record, errors };
+    }
+  }
+  return null;
 }
 
 function resolveEntityVersion(repo, opid, params) {
@@ -321,31 +401,84 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
     const floatPaths = rawBody ? floatPathsFromJsonText(rawBody) : null;
     const ctx = { params, query, body, typedBody, rawBody, token, headers, mode, floatPaths };
-    let result;
-    try {
-      result = handler(ctx);
-    } catch (err) {
-      if (err instanceof ApiError) throw err;
-      if (err && err.apiStatus) throw new ApiError(err.apiStatus, err.apiCode, err.message, err.apiField ?? null);
-      throw err;
-    }
-    const [status, respBody, outHeaders] = result;
-    // Response validation against the document (Python parity):
-    // a success — or any handler-returned — body that fails the
-    // operation's response schema for its status becomes 503
-    // store_unavailable carrying the schema path, before the body
-    // is stored for idempotency replay or sent. 304 carries no body
-    // schema and is exempt, exactly as in Python.
-    const respSchema = route.operation.responses?.[String(status)]
-      ?.content?.['application/json']?.schema;
-    if (respSchema !== undefined && status !== 304) {
-      const errors = validator.validate(respBody, respSchema);
-      if (errors.length) {
-        const e = errors[0];
-        throw new ApiError(503, 'store_unavailable',
-          `${mode} produced invalid response at ${e.path}: ${e.message}`, e.path);
+    // NOT-1709 (P-05): a write runs inside one repository transaction
+    // and its resulting object is validated against the operation's
+    // response schema BEFORE commit. A success body that fails the
+    // schema is a bad write, not a broken store: inside the
+    // transaction it refuses 422 validation_failed and the atomic
+    // rollback stores nothing (no row, no event, no revision move).
+    // Every other record the write stores is judged the same way:
+    // the stores are snapshotted before the handler runs and every
+    // created/changed record is validated against its entity schema
+    // before commit, so a side-effect row the response never carries
+    // (createAttempt's Claims) cannot commit schema-invalid either.
+    // Reads keep the frozen boundary: an invalid success body becomes
+    // 503 store_unavailable carrying the schema path, exactly as in
+    // Python. 304 carries no body schema and is exempt either way.
+    const execute = () => {
+      // activateImport is diff-checked like every other write:
+      // staging does not schema-check every field it commits
+      // (an imported objective's `reported` can stage cleanly),
+      // so without this its entity rows could commit
+      // schema-invalid. The handler's own refusals (staged
+      // invalid_ids, state guards) still return through the
+      // refusal path below and are not judged here; the
+      // goal/quest id-pattern tolerance and the questless-
+      // objective tolerance inside firstInvalidChangedStoredRecord
+      // keep external import ids (mara/GA/QA) and parity R37's
+      // questless given-state committable.
+      const beforeStored = isWrite ? snapshotStoredRecords(repo) : null;
+      let result;
+      try {
+        result = handler(ctx);
+      } catch (err) {
+        if (err instanceof ApiError) return [err.status, err.body(), {}, err];
+        if (err && err.apiStatus) {
+          const refusal = new ApiError(err.apiStatus, err.apiCode, err.message, err.apiField ?? null);
+          return [refusal.status, refusal.body(), {}, refusal];
+        }
+        throw err;
       }
-    }
+      const [status, respBody, outHeaders] = result;
+      const respSchema = route.operation.responses?.[String(status)]
+        ?.content?.['application/json']?.schema;
+      if (respSchema !== undefined && status !== 304) {
+        const errors = validator.validate(respBody, respSchema);
+        if (errors.length) {
+          const e = errors[0];
+          if (isWrite && status < 400) {
+            throw new ApiError(422, 'validation_failed',
+              `invalid ${mode} response at ${e.path}: ${e.message}`, e.path);
+          }
+          throw new ApiError(503, 'store_unavailable',
+            `${mode} produced invalid response at ${e.path}: ${e.message}`, e.path);
+        }
+      }
+      if (isWrite && status < 400 && beforeStored) {
+        const bad = firstInvalidChangedStoredRecord(repo, beforeStored, validator, {
+          tolerateQuestlessObjective: route.opid === 'activateImport',
+        });
+        if (bad) {
+          const e = bad.errors[0];
+          throw new ApiError(422, 'validation_failed',
+            `invalid stored ${bad.kind} at ${e.path}: ${e.message}`, e.path);
+        }
+      }
+      return [status, respBody, outHeaders ?? {}];
+    };
+    // A handler refusal (ApiError) is returned through the
+    // transaction, not thrown inside it: handlers deliberately
+    // persist cleanup writes before refusing (an expired attempt is
+    // marked failed, ended claims are purged, then the request is
+    // refused), and those writes commit exactly as they did when
+    // the handler ran unwrapped. Only the schema refusals above —
+    // raised by this boundary, not the handler — roll back. The
+    // deferred refusal is rethrown after commit, before any
+    // idempotency store.
+    const [status, respBody, outHeaders, refusal] = (isWrite && typeof repo.atomic === 'function')
+      ? repo.atomic(execute)
+      : execute();
+    if (refusal) throw refusal;
     if (status < 400 && idemScope) {
       repo.putIdempotency(idemScope, {
         hash: bodyHash, status, body: structuredClone(respBody),

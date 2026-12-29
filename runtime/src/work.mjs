@@ -20,6 +20,9 @@ import { ApiError } from './errors.mjs';
 import { isValidSessionLabel } from './session-label.mjs';
 import { workLeadOf, routeForLead } from './quest-lead.mjs';
 import { isStaleByUpdatedAt } from './settle.mjs';
+import {
+  invalidRowDiagnostic, partitionStoredRows, renderedEntryErrors, storedRowErrors,
+} from './stored-validation.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
 // A stored run or dealer-issue signal only authorizes treating its
@@ -140,7 +143,18 @@ class WorkCtx {
     this.revision = snap.revision;
     this.today = clock.todayIso();
     this.nowDt = parseDt(clock.nowIso());
-    this.objectives = snap.objectives;
+    // NOT-1709: objectives that fail the Objective schema are left
+    // out of every projection built on this context and reported in
+    // `diagnostics` (this leader's rows only), so one invalid stored
+    // row cannot break the work/asks/board lists. Evaluation over
+    // the remaining rows is unchanged; a dependency on an omitted
+    // row reads as a missing dependency.
+    const objParts = partitionStoredRows('objective', snap.objectives);
+    this.objectives = objParts.valid;
+    this.diagnostics = partitionStoredRows(
+      'objective',
+      snap.objectives.filter((o) => leader == null || o.leader === leader),
+    ).diagnostics;
     this.byId = new Map(this.objectives.map((o) => [o.id, o]));
     this.goals = new Map(snap.goals.map((g) => [g.id, g]));
     this.quests = new Map(snap.quests.map((q) => [q.id, q]));
@@ -941,6 +955,14 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
   const autoRec = ectx.autoStartRec(leader);
   const autoEnabled = Boolean(autoRec.enabled ?? true);
   const activeClaims = ectx.activeClaims().filter((c) => c.leader === leader);
+  // Invalid claim/attempt rows are omitted from the lists and named
+  // in diagnostics alongside the invalid objectives (NOT-1709).
+  const claimParts = partitionStoredRows('claim', activeClaims);
+  const attemptParts = partitionStoredRows(
+    'attempt', ectx.attempts.filter((a) => a.leader === leader));
+  const diagnostics = [
+    ...ectx.diagnostics, ...claimParts.diagnostics, ...attemptParts.diagnostics,
+  ];
 
   const body = {
     leader,
@@ -949,9 +971,9 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
     main: Boolean(caller.isMain),
     is_main: Boolean(caller.isMain),
     objectives: byIdSort(objs).map(cleanRecord),
-    claims: [...activeClaims]
+    claims: [...claimParts.valid]
       .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)).map(cleanRecord),
-    attempts: ectx.attempts.filter((a) => a.leader === leader)
+    attempts: attemptParts.valid
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(cleanRecord),
     returned,
     due_checks: dueChecks,
@@ -960,7 +982,7 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
     missing_action_class: missing,
     handovers_to_accept: handovers,
     miscellaneous: misc,
-    quest_close: questCloseRowsFromSnapshot(snap.quests, snap.objectives, leader, ectx.today),
+    quest_close: questCloseRowsFromSnapshot(snap.quests, ectx.objectives, leader, ectx.today),
     quest_closes: [],
     groups,
     auto_start: {
@@ -973,6 +995,7 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
     unknown_signals: [...unknownInputs],
     capped_clients: [...ectx.cappedClients].sort(),
   };
+  if (diagnostics.length) body.diagnostics = diagnostics;
   return [200, body, {}];
 }
 
@@ -1011,7 +1034,9 @@ export function serveGetAsks(repo, clock, leader, token, explicitLabel = undefin
     if (ka !== kb) return ka < kb ? -1 : 1;
     return a.objective_id < b.objective_id ? -1 : a.objective_id > b.objective_id ? 1 : 0;
   });
-  return [200, { leader, revision: ectx.revision, asks }, {}];
+  const asksBody = { leader, revision: ectx.revision, asks };
+  if (ectx.diagnostics.length) asksBody.diagnostics = ectx.diagnostics;
+  return [200, asksBody, {}];
 }
 
 // ----- GET objective context (serve) -----
@@ -1074,11 +1099,14 @@ export function serveListClaims(repo, clock, token, key) {
   const snap = captureReadSnapshot(repo, null);
   const ectx = new WorkCtx(repo, clock, snap, null);
   const leader = (token?.scopes ?? []).includes('admin') ? null : (token?.leader ?? null);
-  const items = ectx.activeClaims()
-    .filter((c) => (leader == null || c.leader === leader) && (key == null || c.key === key))
-    .map(cleanRecord);
+  const selected = ectx.activeClaims()
+    .filter((c) => (leader == null || c.leader === leader) && (key == null || c.key === key));
+  const { valid, diagnostics } = partitionStoredRows('claim', selected);
+  const items = valid.map(cleanRecord);
   items.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-  return [200, { items, revision: ectx.revision }, {}];
+  const body = { items, revision: ectx.revision };
+  if (diagnostics.length) body.diagnostics = diagnostics;
+  return [200, body, {}];
 }
 
 // ----- GET /board (serve) -----
@@ -1091,8 +1119,19 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
   if (ifNoneMatch === etag) return [304, {}, { ETag: etag }];
 
   const goals = snap.goals.filter((g) => g.leader === leader);
+  // NOT-1709: invalid objective rows are omitted from the board
+  // and named in diagnostics, never breaking the board list. Goal
+  // headers are judged against the stored Goal schema (the serve
+  // projection omits unmapped states, so a bogus stored state
+  // would slip past BoardGoal undiagnosed) and quest entries
+  // against the full Quest schema the board response nests them
+  // under — id pattern included, since the final response
+  // validates it and keeping such a quest would 503 the board.
   const quests = snap.quests.filter((q) => q.leader === leader);
-  const objectives = snap.objectives.filter((o) => o.leader === leader);
+  const objParts = partitionStoredRows(
+    'objective', snap.objectives.filter((o) => o.leader === leader));
+  const objectives = objParts.valid;
+  const diagnostics = objParts.diagnostics;
   const signals = snap.signals.filter((s) => s.leader === leader || s.leader == null);
   const focusSetting = snap.focusHistoryRec ?? {};
   const focusRec = snap.focusRec ?? {};
@@ -1193,6 +1232,13 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
     if (mapped) entry.state = mapped;
     if (typeof goal.banner === 'string') entry.banner = goal.banner;
     if (typeof goal.color === 'string') entry.color = goal.color;
+    const storedGoalErrors = storedRowErrors('goal', goal);
+    const goalErrors = storedGoalErrors.length
+      ? storedGoalErrors : renderedEntryErrors('BoardGoal', entry);
+    if (goalErrors.length) {
+      diagnostics.push(invalidRowDiagnostic('goal', goal, goalErrors));
+      continue;
+    }
     const qentries = [];
     for (const quest of quests) {
       if (quest.goal_id !== goal.id) continue;
@@ -1211,6 +1257,13 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
       qe.evidence = evBodies.slice(0, 20);
       const updated = questUpdated(quest);
       if (updated) qe.updated = updated;
+      const storedQuestErrors = storedRowErrors('quest', quest);
+      const questErrors = storedQuestErrors.length
+        ? storedQuestErrors : renderedEntryErrors('Quest', qe);
+      if (questErrors.length) {
+        diagnostics.push(invalidRowDiagnostic('quest', quest, questErrors));
+        continue;
+      }
       qentries.push(qe);
     }
     entry.quests = qentries;
@@ -1228,7 +1281,7 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
   // Goal-less objectives belong on the board in the snapshot-only
   // unlinked bucket; appended only when unlinked rows exist, so
   // every objective id appears exactly once.
-  const goalIds = new Set(goals.map((g) => g.id));
+  const goalIds = new Set(boardGoals.map((g) => g.id));
   const unlinked = objectives.filter((o) => !goalIds.has(o.goal_id));
   if (unlinked.length > 0) {
     const bucketId = goalIds.has('none') ? `${leader}/none` : 'none';
@@ -1251,6 +1304,7 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
     signals: [],
     signal_state: signals.length === 0 || !signals.every(signalFresh) ? 'unknown' : 'known',
   };
+  if (diagnostics.length) body.diagnostics = diagnostics;
   for (const sig of signals) {
     const entry = {
       kind: sig.kind ?? null, key: sig.key ?? null,
