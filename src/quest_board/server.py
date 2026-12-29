@@ -179,4 +179,10 @@ def make_server(snapshot_cmd="", action_cmd="", host="127.0.0.1", port=8765, *,
     Handler.quest_token = quest_token
     Handler.quest_timeout = quest_timeout
     Handler.action_cmd = action_cmd or ""
-    return ThreadingHTTPServer((host, port), Handler)
+
+    class BoardServer(ThreadingHTTPServer):
+        # socketserver's default listen backlog (5) resets burst clients
+        # before the accept loop drains the queue.
+        request_queue_size = 128
+
+    return BoardServer((host, port), Handler)
