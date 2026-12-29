@@ -29,6 +29,17 @@ const RUN_ENDED = new Set(['completed', 'done', 'failed', 'canceled', 'closed', 
 const WORKERS = { codex: 'Codex', claude: 'Claude', cursor: 'Cursor', muse: 'Muse' };
 
 const str = (v) => (typeof v === 'string' ? v.trim() : '');
+
+// Raw record IDs never reach the page: a parenthetical naming a
+// ticket, run, PR or session is dropped, and a leading ticket key
+// ("NOT-123: ") goes with it. The rest of the wording is kept.
+const RAW_ID = String.raw`(?:\b[A-Z]{2,}-\d+\b|\br?run-[0-9A-Za-z-]{6,}|#\d+\b|\b[0-9a-f]{7,40}\b|\b(?:claude|codex|orca)(?:-rc)?:[0-9a-f-]{8,})`;
+const RAW_PAREN = new RegExp(String.raw`\s*\((?=[^()]*${RAW_ID})[^()]*\)`, 'g');
+const RAW_LEAD = /^(?:[A-Z]{2,}-\d+(?:\/\d+)*[:,]?\s+)+/;
+export function readable(text) {
+  const t = str(text).replace(RAW_PAREN, '').replace(RAW_LEAD, '').replace(/\s{2,}/g, ' ').trim();
+  return t ? t[0].toUpperCase() + t.slice(1) : str(text);
+}
 const rev = (o) => Number(o && o.revision) || 0;
 
 function colourOf(goal, index) {
@@ -64,7 +75,7 @@ function workerOf(o, owner) {
 function task(o, owner) {
   return {
     id: String(o.id),
-    label: str(o.label) || str(o.title),
+    label: readable(str(o.label) || str(o.title)),
     ask: isAsk(o) ? str(o.ask) : '',
     live: isLive(o),
     planned: isPlanned(o),
@@ -91,7 +102,10 @@ function visibleTasks(objectives, owner, { openOnly = false } = {}) {
 }
 
 export function journalModel(snapshot) {
-  const owner = str(snapshot && snapshot.owner && snapshot.owner.name) || 'You';
+  // The adapter fills a missing owner with the leader id; an ask
+  // row names the person who answers, so that fallback reads "You".
+  const named = str(snapshot && snapshot.owner && snapshot.owner.name);
+  const owner = named && named !== str(snapshot && snapshot.leader) ? named : 'You';
   const goals = {};
   const quests = [];
   const miscObjectives = [];
@@ -115,7 +129,7 @@ export function journalModel(snapshot) {
       const state = q.state || q.status;
       quests.push({
         id: String(q.id),
-        title: str(q.title),
+        title: readable(q.title),
         summary: str(q.summary),
         goal: goal.id,
         done: state === 'done' || q.group === 'done',

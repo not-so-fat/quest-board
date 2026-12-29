@@ -27,7 +27,7 @@ $('#needs').setAttribute('aria-label',waiting.length+' written asks. Next reques
 $('#needs').hidden=!waiting.length
 for(const q of all){
  const b=q.button=document.createElement('button');b.className='row'
- b.innerHTML=(q.tasks.some(t=>t.ask)?bang:q.tasks.some(t=>t.live)?mark(true):q.tasks.some(t=>t.planned)?mark(false):'')+esc(q.title)+swatch(q.goal)
+ b.innerHTML='<span class=t>'+(q.tasks.some(t=>t.ask)?bang:q.tasks.some(t=>t.live)?mark(true):q.tasks.some(t=>t.planned)?mark(false):'')+esc(q.title)+'</span>'+swatch(q.goal)
  $(q===misc?'#misc':q.done?'#completed':'#list').append(b)
  b.onclick=()=>show(q)
 }
@@ -68,7 +68,7 @@ function show(q,focus){
    a.setAttribute('aria-expanded','false')
    a.onclick=()=>{let expand=a.getAttribute('aria-expanded')==='false';a.setAttribute('aria-expanded',expand);a.textContent=expand?t.label+' — '+t.ask:short;if(expand)form=answerBox(q,t,row);else{form?.remove();form=null}}
    row.append(a)
-  }else{const label=document.createElement('span');label.textContent=t.label;row.append(label)}
+  }else{const label=document.createElement('span');label.className='label';label.title=t.label;label.textContent=t.label;row.append(label)}
   const worker=document.createElement('span')
   worker.className='worker';worker.textContent=t.worker;row.append(worker)
   page.append(row)

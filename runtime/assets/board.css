@@ -92,6 +92,10 @@ nav{min-height:calc(100svh - 226px);padding:14px 0}
 .worker{font-size:12px;letter-spacing:.3px}
 .ask{font-size:16px}
 }
+/* Live titles run longer than the mockup's: keep each quest's mark
+   beside its first line, and each objective label on one line. */
+.row .t .symbol,.row .t b{margin-right:9px}
+.label{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .answer{display:flex;gap:10px;align-items:center;margin:2px 0 10px 30px;font-size:17px}
 .answer input{flex:1;min-width:0;background:#0b0e10;color:#e6e6e3;border:1px solid var(--line);font:inherit;text-transform:none;padding:5px 9px}
 .answer button{border:1px solid var(--line);padding:5px 14px;color:#d9dbda}
