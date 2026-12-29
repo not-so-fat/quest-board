@@ -319,17 +319,10 @@ test('9 every operation has a callable handler; lifecycle stubs keep the 501 sha
         opid,
       );
     }
-    // Serve mode stubs only the operations whose port has not landed
-    // yet (NOT-1653 ported the ten objective lifecycle operations,
-    // NOT-1656 attempts, NOT-1657 settlement; routines remain stubs).
+    // Settlement and routines complete the serve handler set.
+    assert.deepEqual(STUB_OPERATIONS, []);
     const serveSvc = makeService({ mode: 'serve' });
-    for (const opid of STUB_OPERATIONS) {
-      assert.throws(
-        () => serveSvc.registry.handler(opid)({ params: {}, query: {}, body: {}, token: {}, headers: {} }),
-        (err) => err.apiStatus === 501 && err.message === `${opid} is not implemented yet`,
-        `serve ${opid}`,
-      );
-    }
+    assert.deepEqual(serveSvc.registry.handlerIds(), serveSvc.registry.operationIds().slice().sort());
     // Over HTTP a stubbed lifecycle op passes boundary checks first:
     // stale If-Match is still 412, not 501 (order frozen from Python).
     const stale = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {

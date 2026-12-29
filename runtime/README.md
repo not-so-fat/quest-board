@@ -1,4 +1,4 @@
-# Quest service Node runtime — frozen boundary (NOT-1650) + objective lifecycle (NOT-1653) + board (NOT-1660)
+# Quest service Node runtime — frozen boundary (NOT-1650) + objective lifecycle (NOT-1653) + board (NOT-1660) + routines (NOT-1658)
 
 Node 22, `node:` builtins only, no Python runtime and no Tack
 dependency. This directory froze the *boundary* of the planned
@@ -7,13 +7,15 @@ repository and transaction interfaces, the memory adapter, the HTTP
 boundary rules, a test harness, and the local bin layout. NOT-1653
 ports the serve-mode goal/quest/focus/objective transitions from
 `service.py` (`lifecycle.mjs`, plus the goal/quest/focus handlers
-from NOT-1650), and NOT-1656 ports admission/attempt transitions
-(`attempt.mjs`). Settlement and routines are **not** ported here;
-their operations are registered explicitly as `501
-not_implemented` stubs (`STUB_OPERATIONS`) so the boundary stays
-complete and enumerable and each later port ticket removes exactly
-its stubs. Goal → Quest → Objective → run remains
-service-owned (see `openapi/quest-service.openapi.json`).
+from NOT-1650), NOT-1656 ports admission/attempt transitions
+(`attempt.mjs`), and NOT-1658 ports scheduled routines from
+`routines.py` (`routines.mjs`: create/list, pause/resume, manual
+fire, due tick and the serve `--routine-tick-interval` hook, all
+firing ordinary objectives through the shared
+`insertRoutineObjective` creator, with no Tack/hosted connection).
+Settlement is shared by both modes (NOT-1657, `settle.mjs`).
+Goal → Quest → Objective → run
+remains service-owned (see `openapi/quest-service.openapi.json`).
 
 Independent of the root npm wrapper (NOT-1645): nothing here reads
 or changes root `package.json`, CI, publication, or security-review
@@ -40,6 +42,7 @@ runtime/
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
     import-staging.mjs  staged import normalization/report + objective import rows (NOT-1654)
     attempt.mjs         admission + attempt transitions (NOT-1656, work.py port)
+    routines.mjs        scheduled routines: schedule/tick engine + handlers + ticker (NOT-1658)
     sqlite_repository.mjs node:sqlite adapter over the Python store schema (NOT-1651)
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
@@ -59,6 +62,7 @@ runtime/
   test/
     contract.test.mjs   focused boundary/contract scenarios (see below)
     attempt.test.mjs    13 focused admission/attempt scenarios (NOT-1656)
+    routine.test.mjs    8 focused routine-scheduler scenarios (NOT-1658)
     work.test.mjs       ported work-view/board scenarios (NOT-1655)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
     state.test.mjs      NOT-1653 lifecycle scenarios (12)
@@ -203,11 +207,27 @@ runtime/
   `failAttempt`, `completeAttempt`, `reconcileAttempt`, with the
   shared `preflightCommon` and claim-release primitives
   (`releaseRunClaims`, `releaseClaimsForAttempt`, `purgeClaims`)
-  exported for the settlement port. The remaining
-  `submitResult`, `runEnd`, `recordObjective`, `closeQuest`, and
-  all six routine operations are stubbed with the frozen 501 shape
-  (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
-  and listed in `STUB_OPERATIONS`. Fake mode implements the two
+  exported for the settlement port. Scheduled routines
+  (`routines.mjs`, NOT-1658) are implemented in both modes with one
+  handler, as in Python: `createRoutine` (canonical schedule forms
+  — `daily HH:MM`, `HH:MM`, `weekly <day> HH:MM`, cron
+  `M H * * <dow>` — IANA timezone validated via `Intl`, readable
+  instructions, boolean `enabled`, the one-scheduler
+  `scheduler_conflict` refusal, goal/quest rules and duplicate-id
+  `409`, all inside one transaction), `listRoutines`,
+  `pauseRoutine`/`resumeRoutine` (resume re-stamps `enabled_at`, so
+  an occurrence missed while paused stays skipped),
+  `fireRoutine` (manual, under a separate `manual-N` key that never
+  consumes the scheduled slot) and `tickRoutines`/`tickAllLeaders`
+  (only the most recent due instant at or before now fires, keyed
+  by leader/routine/due instant in the firing ledger; dues before
+  creation/last enable never fire; hosted-scheduler routines are
+  skipped as `hosted_scheduler`). A firing goes through the shared
+  `insertRoutineObjective` creator and commits the ordinary
+  form=routine objective (`wake: true`), its instruction evidence,
+  the firing-ledger row, the routine stamp and the one
+  `routine.fired` wake event atomically.
+  Fake mode implements the two
   objective writes above, stubs attempt operations, and stubs the
   lifecycle operations except its two objective writes.
   Fake-mode `getWork` is the FakeHandlers projection plus
@@ -327,10 +347,12 @@ node --test runtime/test/attempt.test.mjs
 node --test runtime/test/view.test.mjs
 node --test tests/live-board.test.mjs
 node --test runtime/test/store.test.mjs
+node --test runtime/test/routine.test.mjs
 # or: cd runtime && npm test
 
 node runtime/bin/quest-service.mjs fake --port 8765   # seeds two-leaders
 node runtime/bin/quest-service.mjs serve --db quest-service.db --port 1913
+node runtime/bin/quest-service.mjs serve --db quest-service.db --port 1913 --routine-tick-interval 60
 node runtime/bin/quest-service.mjs backup --db quest-service.db --out backup.db
 node runtime/bin/quest.mjs goals list --leader mara --token qs-fixture-mara-read
 printf '{"schema":"agent-result/1","run":"r1","status":"complete","summary":"ok"}' \
@@ -343,8 +365,13 @@ node runtime/bin/quest-board validate tests/fixtures/snapshot.json
 
 `serve` boots over the `node:sqlite` store when `--db` (or
 `QUEST_SERVICE_DB`) is given and over memory otherwise; `fake`
-always boots over seeded memory, as in Python. Routine ticking
-is likewise a follow-up.
+always boots over seeded memory, as in Python. In serve mode,
+`--routine-tick-interval SECONDS` (NOT-1658, as in cli.py) starts
+the in-process ticker: it ticks every leader's due routines
+immediately and then on that interval; `0` (the default) disables
+it and creates nothing on its own — the `routines/tick` endpoint
+still works when called explicitly. No Tack/hosted connection is
+made in either mode.
 
 ## Tests and evidence
 
@@ -433,6 +460,34 @@ before writing any claim, and the manual claim path refusing
 live-claimed requested/declared keys under string-normalized
 comparison (numeric recorded key vs string request and vice
 versa), re-checked inside the claim's atomic commit.
+
+`routine.test.mjs` (NOT-1658) holds 8 focused scenarios porting
+`tests/test_routine_scheduler.py`: (1) create/list/pause/resume
+round-trip via client and the spawned CLI, leader-scoped with
+`<leader>/`-prefixed ids; (2) refusals — bad schedule/timezone/
+instructions, the one-scheduler `scheduler_conflict`, duplicate
+`409`, goal/quest rules — persisting nothing; (3) due tick:
+nothing before 06:00 local, exactly one ordinary form=routine
+objective (one wake event, one instruction evidence row, one
+firing-ledger record) at 06:00 PST keyed
+`mara/morning-check@2026-01-15T14:00:00+00:00`, retry fires none;
+(4) manual fire under separate `manual-N` keys never consumes the
+scheduled slot, and hosted-scheduler routines are tick-skipped
+(`hosted_scheduler`) and cannot be locally resumed; (5) timezone
+boundaries compared with the Python scheduler — the PST→PDT shift
+(06:00 local = 13:00 UTC in July), an Asia/Tokyo 06:00 due at
+21:00 UTC, missed ticks collapsing to the latest occurrence only,
+no occurrence before creation, and a paused occurrence staying
+skipped after resume; (6) weekly and cron weekday forms plus the
+parser refusals; (7) restart on persisted `node:sqlite` state
+repeating the same firing creates nothing — exactly one ordinary
+objective, one firing record and one wake survive, and the
+post-resume next day fires distinctly (the Python scenario's
+grading half rides on the settlement port, not this one); (8) the
+tick-interval hook: a disabled interval creates none (in-process
+and in spawned `serve` bins, with no Tack connection) while the
+endpoint still works, and a positive interval fires the due
+routine exactly once. Current run: 8 tests pass.
 
 `work.test.mjs` (NOT-1655) holds the scenarios ported from
 `tests/test_work_view.py` read cases and the `getBoard`
