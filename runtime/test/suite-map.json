@@ -68,6 +68,12 @@
       "covers": "Serve-mode work-view read projections ported: candidate/blocked ranking, session scope, signals, groups/stale flags, returned-vs-review, miscellaneous goal-none rows, outstanding asks, context verdict, active claims and auto-start state."
     },
     {
+      "python": "tests/test_quest_service_store.py",
+      "node": "runtime/test/leader-label.test.mjs",
+      "status": "ported",
+      "covers": "Shared leader credential with explicit runtime:id chat labels: A/B create-child-leftover-update-work under one credential, immutable raised_in, absent-label preservation, no main fallback, robotics/signals/result denials, matching-run submit, supervisor evidence leaving the chat unchanged, and bare-vs-qualified ledger settlement for rrun-2ff968706c385a1e9bfd7e28a0320a3b."
+    },
+    {
       "python": "tests/test_routine_scheduler.py",
       "node": "runtime/test/routine.test.mjs",
       "status": "ported",

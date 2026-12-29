@@ -12,11 +12,13 @@
 // when the attempt fails/completes, when its run ends, or when the
 // item closes. Only *unaccepted* attempts (pending/uncertain) expire
 // after ATTEMPT_TTL_SECONDS; an accepted attempt never expires by
-// time. The acting session comes from the caller's token, and
+// time. The acting session is the caller's explicit `session` label
+// when supplied, else the token session (HF-1, NOT-1695), and
 // `claim` opens a manual attempt while `createAttempt` is the only
 // automatic admission.
 
 import { ApiError } from './errors.mjs';
+import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
 export const FALLBACK_CLIENTS = Object.freeze(['codex', 'cursor', 'muse', 'claude']);
@@ -551,13 +553,19 @@ export function evaluate(ctx, obj, focus) {
 
 // ---------- caller / session scope ----------
 
-export function callerInfo(ctx, token) {
-  const session = token?.session ?? null;
+export function callerInfo(ctx, token, body = null) {
   const isAdmin = (token?.scopes ?? []).includes('admin');
+  // HF-1 (NOT-1695): an explicit `session` label in the mutation JSON
+  // wins over the token session (even old main metadata); main-ness
+  // then derives from the label's signal only. No explicit label
+  // keeps the legacy token-bound caller unchanged.
+  const explicitMode = hasExplicitSession(body);
+  const session = sessionLabelOf(body, token);
   return {
     session,
+    explicitMode,
     isMain: session ? sessionIsMain(ctx, session) : false,
-    adminNoSession: Boolean(session == null && isAdmin),
+    adminNoSession: Boolean(!explicitMode && session == null && isAdmin),
     isAdmin,
   };
 }
@@ -567,6 +575,12 @@ export function scopeOk(ctx, obj, caller) {
   const session = caller.session;
   if (session == null) return false;
   const target = obj.session;
+  if (caller.explicitMode) {
+    // Labelled caller: its own chat plus the unlabeled shared pool;
+    // main is never inferred for blank rows or other chats.
+    if (!target) return true;
+    return target === session;
+  }
   if (target && target === session) return true;
   if (!target) return caller.isMain;
   return Boolean(caller.isMain && sessionConfirmedGone(ctx, target));
@@ -882,7 +896,7 @@ export function createAttemptHandlers(repo, clock) {
     const body = ctx.body ?? {};
     const obj = objectiveOr404Leader(repo, leader, oid);
     const ectx = buildContext(repo, clock);
-    const caller = callerInfo(ectx, ctx.token);
+    const caller = callerInfo(ectx, ctx.token, body);
     // Hold / quest refusals first: no override of any kind applies.
     preflightCommon(ectx, obj);
 
@@ -961,7 +975,7 @@ export function createAttemptHandlers(repo, clock) {
     const body = ctx.body ?? {};
     const obj = objectiveOr404Leader(repo, leader, oid);
     const ectx = buildContext(repo, clock);
-    const caller = callerInfo(ectx, ctx.token);
+    const caller = callerInfo(ectx, ctx.token, body);
     const focus = focusFor(ectx, leader);
     const autoRec = autoStartRec(ectx, leader);
     if (!autoRec.enabled) {

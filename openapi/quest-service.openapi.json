@@ -389,14 +389,14 @@
               "string",
               "null"
             ],
-            "pattern": "^(claude-rc|claude|codex|orca):.+$"
+            "pattern": "^[^\\s:]+:\\S+$"
           },
           "raised_in": {
             "type": [
               "string",
               "null"
             ],
-            "pattern": "^(claude-rc|claude|codex|orca):.+$"
+            "pattern": "^[^\\s:]+:\\S+$"
           },
           "status": {
             "enum": [
@@ -1024,7 +1024,7 @@
               "string",
               "null"
             ],
-            "pattern": "^(claude-rc|claude|codex|orca):.+$"
+            "pattern": "^[^\\s:]+:\\S+$"
           },
           "run": {
             "type": [
@@ -1628,6 +1628,13 @@
               "string",
               "null"
             ]
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
@@ -1769,6 +1776,13 @@
               "string",
               "null"
             ]
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
@@ -1792,6 +1806,13 @@
           "at": {
             "type": "string",
             "format": "date-time"
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
@@ -1819,6 +1840,13 @@
               "boolean",
               "null"
             ]
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
@@ -1840,6 +1868,13 @@
             ],
             "format": "date",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
@@ -1852,13 +1887,28 @@
           },
           "body": {
             "type": "string"
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
       "EmptyRequest": {
         "type": "object",
         "additionalProperties": true,
-        "properties": {}
+        "properties": {
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
+          }
+        }
       },
       "HandoverRequest": {
         "type": "object",
@@ -1873,6 +1923,13 @@
           },
           "note": {
             "type": "string"
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
@@ -1894,6 +1951,13 @@
               "automatic",
               "manual"
             ]
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
@@ -1912,6 +1976,13 @@
               "string",
               "null"
             ]
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
@@ -1936,6 +2007,13 @@
               "failed",
               "complete"
             ]
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
@@ -1966,6 +2044,12 @@
             "items": {
               "type": "string"
             }
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -2016,6 +2100,13 @@
             "items": {
               "type": "string"
             }
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$"
           }
         }
       },
@@ -2492,7 +2583,7 @@
               "string",
               "null"
             ],
-            "pattern": "^(claude-rc|claude|codex|orca):.+$"
+            "pattern": "^[^\\s:]+:\\S+$"
           },
           "run": {
             "type": [
@@ -4159,6 +4250,16 @@
               "type": "string",
               "minLength": 1
             }
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^\\s:]+:\\S+$"
+            },
+            "description": "Opaque runtime:id chat label; explicit label wins over the token session (HF-1 NOT-1695)"
           }
         ],
         "responses": {
@@ -4276,6 +4377,16 @@
               "type": "string",
               "minLength": 1
             }
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^\\s:]+:\\S+$"
+            },
+            "description": "Opaque runtime:id chat label; explicit label wins over the token session (HF-1 NOT-1695)"
           }
         ],
         "responses": {
