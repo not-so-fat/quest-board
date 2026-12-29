@@ -7,6 +7,7 @@
 // instead of an empty or stale page).
 
 import { spawn } from 'node:child_process';
+import { parsePythonJson, pythonFloatRepr } from './python-json.mjs';
 
 export const SNAPSHOT_SCHEMA = 'quest-board-snapshot/1';
 export const GROUPS = ['needs-you', 'left-to-do', 'in-flight', 'waiting', 'done'];
@@ -27,6 +28,11 @@ export function pyRepr(value) {
   if (value === true) return 'True';
   if (value === false) return 'False';
   if (typeof value === 'number') return String(value);
+  // BigInt (a Python int beyond the JS safe range, from the
+  // lossless parser) and PythonFloat (a Number object) repr as
+  // their Python spellings, like the scalars above.
+  if (typeof value === 'bigint') return String(value);
+  if (value instanceof Number) return pythonFloatRepr(value.valueOf());
   if (typeof value === 'string') {
     // Python repr(): single quotes by default, double quotes when
     // the string contains a single quote but no double quote.
@@ -312,7 +318,13 @@ export async function fetchBoardSnapshot(questUrl, leader, { token = null, timeo
   }
   let data;
   try {
-    data = JSON.parse(text);
+    // Lossless parse, not JSON.parse: the service board can carry
+    // Python ints beyond the JS safe range (an imported goal
+    // priority such as 9007199254740993), and JSON.parse would
+    // round them to 9007199254740992 before validation. The
+    // validator accepts the resulting BigInt as Python
+    // isinstance(prio, int) does.
+    data = parsePythonJson(text);
   } catch (exc) {
     throw new SnapshotError(`quest service board did not print JSON: ${exc?.message ?? exc}`);
   }

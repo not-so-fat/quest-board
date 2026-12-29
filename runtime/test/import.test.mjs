@@ -30,7 +30,11 @@
 // priority keeps its Python work ordering instead of collapsing to
 // the invalid-priority fallback), plus a repair-round-7 regression
 // (test 21: the same BigInt priority is accepted by board-snapshot
-// validation, as Python isinstance(int) accepts it). Run:
+// validation, as Python isinstance(int) accepts it), plus a
+// repair-round-8 regression (test 22: the live board fetch parses
+// the raw wire response losslessly, so the BigInt priority
+// round-trips through fetchBoardSnapshot exactly and still
+// work-orders after the 10000-priority goal). Run:
 //   node --test runtime/test/import.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -45,7 +49,8 @@ import {
 } from '../src/harness.mjs';
 import { pythonJsonDumpsSorted } from '../src/import-staging.mjs';
 import { parsePythonJson } from '../src/python-json.mjs';
-import { adaptBoard, validateSnapshot } from '../src/board-snapshot.mjs';
+import { adaptBoard, fetchBoardSnapshot, validateSnapshot } from '../src/board-snapshot.mjs';
+import { pyJsonDumps } from '../src/board-server.mjs';
 import { loadOpenApi } from '../src/registry.mjs';
 
 const ADMIN = 'qs-fixture-jin-admin';
@@ -1259,4 +1264,73 @@ test('21 big-int goal priority passes board-snapshot validation (repair round 7)
   assert.equal(validateSnapshot(board(true)).goals[0].priority, true);
   assert.throws(() => validateSnapshot(board(1.5)), /priority must be an integer/);
   assert.throws(() => validateSnapshot(board('9007199254740993')), /priority must be an integer/);
+});
+
+test('22 live board fetch round-trips the raw big-int priority exactly (repair round 8)', async () => {
+  // Tests 20-21 proved the BigInt priority in-memory (staging,
+  // activation, work ordering, snapshot validation). The live board
+  // path is different: fetchBoardSnapshot receives raw wire text,
+  // and a plain JSON.parse there rounds 9007199254740993 to
+  // 9007199254740992 before validation ever sees it. Feed the raw
+  // service board response through an injected fetch and require
+  // the exact BigInt back; the 10000-priority goal must work-order
+  // before the big-priority objective, and snapshot.json
+  // serialization must emit the priority as a number, not a string.
+  const svc = await serveSeeded();
+  try {
+    const rawPayload = '{"leaders":{"mara":{'
+      + '"goals":[{"id":"mara/G6","title":"Big priority goal","state":"active","priority":9007199254740993},'
+      + '{"id":"mara/G7","title":"Ten thousand goal","state":"active","priority":10000}],'
+      + '"quests":[{"id":"mara/G6/Q1","leader":"mara","goal_id":"mara/G6","title":"Big quest","state":"active"},'
+      + '{"id":"mara/G7/Q1","leader":"mara","goal_id":"mara/G7","title":"Ten thousand quest","state":"active"}],'
+      + '"objectives":['
+      + '{"id":"mara/OA","leader":"mara","title":"Big priority objective","owner":"leader:mara","goal_id":"mara/G6","quest":"mara/G6/Q1","session":"claude:s1"},'
+      + '{"id":"mara/OZ","leader":"mara","title":"Ten thousand objective","owner":"leader:mara","goal_id":"mara/G7","quest":"mara/G7/Q1","session":"claude:s1"}'
+      + ']}}}';
+    const created = await call(svc, 'POST', '/v1/imports', {
+      body: `{"leader":"mara","payload":${rawPayload}}`, token: ADMIN,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body ?? created.text));
+    const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN, version: created.body.version,
+    });
+    assert.equal(activated.status, 200, JSON.stringify(activated.body ?? activated.text));
+    assert.equal(svc.repo.getGoal('mara/G6').priority, 9007199254740993n);
+
+    const board = await call(svc, 'GET', '/v1/leaders/mara/board', { token: READ });
+    assert.equal(board.status, 200, JSON.stringify(board.body ?? board.text));
+    assert.ok(board.text.includes('"priority":9007199254740993'), board.text);
+    assert.equal(board.text.includes('9007199254740992'), false, board.text);
+
+    let calls = 0;
+    const snap = await fetchBoardSnapshot('http://127.0.0.1:9', 'mara', {
+      token: READ,
+      timeout: 3,
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response(board.text, {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+    assert.equal(calls, 1);
+    const byId = Object.fromEntries(snap.goals.map((g) => [g.id, g]));
+    assert.equal(byId['mara/G6'].priority, 9007199254740993n);
+    assert.equal(byId['mara/G7'].priority, 10000);
+    // The board server's snapshot.json serializer must keep the
+    // BigInt a JSON number (Python json.dumps of an int), not fall
+    // back to quoting it as a string.
+    const dumped = pyJsonDumps(snap);
+    assert.ok(dumped.includes('"priority": 9007199254740993'), dumped);
+    assert.ok(!dumped.includes('"priority": "9007199254740993"'), dumped);
+
+    const work = await call(svc, 'GET', '/v1/leaders/mara/work', { token: ADMIN });
+    assert.equal(work.status, 200, work.text);
+    const relative = work.body.candidates
+      .map((cand) => cand.objective_id)
+      .filter((oid) => oid === 'mara/OA' || oid === 'mara/OZ');
+    assert.deepEqual(relative, ['mara/OZ', 'mara/OA'], relative.join(','));
+  } finally {
+    await svc.close();
+  }
 });
