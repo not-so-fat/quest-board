@@ -55,6 +55,7 @@ class Quest:
     done_when: object = None
     by: object = None
     done: object = None
+    lead: object = None
     version: int = 1
     revision: int = 0
     extra: dict = field(default_factory=dict)
