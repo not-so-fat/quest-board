@@ -58,3 +58,22 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Run test suite
         run: bash tests/run.sh
+
+  tack-install:
+    name: tack-install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run tack-install smoke
+        run: bash tests/tack-install.sh

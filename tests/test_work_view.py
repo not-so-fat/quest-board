@@ -1203,7 +1203,18 @@ class TestAttempts(ServeCase):
         lock = threading.Lock()
 
         def run():
-            st, body = self.create_attempt("mara/O1")
+            # A burst of simultaneous connects can overflow the listen
+            # backlog and reset a connection before any response; retry
+            # transport failures (as the concurrent settle-record tests
+            # do) so a dropped connection is not counted as a refusal.
+            for _try in range(10):
+                try:
+                    st, body = self.create_attempt("mara/O1")
+                    break
+                except Exception:
+                    continue
+            else:
+                st, body = 599, {}
             with lock:
                 results.append((st, body.get("code")))
 
