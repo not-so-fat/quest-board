@@ -1070,9 +1070,11 @@ test('17 CLI stdout and fake-mode imports keep big ints and integral floats exac
       '--idempotency-key', 'cli-types-17',
     ]);
     assert.equal(cli.status, 0, cli.stderr);
-    assert.ok(cli.stdout.includes('"big_seq":9007199254740993'), cli.stdout);
+    // The NOT-1659 CLI prints Python json.dumps spacing (', ', ': '),
+    // as cli.py does; the exactness assertions are on the digits.
+    assert.ok(cli.stdout.includes('"big_seq": 9007199254740993'), cli.stdout);
     assert.equal(cli.stdout.includes('9007199254740992'), false, cli.stdout);
-    assert.ok(cli.stdout.includes('"legacy_score":1.0'), cli.stdout);
+    assert.ok(cli.stdout.includes('"legacy_score": 1.0'), cli.stdout);
   } finally {
     await svc.close();
   }

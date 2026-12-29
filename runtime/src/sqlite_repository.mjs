@@ -24,7 +24,7 @@ import {
   lstatSync, mkdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
+import { objectEntries, parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
 
 // Record columns are Python-store JSON: writing with the
 // preserving serializer keeps big ints exact and integral floats
@@ -34,9 +34,32 @@ import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.
 // (e.g. a Python-written Infinity literal) falls back to plain
 // JSON.parse, never a new refusal.
 const serializeRecord = (rec) => stringifyPreservingPythonFloats(rec);
+
+// The typed parser returns PythonObject trees (wire-order entry
+// lists); store records are plain objects, exactly as the memory
+// repository holds them, so convert the object nodes (leaves —
+// PythonFloat, BigInt, plain scalars — keep their types).
+function toPlainRecord(value) {
+  if (Array.isArray(value)) return value.map(toPlainRecord);
+  if (value !== null && typeof value === 'object' && !(value instanceof Number)) {
+    const out = {};
+    for (const [key, item] of objectEntries(value)) {
+      if (key === '__proto__') {
+        Object.defineProperty(out, key, {
+          value: toPlainRecord(item), writable: true, enumerable: true, configurable: true,
+        });
+      } else {
+        out[key] = toPlainRecord(item);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
 function parseRecord(text) {
   try {
-    return parsePythonJson(text);
+    return toPlainRecord(parsePythonJson(text));
   } catch {
     return JSON.parse(text);
   }

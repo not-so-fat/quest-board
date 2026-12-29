@@ -1,86 +1,91 @@
-<<<<<<< HEAD
-// Python-typed JSON values: preserving the int/float distinction
-// that Python's json module keeps and JS numbers erase.
-//
-// `json.loads` yields an int for `1` and a float for `1.0`, `-0.0`
-// and `1e2`; `json.dumps` then records `1`, `1.0`, `-0.0` and
-// `100.0`. A plain `JSON.parse` collapses all of them to JS
-// numbers, so any store value derived from the parsed payload
-// (the staged import's `original_bytes`) silently changes type.
-// `parsePythonJson` is a JSON parser with identical grammar and
-// string semantics that wraps float literals — exactly the
-// literals carrying a fraction or exponent — in `PythonFloat`,
-// a Number subclass carrying the double value (including the
-// sign of -0.0). `pythonFloatRepr` renders a PythonFloat the way
-// CPython's float repr does; `stringifyPreservingPythonFloats`
-// serializes a tree back to wire JSON with float literals intact,
-// which the CLI needs so a manifest it forwards keeps its types.
-//
-// The HTTP boundary parses twice: the plain `JSON.parse` result
-// drives every handler, and this typed result is carried
-// alongside (`ctx.typedBody`) for import staging, the
-// idempotency hash, and `original_bytes` — the places the Python
-// number type is observable.
-// Integer literals outside the JS safe-integer range likewise
-// stay exact as BigInt (Python ints are arbitrary precision;
-// 9007199254740993 must not round to 9007199254740992).
-
-export class PythonFloat extends Number {}
-
-// CPython float repr (shortest round-trip digits, fixed notation
-// unless the decimal point lies at decpt <= -4 or decpt > 16,
-// where exponent form with a signed, at-least-two-digit exponent).
-// Integral floats render with a trailing ".0" (100.0, -0.0), and
-// non-finite values render as Python's json emits them.
-=======
-// Python json.dumps() spelling, for byte-identical wire bodies and
-// CLI stdout: default separators (', ', ': '), ensure_ascii escaping
-// (non-ASCII as \uXXXX, astral characters as surrogate pairs), and
-// Python float repr (scientific outside the fixed-point range,
-// exponent always signed and at least two digits). Integral numbers
-// print as integers, matching the int-typed CLI flags and the
-// integer-valued JSON fields the service returns. JS object key
-// order is insertion order for the non-numeric keys used here —
-// except integer-like keys, which JS enumerates numerically first
-// ({"2":..,"1":..} becomes 1,2), losing Python's insertion order.
-// Parsed JSON objects are therefore PythonObject values carrying
-// their entries in wire order; dumps and merges below read entries
-// directly so that order survives from input through encoding.
-// Plain JS objects still dump in Object.entries order, and merges
-// of plain objects stay plain.
+// Python-typed JSON values, merged from the NOT-1654 and NOT-1659
+// ports: one module serving both the service side (typed request
+// bodies, staged-import `original_bytes`, store records) and the
+// client/CLI side (byte-identical Python `json.dumps` wire bodies
+// and stdout).
 //
 // Python's json.loads distinguishes int from float by spelling:
-// `1` is an int, `1.0`/`1e2` are floats, and dumps prints floats
-// with a decimal point (`1.0`, `100.0`). JSON.parse erases that
-// distinction (1.0 -> JS 1), so parsePythonJson parses with a small
-// dedicated parser: float-spelled numbers become PythonFloat
-// wrappers, ints beyond the safe range become BigInt (Python ints
-// are arbitrary precision), everything else stays plain JS values.
-// PythonFloat values dump through the float formatter below.
+// `1` is an int, `1.0`/`1e2`/`-0.0` are floats, and dumps prints
+// floats with a decimal point (`1.0`, `100.0`, `-0.0`). JSON.parse
+// erases that distinction (1.0 -> JS 1) and rounds ints beyond the
+// JS safe range (9007199254740993 -> 9007199254740992), so
+// parsePythonJson parses with a small dedicated parser:
+// float-spelled numbers become PythonFloat wrappers, ints beyond
+// the safe range become BigInt (Python ints are arbitrary
+// precision), everything else stays plain JS values.
+//
+// PythonFloat is a Number subclass carrying the double value
+// (including the sign of -0.0): `valueOf()` yields the double (the
+// service-side callers read it that way, and a structuredClone —
+// which drops the subclass to a plain Number object — keeps
+// working through the same valueOf), while the `.value` getter
+// gives the client-side callers their attribute spelling.
+//
+// Parsed JSON objects are PythonObject values carrying their
+// entries in wire order, because JS enumerates integer-like keys
+// numerically first ({"2":..,"1":..} loses Python's insertion
+// order). A PythonObject also mirrors each entry as an own
+// enumerable property, so the service-side callers that traverse
+// a parsed payload as a plain object (property access, `in`,
+// Object.keys, spread, structuredClone to a plain object) keep
+// working unchanged; the entry list itself lives in a WeakMap, so
+// it never pollutes enumeration, cloning, or deep-equality of the
+// property view, and a data key named "entries" cannot collide
+// with it. Dumps and merges read entries directly so wire order
+// survives from input through encoding. Plain JS objects still
+// dump in Object.entries order, and merges of plain objects stay
+// plain.
 
-// A JSON number Python would type as float, kept distinct from int.
-export class PythonFloat {
-  constructor(value) {
-    this.value = value;
+export class PythonFloat extends Number {
+  get value() {
+    return this.valueOf();
   }
 }
+
+// Ordered [key, value] entries per PythonObject instance.
+const objectEntryStore = new WeakMap();
 
 // A JSON object as ordered entries ([key, value] pairs), mirroring
 // a Python dict's insertion order even for integer-like keys.
 // Duplicate keys keep their first position with the last value,
-// exactly as dict assignment in CPython does.
+// exactly as dict assignment in CPython does. Each entry is also
+// mirrored as an own enumerable property (see module header).
 export class PythonObject {
   constructor(entries = []) {
-    this.entries = entries;
+    const stored = [];
+    objectEntryStore.set(this, stored);
+    for (const [key, value] of entries) {
+      setObjectValue(this, key, value);
+    }
+  }
+
+  // The live entry list, for callers that read `.entries`
+  // directly. A data property named "entries" shadows this
+  // getter; objectEntries() always reads the stored list.
+  get entries() {
+    return objectEntryStore.get(this) ?? [];
+  }
+}
+
+function assignDataProperty(target, key, value) {
+  // A "__proto__" key must stay an own property, as in JSON.parse
+  // output and Python dicts alike; a plain assignment would
+  // retarget the prototype and silently drop the entry.
+  if (key === '__proto__') {
+    Object.defineProperty(target, key, {
+      value, writable: true, enumerable: true, configurable: true,
+    });
+  } else {
+    target[key] = value;
   }
 }
 
 // Entries of a PythonObject or plain object, in wire/insertion
 // order. Non-objects yield no entries.
 export function objectEntries(value) {
-  if (value instanceof PythonObject) return value.entries;
+  if (value instanceof PythonObject) return objectEntryStore.get(value) ?? [];
   if (value !== null && typeof value === 'object' && !Array.isArray(value)
-    && !(value instanceof PythonFloat)) {
+    && !(value instanceof Number)) {
     return Object.entries(value);
   }
   return [];
@@ -88,29 +93,32 @@ export function objectEntries(value) {
 
 export function objectGet(value, key) {
   if (value instanceof PythonObject) {
-    for (const [k, v] of value.entries) if (k === key) return v;
+    for (const [k, v] of objectEntryStore.get(value) ?? []) if (k === key) return v;
     return undefined;
   }
   if (value !== null && typeof value === 'object') return value[key];
   return undefined;
 }
 
-// dict-style assignment preserving first-insertion position.
+// dict-style assignment preserving first-insertion position; on a
+// PythonObject the mirrored data property stays in sync.
 export function setObjectValue(target, key, value) {
   if (target instanceof PythonObject) {
-    for (const entry of target.entries) {
-      if (entry[0] === key) { entry[1] = value; return target; }
+    const stored = objectEntryStore.get(target);
+    for (const entry of stored) {
+      if (entry[0] === key) { entry[1] = value; assignDataProperty(target, key, value); return target; }
     }
-    target.entries.push([key, value]);
+    stored.push([key, value]);
+    assignDataProperty(target, key, value);
     return target;
   }
-  target[key] = value;
+  assignDataProperty(target, key, value);
   return target;
 }
 
 export function deleteObjectValue(target, key) {
   if (target instanceof PythonObject) {
-    return new PythonObject(target.entries.filter(([k]) => k !== key));
+    return new PythonObject((objectEntryStore.get(target) ?? []).filter(([k]) => k !== key));
   }
   const out = { ...target };
   delete out[key];
@@ -147,30 +155,21 @@ export function mergeObjects(...sources) {
   return new PythonObject(entries);
 }
 
-// Python repr(float) for a JS number such as 1e-07 or 100.0; also
-// used for PythonFloat values (which may be integral or non-finite).
->>>>>>> origin/main
+// Python repr(float) for a JS number or a PythonFloat/Number
+// object such as 1e-07 or 100.0; also used for PythonFloat values
+// (which may be integral or non-finite). Integral floats render
+// with a trailing ".0" (100.0, -0.0); non-finite values render as
+// Python's json emits them.
 export function pythonFloatRepr(value) {
-  if (Number.isNaN(value)) return 'NaN';
-  if (value === Infinity) return 'Infinity';
-  if (value === -Infinity) return '-Infinity';
-<<<<<<< HEAD
-  if (value === 0) return Object.is(value, -0) ? '-0.0' : '0.0';
-  const neg = value < 0;
-  const m = /^(\d)(?:\.(\d+))?e([+-]?\d+)$/.exec(Math.abs(value).toExponential());
-  const digits = m[1] + (m[2] ?? '');
-  const decpt = Number(m[3]) + 1;
-  let body;
-  if (decpt <= -4 || decpt > 16) {
-    const exp = decpt - 1;
-    const mant = digits.length === 1 ? digits : `${digits[0]}.${digits.slice(1)}`;
-    body = `${mant}e${exp >= 0 ? '+' : '-'}${String(Math.abs(exp)).padStart(2, '0')}`;
-=======
-  return formatPythonFloat(value);
+  const v = value instanceof Number ? value.valueOf() : value;
+  if (Number.isNaN(v)) return 'NaN';
+  if (v === Infinity) return 'Infinity';
+  if (v === -Infinity) return '-Infinity';
+  return formatPythonFloat(v);
 }
 
-// Minimal JSON parser mirroring Python json.loads number typing
-// (and its NaN/Infinity/-Infinity literals). Throws SyntaxError on
+// Minimal JSON parser mirroring Python json.loads (number typing
+// and its NaN/Infinity/-Infinity literals). Throws SyntaxError on
 // invalid input, like JSON.parse.
 export function parsePythonJson(text) {
   const src = String(text);
@@ -201,6 +200,10 @@ export function parsePythonJson(text) {
           const hex = src.slice(pos, pos + 4);
           if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail('Invalid \\uXXXX escape');
           pos += 4;
+          // Appending code units one at a time reproduces
+          // JSON.parse's surrogate handling exactly: a \uXXXX
+          // high surrogate followed by \uXXXX low surrogate forms
+          // the pair in the resulting JS string.
           out += String.fromCharCode(Number.parseInt(hex, 16));
         } else fail(`Invalid escape '\\${esc ?? ''}'`);
         continue;
@@ -344,7 +347,6 @@ function formatPythonFloat(value) {
     const expSign = exponent >= 0 ? '+' : '-';
     const expText = String(Math.abs(exponent)).padStart(2, '0');
     body = `${head}${tail}e${expSign}${expText}`;
->>>>>>> origin/main
   } else if (decpt <= 0) {
     body = `0.${'0'.repeat(-decpt)}${digits}`;
   } else if (decpt >= digits.length) {
@@ -352,145 +354,48 @@ function formatPythonFloat(value) {
   } else {
     body = `${digits.slice(0, decpt)}.${digits.slice(decpt)}`;
   }
-<<<<<<< HEAD
-  return neg ? `-${body}` : body;
+  return negative ? `-${body}` : body;
 }
 
-const NUMBER_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
-
-function assignOwn(obj, key, value) {
-  // A "__proto__" key must stay an own property, as in JSON.parse
-  // output and Python dicts alike.
-  if (key === '__proto__') {
-    Object.defineProperty(obj, key, {
-      value, writable: true, enumerable: true, configurable: true,
-    });
-  } else {
-    obj[key] = value;
-  }
-}
-
-// Parse JSON text like `JSON.parse`, except float literals become
-// PythonFloat instances. Throws SyntaxError on invalid JSON with
-// the same acceptance as JSON.parse (duplicate keys: last wins).
-export function parsePythonJson(text) {
-  const len = text.length;
-  let i = 0;
-  const fail = () => { throw new SyntaxError(`invalid JSON at offset ${i}`); };
-
-  function skipWs() {
-    while (i < len) {
-      const c = text[i];
-      if (c === ' ' || c === '\n' || c === '\r' || c === '\t') i += 1;
-      else break;
+// Python json.dumps() spelling: default separators (', ', ': '),
+// ensure_ascii escaping, Python float repr. Used for client wire
+// bodies and CLI stdout, which must match cli.py byte for byte.
+export function pythonJsonDumps(value) {
+  if (value instanceof PythonFloat) return pythonFloatRepr(value.valueOf());
+  if (value === null || value === undefined) return 'null';
+  if (value === true) return 'true';
+  if (value === false) return 'false';
+  if (typeof value === 'bigint') return String(value);
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return 'NaN';
+    if (value === Infinity) return 'Infinity';
+    if (value === -Infinity) return '-Infinity';
+    if (Number.isInteger(value)) {
+      // String(-0) is '0', matching Python int zero.
+      return String(value);
     }
+    return formatPythonFloat(value);
   }
-
-  function parseString() {
-    i += 1; // opening quote
-    let out = '';
-    while (i < len) {
-      const ch = text[i];
-      i += 1;
-      if (ch === '"') return out;
-      if (ch === '\\') {
-        if (i >= len) fail();
-        const esc = text[i];
-        i += 1;
-        if (esc === '"' || esc === '\\' || esc === '/') out += esc;
-        else if (esc === 'b') out += '\b';
-        else if (esc === 'f') out += '\f';
-        else if (esc === 'n') out += '\n';
-        else if (esc === 'r') out += '\r';
-        else if (esc === 't') out += '\t';
-        else if (esc === 'u') {
-          const hex = text.slice(i, i + 4);
-          if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail();
-          i += 4;
-          // Appending code units one at a time reproduces
-          // JSON.parse's surrogate handling exactly: a \uXXXX
-          // high surrogate followed by \uXXXX low surrogate forms
-          // the pair in the resulting JS string.
-          out += String.fromCharCode(Number.parseInt(hex, 16));
-        } else fail();
-      } else if (ch.charCodeAt(0) < 0x20) fail();
-      else out += ch;
+  // A plain Number object is a PythonFloat whose subclass a
+  // structuredClone dropped; it keeps the float spelling.
+  if (value instanceof Number) return pythonFloatRepr(value.valueOf());
+  if (typeof value === 'string') return escapeString(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (
+      item === undefined || typeof item === 'function' ? 'null' : pythonJsonDumps(item)
+    )).join(', ')}]`;
+  }
+  if (typeof value === 'object') {
+    const parts = [];
+    for (const [key, item] of objectEntries(value)) {
+      if (item === undefined || typeof item === 'function') continue;
+      parts.push(`${escapeString(String(key))}: ${pythonJsonDumps(item)}`);
     }
-    fail();
-    return out; // unreachable
+    return `{${parts.join(', ')}}`;
   }
-
-  function parseNumber() {
-    NUMBER_RE.lastIndex = i;
-    const m = NUMBER_RE.exec(text);
-    if (!m) fail();
-    i = NUMBER_RE.lastIndex;
-    const token = m[0];
-    const value = Number(token);
-    // Python: a fraction or exponent makes the literal a float,
-    // however integral its value (1.0, -0.0, 1e2).
-    if (/[.eE]/.test(token)) return new PythonFloat(value);
-    // Python ints are arbitrary precision: keep literals beyond
-    // the JS safe-integer range exact as BigInt instead of
-    // rounding them through Number.
-    const bi = BigInt(token);
-    return bi <= BigInt(Number.MAX_SAFE_INTEGER) && bi >= BigInt(Number.MIN_SAFE_INTEGER)
-      ? value : bi;
-  }
-
-  function parseLiteral(word, value) {
-    if (text.slice(i, i + word.length) !== word) fail();
-    i += word.length;
-    return value;
-  }
-
-  function parseValue() {
-    skipWs();
-    if (i >= len) fail();
-    const ch = text[i];
-    if (ch === '{') {
-      i += 1;
-      const obj = {};
-      skipWs();
-      if (text[i] === '}') { i += 1; return obj; }
-      for (;;) {
-        skipWs();
-        if (text[i] !== '"') fail();
-        const key = parseString();
-        skipWs();
-        if (text[i] !== ':') fail();
-        i += 1;
-        assignOwn(obj, key, parseValue());
-        skipWs();
-        if (text[i] === ',') { i += 1; continue; }
-        if (text[i] === '}') { i += 1; return obj; }
-        fail();
-      }
-    }
-    if (ch === '[') {
-      i += 1;
-      const arr = [];
-      skipWs();
-      if (text[i] === ']') { i += 1; return arr; }
-      for (;;) {
-        arr.push(parseValue());
-        skipWs();
-        if (text[i] === ',') { i += 1; continue; }
-        if (text[i] === ']') { i += 1; return arr; }
-        fail();
-      }
-    }
-    if (ch === '"') return parseString();
-    if (ch === 't') return parseLiteral('true', true);
-    if (ch === 'f') return parseLiteral('false', false);
-    if (ch === 'n') return parseLiteral('null', null);
-    return parseNumber();
-  }
-
-  const value = parseValue();
-  skipWs();
-  if (i !== len) fail();
-  return value;
+  // Functions/symbols have no Python JSON spelling; fall back to a
+  // JSON string of their text rather than throwing mid-request.
+  return escapeString(String(value));
 }
 
 // JSON.stringify semantics except PythonFloat values serialize as
@@ -499,6 +404,10 @@ export function parsePythonJson(text) {
 // Number object (a PythonFloat after structuredClone, which drops
 // the subclass) also serializes as a float: JSON.parse never
 // produces Number objects, so one only ever means a cloned float.
+// Objects serialize in wire/entry order (objectEntries), so a
+// PythonObject keeps its integer-like key order here too. This is
+// the service-side serializer: HTTP response bodies and store
+// records, with compact separators and JSON.stringify strings.
 export function stringifyPreservingPythonFloats(value) {
   if (value instanceof Number) {
     const v = value.valueOf();
@@ -517,49 +426,11 @@ export function stringifyPreservingPythonFloats(value) {
   }
   if (typeof value === 'object') {
     const parts = [];
-    for (const [k, v] of Object.entries(value)) {
+    for (const [k, v] of objectEntries(value)) {
       const s = stringifyPreservingPythonFloats(v);
       if (s !== undefined) parts.push(`${JSON.stringify(k)}:${s}`);
     }
     return `{${parts.join(',')}}`;
   }
   return undefined;
-=======
-  return negative ? `-${body}` : body;
-}
-
-export function pythonJsonDumps(value) {
-  if (value instanceof PythonFloat) return pythonFloatRepr(value.value);
-  if (value === null || value === undefined) return 'null';
-  if (value === true) return 'true';
-  if (value === false) return 'false';
-  if (typeof value === 'bigint') return String(value);
-  if (typeof value === 'number') {
-    if (Number.isNaN(value)) return 'NaN';
-    if (value === Infinity) return 'Infinity';
-    if (value === -Infinity) return '-Infinity';
-    if (Number.isInteger(value)) {
-      // String(-0) is '0', matching Python int zero.
-      return String(value);
-    }
-    return formatPythonFloat(value);
-  }
-  if (typeof value === 'string') return escapeString(value);
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => (
-      item === undefined || typeof item === 'function' ? 'null' : pythonJsonDumps(item)
-    )).join(', ')}]`;
-  }
-  if (typeof value === 'object') {
-    const parts = [];
-    for (const [key, item] of objectEntries(value)) {
-      if (item === undefined || typeof item === 'function') continue;
-      parts.push(`${escapeString(String(key))}: ${pythonJsonDumps(item)}`);
-    }
-    return `{${parts.join(', ')}}`;
-  }
-  // Functions/symbols have no Python JSON spelling; fall back to a
-  // JSON string of their text rather than throwing mid-request.
-  return escapeString(String(value));
->>>>>>> origin/main
 }

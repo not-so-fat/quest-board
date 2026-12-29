@@ -290,11 +290,8 @@ node --test runtime/test/contract.test.mjs
 node --test runtime/test/work.test.mjs
 node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
-<<<<<<< HEAD
 node --test runtime/test/import.test.mjs
-=======
 node --test runtime/test/cli.test.mjs
->>>>>>> origin/main
 node --test runtime/test/attempt.test.mjs
 node --test runtime/test/view.test.mjs
 node --test tests/live-board.test.mjs

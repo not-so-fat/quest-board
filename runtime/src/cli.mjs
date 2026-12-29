@@ -14,16 +14,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-<<<<<<< HEAD
-import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
-=======
 import { QuestApiError, QuestClient, QuestTransportError } from './client.mjs';
 import { SchemaValidator } from './validation.mjs';
 import {
   deleteObjectValue, mergeObjects, objectEntries, objectGet, parsePythonJson, PythonFloat,
   PythonObject, pythonJsonDumps, setObjectValue,
 } from './python-json.mjs';
->>>>>>> origin/main
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RESULT_SCHEMA_PATH = resolve(here, '../../schema/agent-result-1.schema.json');
@@ -642,19 +638,10 @@ export function collectBody(flags, group, action) {
   }
   for (const item of flags.set ?? []) {
     const eq = item.indexOf('=');
-<<<<<<< HEAD
-    const key = item.slice(0, eq);
-    const raw = item.slice(eq + 1);
-    // Typed parse: a --set value of 1.0 / -0.0 / 1e2 stays a Python
-    // float so it reaches the service with its wire type intact
-    // (stringifyPreservingPythonFloats on send), as in Python.
-    try { body[key] = parsePythonJson(raw); } catch { body[key] = raw; }
-=======
     const key = eq >= 0 ? item.slice(0, eq) : item;
     const raw = eq >= 0 ? item.slice(eq + 1) : '';
     // Python: json.loads(raw) — 1.0 stays a float, 1 stays an int.
     try { setObjectValue(body, key, parsePythonJson(raw)); } catch { setObjectValue(body, key, raw); }
->>>>>>> origin/main
   }
   return body;
 }
@@ -664,54 +651,7 @@ export function validateAgentResult(payload, schema) {
   return new SchemaValidator(schema).validate(payload, schema);
 }
 
-<<<<<<< HEAD
-class ApiErrorInfo extends Error {
-  constructor(status, code, message, field) {
-    super(message);
-    this.status = status; this.code = code; this.field = field ?? null;
-  }
-}
-
-async function callApi({ baseUrl, token, method, path, body, flags, fetchImpl }) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  if (method !== 'GET') {
-    if (flags['idempotency-key']) headers['Idempotency-Key'] = flags['idempotency-key'];
-    else if (flags['idempotency-key'] !== null && body != null) {
-      // Python client auto-generates a key when none is given; the
-      // boundary contract cases always pass one explicitly.
-      headers['Idempotency-Key'] = `cli-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    }
-    if (flags['if-match'] != null) headers['If-Match'] = String(flags['if-match']);
-  }
-  let res;
-  try {
-    res = await fetchImpl(`${baseUrl}${path}`, {
-      method, headers, body: body == null ? undefined : stringifyPreservingPythonFloats(body),
-    });
-  } catch (err) {
-    const wrapped = new Error(err?.cause?.message ?? err?.message ?? String(err));
-    wrapped.transport = true;
-    throw wrapped;
-  }
-  const text = await res.text();
-  let parsed = null;
-  // Typed parse, as in Python: printing this response must not
-  // round big ints or collapse integral floats (1.0 -> 1) the way
-  // a plain JSON.parse + JSON.stringify round-trip would.
-  try { parsed = text ? parsePythonJson(text) : null; } catch {
-    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
-  }
-  if (res.status >= 400) {
-    throw new ApiErrorInfo(res.status, parsed?.code ?? 'unknown', parsed?.message ?? '', parsed?.field ?? null);
-  }
-  return parsed;
-}
-
-function dispatchTable(group, action, flags, body) {
-=======
 async function dispatch(client, group, action, flags, body) {
->>>>>>> origin/main
   const L = flags.leader;
   const I = flags.id;
   const A = flags.aid;
@@ -914,44 +854,11 @@ export async function runQuest(argv, {
       writeStderr('invalid agent-result/1 at /run: run required (--run or body.run)\n');
       return 2;
     }
-<<<<<<< HEAD
-    try {
-      const result = await callApi({
-        baseUrl, token, method: 'POST', path: `/v1/runs/${encodeURIComponent(run)}/result`,
-        body: payload, flags, fetchImpl,
-      });
-      writeStdout(`${stringifyPreservingPythonFloats(result)}\n`);
-      return 0;
-    } catch (err) {
-      if (err.transport) { writeStderr(`quest: ${err.message}\n`); return 2; }
-      writeStdout(`${JSON.stringify({ code: err.code, message: err.message, field: err.field ?? null })}\n`);
-      return 1;
-    }
-  }
-
-  const body = collectBody(flags, group, action);
-  delete body._ifMatch;
-  const request = dispatchTable(group, action, flags, body);
-  if (!request) {
-    writeStderr(`quest: unknown command ${group} ${action ?? ''}\n`);
-    return 2;
-  }
-  try {
-    const result = await callApi({ baseUrl, token, ...request, flags, fetchImpl });
-    writeStdout(`${stringifyPreservingPythonFloats(result)}\n`);
-    return 0;
-  } catch (err) {
-    if (err.transport) { writeStderr(`quest: ${err.message}\n`); return 2; }
-    writeStdout(`${JSON.stringify({ code: err.code, message: err.message, field: err.field ?? null })}\n`);
-    return 1;
-  }
-=======
     return serve((client) => client.submitResult(run, payload, flags['idempotency-key'] ?? null));
   }
 
   const body = collectBody(flags, group, action);
   return serve((client) => dispatch(client, group, action, flags, body));
->>>>>>> origin/main
 }
 
 export async function readStdin() {
