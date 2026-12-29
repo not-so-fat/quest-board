@@ -1,0 +1,32 @@
+{
+  "name": "@not-so-fat/quest-board",
+  "version": "0.1.1",
+  "description": "Render any quest-board-snapshot/1 document as a quest board page (thin npm entry point backed by the bundled Python renderer)",
+  "license": "MIT",
+  "keywords": [
+    "quest-board",
+    "snapshot",
+    "dashboard"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/not-so-fat/quest-board.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "quest-board": "bin/quest-board.js"
+  },
+  "files": [
+    "bin/quest-board.js",
+    "src/quest_board/",
+    "!src/quest_board/__pycache__/",
+    "!src/quest_board/**/__pycache__/",
+    "!src/quest_board/_version.py",
+    "!**/*.pyc"
+  ]
+}

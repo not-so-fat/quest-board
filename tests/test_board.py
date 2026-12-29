@@ -2,10 +2,12 @@
 import json
 import os
 import pathlib
+import socket
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tests" / "fixtures"
@@ -140,6 +142,25 @@ class ServerTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req, timeout=5)
         self.assertEqual(ctx.exception.code, 404)
+
+
+class ServerBindTest(unittest.TestCase):
+    def test_make_server_does_not_block_on_reverse_dns(self):
+        # http.server.HTTPServer.server_bind calls socket.getfqdn(host),
+        # a reverse-DNS lookup that can stall startup for tens of
+        # seconds on hosts with slow resolvers (observed on the macOS
+        # CI runner: no listening line within 30s). Binding must not
+        # depend on it.
+        def forbidden(host):
+            raise AssertionError("reverse DNS lookup during server_bind")
+
+        with patch.object(socket, "getfqdn", forbidden):
+            server = make_server(SNAPSHOT_CMD, ACTION_CMD, "127.0.0.1", 0)
+        try:
+            self.assertEqual(server.server_name, "127.0.0.1")
+            self.assertEqual(server.server_port, server.server_address[1])
+        finally:
+            server.server_close()
 
 
 class BrokenSnapshotServerTest(unittest.TestCase):
