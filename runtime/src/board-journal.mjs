@@ -1,0 +1,167 @@
+// Map one quest-board-snapshot/1 board response onto the approved
+// journal mockup's data shape (2026-12-13 rev 3, the page in
+// runtime/assets/board.js renders it):
+//
+//   { goals:  { <goal id>: [banner, colour, title] },
+//     quests: [ { id, title, summary, goal, done, tasks: [task] } ],
+//     misc:   { id, title, summary, tasks: [task] },
+//     owner }
+//   task = { id, label, ask, live, planned, done, worker }
+//
+// Only what the journal shows leaves the server: no evidence, run
+// logs, timestamps, sessions or raw records. Marks follow the
+// mockup: ask (!) = waiting on the owner with a written ask; live
+// (filled) = a run is underway; planned (hollow) = an agent picks
+// it up next; otherwise no mark. Done objectives show dimmed, the
+// most recent DONE_SHOWN per quest; canceled ones never show.
+
+// Mockup goal palette, in goal order, for goals without a colour.
+export const GOAL_COLOURS = [
+  '#acc394', '#94b7d2', '#dba27b', '#75beb6',
+  '#bf97a7', '#b6a2d5', '#d0c181', '#cf8587',
+];
+export const DONE_SHOWN = 5;
+export const ASK_SHORT = 90;
+export const MISC_SUMMARY = 'I keep these tasks outside the larger quests. Only unfinished work appears here.';
+
+const OPEN_HIDDEN = new Set(['done', 'canceled']);
+const RUN_ENDED = new Set(['completed', 'done', 'failed', 'canceled', 'closed', 'lost']);
+const WORKERS = { codex: 'Codex', claude: 'Claude', cursor: 'Cursor', muse: 'Muse' };
+
+const str = (v) => (typeof v === 'string' ? v.trim() : '');
+
+// Raw record IDs never reach the page: a parenthetical naming a
+// ticket, run, PR or session is dropped, and a leading ticket key
+// ("NOT-123: ") goes with it. The rest of the wording is kept.
+const RAW_ID = String.raw`(?:\b[A-Z]{2,}-\d+\b|\br?run-[0-9A-Za-z-]{6,}|#\d+\b|\b[0-9a-f]{7,40}\b|\b(?:claude|codex|orca)(?:-rc)?:[0-9a-f-]{8,})`;
+const RAW_PAREN = new RegExp(String.raw`\s*\((?=[^()]*${RAW_ID})[^()]*\)`, 'g');
+const RAW_LEAD = /^(?:[A-Z]{2,}-\d+(?:\/\d+)*[:,]?\s+)+/;
+export function readable(text) {
+  const t = str(text).replace(RAW_PAREN, '').replace(RAW_LEAD, '').replace(/\s{2,}/g, ' ').trim();
+  return t ? t[0].toUpperCase() + t.slice(1) : str(text);
+}
+const rev = (o) => Number(o && o.revision) || 0;
+
+function colourOf(goal, index) {
+  const c = goal && goal.color;
+  if (typeof c === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(c)) return c;
+  return GOAL_COLOURS[index % GOAL_COLOURS.length];
+}
+
+export function isAsk(o) {
+  return !OPEN_HIDDEN.has(o.status) && o.waiting_on === 'owner' && str(o.ask) !== '';
+}
+
+export function isLive(o) {
+  if (OPEN_HIDDEN.has(o.status) || isAsk(o)) return false;
+  if (o.signal_state === 'running' || o.signal_state === 'live') return true;
+  return o.waiting_on === 'run' && !RUN_ENDED.has(o.signal_state);
+}
+
+export function isPlanned(o) {
+  if (OPEN_HIDDEN.has(o.status) || isAsk(o) || isLive(o)) return false;
+  // A finished run hands the objective back to its leader.
+  if (o.waiting_on === 'run') return true;
+  return o.status === 'active' && (o.waiting_on === 'none' || !o.waiting_on);
+}
+
+function workerOf(o, owner) {
+  if (isAsk(o)) return owner;
+  if (o.dealer_issue) return 'Dealer';
+  const client = str(o.client).toLowerCase().split(/[^a-z]/)[0];
+  return WORKERS[client] || (client ? client[0].toUpperCase() + client.slice(1) : 'Claude');
+}
+
+function task(o, owner) {
+  return {
+    id: String(o.id),
+    label: readable(str(o.label) || str(o.title)),
+    ask: isAsk(o) ? str(o.ask) : '',
+    live: isLive(o),
+    planned: isPlanned(o),
+    done: o.status === 'done',
+    worker: workerOf(o, owner),
+    rev: rev(o),
+  };
+}
+
+// Mockup order: open before done; asks, then live, then the rest;
+// newest first within each tier (the service revision is the
+// recency every record carries).
+function sortTasks(tasks) {
+  const tier = (t) => (t.done ? 0 : 1 + (t.ask ? 4 : 0) + (t.live ? 2 : 0) + (t.planned ? 1 : 0));
+  return tasks.sort((a, b) => tier(b) - tier(a) || b.rev - a.rev);
+}
+
+function visibleTasks(objectives, owner, { openOnly = false } = {}) {
+  const shown = objectives.filter((o) => o && o.status !== 'canceled' && !(openOnly && o.status === 'done'));
+  const tasks = sortTasks(shown.map((o) => task(o, owner)));
+  const open = tasks.filter((t) => !t.done);
+  const done = tasks.filter((t) => t.done).slice(0, DONE_SHOWN);
+  return [...open, ...done].map(({ rev: _r, ...t }) => t);
+}
+
+export function journalModel(snapshot) {
+  // The adapter fills a missing owner with the leader id; an ask
+  // row names the person who answers, so that fallback reads "You".
+  const named = str(snapshot && snapshot.owner && snapshot.owner.name);
+  const owner = named && named !== str(snapshot && snapshot.leader) ? named : 'You';
+  const goals = {};
+  const quests = [];
+  const miscObjectives = [];
+  let colourIndex = 0;
+  for (const goal of (snapshot && snapshot.goals) || []) {
+    const objectives = goal.objectives || [];
+    const banner = str(goal.banner) || str(goal.title);
+    const listed = goal.id !== 'none' && goal.state !== 'done' && banner;
+    if (listed) goals[goal.id] = [banner, colourOf(goal, colourIndex++), str(goal.title)];
+    const byQuest = new Map();
+    for (const o of objectives) {
+      const key = o && o.quest ? String(o.quest) : '';
+      if (!byQuest.has(key)) byQuest.set(key, []);
+      byQuest.get(key).push(o);
+    }
+    const questIds = new Set();
+    for (const q of goal.quests || []) {
+      if (!listed) continue;
+      questIds.add(String(q.id));
+      const mine = byQuest.get(String(q.id)) || [];
+      const state = q.state || q.status;
+      quests.push({
+        id: String(q.id),
+        title: readable(q.title),
+        summary: str(q.summary),
+        goal: goal.id,
+        done: state === 'done' || q.group === 'done',
+        tasks: visibleTasks(mine, owner),
+        updated: str(q.updated) || str(q.done),
+      });
+    }
+    for (const [key, list] of byQuest) {
+      if (!questIds.has(key)) miscObjectives.push(...list);
+    }
+  }
+  // Latest-touched quest first, board order as the tiebreak.
+  const ordered = quests
+    .map((q, i) => [q, i])
+    .sort(([a, ai], [b, bi]) => (a.updated === b.updated ? ai - bi : a.updated < b.updated ? 1 : -1))
+    .map(([{ updated: _u, ...q }]) => q);
+  return {
+    owner,
+    goals,
+    quests: ordered,
+    misc: {
+      id: 'misc',
+      title: 'Miscellaneous',
+      summary: MISC_SUMMARY,
+      goal: '',
+      done: false,
+      tasks: visibleTasks(miscObjectives, owner, { openOnly: true }),
+    },
+  };
+}
+
+export function needsCount(model) {
+  return [...model.quests.filter((q) => !q.done), model.misc]
+    .reduce((n, q) => n + q.tasks.filter((t) => t.ask).length, 0);
+}

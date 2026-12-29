@@ -1,64 +1,88 @@
-// Journal interactions: NEEDS YOU cycling and board actions.
-// Actions keep the POST /actions/<name> envelope (NOT-1660):
-// JSON body {goal_id, quest_id[, objective_id][, answer]}; a
-// successful write reloads so the next load reflects it. The
-// answer action carries the value typed into that objective's
-// answer field as payload.answer.
+// Quest journal page: the approved 2026-12-13 mockup's script
+// (rev 3), fed by the live board. The server injects the journal
+// model (src/board-journal.mjs) as <script id="data">. Changes
+// against the mockup: values are escaped before innerHTML, the
+// short ask is generic (no hard-coded variants), the selected
+// quest survives the 300 s refresh via location.hash, and an
+// expanded ask offers an answer box that posts the unchanged
+// POST /actions/answer envelope.
 (function () {
-  let needsIndex = -1;
-
-  function cycleNeedsYou() {
-    const targets = [...document.querySelectorAll('[data-needs-you="true"]')];
-    if (!targets.length) return;
-    needsIndex = (needsIndex + 1) % targets.length;
-    for (const t of targets) t.classList.remove('needs-focus');
-    const target = targets[needsIndex];
-    target.open = true;
-    target.classList.add('needs-focus');
-    target.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  }
-
-  const needsButton = document.getElementById('needs-you');
-  if (needsButton) needsButton.addEventListener('click', cycleNeedsYou);
-
-  document.addEventListener('click', async (event) => {
-    const button = event.target.closest('button.action');
-    if (!button) return;
-    const container = button.closest('.objective, .quest') || document;
-    const result = container.querySelector('.action-result');
-    const payload = {
-      goal_id: button.dataset.goalId,
-      quest_id: button.dataset.questId,
-    };
-    if (button.dataset.objectiveId) payload.objective_id = button.dataset.objectiveId;
-    if (button.dataset.action === 'answer') {
-      const input = container.querySelector('[data-answer-input]')
-        || document.querySelector('[data-answer-input]');
-      const value = input ? input.value.trim() : '';
-      if (!value) {
-        if (result) result.textContent = 'Write an answer first';
-        return;
-      }
-      payload.answer = value;
-    }
-    button.disabled = true;
-    try {
-      const response = await fetch(`/actions/${button.dataset.action}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (response.ok && data.ok !== false) {
-        if (result) result.textContent = 'Done';
-        window.location.reload();
-      } else if (result) {
-        result.textContent = 'Failed';
-      }
-    } catch {
-      if (result) result.textContent = 'Failed';
-    } finally {
-      button.disabled = false;
-    }
-  });
+const $=s=>document.querySelector(s),{goals,quests,misc}=JSON.parse($('#data').textContent)
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const active=quests.filter(q=>!q.done),all=[...active,misc,...quests.filter(q=>q.done)]
+const waiting=all.flatMap(q=>q.tasks.filter(t=>t.ask).map(t=>[q,t]))
+const mobile=matchMedia('(max-width:760px)'),page=$('#page')
+const knot='<span class=rule><svg viewBox="0 0 50 22"><path d="M0 9H11L21 3 39 17 48 11 39 5 21 19 11 13H0 M10 11 21 6 29 11 21 16Z M37 11 48 3V19Z"/></svg></span>'
+function mark(live){
+ return '<svg role="img" aria-label="'+(live?'Active':'Planned')+'" class="symbol '+(live?'live':'planned')+'" viewBox="0 0 22 22"><title>'+(live?'Active':'Planned')+'</title><path d="M2 11 16 2 20 5 20 17 16 20Z"/>'+(live?'<path d="M15 3 15 19"/><path fill="currentColor" stroke="none" d="M6 11 10 7 14 11 10 15Z"/>':'<path d="M16 7 12 11 16 15"/>')+'</svg>'
+}
+function swatch(id){return goals[id]?'<span class="swatch" style="--hue:'+esc(goals[id][1])+'" title="'+esc(goals[id][0])+'"></span>':''}
+$('.key').innerHTML='<span>'+mark(true)+' Active</span><span>'+mark(false)+' Planned</span>'
+$('.goals').innerHTML=Object.entries(goals).map(([id,g])=>'<span title="'+esc(g[2]||g[0])+'">'+swatch(id)+esc(g[0].replace(' (placeholder)',''))+'</span>').join('')
+const bang='<b title="Needs you">!</b>'
+let current=active[0]||misc,target=-1
+$('#needs').innerHTML=bang+' Needs you ('+waiting.length+')'
+$('#needs').title='Jump to the next written ask'
+$('#needs').setAttribute('aria-label',waiting.length+' written asks. Next request')
+$('#needs').hidden=!waiting.length
+for(const q of all){
+ const b=q.button=document.createElement('button');b.className='row'
+ b.innerHTML='<span class=t>'+(q.tasks.some(t=>t.ask)?bang:q.tasks.some(t=>t.live)?mark(true):q.tasks.some(t=>t.planned)?mark(false):'')+esc(q.title)+'</span>'+swatch(q.goal)
+ $(q===misc?'#misc':q.done?'#completed':'#list').append(b)
+ b.onclick=()=>show(q)
+}
+function shortAsk(t){return t.ask.length>90?t.ask.slice(0,89).trimEnd()+'…':t.ask}
+function answerBox(q,t,row){
+ const form=document.createElement('form');form.className='answer'
+ form.innerHTML='<input name=answer aria-label="Your answer" placeholder="Your answer" autocomplete=off><button type=submit>Answer</button><span role=status></span>'
+ form.onsubmit=async e=>{
+  e.preventDefault()
+  const value=form.answer.value.trim(),status=form.querySelector('span')
+  if(!value){status.textContent='Write an answer first';return}
+  form.querySelector('button').disabled=true
+  try{
+   const r=await fetch('/actions/answer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({goal_id:q.goal,quest_id:q.id,objective_id:t.id,answer:value})})
+   const data=await r.json().catch(()=>({}))
+   if(r.ok&&data.ok!==false){status.textContent='Sent';location.reload()}else status.textContent='Failed'
+  }catch{status.textContent='Failed'}
+  form.querySelector('button').disabled=false
+ }
+ row.after(form);return form
+}
+function show(q,focus){
+ current=q
+ if(!focus)target=-1
+ if(q.done)$('details').open=true
+ for(const a of all)a.button.setAttribute('aria-current',a===q&&(!mobile.matches||document.body.classList.contains('open'))?'true':'false')
+ document.body.classList.add('open')
+ history.replaceState(null,'','#'+encodeURIComponent(q.id))
+ page.innerHTML='<div class=goal>'+esc(goals[q.goal]?.[0]?.replace(' (placeholder)','')||'')+'</div><h1>'+knot+esc(q.title)+knot+'</h1><p>'+esc(q.summary)+'</p><h2>'+knot+'Objectives'+knot+'</h2>'
+ for(const t of q.tasks){
+  let row=document.createElement('div')
+  row.className='task'+(t.done?' done':'')+(focus===t?' focus':'')
+  row.innerHTML=t.ask?bang:t.live?mark(true):t.planned?mark(false):t.done?'<i></i>':'<span></span>'
+  if(t.ask){
+   const a=document.createElement('button'),short=shortAsk(t)
+   let form=null
+   a.className='ask';a.title=t.label+' — '+t.ask;a.textContent=short
+   a.setAttribute('aria-expanded','false')
+   a.onclick=()=>{let expand=a.getAttribute('aria-expanded')==='false';a.setAttribute('aria-expanded',expand);a.textContent=expand?t.label+' — '+t.ask:short;if(expand)form=answerBox(q,t,row);else{form?.remove();form=null}}
+   row.append(a)
+  }else{const label=document.createElement('span');label.className='label';label.title=t.label;label.textContent=t.label;row.append(label)}
+  const worker=document.createElement('span')
+  worker.className='worker';worker.textContent=t.worker;row.append(worker)
+  page.append(row)
+ }
+ page.querySelector('.goal').style.color=goals[q.goal]?.[1]||''
+ page.scrollTop=0
+ if(focus)page.querySelector('.focus').scrollIntoView({block:'nearest'})
+ if(mobile.matches)scrollTo(0,0)
+}
+$('#needs').onclick=()=>{target=(target+1)%waiting.length;show(...waiting[target])}
+function move(n){let options=$('details').open?all:[...active,misc];show(options[(options.indexOf(current)+n+options.length)%options.length])}
+$('#prev').onclick=()=>move(-1);$('#next').onclick=()=>move(1)
+$('#back').onclick=()=>{document.body.classList.remove('open');current.button.setAttribute('aria-current','true');current.button.focus({preventScroll:true})}
+onkeydown=e=>{if(e.target.closest?.('input'))return;if(e.key==='Escape'&&mobile.matches)$('#back').click();if(e.key==='ArrowLeft')move(-1);if(e.key==='ArrowRight')move(1)}
+const kept=decodeURIComponent(location.hash.slice(1)),start=all.find(q=>q.id===kept)
+show(start||current);if(!start)document.body.classList.remove('open')
 })();

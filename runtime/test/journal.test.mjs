@@ -1,11 +1,12 @@
-// Journal board tests (NOT-1686): the Node live board renders the
-// approved journal from a single GET /v1/leaders/{leader}/board
-// response -- goal colour bar + legend, NEEDS YOU (n) cycling to
-// the next owner ask, latest active quest first with n/m done,
-// objective rows with filled/hollow state marks whose click opens
-// initially-closed detail (answer + continue), and session signals
-// below the quests. No value is recomputed in the page beyond
-// counting/ordering the rows the board response itself carries.
+// Journal board tests: the Node live board renders the approved
+// 2026-12-13 journal mockup (rev 3) from a single
+// GET /v1/leaders/{leader}/board response. The page is the
+// mockup's markup with its embedded snapshot replaced by the
+// journal model (src/board-journal.mjs); the mockup's script draws
+// the top frame, the two panes and the selected quest's
+// objectives from that JSON. These tests pin the structure, the
+// board -> model mapping, escaping, the answer envelope and the
+// conditional (If-None-Match) board fetch.
 import { createServer as createHttpServer } from 'node:http';
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,6 +16,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { createBoardServer } from '../src/board-server.mjs';
 import { renderPage } from '../src/board-render.mjs';
+import { DONE_SHOWN, journalModel, needsCount, readable } from '../src/board-journal.mjs';
 import { MemoryRepository } from '../src/repository.mjs';
 import { FixedClock } from '../src/clock.mjs';
 import { serveGetBoard } from '../src/work.mjs';
@@ -32,10 +34,21 @@ async function close(server) {
   await new Promise((r) => server.close(r));
 }
 
-// Three objectives wait on the owner with an ask; a fourth asks
-// nothing, so the count must be exactly 3. Q-new is the latest
-// active quest (updated 2026-01-20) and holds 1 done of 3.
+function dataOf(page) {
+  const m = /<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(page);
+  assert.ok(m, 'page embeds the journal snapshot');
+  return JSON.parse(m[1]);
+}
+
+// Three objectives wait on the owner with an ask; a fourth waits on
+// the owner without one, so the count is exactly 3. Qnew is the
+// latest active quest; Qdone is completed; O9 has no quest listed
+// and lands in Miscellaneous.
 function journalBoard(answer = 'Use the matte finish') {
+  const done = Array.from({ length: DONE_SHOWN + 2 }, (_, i) => ({
+    id: `${LEADER}/D${i}`, title: `Done objective ${i}`, status: 'done', waiting_on: 'none',
+    signal_state: 'unknown', quest: `${LEADER}/G1/Qnew`, ask: null, revision: 100 + i,
+  }));
   return {
     schema: 'quest-board-snapshot/1',
     generated_at: '2026-01-15T12:00:00Z',
@@ -43,26 +56,28 @@ function journalBoard(answer = 'Use the matte finish') {
     revision: 7,
     goals: [
       {
-        id: `${LEADER}/G1`, title: 'Ship the fixture robot', state: 'active',
-        color: '#b3261e', why: 'Prove the journal', done_when: 'Robot ships',
+        id: `${LEADER}/G1`, title: 'Ship the fixture robot', banner: 'The Fixture Forge', state: 'active',
+        why: 'Prove the journal', done_when: 'Robot ships',
         quests: [
-          { id: `${LEADER}/G1/Qold`, title: 'Older quest work', status: 'active', group: 'left-to-do', updated: '2026-01-10', evidence: [] },
-          { id: `${LEADER}/G1/Qnew`, title: 'Latest quest work', status: 'active', group: 'left-to-do', updated: '2026-01-20', latest_answer: answer, next: 'Apply the saved answer', evidence: ['record one'] },
-          { id: `${LEADER}/G1/Qdone`, title: 'Finished quest work', status: 'done', group: 'done', updated: '2026-01-01', evidence: [] },
+          { id: `${LEADER}/G1/Qold`, title: 'Older quest work', summary: 'I started this first.', status: 'active', group: 'left-to-do', updated: '2026-01-10', evidence: ['run-20260110T000000-abcdef log line'] },
+          { id: `${LEADER}/G1/Qnew`, title: 'Latest quest work', summary: 'I want the robot on the bench.', status: 'active', group: 'left-to-do', updated: '2026-01-20', latest_answer: answer, next: 'Apply the saved answer', evidence: ['record one'] },
+          { id: `${LEADER}/G1/Qdone`, title: 'Finished quest work', summary: 'It shipped.', status: 'done', state: 'done', group: 'done', updated: '2026-01-01', evidence: [] },
         ],
         objectives: [
-          { id: `${LEADER}/O1`, title: 'Running objective', detail: 'Bench only', status: 'active', waiting_on: 'run', signal_state: 'running', quest: `${LEADER}/G1/Qnew`, session: 'claude:s1', ask: null },
-          { id: `${LEADER}/O2`, title: 'Planned objective', detail: 'Later', status: 'active', waiting_on: 'none', signal_state: 'unknown', quest: `${LEADER}/G1/Qnew`, session: 'claude:s2', ask: null },
-          { id: `${LEADER}/O3`, title: 'Done objective', status: 'done', waiting_on: 'none', signal_state: 'unknown', quest: `${LEADER}/G1/Qnew`, ask: null },
+          { id: `${LEADER}/O1`, title: 'Running objective (NOT-42, rrun-0123abcd)', detail: 'Bench only', status: 'active', waiting_on: 'run', signal_state: 'running', quest: `${LEADER}/G1/Qnew`, session: 'claude:s1', ask: null, client: 'codex', revision: 50 },
+          { id: `${LEADER}/O2`, title: 'Planned objective', label: 'Plan the bench', status: 'active', waiting_on: 'none', signal_state: 'unknown', quest: `${LEADER}/G1/Qnew`, session: 'claude:s2', ask: null, revision: 51 },
           { id: `${LEADER}/O4`, title: 'Needs reply one', status: 'waiting', waiting_on: 'owner', signal_state: 'unknown', quest: `${LEADER}/G1/Qold`, ask: 'Approve the first thing?', session: 'claude:s1' },
           { id: `${LEADER}/O5`, title: 'Needs reply two', status: 'waiting', waiting_on: 'owner', signal_state: 'unknown', quest: `${LEADER}/G1/Qold`, ask: 'Approve the second thing?' },
           { id: `${LEADER}/O6`, title: 'Needs reply three', status: 'waiting', waiting_on: 'owner', signal_state: 'unknown', quest: `${LEADER}/G1/Qnew`, ask: 'Approve the third thing?' },
           { id: `${LEADER}/O7`, title: 'Owner wait without ask', status: 'waiting', waiting_on: 'owner', quest: `${LEADER}/G1/Qnew`, ask: null },
+          { id: `${LEADER}/O8`, title: 'Canceled objective', status: 'canceled', waiting_on: 'none', quest: `${LEADER}/G1/Qnew`, ask: null },
+          { id: `${LEADER}/O9`, title: 'Loose errand', status: 'active', waiting_on: 'none', quest: 'misc', ask: null },
+          ...done,
         ],
         done: [],
       },
       {
-        id: `${LEADER}/G2`, title: 'Keep the notebook tidy', state: 'active',
+        id: `${LEADER}/G2`, title: 'Keep the notebook tidy', state: 'active', banner: 'The Quiet Ledger',
         color: '#2471a3', quests: [], objectives: [], done: [],
       },
     ],
@@ -74,107 +89,97 @@ function journalBoard(answer = 'Use the matte finish') {
   };
 }
 
-test('journal: NEEDS YOU count equals owner-waiting objectives with an ask (3)', () => {
+test('journal render: the mockup structure -- top frame, two panes, objectives', () => {
   const page = renderPage(journalBoard());
-  assert.ok(page.includes('NEEDS YOU (3)'), page.slice(0, 600));
-  assert.ok(page.includes('data-needs-count="3"'));
-  assert.equal(page.split('data-needs-you="true"').length - 1, 3);
-});
-
-test('journal: goal colour bar and legend come from the board response', () => {
-  const page = renderPage(journalBoard());
-  assert.ok(page.includes('background:#b3261e'), 'G1 colour bar');
-  assert.ok(page.includes('legend'), 'legend present');
-  assert.ok(page.includes('background:#2471a3'), 'G2 colour bar');
-  assert.ok(page.indexOf('Ship the fixture robot') < page.indexOf('Keep the notebook tidy'));
-});
-
-test('journal: latest active quest first, n/m done per quest', () => {
-  const page = renderPage(journalBoard());
-  const latest = page.indexOf('Latest quest work');
-  const older = page.indexOf('Older quest work');
-  const finished = page.indexOf('Finished quest work');
-  assert.ok(latest > -1 && older > -1 && finished > -1);
-  assert.ok(latest < older, 'latest active quest first');
-  assert.ok(older < finished, 'done quest after active quests');
-  assert.ok(page.includes('1/5 done'), 'Qnew holds 5 objectives, 1 done');
-});
-
-test('journal: filled mark for running, hollow for planned, closed detail with answer+continue', () => {
-  const page = renderPage(journalBoard());
-  const around = (needle) => {
-    const i = page.indexOf(needle);
-    return page.slice(Math.max(0, i - 300), i + 200);
-  };
-  const runningRow = around('Running objective');
-  assert.ok(runningRow.includes('◀'), `running mark filled: ${runningRow.slice(0, 300)}`);
-  assert.ok(runningRow.includes('aria-label="Running"'));
-  const plannedRow = around('Planned objective');
-  assert.ok(plannedRow.includes('◁'), `planned mark hollow: ${plannedRow.slice(0, 200)}`);
-  assert.ok(plannedRow.includes('aria-label="Planned"'));
-  // Initially closed: no objective detail starts open.
-  assert.ok(!/<details[^>]*\sopen(\s|atten)/.test(page) && !page.includes('<details class="objective" open'));
-  assert.ok(page.includes('<details class="objective"'));
-  // Detail carries the answer and a Continue (resume) action.
-  assert.ok(page.includes('Use the matte finish'), 'answer shown in detail');
-  assert.ok(page.includes('>Continue</button>'));
-  assert.ok(page.includes('data-action="resume"'));
-  assert.ok(page.includes('Approve the first thing?'), 'ask shown');
-});
-
-test('journal: sessions listed below quests, lifecycle and memory shown (unknown when absent)', () => {
-  const page = renderPage(journalBoard());
-  const sessionsAt = page.indexOf('Sessions');
-  assert.ok(sessionsAt > page.indexOf('Finished quest work'), 'sessions below quests');
-  const tail = page.slice(sessionsAt);
-  assert.ok(tail.includes('claude:s1'), 'session signal key listed');
-  assert.ok(tail.includes('claude:s2'), 'objective-only session listed');
-  // Only session signals belong in Sessions: the run signal must not
-  // appear as a session row.
-  assert.ok(!tail.includes('run-9'), 'run signal is not listed as a session');
-  // Known lifecycle and memory for claude:s1.
-  assert.ok(/claude:s1[\s\S]*?session-state">live</.test(tail), 'known session state shown for s1');
-  assert.ok(/claude:s1[\s\S]*?session-memory">memory 512 MB</.test(tail), 'known memory shown for s1');
-  // claude:s2 has no signal: lifecycle and memory are both the
-  // literal "unknown", in their own spans (not a stray word elsewhere).
-  assert.ok(/claude:s2[\s\S]*?session-state">unknown</.test(tail), 'unknown lifecycle for s2');
-  assert.ok(/claude:s2[\s\S]*?session-memory">memory unknown</.test(tail), 'unknown memory for s2');
-});
-
-test('journal: waiting objective offers an Answer control carrying the typed value', () => {
-  const page = renderPage(journalBoard());
-  const at = page.indexOf('Needs reply one');
-  assert.ok(at > -1);
-  const detail = page.slice(at, page.indexOf('</details>', at));
-  assert.ok(detail.includes('data-action="answer"'), 'Answer button in the waiting detail');
-  assert.ok(detail.includes('Approve the first thing?'), 'ask shown in the waiting detail');
-  assert.ok(detail.includes('>Answer</button>'), 'Answer label');
-  assert.ok(
-    detail.includes('data-answer-input="mara/O4"'),
-    'answer input bound to the waiting objective',
-  );
-  assert.ok(detail.includes('data-objective-id="mara/O4"'), 'objective id on the answer control');
+  // Top frame: QUESTS switch, NEEDS YOU, legend key, goal banners.
+  assert.match(page, /<header><div class=switch><button id=prev[\s\S]*?Quests<button id=next/);
+  assert.ok(page.includes('<button id=needs></button>'));
+  assert.ok(page.includes('<div class=key></div>') && page.includes('<div class=goals></div>'));
+  // Framed box: left quest list (active, MISCELLANEOUS, collapsed
+  // COMPLETED) and the right quest page.
+  assert.match(page, /<div class=frame><nav aria-label="Quest list"><div id=list><\/div><div id=misc><\/div><details><summary>Completed<\/summary><div id=completed><\/div><\/details><\/nav>/);
+  assert.match(page, /<article><button id=back>[\s\S]*?<div id=page tabindex=0><\/div><\/article>/);
+  // The mockup's script fills them: banners, marks, OBJECTIVES
+  // divider and one objective row (mark, label, worker) per task.
   const js = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.js'), 'utf8');
-  assert.ok(js.includes('data-answer-input'), 'JS reads the typed answer value');
-  assert.ok(js.includes('payload.answer'), 'JS puts the answer value in the POST payload');
+  for (const needle of ["'Objectives'", "row.className='task'", "worker.className='worker'", "' Needs you ('", "'#completed'", "'#misc'"]) {
+    assert.ok(js.includes(needle), `board.js draws ${needle}`);
+  }
+  const css = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.css'), 'utf8');
+  for (const needle of ['background:#1c2022', 'font-family:Barlow', '.frame{', 'nav{', '.task{', '.rule svg', '--gold:#e9bd67']) {
+    assert.ok(css.includes(needle), `board.css keeps the mockup's ${needle}`);
+  }
+  assert.ok(page.includes('/assets/board.css') && page.includes('/assets/board.js'));
+  assert.ok(page.includes('/assets/barlow-condensed-medium.ttf'));
+  assert.ok(page.includes('/assets/favicon.svg'));
+  assert.ok(page.includes('<meta http-equiv="refresh" content="300">'), 'existing refresh kept');
+  // The selected (first) quest carries its objectives in the data.
+  const data = dataOf(page);
+  assert.equal(data.quests[0].title, 'Latest quest work');
+  assert.ok(data.quests[0].tasks.length > 0);
 });
 
-test('journal: escaping and assets', () => {
+test('journal model: goals, quest order, marks, workers, done cap, misc', () => {
+  const model = journalModel(journalBoard());
+  assert.deepEqual(model.goals[`${LEADER}/G1`], ['The Fixture Forge', '#acc394', 'Ship the fixture robot']);
+  assert.deepEqual(model.goals[`${LEADER}/G2`], ['The Quiet Ledger', '#2471a3', 'Keep the notebook tidy']);
+  assert.deepEqual(model.quests.map((q) => [q.title, q.done]), [
+    ['Latest quest work', false], ['Older quest work', false], ['Finished quest work', true],
+  ]);
+  const qnew = model.quests[0];
+  assert.equal(qnew.summary, 'I want the robot on the bench.');
+  const rows = qnew.tasks.map((t) => [t.label, t.ask ? '!' : t.live ? 'live' : t.planned ? 'planned' : t.done ? 'done' : '-', t.worker]);
+  assert.deepEqual(rows.slice(0, 4), [
+    ['Needs reply three', '!', 'You'],
+    ['Running objective', 'live', 'Codex'],
+    ['Plan the bench', 'planned', 'Claude'],
+    ['Owner wait without ask', '-', 'Claude'],
+  ]);
+  const done = qnew.tasks.filter((t) => t.done);
+  assert.equal(done.length, DONE_SHOWN, 'only the most recent done objectives show');
+  assert.equal(done[0].label, `Done objective ${DONE_SHOWN + 1}`, 'newest done first');
+  assert.ok(!qnew.tasks.some((t) => t.label === 'Canceled objective'), 'canceled never shows');
+  assert.deepEqual(model.misc.tasks.map((t) => t.label), ['Loose errand']);
+  assert.equal(needsCount(model), 3);
+  // Nothing beyond what the journal shows leaves the server.
+  const text = JSON.stringify(model);
+  for (const leak of ['record one', 'run-20260110', 'claude:s1', 'Apply the saved answer', 'NOT-42', 'rrun-', 'Bench only']) {
+    assert.ok(!text.includes(leak), `model must not carry ${leak}`);
+  }
+});
+
+test('journal model: raw IDs are dropped from labels, wording kept', () => {
+  assert.equal(readable('Deploy the switch (NOT-1663) and verify'), 'Deploy the switch and verify');
+  assert.equal(readable('NOT-1648 merged: Deck imports'), 'Merged: Deck imports');
+  assert.equal(readable('Codex resume fails (rrun-8d41833f, rrun-71d0f76d)'), 'Codex resume fails');
+  assert.equal(readable('Deploy v2.2.34 (board redesign) now?'), 'Deploy v2.2.34 (board redesign) now?');
+});
+
+test('journal render: escaping keeps values inside the data script', () => {
   const board = journalBoard();
-  board.goals[0].objectives[0].title = '<script>alert(1)</script>';
+  board.goals[0].quests[1].title = '</script><script>alert(1)</script>';
+  board.goals[0].objectives[1].label = 'Quote "this" & <that>';
   const page = renderPage(board);
   assert.ok(!page.includes('<script>alert(1)</script>'));
-  assert.ok(page.includes('&lt;script&gt;'));
-  const css = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.css'), 'utf8');
-  assert.ok(css.includes('.goal-bar') && css.includes('.needs-you') && css.includes('.objective'));
+  assert.ok(page.includes('\\u003c/script>\\u003cscript>alert(1)\\u003c/script>'));
+  const data = dataOf(page);
+  assert.equal(data.quests[0].title, '</script><script>alert(1)</script>');
+  assert.ok(data.quests[0].tasks.some((t) => t.label === 'Quote "this" & <that>'));
   const js = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.js'), 'utf8');
-  assert.ok(js.includes('data-needs-you'), 'JS cycles NEEDS YOU targets');
-  assert.ok(js.includes('/actions/'), 'JS keeps POST /actions envelope');
-  assert.ok(page.includes('/assets/board.css') && page.includes('/assets/board.js'));
-  assert.ok(page.includes('/assets/favicon.svg'), 'favicon linked');
+  assert.ok(js.includes("+esc(q.title)+") && js.includes('textContent=t.label'), 'page script escapes values before innerHTML');
 });
 
-test('journal: live /board projection carries quest updated + session memory (no fixture injection)', () => {
+test('journal render: sessions listed collapsed below, lifecycle and memory (unknown when absent)', () => {
+  const page = renderPage(journalBoard());
+  const tail = page.slice(page.indexOf('id="sessions"'));
+  assert.ok(page.indexOf('id="sessions"') > page.indexOf('</main>'), 'sessions sit below the journal');
+  assert.match(tail, /^id="sessions"><summary>Sessions \(2\)<\/summary>/);
+  assert.ok(!tail.slice(0, tail.indexOf('</details>')).includes('run-9'), 'run signal is not a session');
+  assert.match(tail, /claude:s1<\/span> · <span class="session-memory">memory 512 MB<\/span> · <span class="session-state">live/);
+  assert.match(tail, /claude:s2<\/span> · <span class="session-memory">memory unknown<\/span> · <span class="session-state">unknown/);
+});
+
+test('journal: live /board projection orders quests by activity and carries session memory', () => {
   const repo = new MemoryRepository();
   const NOW = '2026-01-20T12:00:00-08:00';
   repo.upsertGoal({
@@ -184,16 +189,13 @@ test('journal: live /board projection carries quest updated + session memory (no
   });
   // Board order puts the older quest first; latest activity (the
   // 2026-01-20 answer event on Qnew's objective) must reorder them.
-  repo.upsertQuest({
-    id: 'mara/G1/Qold', leader: 'mara', goal_id: 'mara/G1', title: 'Older quest work',
-    summary: null, state: 'active', done_when: null, by: null, done: null,
-    version: 1, extra: {},
-  });
-  repo.upsertQuest({
-    id: 'mara/G1/Qnew', leader: 'mara', goal_id: 'mara/G1', title: 'Latest quest work',
-    summary: null, state: 'active', done_when: null, by: null, done: null,
-    version: 1, extra: {},
-  });
+  for (const [id, title] of [['Qold', 'Older quest work'], ['Qnew', 'Latest quest work']]) {
+    repo.upsertQuest({
+      id: `mara/G1/${id}`, leader: 'mara', goal_id: 'mara/G1', title,
+      summary: null, state: 'active', done_when: null, by: null, done: null,
+      version: 1, extra: {},
+    });
+  }
   const objective = (id, quest, over = {}) => ({
     id, leader: 'mara', title: id, label: null, owner: 'leader:mara',
     session: 'claude:s1', raised_in: 'claude:s1', status: 'active',
@@ -221,52 +223,49 @@ test('journal: live /board projection carries quest updated + session memory (no
   });
 
   const [, board] = serveGetBoard(repo, new FixedClock(NOW), 'mara', undefined);
-  const quests = board.goals[0].quests;
-  const qold = quests.find((q) => q.id === 'mara/G1/Qold');
-  const qnew = quests.find((q) => q.id === 'mara/G1/Qnew');
-  assert.ok(qold && qnew, 'both quests on the live board');
-  assert.ok(typeof qnew.updated === 'string' && qnew.updated.startsWith('2026-01-20'),
-    `live board carries Qnew updated/activity, got ${JSON.stringify(qnew.updated)}`);
-  assert.ok(typeof qold.updated === 'string' && qold.updated.startsWith('2026-01-10'),
-    `live board carries Qold updated/activity, got ${JSON.stringify(qold.updated)}`);
-  const s1 = board.signals.find((s) => s.kind === 'session' && s.key === 'claude:s1');
-  assert.equal(s1?.memory, '512 MB', 'live board carries session memory from the signal body');
-
   const page = renderPage(board);
-  assert.ok(page.indexOf('Latest quest work') < page.indexOf('Older quest work'),
-    'latest active quest first on the live projection');
-  const tail = page.slice(page.indexOf('Sessions'));
-  assert.ok(!tail.includes('run-9'), 'live run signal not listed as a session');
+  const data = dataOf(page);
+  assert.deepEqual(data.quests.map((q) => q.title), ['Latest quest work', 'Older quest work']);
+  assert.equal(data.goals['mara/G1'][1], '#b3261e', 'a goal colour from the service wins');
+  const tail = page.slice(page.indexOf('id="sessions"'));
   assert.ok(/claude:s1[\s\S]*?session-memory">memory 512 MB</.test(tail), 'live memory rendered');
 });
 
-test('journal server: live board only, answer envelope intact, write on next load', async () => {
+test('journal server: answer envelope intact, write on next load, If-None-Match reuse', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'quest-journal-'));
   const boardFile = path.join(dir, 'board.json');
   writeFileSync(boardFile, JSON.stringify(journalBoard()));
-  const stub = { requests: [] };
+  const stub = { requests: [], inm: [], badEtag: false };
   const upstream = createHttpServer((req, res) => {
     stub.requests.push(`${req.method} ${req.url}`);
+    stub.inm.push(req.headers['if-none-match'] || '');
     const body = readFileSync(boardFile, 'utf8');
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+    const etag = `"${JSON.parse(body).revision}"`;
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { ETag: stub.badEtag ? '"999"' : etag });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), ETag: etag });
     res.end(body);
   });
   const upstreamUrl = await listen(upstream);
 
   // The action command is the only writer: it applies payload.answer
   // from the POST /actions envelope to the board file the upstream
-  // serves, so a changed next load can only come through the POST.
+  // serves (closing the ask and bumping the revision), so a changed
+  // next load can only come through the POST.
   const actionScript = path.join(dir, 'action.mjs');
   writeFileSync(actionScript, `
 import { readFileSync, writeFileSync } from 'node:fs';
-const raw = readFileSync(0, 'utf8');
-const envelope = JSON.parse(raw || '{}');
+const envelope = JSON.parse(readFileSync(0, 'utf8') || '{}');
 const payload = envelope.payload || {};
 if (typeof payload.answer === 'string' && payload.answer) {
   const board = JSON.parse(readFileSync(${JSON.stringify(boardFile)}, 'utf8'));
+  board.revision += 1;
   for (const goal of board.goals) {
-    for (const quest of goal.quests || []) {
-      if (quest.id === payload.quest_id) quest.latest_answer = payload.answer;
+    for (const o of goal.objectives || []) {
+      if (o.id === payload.objective_id) { o.ask = null; o.waiting_on = 'none'; o.title = payload.answer; }
     }
   }
   writeFileSync(${JSON.stringify(boardFile)}, JSON.stringify(board));
@@ -281,26 +280,18 @@ process.stdout.write(JSON.stringify({ ok: true, ...envelope }));
   const base = await listen(board);
   try {
     let res = await fetch(`${base}/`);
-    let page = await res.text();
+    const page = await res.text();
     assert.equal(res.status, 200);
-    assert.ok(!page.includes('Gloss, please'));
+    assert.equal(res.headers.get('etag'), '"7"');
+    assert.ok(page.includes('data-needs-count="3"'));
     assert.deepEqual(stub.requests, [`GET /v1/leaders/${LEADER}/board`]);
+    assert.deepEqual(stub.inm, ['']);
 
-    // Continue keeps the NOT-1660 envelope on POST /actions/resume.
-    const cont = await fetch(`${base}/actions/resume`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ goal_id: `${LEADER}/G1`, quest_id: `${LEADER}/G1/Qnew`, objective_id: `${LEADER}/O2` }),
-    });
-    assert.equal(cont.status, 200, await cont.clone().text().catch(() => ''));
-    const echo = await cont.json();
-    assert.equal(echo.action, 'resume');
-    assert.equal(echo.snapshot_schema, 'quest-board-snapshot/1');
-    assert.equal(echo.payload.quest_id, `${LEADER}/G1/Qnew`);
-    assert.equal(echo.payload.objective_id, `${LEADER}/O2`);
-    assert.ok(!('answer' in echo.payload), 'resume payload gains no answer field');
+    // Unchanged revision: one conditional fetch, 304, same page.
+    res = await fetch(`${base}/`);
+    assert.equal(await res.text(), page);
+    assert.deepEqual(stub.inm, ['', '"7"']);
 
-    // Answer submits the typed value in the same envelope...
     const answered = await fetch(`${base}/actions/answer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -310,24 +301,29 @@ process.stdout.write(JSON.stringify({ ok: true, ...envelope }));
       }),
     });
     assert.equal(answered.status, 200, await answered.clone().text().catch(() => ''));
-    const answerEcho = await answered.json();
-    assert.equal(answerEcho.action, 'answer');
-    assert.equal(answerEcho.snapshot_schema, 'quest-board-snapshot/1');
-    assert.equal(answerEcho.payload.objective_id, `${LEADER}/O6`);
-    assert.equal(answerEcho.payload.answer, 'Gloss, please');
+    const echo = await answered.json();
+    assert.equal(echo.action, 'answer');
+    assert.equal(echo.snapshot_schema, 'quest-board-snapshot/1');
+    assert.equal(echo.payload.objective_id, `${LEADER}/O6`);
+    assert.equal(echo.payload.answer, 'Gloss, please');
 
-    // ...and that write (applied by the action command from the
-    // payload to O6's quest latest_answer) appears on the very next
-    // load, replacing the old answer.
+    // The write shows on the very next load (new revision -> 200).
     res = await fetch(`${base}/`);
     const refreshed = await res.text();
+    assert.equal(res.headers.get('etag'), '"8"');
     assert.ok(refreshed.includes('Gloss, please'), 'answer write visible on next load');
-    assert.ok(!refreshed.includes('Use the matte finish'));
-    assert.ok(page.includes('NEEDS YOU (3)'));
-    assert.ok(page.includes('Use the matte finish'));
-    assert.ok(page.includes('data-action="answer"'), 'waiting detail offers Answer on the live page');
+    assert.ok(refreshed.includes('data-needs-count="2"'));
 
-    // Favicon asset is served by the board server.
+    // A 304 naming another revision is never served from the old board.
+    stub.badEtag = true;
+    res = await fetch(`${base}/`);
+    assert.equal(res.status, 502);
+    assert.ok(!(await res.text()).includes('Gloss, please'));
+
+    const font = await fetch(`${base}/assets/barlow-condensed-medium.ttf`);
+    assert.equal(font.status, 200);
+    assert.equal(font.headers.get('content-type'), 'font/ttf');
+    assert.ok((await font.arrayBuffer()).byteLength > 50000);
     const fav = await fetch(`${base}/assets/favicon.svg`);
     assert.equal(fav.status, 200);
   } finally {

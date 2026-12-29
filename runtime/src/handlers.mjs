@@ -298,8 +298,11 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       const leader = ctx.params.l;
       if (serve) return serveGetBoard(repo, clock, leader, ctx.headers['if-none-match']);
       const etag = `"${repo.revision}"`;
-      if (ctx.headers['if-none-match'] === etag) return [304, {}, { ETag: etag }];
       const override = repo.getSetting('board', leader);
+      // A scripted board override is test state the revision does
+      // not cover (a replaced override can keep the same revision),
+      // so it is always sent in full, never answered 304.
+      if (!override && ctx.headers['if-none-match'] === etag) return [304, {}, { ETag: etag }];
       if (override) {
         const body = clean(override);
         body.revision ??= repo.revision;
