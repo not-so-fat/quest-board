@@ -48,10 +48,14 @@ runtime/
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
     board-snapshot.mjs  quest-board-snapshot/1 validation, board adapt, scoped fetch
-    board-render.mjs    board page rendering (byte-identical to render.py)
+    board-render.mjs    journal page rendering (NOT-1686)
     board-server.mjs    board HTTP server: live fetch, legacy modes, actions
     board-cli.mjs       quest-board CLI: --version, serve, validate
     work.mjs            serve-mode read projections (work.py + getBoard)
+  assets/
+    board.css           journal styles (goal bar, rows, bands)
+    board.js            NEEDS YOU cycling + POST /actions wiring
+    favicon.svg         journal favicon
   test/
     contract.test.mjs   focused boundary/contract scenarios (see below)
     attempt.test.mjs    13 focused admission/attempt scenarios (NOT-1656)
@@ -262,12 +266,21 @@ exist only in fake mode.
 
 ## Board (NOT-1660)
 
-`bin/quest-board` serves the existing board page directly from
-the live quest service. It is a port of `src/quest_board/`
-(`cli.py`, `snapshot.py`, `render.py`, `server.py`) using the
-existing assets in `src/quest_board/assets/` and the canonical
-`schema/quest-board-snapshot-1.schema.json` — the page, group
-placement, action buttons, and wire values are unchanged.
+`bin/quest-board` serves the journal board page directly from
+the live quest service (NOT-1686 journal restored on the Node
+board from NOT-1660). The page renders only from the one
+`GET /v1/leaders/{leader}/board` response: goal colour bar +
+legend, `NEEDS YOU (n)` counting objectives waiting on the owner
+with an ask and cycling to the next one, latest active quest
+first with `n/m done`, objective rows (filled ◀ running, hollow
+◁ planned) whose click opens initially-closed detail with the
+answer and a Continue action, and session signals below the
+quests (unknown lifecycle/memory shown as `unknown`). Board
+actions keep the `POST /actions` envelope; a successful write
+reloads so it appears on the next load. No Python, no snapshot
+command in live mode. The legacy snapshot-command mode remains
+isolated for the pre-cutover path and renders the same journal
+from its snapshot document.
 
 - **Live mode** (`--quest-url` + `--leader`, exactly one source):
   every `GET /` and `GET /snapshot.json` performs exactly one

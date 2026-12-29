@@ -1096,6 +1096,43 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
     evidenceByObjective.set(ev.objective_id, list);
   }
 
+  // Latest-activity stamp per quest (NOT-1686): the journal orders
+  // quests by latest activity, so the board projection carries it
+  // as `updated` -- computed here from recorded activity (the
+  // quest's own stored stamp, its objectives' ask/done stamps, and
+  // their objective events), never recomputed in the page. Quests
+  // with no recorded activity carry no `updated`.
+  const activityByObjective = new Map();
+  for (const ev of snap.objectiveEvents) {
+    const at = ev.at || ev.created_at || ev.extra?.date;
+    if (typeof at === 'string' && at) {
+      const list = activityByObjective.get(ev.objective_id) ?? [];
+      list.push(at);
+      activityByObjective.set(ev.objective_id, list);
+    }
+  }
+  const questUpdated = (quest) => {
+    const stamps = [];
+    const push = (v) => { if (typeof v === 'string' && v) stamps.push(v); };
+    push(quest.updated);
+    push(quest.extra?.updated);
+    push(quest.extra?.last_activity);
+    for (const obj of objectives) {
+      if (obj.quest !== quest.id) continue;
+      push(obj.asked_at);
+      push(obj.extra?.ask_updated);
+      push(obj.extra?.done_date);
+      for (const at of activityByObjective.get(obj.id) ?? []) push(at);
+    }
+    if (!stamps.length) return null;
+    return stamps.reduce((best, v) => {
+      const bt = Date.parse(best);
+      const vt = Date.parse(v);
+      if (!Number.isNaN(bt) && !Number.isNaN(vt)) return vt > bt ? v : best;
+      return v > best ? v : best;
+    });
+  };
+
   const goalStates = { active: 'active', inactive: 'paused', done: 'done', paused: 'paused' };
   const boardGoals = [];
   for (const goal of goals) {
@@ -1122,6 +1159,8 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
         }
       }
       qe.evidence = evBodies.slice(0, 20);
+      const updated = questUpdated(quest);
+      if (updated) qe.updated = updated;
       qentries.push(qe);
     }
     entry.quests = qentries;
@@ -1163,11 +1202,22 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
     signal_state: signals.length === 0 || !signals.every(signalFresh) ? 'unknown' : 'known',
   };
   for (const sig of signals) {
-    body.signals.push({
+    const entry = {
       kind: sig.kind ?? null, key: sig.key ?? null,
       state: signalState(sig.kind, sig.key),
       observed_at: sig.observed_at ?? null,
-    });
+    };
+    // Session rows on the journal show memory alongside lifecycle
+    // (NOT-1686): carry the signal body's memory value when the
+    // producer recorded one, else null (rendered "unknown").
+    if (sig.kind === 'session') {
+      const b = sig.body && typeof sig.body === 'object' ? sig.body : {};
+      const mem = b.memory ?? b.memory_bytes ?? b.memory_mb ?? null;
+      entry.memory = typeof mem === 'string' && mem ? mem
+        : typeof mem === 'number' && Number.isFinite(mem) ? String(mem)
+        : null;
+    }
+    body.signals.push(entry);
   }
   return [200, body, { ETag: etag }];
 }
