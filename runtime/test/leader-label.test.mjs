@@ -421,3 +421,150 @@ test('3 bare and full ledger ids settle rrun-2ff968706c385a1e9bfd7e28a0320a3b; o
     }
   } finally { await svc.close(); }
 });
+
+test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + prepare without override, Quest-lead precedence, unlabeled and ended-lead fallback', async () => {
+  const { svc, repo, call, versionOf } = await setup();
+  try {
+    const SIDE = 'orca:side';
+    const OTHER = 'claude:chat-other';
+    const QUESTLEAD = 'claude:quest-lead';
+    const ENDED = 'orca:ended';
+    for (const [key, body] of [
+      [SIDE, { state: 'live' }],
+      [OTHER, { state: 'live' }],
+      [QUESTLEAD, { state: 'live' }],
+      [ENDED, { state: 'ended' }],
+    ]) {
+      repo.putSignal({
+        kind: 'session', key, leader: 'personal',
+        body, observed_at: NOW, version: 1, extra: {},
+      });
+    }
+    const workAs = async (session) => {
+      const res = await call('GET', `/v1/leaders/personal/work?session=${encodeURIComponent(session)}`);
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      return res.body;
+    };
+    const candIds = (w) => w.candidates.map((c) => c.objective_id);
+    const prepare = (oid, session) => call('POST', `/v1/leaders/personal/objectives/${oid}/claim`, {
+      session,
+    }, { version: versionOf(oid) });
+
+    // A stored result on a main parent under a Quest with no lead,
+    // recorded twice as orca:side (replay included).
+    const seedParent = (oid, run, questId, leftoverTitle) => {
+      repo.upsertObjective(fullObjective(oid, {
+        session: MAIN, raised_in: MAIN, lead: MAIN, quest: questId,
+        goal_id: 'personal/G1',
+      }));
+      repo.upsertAttempt({
+        id: `${oid}/A1`, objective_id: oid, leader: 'personal', kind: 'manual',
+        state: 'accepted', run, version: 1, created_at: NOW, updated_at: NOW, extra: {},
+      });
+      repo.putResult({
+        run, leader: 'personal',
+        result: {
+          schema: 'agent-result/1', run, status: 'complete',
+          summary: 'result with a follow-up', ledger: oid, outcome: 'done',
+          leftovers: [{ title: leftoverTitle }],
+        },
+        received_at: NOW, revision: 1,
+      });
+    };
+    const recordAs = (oid, run, session, extra = {}) => call(
+      'POST', `/v1/leaders/personal/objectives/${oid}/record`,
+      { source: run, session, ...extra },
+      { version: versionOf(oid) },
+    );
+    const childrenOf = (oid) => repo.listObjectives().filter((o) => o.parent === oid);
+    const assertStamped = (kid, label) => {
+      assert.equal(kid.session, label, `${kid.id} session`);
+      assert.equal(kid.raised_in, label, `${kid.id} raised_in`);
+      assert.equal(kid.lead, label, `${kid.id} lead is the recording chat`);
+    };
+
+    // --- no Quest lead: the recording side chat keeps its follow-up ---
+    seedParent('personal/O-follow', 'rrun-follow-1', 'personal/G1/Q1', 'Fix the paint peeling');
+    for (let i = 0; i < 2; i += 1) {
+      const rec = await recordAs('personal/O-follow', 'rrun-follow-1', SIDE, {
+        scratch_flagged: ['tmp/scratch.txt'],
+      });
+      assert.equal(rec.status, 200, JSON.stringify(rec.body));
+    }
+    const kids = childrenOf('personal/O-follow');
+    assert.equal(kids.length, 2, 'leftover + scratch child exist once after replay');
+    kids.forEach((k) => assertStamped(k, SIDE));
+    assert.equal(repo.getObjective('personal/O-follow').session, MAIN, 'parent stays main');
+    assert.equal(repo.getObjective('personal/O-follow').lead, MAIN, 'parent lead stays main');
+
+    const leftoverId = kids.find((k) => !k.id.includes('cleanup')).id;
+    assert.ok(candIds(await workAs(SIDE)).includes(leftoverId), 'side sees its follow-up in /work');
+    assert.ok(!candIds(await workAs(OTHER)).includes(leftoverId), 'another live chat does not see it in /work');
+    const denied = await prepare(leftoverId, OTHER);
+    assert.equal(denied.status, 409, JSON.stringify(denied.body));
+    assert.equal(denied.body.code, 'other_session');
+    const prepared = await prepare(leftoverId, SIDE);
+    assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
+    assert.ok(prepared.body.attempt_id, 'side prepares its follow-up with no override');
+
+    // --- a different live Quest lead: the child's Objective lead wins ---
+    repo.upsertQuest({
+      id: 'personal/G1/Q2', leader: 'personal', goal_id: 'personal/G1',
+      title: 'Led quest', summary: null, state: 'active',
+      done_when: 'done line', by: '2026-02-01', done: null,
+      lead: QUESTLEAD, version: 1, extra: {},
+    });
+    seedParent('personal/O-follow-led', 'rrun-follow-2', 'personal/G1/Q2', 'Zebra quantum archive');
+    const recLed = await recordAs('personal/O-follow-led', 'rrun-follow-2', SIDE);
+    assert.equal(recLed.status, 200, JSON.stringify(recLed.body));
+    const ledKids = childrenOf('personal/O-follow-led');
+    assert.equal(ledKids.length, 1);
+    assertStamped(ledKids[0], SIDE);
+    assert.equal(repo.getQuest('personal/G1/Q2').lead, QUESTLEAD, 'Quest lead itself is unchanged');
+    assert.ok(candIds(await workAs(SIDE)).includes(ledKids[0].id),
+      'Objective lead (recording chat) takes precedence over the Quest lead in /work');
+    assert.ok(!candIds(await workAs(QUESTLEAD)).includes(ledKids[0].id),
+      'Quest lead chat does not select a follow-up led by the recording chat');
+    const ledDenied = await prepare(ledKids[0].id, QUESTLEAD);
+    assert.equal(ledDenied.status, 409, JSON.stringify(ledDenied.body));
+    assert.equal(ledDenied.body.code, 'other_session');
+    const ledPrepared = await prepare(ledKids[0].id, SIDE);
+    assert.equal(ledPrepared.status, 200, JSON.stringify(ledPrepared.body));
+
+    // --- unlabeled record: no synthetic lead, main fallback preserved ---
+    seedParent('personal/O-follow-unlabeled', 'rrun-follow-3', 'personal/G1/Q1', 'Mango river ledger');
+    const recUnlabeled = await recordAs('personal/O-follow-unlabeled', 'rrun-follow-3', null);
+    assert.equal(recUnlabeled.status, 200, JSON.stringify(recUnlabeled.body));
+    const unlabeledKids = childrenOf('personal/O-follow-unlabeled');
+    assert.equal(unlabeledKids.length, 1);
+    assert.equal(unlabeledKids[0].session, null);
+    assert.equal(unlabeledKids[0].raised_in, null);
+    assert.equal(unlabeledKids[0].lead, null, 'unlabeled record creates no synthetic active lead');
+    assert.ok(candIds(await workAs(MAIN)).includes(unlabeledKids[0].id),
+      'main fallback still selects the unlabeled follow-up');
+    assert.ok(!candIds(await workAs(SIDE)).includes(unlabeledKids[0].id));
+    const unlabeledDenied = await prepare(unlabeledKids[0].id, SIDE);
+    assert.equal(unlabeledDenied.status, 409, JSON.stringify(unlabeledDenied.body));
+    assert.equal(unlabeledDenied.body.code, 'other_session');
+    const unlabeledPrepared = await prepare(unlabeledKids[0].id, MAIN);
+    assert.equal(unlabeledPrepared.status, 200, JSON.stringify(unlabeledPrepared.body));
+
+    // --- confirmed-ended recording chat: existing fallback preserved ---
+    seedParent('personal/O-follow-ended', 'rrun-follow-4', 'personal/G1/Q1', 'Velvet harbor ticket');
+    const recEnded = await recordAs('personal/O-follow-ended', 'rrun-follow-4', ENDED);
+    assert.equal(recEnded.status, 200, JSON.stringify(recEnded.body));
+    const endedKids = childrenOf('personal/O-follow-ended');
+    assert.equal(endedKids.length, 1);
+    assertStamped(endedKids[0], ENDED);
+    assert.ok(candIds(await workAs(MAIN)).includes(endedKids[0].id),
+      'confirmed-ended child lead falls back to main (no Quest lead here)');
+    assert.ok(!candIds(await workAs(ENDED)).includes(endedKids[0].id),
+      'the ended chat no longer selects its follow-up');
+    assert.ok(!candIds(await workAs(OTHER)).includes(endedKids[0].id));
+    const endedDenied = await prepare(endedKids[0].id, ENDED);
+    assert.equal(endedDenied.status, 409, JSON.stringify(endedDenied.body));
+    assert.equal(endedDenied.body.code, 'other_session');
+    const endedPrepared = await prepare(endedKids[0].id, MAIN);
+    assert.equal(endedPrepared.status, 200, JSON.stringify(endedPrepared.body));
+  } finally { await svc.close(); }
+});

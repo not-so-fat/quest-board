@@ -47,7 +47,7 @@
       "python": "tests/test_quest_service_settle.py",
       "node": "runtime/test/settle.test.mjs",
       "status": "ported",
-      "covers": "NOT-1657: submitResult (agent-result/1 schema + R49 entries, run/ledger scope, result_locked), runEnd (terminal settle, signal + last_run_end, claim release, replay), recordObjective (latest-run, outcome mapping, asks, leftovers/scratch children, grading tiers, dealer-linked merge gate, exactly-once incl. concurrent retry and injected-failure rollback on memory + SQLite) and closeQuest (flags/refusals/closure) in runtime/src/settle.mjs, shared by both modes like Python's FakeHandlers delegation; quest_close rows ride the work view (work.mjs serve / handlers fake) and the merged-tier update check is reused via lifecycle.mjs (serve) and settle.mjs validateMergedCheck (fake). The offline result --check cases live in runtime/test/cli.test.mjs."
+      "covers": "NOT-1657: submitResult (agent-result/1 schema + R49 entries, run/ledger scope, result_locked), runEnd (terminal settle, signal + last_run_end, claim release, replay), recordObjective (latest-run, outcome mapping, asks, leftovers/scratch children, grading tiers, dealer-linked merge gate, exactly-once incl. concurrent retry and injected-failure rollback on memory + SQLite) and closeQuest (flags/refusals/closure) in runtime/src/settle.mjs, shared by both modes like Python's FakeHandlers delegation; quest_close rows ride the work view (work.mjs serve / handlers fake) and the merged-tier update check is reused via lifecycle.mjs (serve) and settle.mjs validateMergedCheck (fake). The offline result --check cases live in runtime/test/cli.test.mjs. NOT-1734: settlement leftover/scratch children stamp the recording chat (sessionLabelOf) as session, raised_in and Objective lead exactly once across replays, never restamping the parent."
     },
     {
       "python": "src/quest_service/settle.py gradeInterruptedAttempt (NOT-1678)",
@@ -71,7 +71,7 @@
       "python": "tests/test_quest_service_store.py",
       "node": "runtime/test/leader-label.test.mjs",
       "status": "ported",
-      "covers": "Shared leader credential with explicit runtime:id chat labels: A/B create-child-leftover-update-work under one credential, immutable raised_in, absent-label preservation, no main fallback, robotics/signals/result denials, matching-run submit, supervisor evidence leaving the chat unchanged, and bare-vs-qualified ledger settlement for rrun-2ff968706c385a1e9bfd7e28a0320a3b."
+      "covers": "Shared leader credential with explicit runtime:id chat labels: A/B create-child-leftover-update-work under one credential, immutable raised_in, absent-label preservation, no main fallback, robotics/signals/result denials, matching-run submit, supervisor evidence leaving the chat unchanged, and bare-vs-qualified ledger settlement for rrun-2ff968706c385a1e9bfd7e28a0320a3b. NOT-1734: a side chat recording a stored result on a main parent under a lead-less Quest sees and prepares (claim, no override) its leftover/scratch follow-ups in /work while another live chat gets other_session; the child Objective lead takes precedence over a different live Quest lead; an unlabeled record stamps lead null with main fallback preserved, and a confirmed-ended child lead falls back to main."
     },
     {
       "python": "tests/test_work_view.py (session scope)",
