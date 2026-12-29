@@ -27,6 +27,12 @@
     },
     {
       "python": "tests/test_quest_service_store.py",
+      "node": "runtime/test/import.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1654: TestTokens (creation/secrecy/wrong-scope/revocation, session stamp + request/routine forms replayed on the fake-mode objective create port) and TestImports (staging normalization/report/original_bytes, unsupported action_class incl. camelCase alias, partial/duplicate manifests, abort invariance, atomic idempotent activation) replayed over HTTP against MemoryRepository in serve mode. The node:sqlite restart and lifecycle halves of the suite remain with their own port tickets."
+    },
+    {
+      "python": "tests/test_quest_service_store.py",
       "node": "runtime/test/store.test.mjs",
       "status": "ported",
       "covers": "NOT-1651 store scenarios (10): pre-port Python DB read-back of every table, Node write/restart compare, conformance op script vs memory, mid-transaction + injected-commit rollback with single-commit retry, unsupported-schema refusal, v1->v3 migration, online WAL backup, CLI serve --db/backup restart, closed-store 503/reopen. Service-lifecycle halves of that suite remain boundary until their domain port lands."

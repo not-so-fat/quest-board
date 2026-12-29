@@ -25,6 +25,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderPage } from './board-render.mjs';
+import { pythonFloatRepr } from './python-json.mjs';
 import {
   SNAPSHOT_SCHEMA,
   SnapshotError,
@@ -55,6 +56,15 @@ export function pyJsonDumps(value) {
   if (value === true) return 'true';
   if (value === false) return 'false';
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null';
+  // A BigInt from the lossless board fetch is a Python int: emit
+  // it as a JSON number, never the quoted string fallback below.
+  // A PythonFloat (Number object) likewise emits its Python float
+  // spelling instead of collapsing to an empty object.
+  if (typeof value === 'bigint') return String(value);
+  if (value instanceof Number) {
+    const v = value.valueOf();
+    return Number.isFinite(v) ? pythonFloatRepr(v) : 'null';
+  }
   if (typeof value === 'string') return pyJsonString(value);
   if (Array.isArray(value)) return `[${value.map(pyJsonDumps).join(', ')}]`;
   if (typeof value === 'object') {
@@ -191,7 +201,7 @@ export function createBoardServer({
           }
           const headers = {};
           const revision = snapshot.revision;
-          if (typeof revision === 'number' && Number.isInteger(revision)) {
+          if ((typeof revision === 'number' && Number.isInteger(revision)) || typeof revision === 'bigint') {
             headers.ETag = `"${revision}"`;
           }
           if (questUrl) headers['Cache-Control'] = 'no-store';
