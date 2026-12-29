@@ -20,6 +20,7 @@ loopback by default.
 import json
 import re
 import shlex
+import socketserver
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -157,6 +158,24 @@ class BoardHandler(BaseHTTPRequestHandler):
         self._send(200, json.dumps(result), "application/json")
 
 
+class BoardServer(ThreadingHTTPServer):
+    # socketserver's default listen backlog (5) resets burst clients
+    # before the accept loop drains the queue.
+    request_queue_size = 128
+
+    def server_bind(self):
+        # Skip http.server.HTTPServer.server_bind's socket.getfqdn()
+        # call: a reverse-DNS lookup that can stall startup for tens
+        # of seconds on hosts with slow resolvers (observed on the
+        # macOS CI runner, where no listening line appeared within
+        # 30s). server_name is informational only; the bound host
+        # address is the honest value.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 def make_server(snapshot_cmd="", action_cmd="", host="127.0.0.1", port=8765, *,
                 quest_url="", leader="", quest_token=None, quest_timeout=5):
     if quest_url and snapshot_cmd:
@@ -179,10 +198,4 @@ def make_server(snapshot_cmd="", action_cmd="", host="127.0.0.1", port=8765, *,
     Handler.quest_token = quest_token
     Handler.quest_timeout = quest_timeout
     Handler.action_cmd = action_cmd or ""
-
-    class BoardServer(ThreadingHTTPServer):
-        # socketserver's default listen backlog (5) resets burst clients
-        # before the accept loop drains the queue.
-        request_queue_size = 128
-
     return BoardServer((host, port), Handler)

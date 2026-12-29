@@ -3,12 +3,14 @@ import copy
 import http.client
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -78,6 +80,23 @@ class ServerCase(unittest.TestCase):
 
     def client(self, token=WRITE):
         return QuestClient(f"http://127.0.0.1:{self.port}", token)
+
+
+class TestServerBindNoReverseDns(unittest.TestCase):
+    def test_make_server_does_not_block_on_reverse_dns(self):
+        # http.server.HTTPServer.server_bind calls socket.getfqdn(host);
+        # binding must not depend on a reverse-DNS lookup (slow or
+        # hanging resolvers stall startup before any listening line).
+        def forbidden(host):
+            raise AssertionError("reverse DNS lookup during server_bind")
+
+        with patch.object(socket, "getfqdn", forbidden):
+            server = make_server("127.0.0.1", 0, InMemoryRepository(), mode="fake")
+        try:
+            self.assertEqual(server.server_name, "127.0.0.1")
+            self.assertEqual(server.server_port, server.server_address[1])
+        finally:
+            server.server_close()
 
 
 class TestOpenAPIWalk(ServerCase):

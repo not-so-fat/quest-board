@@ -37,6 +37,13 @@ else
   fail "owner-free scan"
 fi
 
+echo "== security-review history scan =="
+if bash tests/security-review-scan.sh; then
+  ok "security-review scan: recorded scope matches full history"
+else
+  fail "security-review history scan"
+fi
+
 echo "== CI reuse guard fixtures =="
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/run-tests.XXXXXX")" || exit 2
 trap 'rm -rf "$WORK"' EXIT
@@ -213,6 +220,13 @@ PY
   wait "$FAKE_PID" 2>/dev/null || true
 else
   fail "clean-environment install"
+fi
+
+echo "== tack-install smoke (npm) =="
+if bash tests/tack-install.sh; then
+  ok "tack-install: clean npm install renders synthetic snapshot on loopback"
+else
+  fail "tack-install smoke"
 fi
 
 if [ "$fails" -ne 0 ]; then
