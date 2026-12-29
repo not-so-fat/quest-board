@@ -79,15 +79,13 @@ export function storedRowErrors(kind, record, validator = null) {
 
 // Schema errors for a rendered board entry against the schema the
 // board response nests it under (BoardGoal for a goal header, Quest
-// for a quest entry). `ignoreIdPattern` drops only the /id pattern
-// error: synthetic quest ids the journal renders (e.g. Qold) have
-// never matched the Quest id naming pattern, and dropping such a
-// row would blank a board that previously rendered it — while a
-// wrong-typed field (a numeric title) still fails and is omitted.
-export function renderedEntryErrors(schemaName, entry, { ignoreIdPattern = false } = {}) {
-  const errors = schemaErrorsByName(schemaName, entry);
-  if (!ignoreIdPattern) return errors;
-  return errors.filter((e) => !(e.path === '/id' && /does not match/.test(e.message)));
+// for a quest entry) — in full, including the Quest /id pattern:
+// the final Board response validates nested quests against that
+// same schema, so an entry failing only the pattern would turn
+// the whole board into a 503 if kept. Board builders omit such
+// entries and name them in diagnostics instead (NOT-1709).
+export function renderedEntryErrors(schemaName, entry) {
+  return schemaErrorsByName(schemaName, entry);
 }
 
 export function storedRowId(kind, record) {

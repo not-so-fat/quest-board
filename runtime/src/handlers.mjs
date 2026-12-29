@@ -52,7 +52,7 @@ import {
 } from './import-staging.mjs';
 import { parsePythonJson } from './python-json.mjs';
 import {
-  invalidRowDiagnostic, partitionStoredRows, renderedEntryErrors,
+  invalidRowDiagnostic, partitionStoredRows, renderedEntryErrors, storedRowErrors,
 } from './stored-validation.mjs';
 import { hasExplicitSession, isValidSessionLabel, sessionLabelOf } from './session-label.mjs';
 import { parseIfMatchHeader, questLeadOf, withQuestHistoryEntry } from './quest-lead.mjs';
@@ -339,24 +339,30 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         return [200, body, { ETag: etag }];
       }
       const objParts = partitionStoredRows('objective', repo.listObjectives(leader));
-      // NOT-1709: goal headers and quest entries that would fail
-      // the schemas the board response nests them under are omitted
+      // NOT-1709: goal headers are judged against the stored Goal
+      // schema and quest entries against the full Quest schema the
+      // board response nests them under (id pattern included, as
+      // the final response validates it); failures are omitted
       // and named in diagnostics, never breaking the board list.
       const diagnostics = [...objParts.diagnostics];
       const goals = [];
       for (const g of repo.listGoals(leader)) {
         const entry = clean(g);
-        const goalErrors = renderedEntryErrors('BoardGoal', entry);
+        const storedGoalErrors = storedRowErrors('goal', g);
+        const goalErrors = storedGoalErrors.length
+          ? storedGoalErrors : renderedEntryErrors('BoardGoal', entry);
         if (goalErrors.length) {
-          diagnostics.push(invalidRowDiagnostic('goal', entry, goalErrors));
+          diagnostics.push(invalidRowDiagnostic('goal', g, goalErrors));
           continue;
         }
         const quests = [];
         for (const q of repo.listQuests(leader).filter((qq) => qq.goal_id === g.id)) {
           const qe = clean(q);
-          const questErrors = renderedEntryErrors('Quest', qe, { ignoreIdPattern: true });
+          const storedQuestErrors = storedRowErrors('quest', q);
+          const questErrors = storedQuestErrors.length
+            ? storedQuestErrors : renderedEntryErrors('Quest', qe);
           if (questErrors.length) {
-            diagnostics.push(invalidRowDiagnostic('quest', qe, questErrors));
+            diagnostics.push(invalidRowDiagnostic('quest', q, questErrors));
             continue;
           }
           quests.push(qe);

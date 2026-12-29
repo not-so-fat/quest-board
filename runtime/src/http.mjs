@@ -140,7 +140,13 @@ function snapshotStoredRecords(repo) {
 // The first created/changed stored record failing its entity
 // schema, or null. Records untouched by the transaction — including
 // pre-existing invalid rows — are never judged here.
-function firstInvalidChangedStoredRecord(repo, before, validator) {
+// `tolerateQuestlessObjective` (import activation only) excuses a
+// null objective quest: a questless imported objective is a
+// given state the downstream ledger check exists to refuse
+// (parity R37 seeds exactly that and expects activation to
+// commit it), while every other schema failure — a reported of
+// 'true', a numeric ask, a bogus status — still refuses.
+function firstInvalidChangedStoredRecord(repo, before, validator, { tolerateQuestlessObjective = false } = {}) {
   for (const [kind, list, idOf] of WRITE_VALIDATED_KINDS) {
     let records;
     try { records = list(repo) ?? []; } catch { continue; }
@@ -154,6 +160,9 @@ function firstInvalidChangedStoredRecord(repo, before, validator) {
       // Every other schema failure still refuses the write.
       if (kind === 'goal' || kind === 'quest') {
         errors = errors.filter((e) => !(e.path === '/id' && /does not match/.test(e.message)));
+      }
+      if (kind === 'objective' && tolerateQuestlessObjective && record?.quest == null) {
+        errors = errors.filter((e) => e.path !== '/quest');
       }
       if (errors.length) return { kind, record, errors };
     }
@@ -407,14 +416,18 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
     // 503 store_unavailable carrying the schema path, exactly as in
     // Python. 304 carries no body schema and is exempt either way.
     const execute = () => {
-      // activateImport is the bulk-load path: it stores the staged
-      // snapshot records verbatim — including given states that
-      // downstream validators exist to refuse (a questless objective
-      // the ledger check must reject) — so its entity records are
-      // not diff-checked here. Its Import record and response still
-      // are, on this and the other import routes.
-      const beforeStored = isWrite && route.opid !== 'activateImport'
-        ? snapshotStoredRecords(repo) : null;
+      // activateImport is diff-checked like every other write:
+      // staging does not schema-check every field it commits
+      // (an imported objective's `reported` can stage cleanly),
+      // so without this its entity rows could commit
+      // schema-invalid. The handler's own refusals (staged
+      // invalid_ids, state guards) still return through the
+      // refusal path below and are not judged here; the
+      // goal/quest id-pattern tolerance and the questless-
+      // objective tolerance inside firstInvalidChangedStoredRecord
+      // keep external import ids (mara/GA/QA) and parity R37's
+      // questless given-state committable.
+      const beforeStored = isWrite ? snapshotStoredRecords(repo) : null;
       let result;
       try {
         result = handler(ctx);
@@ -442,7 +455,9 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         }
       }
       if (isWrite && status < 400 && beforeStored) {
-        const bad = firstInvalidChangedStoredRecord(repo, beforeStored, validator);
+        const bad = firstInvalidChangedStoredRecord(repo, beforeStored, validator, {
+          tolerateQuestlessObjective: route.opid === 'activateImport',
+        });
         if (bad) {
           const e = bad.errors[0];
           throw new ApiError(422, 'validation_failed',

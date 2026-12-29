@@ -21,7 +21,7 @@ import { isValidSessionLabel } from './session-label.mjs';
 import { workLeadOf, routeForLead } from './quest-lead.mjs';
 import { isStaleByUpdatedAt } from './settle.mjs';
 import {
-  invalidRowDiagnostic, partitionStoredRows, renderedEntryErrors,
+  invalidRowDiagnostic, partitionStoredRows, renderedEntryErrors, storedRowErrors,
 } from './stored-validation.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
@@ -1121,11 +1121,12 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
   const goals = snap.goals.filter((g) => g.leader === leader);
   // NOT-1709: invalid objective rows are omitted from the board
   // and named in diagnostics, never breaking the board list. Goal
-  // headers and quest entries are omitted the same way when the
-  // rendered entry would fail the schema the board response nests
-  // it under (BoardGoal / Quest) — a stored quest with a numeric
-  // title must not turn the whole board into a 503. Synthetic
-  // quest ids keep rendering (see renderedEntryErrors).
+  // headers are judged against the stored Goal schema (the serve
+  // projection omits unmapped states, so a bogus stored state
+  // would slip past BoardGoal undiagnosed) and quest entries
+  // against the full Quest schema the board response nests them
+  // under — id pattern included, since the final response
+  // validates it and keeping such a quest would 503 the board.
   const quests = snap.quests.filter((q) => q.leader === leader);
   const objParts = partitionStoredRows(
     'objective', snap.objectives.filter((o) => o.leader === leader));
@@ -1231,9 +1232,11 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
     if (mapped) entry.state = mapped;
     if (typeof goal.banner === 'string') entry.banner = goal.banner;
     if (typeof goal.color === 'string') entry.color = goal.color;
-    const goalErrors = renderedEntryErrors('BoardGoal', entry);
+    const storedGoalErrors = storedRowErrors('goal', goal);
+    const goalErrors = storedGoalErrors.length
+      ? storedGoalErrors : renderedEntryErrors('BoardGoal', entry);
     if (goalErrors.length) {
-      diagnostics.push(invalidRowDiagnostic('goal', entry, goalErrors));
+      diagnostics.push(invalidRowDiagnostic('goal', goal, goalErrors));
       continue;
     }
     const qentries = [];
@@ -1254,9 +1257,11 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
       qe.evidence = evBodies.slice(0, 20);
       const updated = questUpdated(quest);
       if (updated) qe.updated = updated;
-      const questErrors = renderedEntryErrors('Quest', qe, { ignoreIdPattern: true });
+      const storedQuestErrors = storedRowErrors('quest', quest);
+      const questErrors = storedQuestErrors.length
+        ? storedQuestErrors : renderedEntryErrors('Quest', qe);
       if (questErrors.length) {
-        diagnostics.push(invalidRowDiagnostic('quest', qe, questErrors));
+        diagnostics.push(invalidRowDiagnostic('quest', quest, questErrors));
         continue;
       }
       qentries.push(qe);
