@@ -17,16 +17,16 @@ Settlement is shared by both modes (NOT-1657, `settle.mjs`).
 Goal → Quest → Objective → run
 remains service-owned (see `openapi/quest-service.openapi.json`).
 
-Independent of the root npm wrapper (NOT-1645): nothing here reads
-or changes root `package.json`, CI, publication, or security-review
-files. Existing Python code and tests are untouched and serve as
-development oracles.
+Independent of the root npm renderer package (NOT-1645, preserved
+unchanged): this tree is released by tag as the scoped public
+package `@not-so-fat/quest-service` (NOT-1670). Existing Python
+code and tests are untouched and serve as development oracles.
 
 ## Layout
 
 ```
 runtime/
-  package.json          private, type=module, bin: quest / quest-service / quest-board
+  package.json          scoped public @not-so-fat/quest-service, type=module, bin: quest / quest-service / quest-board
   bin/
     quest                     executable `quest` command (same entry as quest.mjs)
     quest.mjs           thin HTTP client CLI (exit 0/1/2 contract)
@@ -603,3 +603,21 @@ command) and `backup`.
   five cold navigation-to-visible-populated-board times each
   below 2000 ms against both `serve` and `fake` targets, a
   write visible on the next reload, timings JSON + screenshot.
+
+## Tagged release (NOT-1670)
+
+`runtime/package.json` is the single version source: all three
+CLIs (`quest`, `quest-service`, `quest-board`) print it for
+`--version` via `src/version.mjs`, and it is bumped to match the
+git tag before tagging (the release workflow refuses a mismatch).
+The documented anonymous install command is
+`npm install -g @not-so-fat/quest-service@<tag-version>` (Node 22+,
+no Python, no account). `bash tests/tagged-install.sh` gates the
+candidate: clean Node 22 install of the packed tarball, SHA-256
+digest verification with tamper rejection, the owner-data scan on
+the archive, all three CLI versions equal to the tag, installed
+`serve` loopback-only with no default token, and the NOT-1629
+scheduled-routine regression through the installed service showing
+exactly one firing. The GitHub Release attaches the tarball and
+its `.tgz.sha256` digest; publishing the tarball to npm remains an
+operator step after merge.

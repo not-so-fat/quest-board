@@ -54,6 +54,46 @@ pip install .
 Requires Python 3.10 or newer. There are no runtime dependencies
 beyond the standard library.
 
+## Quest service runtime (Node 22) — tagged release
+
+The complete Python-free service in `runtime/` is released by git
+tag as `@not-so-fat/quest-service`, independently of the renderer
+package above (which is preserved unchanged). One clean install
+provides all three CLIs at the same tag version:
+
+```sh
+npm install -g @not-so-fat/quest-service@<tag-version>
+quest --version          # prints <tag-version>
+quest-service --version  # prints <tag-version>
+quest-board --version    # prints <tag-version>
+```
+
+Replace `<tag-version>` with the release tag without the `v`
+(for example `0.1.0`). No account or private access is needed.
+Prerequisites: Node 22 or newer only — no Python is required at
+install or run time.
+
+The GitHub Release for the tag attaches the runtime tarball and
+its SHA-256 digest (`not-so-fat-quest-service-<version>.tgz` and
+`.tgz.sha256`); verify a downloaded tarball before installing it:
+
+```sh
+sha256sum -c not-so-fat-quest-service-<version>.tgz.sha256
+```
+
+`bash tests/tagged-install.sh` is the CI gate for the release: in
+a clean Node 22 environment it packs the candidate, verifies the
+digest (a mismatch is rejected before install), runs the
+owner-data scan on the archive, installs the artifact, checks all
+three CLI versions equal the tag version, proves the installed
+`quest-service serve` binds loopback only with no default token,
+and runs the scheduled-routine regression through the installed
+service showing exactly one firing. After a tag is published, the
+operator repeats the same gate against the public package with
+`PUBLIC_INSTALL=1 TAG=v<tag-version> bash tests/tagged-install.sh`
+and attaches the three version lines and the scheduled-routine
+result to the release record.
+
 ## Serve
 
 Live mode reads the board from the quest service on every request:
@@ -233,6 +273,7 @@ quest ... routines fire --leader mara --id morning-check   # manual, separate
 ```sh
 bash tests/run.sh          # unit + live-board (python and node) + smokes
 bash tests/tack-install.sh # npm pack -> clean install -> synthetic render
+bash tests/tagged-install.sh # runtime candidate -> clean Node 22 install -> one routine firing
 node --test tests/live-board.test.mjs
 ```
 
@@ -269,10 +310,15 @@ answers the fixture page. No other checkout is needed.
   (see `.github/scripts/reuse-check.sh`); anything else runs the suite.
 - Pushing a `v*` tag runs the suite, builds the package, verifies the
   built version matches the tag, and publishes a GitHub Release with
-  the sdist and wheel. The tag workflow publishes nothing to a
-  package index; the public npm package
-  `@not-so-fat/quest-board` (MIT) is published by an operator from
-  the reviewed tarball after the checks in
+  the sdist and wheel. The tag workflow also verifies
+  `runtime/package.json` matches the tag, runs
+  `tests/tagged-install.sh`, and attaches the runtime tarball
+  (`@not-so-fat/quest-service`) with its SHA-256 digest to the same
+  release. The tag workflow publishes nothing to a
+  package index; the public npm packages
+  `@not-so-fat/quest-board` and `@not-so-fat/quest-service` (MIT)
+  are published by an operator from
+  the reviewed tarballs after the checks in
   `docs/SECURITY-REVIEW.md`, and downstream pins are bumped through
   the existing release process at that point.
 
