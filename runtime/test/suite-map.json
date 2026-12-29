@@ -50,6 +50,12 @@
       "covers": "NOT-1657: submitResult (agent-result/1 schema + R49 entries, run/ledger scope, result_locked), runEnd (terminal settle, signal + last_run_end, claim release, replay), recordObjective (latest-run, outcome mapping, asks, leftovers/scratch children, grading tiers, dealer-linked merge gate, exactly-once incl. concurrent retry and injected-failure rollback on memory + SQLite) and closeQuest (flags/refusals/closure) in runtime/src/settle.mjs, shared by both modes like Python's FakeHandlers delegation; quest_close rows ride the work view (work.mjs serve / handlers fake) and the merged-tier update check is reused via lifecycle.mjs (serve) and settle.mjs validateMergedCheck (fake). The offline result --check cases live in runtime/test/cli.test.mjs."
     },
     {
+      "python": "src/quest_service/settle.py gradeInterruptedAttempt (NOT-1678)",
+      "node": "runtime/test/interrupted-grade.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1678: gradeInterruptedAttempt keyed by objective + attempt over HTTP in serve mode: lost run killed after its fixture effect lands grades pass twice as one durable grade with check evidence (no duplicated settlement, no new attempt); failed and capped attempts and unmet/unavailable/missing checks land in review with explicit reasons and no false success; superseded attempts (409 not_latest_attempt, checked before any stored-grade replay so a graded-then-superseded attempt is refused, not replayed), stale If-Match (412) and unauthorized scopes (401/403) mutate nothing; Dealer-linked objectives grade from merge evidence alone, never from probes. The Python handler in settle.py is the shared-rules original wired through FakeHandlers and the serve dispatcher."
+    },
+    {
       "python": "tests/test_work_view.py",
       "node": "runtime/test/attempt.test.mjs",
       "status": "ported",
@@ -71,13 +77,13 @@
       "python": "tests/test_board.py",
       "node": "runtime/test/view.test.mjs",
       "status": "ported",
-      "covers": "Snapshot validation messages, render + escaping, legacy snapshot-cmd server (page/snapshot.json/healthz/exact asset bytes), action envelope and refusals, broken-snapshot 502, CLI --version/validate/serve source rules — scenarios 1-7, 11-12 of view.test.mjs. getBoard projection + ETag/304 contract cases remain in contract.test.mjs. Live board reads (signals, unlinked bucket, done entries, quest evidence, focus diagnostics) are also covered in runtime/test/work.test.mjs scenario 12."
+      "covers": "Snapshot validation messages, render + escaping, legacy snapshot-cmd server (page/snapshot.json/healthz/exact asset bytes), action envelope and refusals, broken-snapshot 502, CLI --version/validate/serve source rules \u2014 scenarios 1-7, 11-12 of view.test.mjs. getBoard projection + ETag/304 contract cases remain in contract.test.mjs. Live board reads (signals, unlinked bucket, done entries, quest evidence, focus diagnostics) are also covered in runtime/test/work.test.mjs scenario 12."
     },
     {
       "python": "tests/test_live_board.py",
       "node": "tests/live-board.test.mjs",
       "status": "ported",
-      "covers": "Live board served directly from the quest service: 150 objectives timed, revision-moving record/answer, scripted-503 and malformed-board 502+recovery, action envelope — now spawning the Node quest-service fake and Node quest-board bins (no Python). Live failure modes (timeout/bad-JSON/partial/unreachable) and exactly-one-scoped-fetch checks are scenarios 8-10 of runtime/test/view.test.mjs."
+      "covers": "Live board served directly from the quest service: 150 objectives timed, revision-moving record/answer, scripted-503 and malformed-board 502+recovery, action envelope \u2014 now spawning the Node quest-service fake and Node quest-board bins (no Python). Live failure modes (timeout/bad-JSON/partial/unreachable) and exactly-one-scoped-fetch checks are scenarios 8-10 of runtime/test/view.test.mjs."
     },
     {
       "python": "tests/test_parity_replay.py",
