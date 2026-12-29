@@ -467,28 +467,53 @@ test('9 revoked access: created token works, revocation is 401 thereafter; pre-r
   assert.deepEqual(refused.body, { code: 'unauthorized', message: 'missing or revoked token', field: 'Authorization' });
 });
 
-test('10 session, immutable body fields and stale If-Match refusals leave state unchanged', async (t) => {
+test('10 HF-1 session label, immutable raised_in and stale If-Match refusals leave state unchanged', async (t) => {
   const svc = await fakeSeeded(t);
   seedTwoLeaders(svc.repo);
   const revision = svc.repo.revision;
   const before = svc.repo.getObjective('mara/O1');
 
+  // HF-1 (NOT-1695): leader scope alone authenticates — a write token
+  // bound to no session no longer gets session_required. In fake mode
+  // acceptObjective remains the enumerated stub, reached only after
+  // the session gate, and writes nothing.
   const noSession = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/accept', {
     body: {}, token: WRITE_NOSESSION, headers: { 'Idempotency-Key': 'sess-1', 'If-Match': '1' },
   });
-  assert.equal(noSession.status, 422, JSON.stringify(noSession.body));
-  assert.equal(noSession.body.code, 'session_required');
-  assert.equal(noSession.body.field, 'session');
+  assert.equal(noSession.status, 501, JSON.stringify(noSession.body));
+  assert.equal(noSession.body.code, 'not_implemented');
+  assert.equal(svc.repo.revision, revision, 'stub wrote nothing');
 
-  for (const bad of ['session', 'raised_in']) {
-    const res = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
-      body: { [bad]: 'claude:evil', title: 'Hijack' }, token: WRITE,
-      headers: { 'Idempotency-Key': `bodysess-${bad}`, 'If-Match': '1' },
-    });
-    assert.equal(res.status, 422, JSON.stringify(res.body));
-    assert.equal(res.body.code, 'immutable_field');
-    assert.equal(res.body.field, bad);
-  }
+  // An explicit session label is accepted and restamps the chat;
+  // raised_in (stamped once on create) never moves.
+  const labelled = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+    body: { session: 'claude:chat-b', title: 'Labelled update' }, token: WRITE,
+    headers: { 'Idempotency-Key': 'bodysess-session', 'If-Match': '1' },
+  });
+  assert.equal(labelled.status, 200, JSON.stringify(labelled.body));
+  assert.equal(labelled.body.session, 'claude:chat-b');
+  assert.equal(labelled.body.raised_in, 'claude:session-mara-1');
+  assert.equal(labelled.body.version, 2);
+
+  // Absent label on update preserves the stored chat, even for a
+  // token bound to no session.
+  const unlabelled = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+    body: { title: 'Unlabelled update' }, token: WRITE_NOSESSION,
+    headers: { 'Idempotency-Key': 'bodysess-absent', 'If-Match': '2' },
+  });
+  assert.equal(unlabelled.status, 200, JSON.stringify(unlabelled.body));
+  assert.equal(unlabelled.body.session, 'claude:chat-b', 'absent label preserves the chat');
+  assert.equal(unlabelled.body.version, 3);
+
+  const revAfterLabel = svc.repo.revision;
+  const badRaised = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
+    body: { raised_in: 'claude:evil', title: 'Hijack' }, token: WRITE,
+    headers: { 'Idempotency-Key': 'bodysess-raised_in', 'If-Match': '3' },
+  });
+  assert.equal(badRaised.status, 422, JSON.stringify(badRaised.body));
+  assert.equal(badRaised.body.code, 'immutable_field');
+  assert.equal(badRaised.body.field, 'raised_in');
+  assert.equal(svc.repo.revision, revAfterLabel, 'raised_in refusal writes nothing');
 
   const stale = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
     body: { title: 'Stale' }, token: WRITE, headers: { 'Idempotency-Key': 'stale-1', 'If-Match': '99' },
@@ -496,7 +521,7 @@ test('10 session, immutable body fields and stale If-Match refusals leave state 
   assert.equal(stale.status, 412, JSON.stringify(stale.body));
   assert.equal(stale.body.code, 'version_conflict');
   assert.equal(stale.body.field, 'If-Match');
-  assert.equal(stale.body.message, 'expected If-Match 1');
+  assert.equal(stale.body.message, 'expected If-Match 3');
 
   const missing = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
     body: { title: 'No version' }, token: WRITE, headers: { 'Idempotency-Key': 'stale-2' },
@@ -504,8 +529,11 @@ test('10 session, immutable body fields and stale If-Match refusals leave state 
   assert.equal(missing.status, 412, JSON.stringify(missing.body));
   assert.equal(missing.body.code, 'version_conflict');
 
-  assert.equal(svc.repo.revision, revision, 'every refusal leaves revision unchanged');
-  assert.deepEqual(svc.repo.getObjective('mara/O1'), before);
+  assert.equal(svc.repo.revision, revAfterLabel, 'every refusal leaves revision unchanged');
+  const after = svc.repo.getObjective('mara/O1');
+  assert.equal(after.title, 'Unlabelled update');
+  assert.equal(after.session, 'claude:chat-b');
+  assert.equal(after.raised_in, before.raised_in);
 });
 
 test('11 idempotency: same key+payload replays once, changed payload conflicts, independent entities commit', async (t) => {

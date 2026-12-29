@@ -472,13 +472,19 @@ class WorkCtx {
   }
 }
 
-function callerOf(ectx, token) {
-  const session = token?.session ?? null;
+function callerOf(ectx, token, explicitLabel = undefined) {
   const isAdmin = (token?.scopes ?? []).includes('admin');
+  // HF-1 (NOT-1695): an explicit ?session= label wins over any legacy
+  // token session (even old main metadata) — main-ness is then derived
+  // from the label's own signal, never inferred from the token. With
+  // no label the legacy token-bound caller is preserved unchanged.
+  const explicitMode = explicitLabel !== undefined && explicitLabel !== null && explicitLabel !== '';
+  const session = explicitMode ? explicitLabel : (token?.session ?? null);
   return {
     session,
+    explicitMode,
     isMain: session ? ectx.sessionIsMain(session) : false,
-    adminNoSession: Boolean(session == null && isAdmin),
+    adminNoSession: Boolean(!explicitMode && session == null && isAdmin),
     isAdmin,
   };
 }
@@ -488,6 +494,13 @@ function visible(ectx, obj, caller) {
   const session = caller.session;
   if (session == null) return false;
   const target = obj.session;
+  if (caller.explicitMode) {
+    // Labelled (Quest-mode) caller: its own chat plus the unlabeled
+    // shared pool. Main is never inferred — a blank row is not main's,
+    // and another chat's row never releases to a labelled caller.
+    if (!target) return true;
+    return target === session;
+  }
   if (target && target === session) return true;
   if (!target) return caller.isMain;
   return Boolean(caller.isMain && ectx.sessionConfirmedGone(target));
@@ -771,10 +784,10 @@ export function answeredAfterAsk(ectx, obj) {
 }
 
 // ----- GET /work (serve) -----
-export function serveGetWork(repo, clock, leader, token) {
+export function serveGetWork(repo, clock, leader, token, explicitLabel = undefined) {
   const snap = captureReadSnapshot(repo, leader);
   const ectx = new WorkCtx(repo, clock, snap, leader);
-  const caller = callerOf(ectx, token);
+  const caller = callerOf(ectx, token, explicitLabel);
   const focus = ectx.focusFor(leader);
   const objs = ectx.objectives.filter((o) => o.leader === leader);
   const visibleObjs = objs.filter((o) => visible(ectx, o, caller));
@@ -927,10 +940,10 @@ export function serveGetWork(repo, clock, leader, token) {
 }
 
 // ----- GET /asks (serve) -----
-export function serveGetAsks(repo, clock, leader, token) {
+export function serveGetAsks(repo, clock, leader, token, explicitLabel = undefined) {
   const snap = captureReadSnapshot(repo, leader);
   const ectx = new WorkCtx(repo, clock, snap, leader);
-  const caller = callerOf(ectx, token);
+  const caller = callerOf(ectx, token, explicitLabel);
   const asks = [];
   for (const o of ectx.objectives) {
     if (o.leader !== leader) continue;

@@ -48,6 +48,7 @@ import {
   actionClassesFromDoc, importObjective, pythonJsonDumpsSorted, setOwn, stageImport,
 } from './import-staging.mjs';
 import { parsePythonJson } from './python-json.mjs';
+import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
 
 // The payload as parsed from the wire with Python number types
 // intact (float literals as PythonFloat, big ints as BigInt), for
@@ -239,7 +240,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       const leader = ctx.params.l;
       // Serve mode is the work.py ranking projection (work.mjs);
       // fake mode keeps the FakeHandlers shape below.
-      if (serve) return serveGetWork(repo, clock, leader, ctx.token);
+      if (serve) return serveGetWork(repo, clock, leader, ctx.token, ctx.query?.session?.[0]);
       // quest_close rows ship in both modes (FakeHandlers parity).
       const questClose = questCloseRows(repo, leader, clock.todayIso());
       const override = repo.getSetting('work', leader);
@@ -261,7 +262,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     },
     getAsks(ctx) {
       const leader = ctx.params.l;
-      if (serve) return serveGetAsks(repo, clock, leader, ctx.token);
+      if (serve) return serveGetAsks(repo, clock, leader, ctx.token, ctx.query?.session?.[0]);
       const asks = [];
       for (const o of repo.listObjectives(leader)) {
         if (o.ask && !['done', 'canceled'].includes(o.status)) {
@@ -329,12 +330,16 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     createObjective(ctx) {
       const leader = ctx.params.l;
       const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
+      // HF-1: the resolved label stamps session and raised_in once on
+      // create — explicit body label wins, else the legacy token
+      // session, else unlabeled.
+      const label = sessionLabelOf(body, ctx.token ?? {});
       const existing = repo.listObjectives(leader).map((o) => o.id);
       const oid = `${leader}/O${nextNumbered(existing, `${leader}/O`)}`;
       const record = {
         id: oid, leader, title: body.title ?? '',
         label: null, owner: `leader:${leader}`,
-        session: ctx.token.session ?? null, raised_in: ctx.token.session ?? null,
+        session: label, raised_in: label,
         status: 'active', waiting_on: 'none', check_by: null,
         goal_id: null, quest: 'misc', no_goal_reason: null, parent: null,
         depends_on: [], keys: [], skip: false, action_class: null,
@@ -345,9 +350,9 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         form: body.form ?? null, version: 1, extra: {},
       };
       const merged = mergeObjectiveFields(record, body);
-      // service stamps identity fields from the token, never the body
-      merged.session = ctx.token.session ?? null;
-      merged.raised_in = ctx.token.session ?? null;
+      // service stamps identity fields from the resolved label, never the body
+      merged.session = label;
+      merged.raised_in = label;
       const saved = repo.upsertObjective(merged);
       appendEvent('objective.created', leader, oid, { form: body.form ?? null });
       return [201, clean(saved), {}];
@@ -357,8 +362,13 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       if (obj.leader !== ctx.params.l) {
         throw new ApiError(404, 'not_found', `objective ${ctx.params.id} not found`, 'id');
       }
-      const merged = mergeObjectiveFields(obj, restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null));
-      merged.session = obj.session ?? null;
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
+      const merged = mergeObjectiveFields(obj, body);
+      // HF-1: explicit label restamps the chat, absent preserves it;
+      // raised_in never moves after create.
+      merged.session = hasExplicitSession(body)
+        ? sessionLabelOf(body, ctx.token ?? {})
+        : obj.session ?? null;
       merged.raised_in = obj.raised_in ?? null;
       validateMergedCheck(merged);
       const saved = repo.upsertObjective(merged);

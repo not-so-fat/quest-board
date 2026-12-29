@@ -428,7 +428,7 @@ test('12 invalid success response becomes 503 store_unavailable and is never ide
     // Write path: an objective whose stored session breaks the
     // Objective schema pattern makes the update response invalid.
     const obj = svc.repo.getObjective('mara/O1');
-    const bumped = svc.repo.upsertObjective({ ...obj, session: 'evil:bad' });
+    const bumped = svc.repo.upsertObjective({ ...obj, session: 'evilbad' });
     const write = await svc.request('POST', '/v1/leaders/mara/objectives/mara/O1/update', {
       body: { title: 'Nope' },
       token: 'qs-fixture-mara-write',

@@ -1,0 +1,354 @@
+// NOT-1695 (HF-1): one shared leader credential, explicit chat labels.
+//
+// A single personal credential (no session bound to the token) must let
+// chat A create and chat B update the same Objective: the optional
+// `session` in leader mutation JSON (and the /work query) is an opaque
+// `runtime:id` label that wins over any legacy token session, raised_in
+// is stamped once on create and never changes, absent labels preserve
+// the stored chat, and no caller is ever inferred to be main. Scoped
+// service callbacks (signals/result tokens) can never drive leader
+// writes or restamp the chat. Settlement accepts a bare ledger id as
+// well as the qualified Objective id for the authorized Objective, and
+// refuses every other leader, ledger, run or malformed prefix without
+// mutation.
+// Run: node --test runtime/test/leader-label.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { FixedClock } from '../src/clock.mjs';
+import { startService } from '../src/harness.mjs';
+
+const NOW = '2026-01-20T12:00:00-08:00';
+const CHAT_A = 'claude:chat-a';
+const CHAT_B = 'claude:chat-b';
+const MAIN = 'claude:main-1';
+const RUN = 'rrun-2ff968706c385a1e9bfd7e28a0320a3b';
+const SHARED = 't-shared-personal'; // write+read personal, no session bound
+const MAINBOUND = 't-mainbound-personal'; // same scopes, legacy main session bound
+const SIGNALS = 't-signals-only';
+const RESULT = 't-result-run'; // bound to RUN only
+const OTHER_RESULT = 't-result-other';
+
+function fullObjective(oid, over = {}) {
+  return {
+    id: oid, leader: 'personal', title: `Title ${oid}`, label: null,
+    owner: 'leader:personal', session: CHAT_A, raised_in: CHAT_A,
+    status: 'active', waiting_on: 'none', check_by: null,
+    goal_id: 'personal/G1', quest: 'personal/G1/Q1', no_goal_reason: null,
+    parent: null, depends_on: [], keys: [], skip: false,
+    action_class: 'internal', done_tier: null, done_check: null, client: null,
+    wake: false, handed_over: false, reported: false, ask: null,
+    asked_at: null, proposal_ids: [], recommendations: null,
+    dealer_issue: null, routine_id: null, routine_firing_id: null,
+    form: 'new', version: 1, extra: {}, ...over,
+  };
+}
+
+async function setup() {
+  const svc = await startService({ mode: 'serve', clock: new FixedClock(NOW) });
+  const repo = svc.repo;
+  const tok = (id, secret, leader, scopes, session, run = null) => repo.putToken({
+    id, leader, label: id, scopes, session, run, revoked: false,
+    _secret: secret, created_at: NOW, version: 1,
+  });
+  tok('tok-shared', SHARED, 'personal', ['write:personal', 'read:personal'], null);
+  tok('tok-mainbound', MAINBOUND, 'personal', ['write:personal', 'read:personal'], MAIN);
+  tok('tok-signals', SIGNALS, null, ['signals'], null);
+  tok('tok-result', RESULT, null, [`result:${RUN}`], null, RUN);
+  tok('tok-result-other', OTHER_RESULT, null, ['result:other-run'], null, 'other-run');
+  repo.upsertGoal({
+    id: 'personal/G1', leader: 'personal', title: 'Personal goal', why: null,
+    priority: 1, review_date: null, state: 'active', banner: null, color: null,
+    version: 1, extra: {},
+  });
+  repo.upsertQuest({
+    id: 'personal/G1/Q1', leader: 'personal', goal_id: 'personal/G1',
+    title: 'Personal quest', summary: null, state: 'active',
+    done_when: 'done line', by: '2026-02-01', done: null, version: 1, extra: {},
+  });
+  repo.putSignal({
+    kind: 'session', key: MAIN, leader: 'personal',
+    body: { state: 'live', main: true }, observed_at: NOW, version: 1, extra: {},
+  });
+  let n = 0;
+  const call = async (method, path, body = null, { token = SHARED, version = null } = {}) => {
+    n += 1;
+    const headers = {};
+    if (method !== 'GET') headers['Idempotency-Key'] = `ll-${n}`;
+    if (version != null) headers['If-Match'] = String(version);
+    return svc.request(method, path, { body, token, headers });
+  };
+  const versionOf = (oid) => repo.getObjective(oid)?.version;
+  return { svc, repo, call, versionOf };
+}
+
+test('1 shared credential: A creates, B updates/child/leftover/work, raised_in immutable, no main fallback', async () => {
+  const { svc, repo, call, versionOf } = await setup();
+  try {
+    // A creates under the shared credential with an explicit chat label.
+    const created = await call('POST', '/v1/leaders/personal/objectives', {
+      form: 'new', title: 'Shared objective', goal_id: 'personal/G1',
+      quest: 'personal/G1/Q1', session: CHAT_A,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.equal(created.body.session, CHAT_A);
+    assert.equal(created.body.raised_in, CHAT_A);
+    const oid = created.body.id;
+
+    // B updates the same Objective under the same credential.
+    const updated = await call('POST', `/v1/leaders/personal/objectives/${oid}/update`, {
+      title: 'Shared objective renamed', session: CHAT_B,
+    }, { version: versionOf(oid) });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    assert.equal(updated.body.session, CHAT_B);
+    assert.equal(updated.body.raised_in, CHAT_A, 'raised_in is stamped once on create');
+
+    // Absent label on update preserves the stored chat history.
+    const preserved = await call('POST', `/v1/leaders/personal/objectives/${oid}/update`, {
+      title: 'Shared objective again',
+    }, { version: versionOf(oid) });
+    assert.equal(preserved.status, 200, JSON.stringify(preserved.body));
+    assert.equal(preserved.body.session, CHAT_B, 'absent label preserves the existing chat');
+    assert.equal(preserved.body.raised_in, CHAT_A);
+
+    // raised_in can never be written by a client.
+    const rev = repo.revision;
+    const badRaised = await call('POST', `/v1/leaders/personal/objectives/${oid}/update`, {
+      raised_in: CHAT_B, title: 'Hijack raised_in',
+    }, { version: versionOf(oid) });
+    assert.equal(badRaised.status, 422, JSON.stringify(badRaised.body));
+    assert.equal(badRaised.body.code, 'immutable_field');
+    assert.equal(badRaised.body.field, 'raised_in');
+    assert.equal(repo.revision, rev);
+
+    // Malformed (non runtime:id) labels are refused without mutation.
+    const badLabel = await call('POST', '/v1/leaders/personal/objectives', {
+      form: 'new', title: 'Bad label objective', quest: 'misc', session: 'no-colon-here',
+    });
+    assert.equal(badLabel.status, 422, JSON.stringify(badLabel.body));
+    assert.equal(badLabel.body.field, '/session');
+    assert.equal(repo.revision, rev);
+
+    // B files a child and a leftover on A's anchored objective.
+    const child = await call('POST', '/v1/leaders/personal/objectives', {
+      form: 'child', title: 'B child item', parent: oid, session: CHAT_B,
+    });
+    assert.equal(child.status, 201, JSON.stringify(child.body));
+    assert.equal(child.body.session, CHAT_B);
+    assert.equal(child.body.raised_in, CHAT_B);
+    assert.equal(child.body.parent, oid);
+
+    const leftover = await call('POST', '/v1/leaders/personal/objectives', {
+      form: 'leftover', title: 'B leftover item', parent: oid, session: CHAT_B,
+    });
+    assert.equal(leftover.status, 201, JSON.stringify(leftover.body));
+    assert.equal(leftover.body.session, CHAT_B);
+    assert.equal(leftover.body.raised_in, CHAT_B);
+
+    // Unlabeled creation under the shared credential is allowed.
+    const unlabeled = await call('POST', '/v1/leaders/personal/objectives', {
+      form: 'new', title: 'Unlabeled shared objective', goal_id: 'personal/G1',
+      quest: 'personal/G1/Q1',
+    });
+    assert.equal(unlabeled.status, 201, JSON.stringify(unlabeled.body));
+    assert.equal(unlabeled.body.session, null);
+    assert.equal(unlabeled.body.raised_in, null);
+
+    // An A-labelled objective stays A-labelled until B updates it.
+    const aOnly = await call('POST', '/v1/leaders/personal/objectives', {
+      form: 'new', title: 'A only objective', goal_id: 'personal/G1',
+      quest: 'personal/G1/Q1', session: CHAT_A,
+    });
+    assert.equal(aOnly.status, 201, JSON.stringify(aOnly.body));
+
+    // Work reads: explicit label wins even over old main metadata on the
+    // token, and no main-ness is inferred for the labelled caller.
+    const workB = await call('GET', `/v1/leaders/personal/work?session=${CHAT_B}`, null, { token: MAINBOUND });
+    assert.equal(workB.status, 200, JSON.stringify(workB.body));
+    assert.equal(workB.body.session, CHAT_B);
+    assert.equal(workB.body.main, false, 'explicit label wins over the token main session');
+    const candB = workB.body.candidates.map((c) => c.objective_id);
+    assert.ok(candB.includes(child.body.id), 'B sees its child');
+    assert.ok(candB.includes(leftover.body.id), 'B sees its leftover');
+    assert.ok(candB.includes(unlabeled.body.id), 'unlabeled shared work is in the shared pool');
+    assert.ok(!candB.includes(aOnly.body.id), 'B does not get A-labelled work as a candidate');
+    assert.ok(workB.body.objectives.some((o) => o.id === aOnly.body.id), 'leader scope still lists every objective');
+
+    const workA = await call('GET', `/v1/leaders/personal/work?session=${CHAT_A}`, null, { token: SHARED });
+    assert.equal(workA.status, 200, JSON.stringify(workA.body));
+    assert.ok(workA.body.candidates.some((c) => c.objective_id === aOnly.body.id), 'A sees its own objective');
+
+    // Legacy token-bound main visibility is preserved only when no
+    // explicit label is supplied (the token session drives the view).
+    const workLegacy = await call('GET', '/v1/leaders/personal/work', null, { token: MAINBOUND });
+    assert.equal(workLegacy.status, 200, JSON.stringify(workLegacy.body));
+    assert.equal(workLegacy.body.session, MAIN);
+    assert.equal(workLegacy.body.main, true);
+
+    // Admission honours the explicit label: B cannot claim A's objective,
+    // but the same shared credential claiming as A can.
+    const claimedForeign = await call('POST', `/v1/leaders/personal/objectives/${aOnly.body.id}/claim`, {
+      session: CHAT_B,
+    }, { version: versionOf(aOnly.body.id) });
+    assert.equal(claimedForeign.status, 409, JSON.stringify(claimedForeign.body));
+    assert.equal(claimedForeign.body.code, 'other_session');
+    const claimedOwn = await call('POST', `/v1/leaders/personal/objectives/${aOnly.body.id}/claim`, {
+      session: CHAT_A,
+    }, { version: versionOf(aOnly.body.id) });
+    assert.equal(claimedOwn.status, 200, JSON.stringify(claimedOwn.body));
+  } finally { await svc.close(); }
+});
+
+test('2 robotics denied with a personal credential, signals/result cannot write, matching run submits, supervisor evidence leaves chat unchanged', async () => {
+  const { svc, repo, call, versionOf } = await setup();
+  try {
+    const created = await call('POST', '/v1/leaders/personal/objectives', {
+      form: 'new', title: 'Personal objective', goal_id: 'personal/G1',
+      quest: 'personal/G1/Q1', session: CHAT_A,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const oid = created.body.id;
+    const rev = repo.revision;
+
+    // A robotics label does not widen a personal credential.
+    const roboticsRead = await call('GET', `/v1/leaders/robotics/work?session=${CHAT_A}`);
+    assert.equal(roboticsRead.status, 403, JSON.stringify(roboticsRead.body));
+    const roboticsWrite = await call('POST', '/v1/leaders/robotics/objectives', {
+      form: 'new', title: 'Robotics hijack', quest: 'misc', session: CHAT_A,
+    });
+    assert.equal(roboticsWrite.status, 403, JSON.stringify(roboticsWrite.body));
+    assert.equal(repo.revision, rev, 'refusals mutate nothing');
+
+    // Signals and result credentials cannot drive leader writes.
+    for (const token of [SIGNALS, RESULT]) {
+      const denied = await call('POST', `/v1/leaders/personal/objectives/${oid}/update`, {
+        title: 'Scoped hijack', session: CHAT_B,
+      }, { token, version: versionOf(oid) });
+      assert.equal(denied.status, 403, `${token}: ${JSON.stringify(denied.body)}`);
+    }
+    assert.equal(repo.revision, rev);
+    assert.equal(repo.getObjective(oid).session, CHAT_A);
+
+    // Only the matching run can submit its result.
+    repo.upsertObjective(fullObjective('personal/O-run'));
+    repo.upsertAttempt({
+      id: 'personal/O-run/A1', objective_id: 'personal/O-run', leader: 'personal',
+      kind: 'manual', state: 'accepted', run: RUN, version: 1,
+      created_at: NOW, updated_at: NOW, extra: {},
+    });
+    const goodResult = {
+      schema: 'agent-result/1', run: RUN, status: 'complete',
+      summary: 'run finished the objective', ledger: 'personal/O-run',
+    };
+    const wrongRun = await call('POST', '/v1/runs/other-run/result', {
+      ...goodResult, run: 'other-run',
+    }, { token: RESULT });
+    assert.equal(wrongRun.status, 403, JSON.stringify(wrongRun.body));
+    const matched = await call('POST', `/v1/runs/${RUN}/result`, goodResult, { token: RESULT });
+    assert.equal(matched.status, 201, JSON.stringify(matched.body));
+
+    // Supervisor (signals) evidence appends run-end evidence but leaves
+    // the objective chat exactly as it was, even when it sends a label.
+    repo.upsertObjective(fullObjective('personal/O-sup'));
+    repo.upsertAttempt({
+      id: 'personal/O-sup/A1', objective_id: 'personal/O-sup', leader: 'personal',
+      kind: 'manual', state: 'accepted', run: 'run-sup-1', version: 1,
+      created_at: NOW, updated_at: NOW, extra: {},
+    });
+    const sup = await call('POST', '/v1/leaders/personal/objectives/personal/O-sup/run-end', {
+      run: 'run-sup-1', state: 'complete', session: 'claude:supervisor',
+    }, { token: SIGNALS, version: versionOf('personal/O-sup') });
+    assert.equal(sup.status, 200, JSON.stringify(sup.body));
+    assert.equal(repo.getObjective('personal/O-sup').session, CHAT_A, 'scoped callback never restamps the chat');
+    assert.equal(repo.getObjective('personal/O-sup').raised_in, CHAT_A);
+    const evidence = repo.listObjectiveEvents('personal/O-sup', 'evidence').map((e) => e.body);
+    assert.ok(evidence.some((l) => l.includes('run-sup-1')), 'supervisor evidence is preserved');
+  } finally { await svc.close(); }
+});
+
+test('3 bare and full ledger ids settle rrun-2ff968706c385a1e9bfd7e28a0320a3b; other leader/ledger/run and malformed prefixes refuse without mutation', async () => {
+  const { svc, repo, call, versionOf } = await setup();
+  try {
+    const seedRun = (oid, run, ledger) => {
+      repo.upsertObjective(fullObjective(oid));
+      repo.upsertAttempt({
+        id: `${oid}/A1`, objective_id: oid, leader: 'personal', kind: 'manual',
+        state: 'accepted', run, version: 1, created_at: NOW, updated_at: NOW, extra: {},
+      });
+      repo.putResult({
+        run, leader: 'personal',
+        result: {
+          schema: 'agent-result/1', run, status: 'complete',
+          summary: 'isolated fixture result', ledger, outcome: 'done',
+        },
+        received_at: NOW, revision: 1,
+      });
+    };
+    const record = (oid, run) => call('POST', `/v1/leaders/personal/objectives/${oid}/record`, {
+      source: run, session: CHAT_B,
+    }, { version: versionOf(oid) });
+
+    // Bare ledger id settles the run for personal/<id>.
+    seedRun('personal/O-bare', RUN, 'O-bare');
+    const bare = await record('personal/O-bare', RUN);
+    assert.equal(bare.status, 200, JSON.stringify(bare.body));
+    assert.equal(bare.body.status, 'done');
+    assert.equal(repo.getResult(RUN).result.ledger, 'O-bare', 'submitted evidence is preserved verbatim');
+    const bareEvidence = repo.listObjectiveEvents('personal/O-bare', 'evidence').map((e) => e.body);
+    assert.ok(bareEvidence.some((l) => l.includes(RUN)), 'record evidence appended');
+
+    // The fully qualified ledger id settles the same way.
+    seedRun('personal/O-full', 'rrun-full-1', 'personal/O-full');
+    const full = await record('personal/O-full', 'rrun-full-1');
+    assert.equal(full.status, 200, JSON.stringify(full.body));
+    assert.equal(full.body.status, 'done');
+
+    // Every other leader / ledger / run / malformed prefix refuses
+    // without mutation.
+    const refusals = [
+      ['robotics/O-bad', '/ledger'],
+      ['O-other', '/ledger'],
+      ['personal/O-other', '/ledger'],
+      ['personal//O-bad', '/ledger'],
+      ['/O-bad', '/ledger'],
+      ['personal/O-bad/extra', '/ledger'],
+      ['personal/', '/ledger'],
+    ];
+    for (const [i, [ledger, field]] of refusals.entries()) {
+      const oid = 'personal/O-bad';
+      const run = `rrun-bad-${i}`;
+      seedRun(oid, run, ledger);
+      const rev = repo.revision;
+      const res = await record(oid, run);
+      assert.equal(res.status, 422, `${ledger}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.code, 'result_invalid', ledger);
+      assert.equal(res.body.field, field, ledger);
+      assert.equal(repo.revision, rev, `${ledger} must not mutate`);
+      assert.equal(repo.getObjective(oid).status, 'active', ledger);
+    }
+
+    // A stored result naming a different run refuses at record too.
+    seedRun('personal/O-badrun', 'rrun-badrun-1', 'O-badrun');
+    const stored = repo.getResult('rrun-badrun-1');
+    repo.putResult({ ...stored, result: { ...stored.result, run: 'rrun-different' } });
+    {
+      const rev = repo.revision;
+      const res = await record('personal/O-badrun', 'rrun-badrun-1');
+      assert.equal(res.status, 422, JSON.stringify(res.body));
+      assert.equal(res.body.field, '/run');
+      assert.equal(repo.revision, rev);
+    }
+
+    // Another leader cannot record this Objective at all (scope denial
+    // names no mutation, and the stored result stays untouched).
+    {
+      const oid = 'personal/O-bare';
+      const rev = repo.revision;
+      const cross = await call('POST', `/v1/leaders/robotics/objectives/${oid}/record`, {
+        source: RUN, session: CHAT_A,
+      }, { version: versionOf(oid) });
+      assert.equal(cross.status, 403, JSON.stringify(cross.body));
+      assert.equal(repo.revision, rev);
+      assert.equal(repo.getResult(RUN).result.ledger, 'O-bare');
+    }
+  } finally { await svc.close(); }
+});

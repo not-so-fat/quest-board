@@ -1,13 +1,16 @@
 // HTTP boundary: routing generated from the OpenAPI document plus
 // the cross-cutting rules, in the same order as http_api.py —
-// bearer auth + scopes, leader/run token binding, request/routine
-// form restriction, write-session requirement, body session
-// immutability, Idempotency-Key, per-entity If-Match, request
-// validation, fake-mode scripted responses (fake.mjs), then the
-// operation handler from the registry, then OpenAPI response
-// validation (an invalid success body becomes 503 store_unavailable
-// before any idempotency store, as in Python). Error rendering and the
-// 503 store_unavailable fallback match the Python wire shape.
+// bearer auth + scopes (leader scope alone authenticates reads and
+// writes; the caller's chat is the optional `session` label in
+// mutation JSON, HF-1 NOT-1695), leader/run token binding,
+// request/routine form restriction, raised_in immutability (stamped
+// once on create from the resolved label), Idempotency-Key,
+// per-entity If-Match, request validation, fake-mode scripted
+// responses (fake.mjs), then the operation handler from the registry,
+// then OpenAPI response validation (an invalid success body becomes
+// 503 store_unavailable before any idempotency store, as in Python).
+// Error rendering and the 503 store_unavailable fallback match the
+// Python wire shape.
 
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
@@ -18,6 +21,7 @@ import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
 import { createFakeControl } from './fake.mjs';
 import { SchemaValidator } from './validation.mjs';
+import { isValidSessionLabel } from './session-label.mjs';
 
 export const OBJECTIVE_OPS = new Set([
   'createObjective', 'updateObjective', 'addEvidence', 'askObjective',
@@ -172,19 +176,28 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
     if (OBJECTIVE_OPS.has(route.opid)) {
-      const scopes = token.scopes ?? [];
-      const viaWrite = scopes.includes(`write:${leader}`);
-      const viaOtherScope = route.opid === 'runEnd'
-        && (scopes.includes('signals') || scopes.includes(`result:${run}`));
-      if (viaWrite && !token.session && !viaOtherScope && !scopes.includes('admin')) {
-        throw new ApiError(422, 'session_required',
-          'a write token bound to no session cannot drive objective transitions', 'session');
+      // HF-1 (NOT-1695): leader scope alone authenticates the write —
+      // a token bound to no session may drive objective transitions,
+      // and a leader caller may carry its chat as the optional opaque
+      // `session` label in mutation JSON. raised_in is stamped once
+      // on create and remains immutable for every caller. Scoped
+      // service callbacks (signals/result tokens driving runEnd) may
+      // not supply or change the label: their `session` field is
+      // ignored here and never reaches the stored chat.
+      if (body && typeof body === 'object' && 'raised_in' in body) {
+        throw new ApiError(422, 'immutable_field',
+          'raised_in is stamped by the service on create', 'raised_in');
       }
-      for (const bad of ['session', 'raised_in']) {
-        if (body && typeof body === 'object' && bad in body && route.opid !== 'createToken') {
-          throw new ApiError(422, 'immutable_field',
-            `${bad} is stamped by the service from the caller's token`, bad);
-        }
+      const scopes = token.scopes ?? [];
+      const leaderWrite = scopes.includes('admin')
+        || (leader && scopes.includes(`write:${leader}`));
+      const leaderScopedCreate = route.opid === 'createObjective' && leader
+        && (scopes.includes(`request:${leader}`) || scopes.includes(`routine:${leader}`));
+      if ((leaderWrite || leaderScopedCreate)
+        && body && typeof body === 'object' && 'session' in body && body.session != null
+        && !isValidSessionLabel(body.session)) {
+        throw new ApiError(422, 'validation_failed',
+          'session must be an opaque runtime:id label', '/session');
       }
     }
 
