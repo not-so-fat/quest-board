@@ -147,7 +147,9 @@ offline), and `quest-service serve|fake` sharing one HTTP layer
 (bearer scopes, `Idempotency-Key`, per-entity `If-Match`, injectable
 Pacific Time clock) over in-memory and SQLite repositories.
 `serve` handles the objective lifecycle, board, work view, claims,
-admission, run settlement, recording, grading, quest closure, result
+admission, run settlement, recording, grading (including pre-resume
+grading of an interrupted attempt against its existing done check,
+without a successful run result), quest closure, result
 submission and scheduled routines (below). The in-memory `fake` shares the settlement rules,
 validates every request and response against the OpenAPI document,
 and exposes a test control API: `PUT /__fake/state`,

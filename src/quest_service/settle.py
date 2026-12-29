@@ -32,6 +32,12 @@ RESULT_VALIDATOR = Validator(_RESULT_SCHEMA)
 
 TERMINAL_RUN_STATES = {"complete", "failed", "uncertain", "lost"}
 ATTEMPT_STATES = {"pending", "accepted", "uncertain", "failed", "complete"}
+# Attempts that may be graded after interruption (NOT-1678): the run
+# was accepted (or later settled uncertain/failed/complete, the
+# run-end mapping for a lost run) but produced no successful result
+# for the supervisor to record. A pending attempt never launched, so
+# there is nothing to grade.
+INTERRUPTED_ATTEMPT_STATES = {"accepted", "uncertain", "failed", "complete"}
 OUTCOME_TO_STATUS = {"done": "done", "partial": "review",
                      "blocked": "review", "failed": "review"}
 ENTRY_FIELDS = {
@@ -622,6 +628,108 @@ class ServiceHandlers:
             _event(repo, clock, "objective.run_end", obj.get("leader"), obj["id"],
                    {"run": run, "state": state})
             return 200, clean(saved), {}
+
+    # -- interrupted-attempt grading (NOT-1678) --
+    def gradeInterruptedAttempt(self, ctx):
+        """Grade one interrupted attempt against the objective's
+        existing done check, without a successful run result.
+
+        Keyed by objective + attempt. Reuses ``grade_done_check``
+        (so Dealer-linked objectives are graded from merge evidence
+        alone, never from probes or a result). A pass closes the
+        objective done; any other grade lands in review with an
+        explicit review reason. The grade is durable exactly once
+        per attempt: replaying returns the stored grade
+        (``replayed``) with no new evidence, no new attempt and no
+        further status change. A superseded attempt is refused
+        409 ``not_latest_attempt`` and mutates nothing."""
+        repo, clock = self.repo, self.clock
+        with repo.atomic():
+            obj = _objective_or_404(repo, ctx["params"]["id"])
+            leader = ctx["params"].get("l")
+            if leader and obj.get("leader") != leader:
+                raise ApiError(404, "not_found",
+                               f"objective {obj['id']} not found", "id")
+            aid = ctx["params"].get("aid")
+            attempt = repo.get_attempt(aid) if aid else None
+            if attempt is None or attempt.get("objective_id") != obj["id"] \
+                    or (leader and attempt.get("leader") != leader):
+                raise ApiError(404, "not_found", f"attempt {aid} not found", "aid")
+
+            prior = (_extra(obj).get("interrupted_grades") or {}).get(aid)
+            if prior is not None:
+                out = copy.deepcopy(prior)
+                out["replayed"] = True
+                return 200, out, {}
+
+            attempts = _attempts_for(repo, obj["id"])
+            if not attempts or attempts[-1].get("id") != aid:
+                raise ApiError(409, "not_latest_attempt",
+                               f"attempt {aid} is not the latest attempt of {obj['id']}",
+                               "aid")
+            state = attempt.get("state")
+            if state not in INTERRUPTED_ATTEMPT_STATES:
+                raise ApiError(422, "validation_failed",
+                               f"attempt {aid} is {state}; interrupted grading needs "
+                               f"an accepted, uncertain, failed or complete attempt",
+                               "state")
+            if obj.get("status") in ("done", "canceled"):
+                raise ApiError(422, "validation_failed",
+                               f"objective is {obj.get('status')}", "status")
+
+            body = ctx["body"] or {}
+            probes = body.get("probes") or []
+            run = attempt.get("run")
+            source = run or aid
+            _rec, result = _stored_result_obj(repo, run)
+            if result is not None and result.get("ledger") is not None \
+                    and result.get("ledger") != obj["id"]:
+                result = None  # another objective's result never passes this one
+            if dealer_issue_id(obj):
+                result = None  # Dealer-linked: merge evidence alone (R51)
+            grade = grade_done_check(repo, obj, result, probes, source)
+
+            extra_att = attempt.get("extra") or {}
+            capped = bool(extra_att.get("capped") or extra_att.get("cap_reason"))
+            context = (f"interrupted attempt {aid} ({state}"
+                       f"{', capped' if capped else ''}): {grade['detail']}")
+            passed = grade["state"] == "pass"
+            outcome = "done" if passed else "review"
+            review_reason = None if passed else context
+            line = (f"{_pt_stamp(clock)} interrupted done check {grade['state']} "
+                    f"({grade['tier']}): attempt {aid} source {source}: "
+                    f"{grade['detail'] if passed else review_reason}")
+            record = {
+                "objective_id": obj["id"], "attempt_id": aid, "run": run,
+                "source": source, "outcome": outcome, "status": outcome,
+                "grade": copy.deepcopy(grade),
+                "done_check_grade": copy.deepcopy(grade),
+                "review_reason": review_reason, "evidence": line,
+                "graded_at": clock.now_iso(), "replayed": False,
+            }
+
+            new = copy.deepcopy(obj)
+            new_extra = _extra(new)
+            grades = dict(new_extra.get("interrupted_grades") or {})
+            grades[aid] = copy.deepcopy(record)
+            new_extra["interrupted_grades"] = grades
+            new_extra["last_interrupted_grade"] = copy.deepcopy(record)
+            new["status"] = outcome
+            new["waiting_on"] = "none"
+            new["extra"] = new_extra
+            repo.upsert_objective(new)
+            existing = _evidence_lines(repo, obj["id"], "evidence")
+            if not any(f"interrupted done check " in l and f"attempt {aid}" in l
+                       for l in existing):
+                _append_evidence(repo, clock, obj, line)
+            if run:
+                release_run_claims(repo, objective_id=obj["id"], run=run)
+            else:
+                release_run_claims(repo, objective_id=obj["id"], run=None)
+            _event(repo, clock, "objective.interrupted_grade", obj.get("leader"),
+                   obj["id"], {"attempt_id": aid, "outcome": outcome,
+                               "grade_state": grade["state"]})
+            return 200, copy.deepcopy(record), {}
 
     # -- record (R45-R51) --
     def recordObjective(self, ctx):

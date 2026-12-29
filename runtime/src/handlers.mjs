@@ -12,8 +12,9 @@
 // and admission and attempt transitions (NOT-1656) are implemented
 // from attempt.mjs (work.py ServeHandlers); fake mode keeps the
 // attempt operations stubbed, matching the frozen boundary's mode
-// split. Settlement (submitResult/runEnd/record/closeQuest, plus
-// getRunResult) is ported in settle.mjs (NOT-1657) and shared by
+// split. Settlement (submitResult/runEnd/record/closeQuest,
+// gradeInterruptedAttempt — NOT-1678 pre-resume grading of an
+// interrupted attempt — plus getRunResult) is ported in settle.mjs (NOT-1657) and shared by
 // both modes, exactly as Python's FakeHandlers delegates to the
 // settle handlers; its quest_close rows and merged-tier update
 // check are consumed here (fake getWork/update) and in work.mjs /

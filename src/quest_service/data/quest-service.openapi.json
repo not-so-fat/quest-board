@@ -42,7 +42,8 @@
       "version_conflict",
       "idempotency_required",
       "store_unavailable",
-      "scheduler_conflict"
+      "scheduler_conflict",
+      "not_latest_attempt"
     ],
     "x-scopes": [
       "read:<leader>",
@@ -115,7 +116,8 @@
               "version_conflict",
               "idempotency_required",
               "store_unavailable",
-              "scheduler_conflict"
+              "scheduler_conflict",
+              "not_latest_attempt"
             ]
           },
           "message": {
@@ -2014,6 +2016,192 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "InterruptedGradeRequest": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "probes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "InterruptedGrade": {
+        "type": "object",
+        "required": [
+          "state",
+          "tier",
+          "detail",
+          "source"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "state": {
+            "enum": [
+              "pass",
+              "unmet",
+              "ungraded",
+              "missing",
+              "invalid"
+            ]
+          },
+          "tier": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "InterruptedGradeResponse": {
+        "type": "object",
+        "required": [
+          "objective_id",
+          "attempt_id",
+          "outcome",
+          "status",
+          "grade",
+          "review_reason"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "objective_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attempt_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "run": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "enum": [
+              "done",
+              "review"
+            ]
+          },
+          "status": {
+            "enum": [
+              "done",
+              "review"
+            ]
+          },
+          "grade": {
+            "type": "object",
+            "required": [
+              "state",
+              "tier",
+              "detail",
+              "source"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "state": {
+                "enum": [
+                  "pass",
+                  "unmet",
+                  "ungraded",
+                  "missing",
+                  "invalid"
+                ]
+              },
+              "tier": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "done_check_grade": {
+            "type": "object",
+            "required": [
+              "state",
+              "tier",
+              "detail",
+              "source"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "state": {
+                "enum": [
+                  "pass",
+                  "unmet",
+                  "ungraded",
+                  "missing",
+                  "invalid"
+                ]
+              },
+              "tier": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "review_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "graded_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "replayed": {
+            "type": "boolean"
           }
         }
       },
@@ -7014,6 +7202,152 @@
             }
           }
         }
+      }
+    },
+    "/v1/leaders/{l}/objectives/{id}/attempts/{aid}/grade-interrupted": {
+      "post": {
+        "operationId": "gradeInterruptedAttempt",
+        "x-scopes": [
+          "write:<leader>"
+        ],
+        "summary": "Grade an interrupted attempt against the objective done check",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "l",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "aid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InterruptedGradeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterruptedGradeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing or revoked token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "wrong scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "stale entity version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "not implemented (serve skeleton)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "store unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Pre-resume grading of one interrupted (lost, failed or capped) attempt, keyed by objective and attempt. Reuses done-check grading semantics without requiring a successful run result and without settlement side effects beyond the single durable grade: a pass closes the objective done with check evidence; an unmet, unavailable or invalid check lands in review with an explicit review reason. Grading the same attempt again replays the stored grade (replayed=true) with no new evidence, no new attempt and no further status change. A superseded (non-latest) attempt is refused 409 not_latest_attempt; Dealer-linked objectives are graded from merge evidence alone, never from probes or a run result."
       }
     },
     "/v1/leaders/{l}/objectives/{id}/run-end": {

@@ -24,7 +24,7 @@ export const OBJECTIVE_OPS = new Set([
   'answerObjective', 'reportObjective', 'holdObjective', 'resumeObjective',
   'handoverObjective', 'acceptObjective', 'claimObjective', 'createAttempt',
   'acceptAttempt', 'uncertainAttempt', 'failAttempt', 'completeAttempt',
-  'reconcileAttempt', 'runEnd', 'recordObjective',
+  'reconcileAttempt', 'runEnd', 'recordObjective', 'gradeInterruptedAttempt',
 ]);
 
 const IF_MATCH_REQUIRED_OPS = new Set([

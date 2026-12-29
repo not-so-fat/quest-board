@@ -203,9 +203,13 @@ runtime/
   `failAttempt`, `completeAttempt`, `reconcileAttempt`, with the
   shared `preflightCommon` and claim-release primitives
   (`releaseRunClaims`, `releaseClaimsForAttempt`, `purgeClaims`)
-  exported for the settlement port. The remaining
-  `submitResult`, `runEnd`, `recordObjective`, `closeQuest`, and
-  all six routine operations are stubbed with the frozen 501 shape
+  exported for the settlement port. Settlement
+  (`submitResult`, `runEnd`, `recordObjective`, `closeQuest`, and
+  `gradeInterruptedAttempt` — pre-resume grading of one interrupted
+  attempt by objective + attempt id, reusing the done-check tiers
+  with exactly one durable grade per attempt) is implemented in
+  `settle.mjs` and shared by both modes. The six routine operations
+  are stubbed with the frozen 501 shape
   (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
   and listed in `STUB_OPERATIONS`. Fake mode implements the two
   objective writes above, stubs attempt operations, and stubs the

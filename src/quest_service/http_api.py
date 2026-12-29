@@ -35,7 +35,7 @@ OBJECTIVE_OPS = {
     "answerObjective", "reportObjective", "holdObjective", "resumeObjective",
     "handoverObjective", "acceptObjective", "claimObjective", "createAttempt",
     "acceptAttempt", "uncertainAttempt", "failAttempt", "completeAttempt",
-    "reconcileAttempt", "runEnd", "recordObjective",
+    "reconcileAttempt", "runEnd", "recordObjective", "gradeInterruptedAttempt",
 }
 ATTEMPT_STATE_BY_OP = {
     "acceptAttempt": "accepted", "uncertainAttempt": "uncertain",
@@ -451,6 +451,9 @@ class FakeHandlers:
     def recordObjective(self, ctx):
         return self.settle.recordObjective(ctx)
 
+    def gradeInterruptedAttempt(self, ctx):
+        return self.settle.gradeInterruptedAttempt(ctx)
+
     # results
     def submitResult(self, ctx):
         return self.settle.submitResult(ctx)
@@ -744,7 +747,8 @@ class QuestServer(ThreadingHTTPServer):
 
     def serve_handler(self, opid):
         # Settle owns run-end, including the signal consumed by the work view.
-        if opid in {"runEnd", "recordObjective", "submitResult", "getRunResult", "closeQuest"}:
+        if opid in {"runEnd", "recordObjective", "submitResult", "getRunResult", "closeQuest",
+                    "gradeInterruptedAttempt"}:
             return getattr(self.handlers.settle, opid)
         # NOT-1629: scheduled routines share one handler in both modes.
         if opid in {"createRoutine", "listRoutines", "pauseRoutine",

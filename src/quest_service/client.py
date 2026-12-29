@@ -267,6 +267,12 @@ class QuestClient:
 
     def record_objective(self, *a, **kw): return self.recordObjective(*a, **kw)
 
+    def gradeInterruptedAttempt(self, leader, objective_id, attempt_id, body=None, idempotency_key=None, expected_version=None, **kw):
+        return self._request("POST", f"{self._obj(leader, objective_id)}/attempts/{attempt_id}/grade-interrupted",
+                             self._body(body, kw), idempotency_key, expected_version)
+
+    def grade_interrupted_attempt(self, *a, **kw): return self.gradeInterruptedAttempt(*a, **kw)
+
     # -- results
     def submitResult(self, run, result, idempotency_key=None, expected_version=None):
         return self._request("POST", f"/v1/runs/{run}/result", result,
