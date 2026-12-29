@@ -25,6 +25,9 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Run test suite
         run: bash tests/run.sh
       - name: Build package
@@ -43,7 +46,25 @@ jobs:
             esac
           done
           test "$found" = 1
+      - name: Verify runtime package version matches the tag (NOT-1670)
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          runtime_version="$(node -p "require('./runtime/package.json').version")"
+          echo "tag=$GITHUB_REF_NAME runtime=$runtime_version"
+          test "$runtime_version" = "$tag_version"
+      - name: Tagged-install gate for the runtime release (NOT-1670)
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash tests/tagged-install.sh
+      - name: Pack runtime release tarball with SHA-256 digest (NOT-1670)
+        run: |
+          mkdir -p dist-runtime
+          npm pack ./runtime --pack-destination dist-runtime
+          cd dist-runtime
+          sha256sum *.tgz > "$(ls *.tgz).sha256"
+          ls -la
+          cat *.sha256
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* dist-runtime/* --title "$GITHUB_REF_NAME" --generate-notes
