@@ -75,6 +75,14 @@ function assertNoPythonDescendants(pid, label) {
   return desc;
 }
 
+
+function waitClose(child) {
+  return new Promise((resolvePromise) => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return resolvePromise();
+    child.once('close', resolvePromise);
+  });
+}
+
 test('vendored assets are byte-identical and launchers executable', () => {
   const pairs = [
     ['openapi/quest-service.openapi.json', 'openapi/quest-service.openapi.json'],
@@ -200,7 +208,7 @@ test('clean runtime tree: serve+fake+cli+restart+backup+tick+board, zero Python'
       assert.ok((body.goals ?? []).length > 0, 'fake board carries seeded goals');
       assertNoPythonDescendants(fake.pid, 'fake');
       fake.kill('SIGTERM');
-      await new Promise((r) => fake.once('close', r));
+      await waitClose(fake);
       fake = null;
     });
 
@@ -249,7 +257,7 @@ test('clean runtime tree: serve+fake+cli+restart+backup+tick+board, zero Python'
 
     await t.test('restart over the same store and backup round-trip', async () => {
       serve.kill('SIGTERM');
-      await new Promise((r) => serve.once('close', r));
+      await waitClose(serve);
       serve = null;
       await startServe(dbPath);
       const reread = await api('GET', '/v1/leaders/mara/objectives/mara/B1', undefined, 'bundle-read');
@@ -264,10 +272,10 @@ test('clean runtime tree: serve+fake+cli+restart+backup+tick+board, zero Python'
       assert.ok(Number.isInteger(parsed.revision));
 
       serve.kill('SIGTERM');
-      await new Promise((r) => serve.once('close', r));
+      await waitClose(serve);
       serve = null;
       board?.kill('SIGTERM');
-      await new Promise((r) => board.once('close', r));
+      await waitClose(board);
       board = null;
       await startServe(backupPath);
       const fromBackup = await api('GET', `/v1/leaders/mara/objectives/${createdViaCli.id}`, undefined, 'bundle-read');
