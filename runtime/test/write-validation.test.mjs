@@ -119,6 +119,94 @@ test('a stored invalid row does not break GET /work: omitted, named in diagnosti
   } finally { await svc.close(); }
 });
 
+test('stored invalid goal and quest rows do not break GET /board (serve)', async () => {
+  const { svc, repo } = await setup();
+  try {
+    repo.upsertQuest({
+      id: 'mara/G1/QBAD', leader: 'mara', goal_id: 'mara/G1', title: 123,
+      state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01',
+    });
+    repo.upsertGoal({
+      id: 'mara/G2', leader: 'mara', title: 456, state: 'active', why: 'w', priority: 1,
+    });
+
+    const res = await svc.request('GET', '/v1/leaders/mara/board', { token: WRITE });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const goalIds = res.body.goals.map((g) => g.id);
+    assert.ok(goalIds.includes('mara/G1'), 'valid goal still listed');
+    assert.ok(!goalIds.includes('mara/G2'), 'invalid goal omitted');
+    const g1 = res.body.goals.find((g) => g.id === 'mara/G1');
+    const questIds = (g1.quests ?? []).map((q) => q.id);
+    assert.ok(questIds.includes('mara/G1/Q1'), 'valid quest still listed');
+    assert.ok(!questIds.includes('mara/G1/QBAD'), 'invalid quest omitted');
+    assert.ok(
+      (res.body.diagnostics ?? []).some((d) => JSON.stringify(d).includes('mara/G1/QBAD')),
+      `diagnostics name the bad quest: ${JSON.stringify(res.body.diagnostics)}`,
+    );
+    assert.ok(
+      (res.body.diagnostics ?? []).some((d) => JSON.stringify(d).includes('mara/G2')),
+      `diagnostics name the bad goal: ${JSON.stringify(res.body.diagnostics)}`,
+    );
+  } finally { await svc.close(); }
+});
+
+test('stored invalid goal and quest rows do not break GET /board (fake)', async () => {
+  const svc = await startService({ mode: 'fake' });
+  const repo = svc.repo;
+  try {
+    repo.putToken({
+      id: 'tok-read', _secret: WRITE, leader: 'mara',
+      scopes: ['read:mara'], session: 'claude:s1', run: null, revoked: false,
+      version: 1, label: 'tok-read',
+    });
+    repo.upsertGoal({ id: 'mara/G1', leader: 'mara', title: 'Goal one', state: 'active', why: 'w', priority: 1 });
+    repo.upsertGoal({ id: 'mara/G2', leader: 'mara', title: 456, state: 'active', why: 'w', priority: 1 });
+    repo.upsertQuest({ id: 'mara/G1/Q1', leader: 'mara', goal_id: 'mara/G1', title: 'Quest one', state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01' });
+    repo.upsertQuest({ id: 'mara/G1/QBAD', leader: 'mara', goal_id: 'mara/G1', title: 123, state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01' });
+    repo.upsertObjective(fullObjective('mara/O1'));
+
+    const res = await svc.request('GET', '/v1/leaders/mara/board', { token: WRITE });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const goalIds = res.body.goals.map((g) => g.id);
+    assert.ok(goalIds.includes('mara/G1'), 'valid goal still listed');
+    assert.ok(!goalIds.includes('mara/G2'), 'invalid goal omitted');
+    const g1 = res.body.goals.find((g) => g.id === 'mara/G1');
+    const questIds = (g1.quests ?? []).map((q) => q.id);
+    assert.ok(questIds.includes('mara/G1/Q1'), 'valid quest still listed');
+    assert.ok(!questIds.includes('mara/G1/QBAD'), 'invalid quest omitted');
+    assert.ok(
+      (res.body.diagnostics ?? []).some((d) => JSON.stringify(d).includes('mara/G1/QBAD')),
+      `diagnostics name the bad quest: ${JSON.stringify(res.body.diagnostics)}`,
+    );
+    assert.ok(
+      (res.body.diagnostics ?? []).some((d) => JSON.stringify(d).includes('mara/G2')),
+      `diagnostics name the bad goal: ${JSON.stringify(res.body.diagnostics)}`,
+    );
+  } finally { await svc.close(); }
+});
+
+test('createAttempt with numeric claim keys is refused 422 and stores nothing', async () => {
+  const { svc, repo } = await setup();
+  try {
+    // A pre-existing objective carrying numeric keys: the automatic
+    // attempt path writes Claims that are not part of its Attempt
+    // response body, so response-only validation would commit them.
+    repo.upsertObjective(fullObjective('mara/OKEYS', 'mara', { keys: [123], action_class: 'internal' }));
+    const version = repo.getObjective('mara/OKEYS').version;
+    const res = await svc.request('POST', '/v1/leaders/mara/objectives/mara/OKEYS/attempts', {
+      body: {}, token: WRITE,
+      headers: { 'Idempotency-Key': 'att-numeric-key-1', 'If-Match': String(version) },
+    });
+    assert.equal(res.status, 422, JSON.stringify(res.body));
+    assert.equal(res.body.code, 'validation_failed');
+    assert.equal(repo.listAttempts('mara/OKEYS').length, 0, 'no attempt stored');
+    assert.equal(
+      repo.listClaims('mara').filter((c) => c.objective_id === 'mara/OKEYS').length, 0,
+      'no claim stored',
+    );
+  } finally { await svc.close(); }
+});
+
 test('unknown signal kind is refused 422 and stores nothing', async () => {
   const { svc, repo } = await setup();
   try {
