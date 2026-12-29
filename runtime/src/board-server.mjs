@@ -4,10 +4,13 @@
 // Two snapshot sources, exactly one per server:
 // - live: questUrl + leader -- every page request performs one
 //   scoped GET /v1/leaders/<leader>/board against the quest
-//   service. Nothing is cached and no fallback copy is kept, so
+//   service. Nothing stale is served and no fallback copy is kept, so
 //   the first load after a service commit already shows it, and
 //   an unavailable service answers an explicit 502 instead of a
-//   stale page. No subprocess runs in live GETs.
+//   stale page. The fetch carries If-None-Match with the last 200's
+//   ETag; only a 304 for that revision reuses its parsed board, so
+//   the page is still exactly the service's current revision. No
+//   subprocess runs in live GETs.
 // - pre-cutover (legacy, isolated): snapshotCmd -- a command (no
 //   shell) whose stdout is the snapshot document, run on every
 //   page request.
@@ -44,7 +47,11 @@ export const ASSETS = {
   'board.css': 'text/css; charset=utf-8',
   'board.js': 'text/javascript; charset=utf-8',
   'favicon.svg': 'image/svg+xml; charset=utf-8',
+  'barlow-condensed-medium.ttf': 'font/ttf',
 };
+// The font never changes between releases; styles and script
+// revalidate so a deploy shows at once.
+const ASSET_CACHE = { 'barlow-condensed-medium.ttf': 'public, max-age=86400' };
 
 const here = dirname(fileURLToPath(import.meta.url));
 // Journal assets ship with the Node runtime (runtime/assets/).
@@ -149,9 +156,18 @@ export function createBoardServer({
 } = {}) {
   validateBoardServerOptions({ snapshotCmd, questUrl, leader, questTimeout });
 
+  // Last 200 board, reused only when the service answers 304 for
+  // its revision (see fetchBoardSnapshot), plus its rendered page.
+  const revalidate = { etag: '', snapshot: null };
+  let rendered = { snapshot: null, html: '' };
+  const pageFor = (snapshot) => {
+    if (rendered.snapshot !== snapshot) rendered = { snapshot, html: renderPage(snapshot) };
+    return rendered.html;
+  };
+
   async function loadSnapshot() {
     if (questUrl) {
-      return fetchBoardSnapshot(questUrl, leader, { token: questToken, timeout: questTimeout });
+      return fetchBoardSnapshot(questUrl, leader, { token: questToken, timeout: questTimeout, revalidate });
     }
     return runSnapshotCmd(snapshotCmd);
   }
@@ -182,7 +198,7 @@ export function createBoardServer({
           if (name in ASSETS) {
             try {
               const data = readFileSync(resolve(assetsDir, name));
-              send(200, data, ASSETS[name]);
+              send(200, data, ASSETS[name], { 'Cache-Control': ASSET_CACHE[name] || 'no-cache' });
             } catch {
               send(404, 'not found');
             }
@@ -210,7 +226,7 @@ export function createBoardServer({
           if (path === '/snapshot.json') {
             send(200, pyJsonDumps(snapshot), 'application/json', headers);
           } else {
-            send(200, renderPage(snapshot), 'text/html; charset=utf-8', headers);
+            send(200, pageFor(snapshot), 'text/html; charset=utf-8', headers);
           }
           return;
         }

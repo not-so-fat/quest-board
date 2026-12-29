@@ -256,7 +256,15 @@ function quoteLeader(leader) {
 // timeout, non-200 answer, malformed JSON, or malformed/partial
 // board raises SnapshotError -- the caller answers an explicit
 // unavailable instead of an empty or stale page.
-export async function fetchBoardSnapshot(questUrl, leader, { token = null, timeout = 5, fetchImpl = fetch } = {}) {
+// `revalidate` (optional, mutable { etag, snapshot }): send the last
+// 200's ETag as If-None-Match and, only when the service answers
+// 304 for that same revision, return that load's validated
+// snapshot. The service confirmed it is current, so this is never a
+// stale copy: every call still makes the one scoped fetch, and any
+// failure still raises. A 200 replaces the entry.
+export async function fetchBoardSnapshot(questUrl, leader, {
+  token = null, timeout = 5, fetchImpl = fetch, revalidate = null,
+} = {}) {
   if (!questUrl) {
     throw new SnapshotError('quest URL is empty');
   }
@@ -270,6 +278,8 @@ export async function fetchBoardSnapshot(questUrl, leader, { token = null, timeo
   const url = String(questUrl).replace(/\/+$/, '') + path;
   const headers = { Accept: 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
+  const known = revalidate && revalidate.etag && revalidate.snapshot ? revalidate.etag : '';
+  if (known) headers['If-None-Match'] = known;
   let resp;
   try {
     resp = await fetchImpl(url, {
@@ -291,6 +301,10 @@ export async function fetchBoardSnapshot(questUrl, leader, { token = null, timeo
   // a real fetch redirect:'error' already throws above, and this
   // guards injected/alternate fetch implementations that report
   // the followed redirect on the response instead.
+  const etagOf = (r) => (r && r.headers && typeof r.headers.get === 'function' ? r.headers.get('etag') || '' : '');
+  if (known && resp.status === 304 && resp.redirected !== true && etagOf(resp) === known) {
+    return revalidate.snapshot;
+  }
   if (resp.status !== 200 || resp.redirected === true) {
     let detail = resp.redirected === true ? ': redirect followed' : '';
     try {
@@ -328,7 +342,12 @@ export async function fetchBoardSnapshot(questUrl, leader, { token = null, timeo
   } catch (exc) {
     throw new SnapshotError(`quest service board did not print JSON: ${exc?.message ?? exc}`);
   }
-  return validateSnapshot(adaptBoard(data));
+  const snapshot = validateSnapshot(adaptBoard(data));
+  if (revalidate) {
+    revalidate.etag = etagOf(resp);
+    revalidate.snapshot = revalidate.etag ? snapshot : null;
+  }
+  return snapshot;
 }
 
 // POSIX shlex.split(): whitespace separates, single quotes are
