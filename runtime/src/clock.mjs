@@ -62,6 +62,20 @@ const TZ_SUFFIX_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
 // the date (e.g. "2026-12-01-not-a-timestamp") is unparseable and
 // yields no date, so callers treat the update as unknown.
 const NAIVE_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
+// Leading calendar date (and time, when present) of a zoned
+// timestamp. Date.parse normalizes an impossible calendar date
+// (2026-02-30 -> March 2, 2026-04-31 -> May 1) instead of failing,
+// so the date components must be validated before the parse.
+const ZONED_PREFIX_RE = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/i;
+
+function isValidCalendarDate(year, month, day) {
+  // setUTCFullYear (not Date.UTC) so years 0-99 are taken literally.
+  const d = new Date(0);
+  d.setUTCFullYear(year, month - 1, day);
+  return d.getUTCFullYear() === year
+    && d.getUTCMonth() === month - 1
+    && d.getUTCDate() === day;
+}
 
 export function ptDateOfTimestamp(value) {
   if (value == null) return null;
@@ -76,12 +90,8 @@ export function ptDateOfTimestamp(value) {
   if (text.endsWith(' PT')) text = text.slice(0, -3).trim();
   const dateOnly = DATE_ONLY_RE.exec(text);
   if (dateOnly) {
-    const ms = Date.parse(`${text}T00:00:00Z`);
-    if (Number.isNaN(ms)) return null;
-    const d = new Date(ms);
-    const valid = d.getUTCFullYear() === Number(dateOnly[1])
-      && d.getUTCMonth() === Number(dateOnly[2]) - 1
-      && d.getUTCDate() === Number(dateOnly[3]);
+    const valid = isValidCalendarDate(
+      Number(dateOnly[1]), Number(dateOnly[2]), Number(dateOnly[3]));
     return valid ? text : null;
   }
   const zoned = text.replace(/^(\d{4}-\d{2}-\d{2})[ ]/, '$1T');
@@ -96,6 +106,19 @@ export function ptDateOfTimestamp(value) {
     const second = naive[6] === undefined ? 0 : Number(naive[6]);
     if (hour > 23 || minute > 59 || second > 59) return null;
     return ptDateOfTimestamp(zoned.slice(0, 10));
+  }
+  const zonedPrefix = ZONED_PREFIX_RE.exec(zoned);
+  if (zonedPrefix) {
+    if (!isValidCalendarDate(
+      Number(zonedPrefix[1]), Number(zonedPrefix[2]), Number(zonedPrefix[3]))) {
+      return null;
+    }
+    if (zonedPrefix[4] !== undefined) {
+      const hour = Number(zonedPrefix[4]);
+      const minute = Number(zonedPrefix[5]);
+      const second = zonedPrefix[6] === undefined ? 0 : Number(zonedPrefix[6]);
+      if (hour > 23 || minute > 59 || second > 59) return null;
+    }
   }
   const ms = Date.parse(zoned);
   return Number.isNaN(ms) ? null : todayPT(new Date(ms));
