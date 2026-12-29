@@ -28,7 +28,7 @@
     "fixtures/"
   ],
   "scripts": {
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test",
     "test:browser": "node scripts/browser-perf.mjs --target serve --out browser-timings-serve.json --screenshot browser-board-serve.png && node scripts/browser-perf.mjs --target fake --out browser-timings-fake.json --screenshot browser-board-fake.png"
   }
 }
