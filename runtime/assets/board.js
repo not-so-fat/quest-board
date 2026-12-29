@@ -66,7 +66,14 @@ function show(q,focus){
    let form=null
    a.className='ask';a.title=t.label+' — '+t.ask;a.textContent=short
    a.setAttribute('aria-expanded','false')
-   a.onclick=()=>{let expand=a.getAttribute('aria-expanded')==='false';a.setAttribute('aria-expanded',expand);a.textContent=expand?t.label+' — '+t.ask:short;if(expand)form=answerBox(q,t,row);else{form?.remove();form=null}}
+   a.onclick=()=>{let expand=a.getAttribute('aria-expanded')==='false';a.setAttribute('aria-expanded',expand);
+    if(expand){
+     const label=document.createElement('span')
+     label.textContent=t.label
+     a.replaceChildren(label,' — '+t.ask)
+     form=answerBox(q,t,row)
+    }else{a.textContent=short;form?.remove();form=null}
+   }
    row.append(a)
   }else{const label=document.createElement('span');label.className='label';label.title=t.label;label.textContent=t.label;row.append(label)}
   const worker=document.createElement('span')

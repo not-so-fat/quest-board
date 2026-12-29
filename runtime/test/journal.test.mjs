@@ -65,7 +65,7 @@ function journalBoard(answer = 'Use the matte finish') {
         ],
         objectives: [
           { id: `${LEADER}/O1`, title: 'Running objective (NOT-42, rrun-0123abcd)', detail: 'Bench only', status: 'active', waiting_on: 'run', signal_state: 'running', quest: `${LEADER}/G1/Qnew`, session: 'claude:s1', ask: null, client: 'codex', revision: 50 },
-          { id: `${LEADER}/O2`, title: 'Planned objective', label: 'Plan the bench', status: 'active', waiting_on: 'none', signal_state: 'unknown', quest: `${LEADER}/G1/Qnew`, session: 'claude:s2', ask: null, revision: 51 },
+          { id: `${LEADER}/O2`, title: 'Planned objective', label: 'iOS bench plan', status: 'active', waiting_on: 'none', signal_state: 'unknown', quest: `${LEADER}/G1/Qnew`, session: 'claude:s2', ask: null, revision: 51 },
           { id: `${LEADER}/O4`, title: 'Needs reply one', status: 'waiting', waiting_on: 'owner', signal_state: 'unknown', quest: `${LEADER}/G1/Qold`, ask: 'Approve the first thing?', session: 'claude:s1' },
           { id: `${LEADER}/O5`, title: 'Needs reply two', status: 'waiting', waiting_on: 'owner', signal_state: 'unknown', quest: `${LEADER}/G1/Qold`, ask: 'Approve the second thing?' },
           { id: `${LEADER}/O6`, title: 'Needs reply three', status: 'waiting', waiting_on: 'owner', signal_state: 'unknown', quest: `${LEADER}/G1/Qnew`, ask: 'Approve the third thing?' },
@@ -132,7 +132,7 @@ test('journal model: goals, quest order, marks, workers, done cap, misc', () => 
   assert.deepEqual(rows.slice(0, 4), [
     ['Needs reply three', '!', 'You'],
     ['Running objective', 'live', 'Codex'],
-    ['Plan the bench', 'planned', 'Claude'],
+    ['iOS bench plan', 'planned', 'Claude'],
     ['Owner wait without ask', '-', 'Claude'],
   ]);
   const done = qnew.tasks.filter((t) => t.done);

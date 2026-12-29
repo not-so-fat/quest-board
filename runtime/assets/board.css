@@ -32,6 +32,7 @@ h1,h2{font-weight:400;font-size:clamp(25px,2.1vw,33px);display:flex;align-items:
 .rule{flex:1;max-width:190px;height:4px;border-block:1px solid var(--line);position:relative;min-width:20px}
 .rule svg{position:absolute;right:0;width:45px;top:50%;transform:translateY(-50%);stroke:#b0b3b2;stroke-width:1.7;fill:#0b0e10}
 .rule:last-child{transform:rotate(180deg)}
+#page p,.task .label,.task .ask span{text-transform:none}
 p{font-size:clamp(19px,1.52vw,24px);line-height:1.35;margin:24px 0 32px;color:#d4d5d3;letter-spacing:.25px}
 h2{font-size:clamp(23px,1.85vw,30px);margin-bottom:17px}
 h2 .rule svg{width:29px}
