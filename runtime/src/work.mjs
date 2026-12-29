@@ -421,6 +421,11 @@ class WorkCtx {
   }
 
   depReasons(obj) {
+    // Recursive completion check (NOT-1664): every reachable
+    // descendant — not only direct depends_on edges — must exist,
+    // be done (never canceled) and carry evidence. A done parent
+    // whose own done child lacks evidence therefore still blocks,
+    // as do missing, unfinished, canceled and cyclic descendants.
     const reasons = [];
     const visiting = [];
     const seen = new Set();
@@ -433,19 +438,17 @@ class WorkCtx {
       seen.add(nodeId);
       visiting.push(nodeId);
       const node = this.byId.get(nodeId);
-      if (node) {
+      if (!node) {
+        reasons.push(`depends_on ${nodeId} missing`);
+      } else {
+        if (node.status === 'canceled') reasons.push(`depends_on ${nodeId} invalid (canceled)`);
+        else if (node.status !== 'done') reasons.push(`depends_on ${nodeId} not done`);
+        else if (!this.evidenceIds.has(nodeId)) reasons.push(`depends_on ${nodeId} done without evidence`);
         for (const dep of node.depends_on ?? []) visit(dep);
       }
       visiting.pop();
     };
     for (const dep of obj.depends_on ?? []) visit(dep);
-    for (const depId of obj.depends_on ?? []) {
-      const dep = this.byId.get(depId);
-      if (!dep) reasons.push(`depends_on ${depId} missing`);
-      else if (dep.status === 'canceled') reasons.push(`depends_on ${depId} invalid (canceled)`);
-      else if (dep.status !== 'done') reasons.push(`depends_on ${depId} not done`);
-      else if (!this.evidenceIds.has(depId)) reasons.push(`depends_on ${depId} done without evidence`);
-    }
     return [...new Set(reasons)];
   }
 
@@ -587,6 +590,17 @@ function evaluate(ectx, obj, focus) {
       block('not_auto_startable', `status ${status} is not a fresh start`);
     }
     if (isWaiting && !dueHandle) block('not_auto_startable', `waiting_on: ${waitingOn}`);
+    // NOT-1664: a stored waiting_on 'none' carrying the implicit
+    // marker (extra.waiting_on_implicit) is imported, not authored:
+    // it does not establish that nobody is waited on, so fresh work
+    // fails closed at every tier. Clearing the marker (explicit
+    // none) restores eligibility. Review returns keep their
+    // bypass above, preserving return handling.
+    const extra0 = obj.extra ?? {};
+    if (waitingOn != null && String(waitingOn).trim().toLowerCase() === 'none'
+      && extra0.waiting_on_implicit === true) {
+      block('not_auto_startable', 'waiting_on: none (implicit)');
+    }
   }
 
   const extra = obj.extra ?? {};
