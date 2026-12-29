@@ -35,8 +35,8 @@ async function setup() {
     repo.putToken({ id, _secret: secret, leader, scopes, session, run: null, revoked: false, version: 1, label: id });
   tok('tok-admin', ADMIN, null, ['admin']);
   tok('tok-write', WRITE, 'mara', ['write:mara', 'read:mara'], 'claude:s1');
-  repo.upsertGoal({ id: 'mara/G1', leader: 'mara', title: 'Goal one', state: 'active', why: 'w', priority: 1 });
-  repo.upsertQuest({ id: 'mara/G1/Q1', leader: 'mara', goal_id: 'mara/G1', title: 'Quest one', state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01' });
+  repo.upsertGoal({ id: 'mara/G1', leader: 'mara', title: 'Goal one', state: 'active', why: 'w', priority: 1, version: 1 });
+  repo.upsertQuest({ id: 'mara/G1/Q1', leader: 'mara', goal_id: 'mara/G1', title: 'Quest one', state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01', version: 1 });
   repo.upsertObjective(fullObjective('mara/O1'));
   let k = 0;
   const update = (body) => {
@@ -122,12 +122,21 @@ test('a stored invalid row does not break GET /work: omitted, named in diagnosti
 test('stored invalid goal and quest rows do not break GET /board (serve)', async () => {
   const { svc, repo } = await setup();
   try {
+    // QBAD carries a valid string title: the only schema failure is
+    // its id pattern, which the final Board response validates
+    // nested quests against in full — including it would 503.
     repo.upsertQuest({
-      id: 'mara/G1/QBAD', leader: 'mara', goal_id: 'mara/G1', title: 123,
-      state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01',
+      id: 'mara/G1/QBAD', leader: 'mara', goal_id: 'mara/G1', title: 'Bad-schema quest',
+      state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01', version: 1,
     });
     repo.upsertGoal({
-      id: 'mara/G2', leader: 'mara', title: 456, state: 'active', why: 'w', priority: 1,
+      id: 'mara/G2', leader: 'mara', title: 456, state: 'active', why: 'w', priority: 1, version: 1,
+    });
+    // A bogus stored state fails Goal but the serve BoardGoal
+    // projection drops the state entirely, so BoardGoal alone
+    // would keep this goal on the board undiagnosed.
+    repo.upsertGoal({
+      id: 'mara/G3', leader: 'mara', title: 'Bogus state goal', state: 'bogus', version: 1,
     });
 
     const res = await svc.request('GET', '/v1/leaders/mara/board', { token: WRITE });
@@ -135,6 +144,7 @@ test('stored invalid goal and quest rows do not break GET /board (serve)', async
     const goalIds = res.body.goals.map((g) => g.id);
     assert.ok(goalIds.includes('mara/G1'), 'valid goal still listed');
     assert.ok(!goalIds.includes('mara/G2'), 'invalid goal omitted');
+    assert.ok(!goalIds.includes('mara/G3'), 'bogus-state goal omitted');
     const g1 = res.body.goals.find((g) => g.id === 'mara/G1');
     const questIds = (g1.quests ?? []).map((q) => q.id);
     assert.ok(questIds.includes('mara/G1/Q1'), 'valid quest still listed');
@@ -146,6 +156,10 @@ test('stored invalid goal and quest rows do not break GET /board (serve)', async
     assert.ok(
       (res.body.diagnostics ?? []).some((d) => JSON.stringify(d).includes('mara/G2')),
       `diagnostics name the bad goal: ${JSON.stringify(res.body.diagnostics)}`,
+    );
+    assert.ok(
+      (res.body.diagnostics ?? []).some((d) => JSON.stringify(d).includes('mara/G3')),
+      `diagnostics name the bogus-state goal: ${JSON.stringify(res.body.diagnostics)}`,
     );
   } finally { await svc.close(); }
 });
@@ -159,10 +173,11 @@ test('stored invalid goal and quest rows do not break GET /board (fake)', async 
       scopes: ['read:mara'], session: 'claude:s1', run: null, revoked: false,
       version: 1, label: 'tok-read',
     });
-    repo.upsertGoal({ id: 'mara/G1', leader: 'mara', title: 'Goal one', state: 'active', why: 'w', priority: 1 });
-    repo.upsertGoal({ id: 'mara/G2', leader: 'mara', title: 456, state: 'active', why: 'w', priority: 1 });
-    repo.upsertQuest({ id: 'mara/G1/Q1', leader: 'mara', goal_id: 'mara/G1', title: 'Quest one', state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01' });
-    repo.upsertQuest({ id: 'mara/G1/QBAD', leader: 'mara', goal_id: 'mara/G1', title: 123, state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01' });
+    repo.upsertGoal({ id: 'mara/G1', leader: 'mara', title: 'Goal one', state: 'active', why: 'w', priority: 1, version: 1 });
+    repo.upsertGoal({ id: 'mara/G2', leader: 'mara', title: 456, state: 'active', why: 'w', priority: 1, version: 1 });
+    repo.upsertGoal({ id: 'mara/G3', leader: 'mara', title: 'Bogus state goal', state: 'bogus', version: 1 });
+    repo.upsertQuest({ id: 'mara/G1/Q1', leader: 'mara', goal_id: 'mara/G1', title: 'Quest one', state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01', version: 1 });
+    repo.upsertQuest({ id: 'mara/G1/QBAD', leader: 'mara', goal_id: 'mara/G1', title: 'Bad-schema quest', state: 'active', summary: 's', done_when: 'dw', by: '2026-02-01', version: 1 });
     repo.upsertObjective(fullObjective('mara/O1'));
 
     const res = await svc.request('GET', '/v1/leaders/mara/board', { token: WRITE });
@@ -170,6 +185,7 @@ test('stored invalid goal and quest rows do not break GET /board (fake)', async 
     const goalIds = res.body.goals.map((g) => g.id);
     assert.ok(goalIds.includes('mara/G1'), 'valid goal still listed');
     assert.ok(!goalIds.includes('mara/G2'), 'invalid goal omitted');
+    assert.ok(!goalIds.includes('mara/G3'), 'bogus-state goal omitted');
     const g1 = res.body.goals.find((g) => g.id === 'mara/G1');
     const questIds = (g1.quests ?? []).map((q) => q.id);
     assert.ok(questIds.includes('mara/G1/Q1'), 'valid quest still listed');
@@ -181,6 +197,10 @@ test('stored invalid goal and quest rows do not break GET /board (fake)', async 
     assert.ok(
       (res.body.diagnostics ?? []).some((d) => JSON.stringify(d).includes('mara/G2')),
       `diagnostics name the bad goal: ${JSON.stringify(res.body.diagnostics)}`,
+    );
+    assert.ok(
+      (res.body.diagnostics ?? []).some((d) => JSON.stringify(d).includes('mara/G3')),
+      `diagnostics name the bogus-state goal: ${JSON.stringify(res.body.diagnostics)}`,
     );
   } finally { await svc.close(); }
 });
@@ -228,5 +248,67 @@ test('unknown signal kind is refused 422 and stores nothing', async () => {
     });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     assert.equal(ok.body.kind, 'run');
+  } finally { await svc.close(); }
+});
+
+test('activateImport with a schema-invalid objective is refused 422 and stores nothing', async () => {
+  const { svc, repo } = await setup();
+  try {
+    const manifestFor = (reported) => ({
+      leaders: {
+        mara: {
+          goals: [{ id: 'mara/G9', title: 'Imported goal', state: 'active' }],
+          quests: [{ id: 'mara/G9/Q1', leader: 'mara', goal_id: 'mara/G9', title: 'Imported quest', state: 'active' }],
+          objectives: [{
+            id: 'mara/OIMP', leader: 'mara', title: 'Imported objective',
+            owner: 'leader:mara', goal_id: 'mara/G9', quest: 'mara/G9/Q1', reported,
+          }],
+        },
+      },
+    });
+    // Staging does not schema-check `reported`, so the poison row
+    // stages cleanly; activation must refuse it before commit.
+    const created = await svc.request('POST', '/v1/imports', {
+      body: { leader: 'mara', payload: manifestFor('true') },
+      token: ADMIN,
+      headers: { 'Idempotency-Key': 'imp-poison-create-1' },
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.deepEqual(created.body.extra.invalid_ids, []);
+
+    const res = await svc.request('POST', `/v1/imports/${created.body.id}/activate`, {
+      body: {}, token: ADMIN,
+      headers: {
+        'Idempotency-Key': 'imp-poison-activate-1',
+        'If-Match': String(created.body.version),
+      },
+    });
+    assert.equal(res.status, 422, JSON.stringify(res.body));
+    assert.equal(res.body.code, 'validation_failed');
+    assert.equal(res.body.field, '/reported');
+    assert.equal(repo.getObjective('mara/OIMP'), null, 'poison objective was not stored');
+    assert.equal(repo.getGoal('mara/G9'), null, 'activation rolled back as a whole');
+    assert.equal(repo.getQuest('mara/G9/Q1'), null, 'activation rolled back as a whole');
+    const impAfter = repo.getImport(created.body.id);
+    assert.equal(impAfter.state, 'draft', 'import stays draft after refused activation');
+    assert.equal(impAfter.version, created.body.version, 'import version unchanged');
+
+    // The same manifest with a schema-valid `reported` activates.
+    const okCreated = await svc.request('POST', '/v1/imports', {
+      body: { leader: 'mara', payload: manifestFor(true) },
+      token: ADMIN,
+      headers: { 'Idempotency-Key': 'imp-poison-create-2' },
+    });
+    assert.equal(okCreated.status, 201, JSON.stringify(okCreated.body));
+    const ok = await svc.request('POST', `/v1/imports/${okCreated.body.id}/activate`, {
+      body: {}, token: ADMIN,
+      headers: {
+        'Idempotency-Key': 'imp-poison-activate-2',
+        'If-Match': String(okCreated.body.version),
+      },
+    });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.state, 'active');
+    assert.equal(repo.getObjective('mara/OIMP')?.reported, true);
   } finally { await svc.close(); }
 });

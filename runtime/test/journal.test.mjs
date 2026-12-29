@@ -188,8 +188,11 @@ test('journal: live /board projection orders quests by activity and carries sess
     color: '#b3261e', version: 1, extra: {},
   });
   // Board order puts the older quest first; latest activity (the
-  // 2026-01-20 answer event on Qnew's objective) must reorder them.
-  for (const [id, title] of [['Qold', 'Older quest work'], ['Qnew', 'Latest quest work']]) {
+  // 2026-01-20 answer event on Q2's objective) must reorder them.
+  // Quest ids use the numeric form the Quest schema requires — a
+  // non-numeric suffix would be omitted from the board with a
+  // diagnostic instead of rendered (NOT-1709).
+  for (const [id, title] of [['Q1', 'Older quest work'], ['Q2', 'Latest quest work']]) {
     repo.upsertQuest({
       id: `mara/G1/${id}`, leader: 'mara', goal_id: 'mara/G1', title,
       summary: null, state: 'active', done_when: null, by: null, done: null,
@@ -207,8 +210,8 @@ test('journal: live /board projection orders quests by activity and carries sess
     routine_id: null, routine_firing_id: null, form: 'new', version: 1,
     extra: {}, ...over,
   });
-  repo.upsertObjective(objective('mara/Oold', 'mara/G1/Qold', { asked_at: '2026-01-10T09:00:00-08:00' }));
-  repo.upsertObjective(objective('mara/Onew', 'mara/G1/Qnew'));
+  repo.upsertObjective(objective('mara/Oold', 'mara/G1/Q1', { asked_at: '2026-01-10T09:00:00-08:00' }));
+  repo.upsertObjective(objective('mara/Onew', 'mara/G1/Q2'));
   repo.putObjectiveEvent({
     id: 'mara/Onew/A1', objective_id: 'mara/Onew', leader: 'mara', kind: 'answer',
     body: 'Use the matte finish', at: '2026-01-20T09:00:00-08:00', extra: { date: '2026-01-20' },
