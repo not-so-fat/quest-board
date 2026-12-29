@@ -12,12 +12,8 @@
 // and admission and attempt transitions (NOT-1656) are implemented
 // from attempt.mjs (work.py ServeHandlers); fake mode keeps the
 // attempt operations stubbed, matching the frozen boundary's mode
-// split. Scheduled routines (NOT-1658) are implemented in
-// routines.mjs and shared by both modes, as in Python
-// (FakeHandlers.routine_handlers serves both). Settlement
-// (submitResult/runEnd/record/closeQuest) remains explicit 501
-// stubs (STUB_OPERATIONS) in serve mode, never silently missing.
-// Serve imports use staged activation
+// split. Both modes share settlement (settle.mjs, NOT-1657) and
+// scheduled routines (routines.mjs, NOT-1658). Serve imports use staged activation
 // (NOT-1654) and both modes share token creation and revocation.
 // Serve mode additionally enforces the ServiceHandlers scoped rules
 // for goals, quests and focus (leader ownership of the named goal /
@@ -37,6 +33,9 @@ import { randomBytes } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 import { createAttemptHandlers } from './attempt.mjs';
 import { ROUTINE_OPERATIONS, createRoutineHandlers } from './routines.mjs';
+import {
+  createSettleHandlers, questCloseRows, validateMergedCheck,
+} from './settle.mjs';
 import { notImplementedHandler } from './registry.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
 import { SERVE_LIFECYCLE_OPERATIONS, createServeLifecycleHandlers, readable, restoreIntLexemes } from './lifecycle.mjs';
@@ -76,11 +75,8 @@ export const ATTEMPT_OPERATIONS = Object.freeze([
   'failAttempt', 'reconcileAttempt', 'uncertainAttempt',
 ]);
 
-// Remaining serve-mode stubs after NOT-1653 (objective lifecycle),
-// NOT-1656 (attempts) and NOT-1658 (routines): settlement stays 501.
-export const STUB_OPERATIONS = Object.freeze([
-  'closeQuest', 'recordObjective', 'runEnd', 'submitResult',
-]);
+// All serve operations are implemented. Keep the exported list for callers.
+export const STUB_OPERATIONS = Object.freeze([]);
 
 // Scheduled routines are implemented in both modes (NOT-1658:
 // routines.mjs, shared like Python's FakeHandlers.routine_handlers).
@@ -88,7 +84,7 @@ export { ROUTINE_OPERATIONS };
 
 // In fake mode createObjective/updateObjective are implemented
 // (FakeHandlers ports) and the other eight lifecycle operations stay
-// stubs, as do the serve stubs above.
+// stubs.
 export const FAKE_IMPLEMENTED_OBJECTIVE_OPS = Object.freeze([
   'createObjective', 'updateObjective',
 ]);
@@ -121,35 +117,10 @@ function objectiveOr404(repo, oid) {
   return obj;
 }
 
-// Port of quest_close_rows in settle.py: active quests ready to
-// close because they have no open objectives, only stale ones, or
-// only verification left. Never done quests or misc.
-export function questCloseRows(repo, leader, today = '') {
-  const isStale = (obj) => Boolean(
-    today && obj.check_by && String(obj.check_by) < String(today),
-  );
-  const rows = [];
-  const objectives = repo.listObjectives(leader);
-  for (const quest of repo.listQuests(leader)) {
-    const qid = quest.id;
-    if (!qid || qid === 'misc' || quest.state !== 'active') continue;
-    const inQuest = objectives.filter((o) => o.quest === qid);
-    const open = inQuest.filter((o) => !['done', 'canceled'].includes(o.status));
-    let reason;
-    if (open.length === 0) reason = 'no_open';
-    else if (open.every(isStale)) reason = 'stale';
-    else if (open.every((o) => o.status === 'review')) reason = 'verification';
-    else continue;
-    rows.push({
-      id: qid, quest_id: qid, quest: qid, leader,
-      state: quest.state ?? null, reason,
-      done_when: quest.done_when ?? null,
-      objective_ids: inQuest.map((o) => o.id),
-      open_objective_ids: open.map((o) => o.id),
-    });
-  }
-  return rows;
-}
+// questCloseRows is the settle.py port in settle.mjs (NOT-1657),
+// re-exported here for existing callers; serve getWork reads the
+// snapshot variant in work.mjs over the same rules.
+export { questCloseRows };
 
 // An extra named "__proto__" must never invoke the inherited setter.
 function setExtra(extra, key, value) {
@@ -196,24 +167,10 @@ function requireOwnerQuote(body) {
   return [b.owner_quote, b.source];
 }
 
-const REF_RE = /([A-Z][A-Z0-9]{1,9}-\d+|#\d+|https?:\/\/\S+)/;
-
-function hasNamedLink(text, dealerIssue = null) {
-  if (dealerIssue) return true;
-  const t = String(text ?? '');
-  if (REF_RE.test(t)) return true;
-  return /\b(pull request|PR|dealer)\b/i.test(t) && /[A-Za-z0-9]/.test(t);
-}
-
-function validateMergedCheck(record) {
-  if (['done', 'canceled'].includes(record?.status)) return;
-  if (record?.done_tier !== 'merged') return;
-  if (record?.dealer_issue) return;
-  if (!hasNamedLink(record?.done_check)) {
-    throw new ApiError(422, 'merged_check_unresolvable',
-      'done_check for a merged-tier objective must name a ticket, pull request or Dealer link', 'done_check');
-  }
-}
+// validateMergedCheck is the settle.py merged-tier check in
+// settle.mjs (NOT-1657), imported above and used by the fake-mode
+// updateObjective port below; serve updateObjective enforces the
+// lifecycle merged-objective validation (service.py).
 
 export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) {
   if (!['fake', 'serve'].includes(mode)) {
@@ -876,6 +833,11 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
   // internal to routines.mjs and the serve ticker hook).
   const routineHandlers = createRoutineHandlers(repo, clock);
   for (const opid of ROUTINE_OPERATIONS) handlers[opid] = routineHandlers[opid];
+  // Settlement is shared by both modes (Python parity: the fake
+  // delegates to the settle handlers; serve dispatches to them
+  // first). This also replaces the local getRunResult port above
+  // with the settle.mjs original they both came from.
+  Object.assign(handlers, createSettleHandlers(repo, clock));
   if (serve) {
     // NOT-1653: serve lifecycle handlers replace the fake create/
     // update ports and the eight fake-stubbed lifecycle operations.

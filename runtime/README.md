@@ -13,10 +13,8 @@ from NOT-1650), NOT-1656 ports admission/attempt transitions
 fire, due tick and the serve `--routine-tick-interval` hook, all
 firing ordinary objectives through the shared
 `insertRoutineObjective` creator, with no Tack/hosted connection).
-Settlement is **not** ported here; its operations are registered
-explicitly as `501 not_implemented` stubs (`STUB_OPERATIONS`) so
-the boundary stays complete and enumerable and each later port
-ticket removes exactly its stubs. Goal → Quest → Objective → run
+Settlement is shared by both modes (NOT-1657, `settle.mjs`).
+Goal → Quest → Objective → run
 remains service-owned (see `openapi/quest-service.openapi.json`).
 
 Independent of the root npm wrapper (NOT-1645): nothing here reads
@@ -228,11 +226,8 @@ runtime/
   `insertRoutineObjective` creator and commits the ordinary
   form=routine objective (`wake: true`), its instruction evidence,
   the firing-ledger row, the routine stamp and the one
-  `routine.fired` wake event atomically. The remaining
-  `submitResult`, `runEnd`, `recordObjective` and `closeQuest` are
-  stubbed with the frozen 501 shape
-  (`{code: not_implemented, message: "<op> is not implemented yet", field: null}`)
-  and listed in `STUB_OPERATIONS`. Fake mode implements the two
+  `routine.fired` wake event atomically.
+  Fake mode implements the two
   objective writes above, stubs attempt operations, and stubs the
   lifecycle operations except its two objective writes.
   Fake-mode `getWork` is the FakeHandlers projection plus
