@@ -11,7 +11,7 @@ const ptFormatter = new Intl.DateTimeFormat('en-US', {
 
 // Offset of America/Los_Angeles at an instant, formatted like
 // Python's isoformat() for an aware datetime: 2026-01-15T12:00:00-08:00
-function formatPT(date) {
+export function formatPT(date) {
   const parts = {};
   for (const p of ptFormatter.formatToParts(date)) parts[p.type] = p.value;
   const localAsUTC = Date.UTC(

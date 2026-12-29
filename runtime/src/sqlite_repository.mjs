@@ -1,3 +1,4 @@
+import { cleanAskedAt } from './asked-at.mjs';
 // SQLite repository adapter — Node port of src/quest_service/sqlite_repository.py
 // over node:sqlite (Node 22, builtins only). Opens quest databases
 // written by the Python store in place: same tables, same migrations
@@ -496,13 +497,14 @@ export class SqliteRepository {
   listQuests(leader = null) { return this._filterList('quests', [['leader', leader]]); }
 
   upsertObjective(record) {
+    record = cleanAskedAt(record);
     return this._upsert('objectives', ['id'], [record.id], record, {
       leader: record.leader ?? null, status: record.status ?? null,
       goal_id: record.goal_id ?? null, quest: record.quest ?? null, parent: record.parent ?? null,
     });
   }
-  getObjective(id) { return this._get('objectives', ['id'], [id]); }
-  listObjectives(leader = null) { return this._filterList('objectives', [['leader', leader]]); }
+  getObjective(id) { return cleanAskedAt(this._get('objectives', ['id'], [id])); }
+  listObjectives(leader = null) { return this._filterList('objectives', [['leader', leader]]).map(cleanAskedAt); }
 
   getFocus(leader) { return this._get('focus', ['leader'], [leader]); }
   setFocus(leader, focus) {
