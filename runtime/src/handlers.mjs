@@ -121,13 +121,20 @@ export function questCloseRows(repo, leader, today = '') {
   return rows;
 }
 
+// An extra named "__proto__" must never invoke the inherited setter.
+function setExtra(extra, key, value) {
+  Object.defineProperty(extra, key, {
+    value: structuredClone(value), enumerable: true, configurable: true, writable: true,
+  });
+}
+
 function applyPatch(rec, body, fields) {
   const out = structuredClone(rec);
   const extra = { ...(out.extra ?? {}) };
   for (const [k, v] of Object.entries(body ?? {})) {
     if (['id', 'leader', 'version', 'revision'].includes(k)) continue;
     if (fields.has(k)) out[k] = structuredClone(v);
-    else extra[k] = structuredClone(v);
+    else setExtra(extra, k, v);
   }
   out.extra = extra;
   return out;
@@ -378,7 +385,7 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
             color: body.color ?? null, version: 1, extra: {},
           };
           for (const [k, v] of Object.entries(body)) {
-            if (!GOAL_FIELDS.has(k)) rec.extra[k] = structuredClone(v);
+            if (!GOAL_FIELDS.has(k)) setExtra(rec.extra, k, v);
           }
           rec.extra.history = [{ action: 'create', owner_quote: ownerQuote, source, at: clock.nowIso() }];
           const saved = repo.upsertGoal(rec);
@@ -395,7 +402,7 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
         color: body.color ?? null, version: 1, extra: {},
       };
       for (const [k, v] of Object.entries(body)) {
-        if (!GOAL_FIELDS.has(k)) rec.extra[k] = structuredClone(v);
+        if (!GOAL_FIELDS.has(k)) setExtra(rec.extra, k, v);
       }
       return [201, clean(repo.upsertGoal(rec)), {}];
     },
@@ -419,7 +426,7 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
           for (const [k, v] of Object.entries(body)) {
             if (['owner_quote', 'source', 'id', 'leader', 'version', 'revision'].includes(k)) continue;
             if (GOAL_FIELDS.has(k)) rec[k] = structuredClone(v);
-            else extra[k] = structuredClone(v);
+            else setExtra(extra, k, v);
           }
           if ('title' in body && body.title !== null && !readable(body.title)) {
             throw new ApiError(422, 'title_required', 'goal title must be readable', 'title');
@@ -472,7 +479,7 @@ export function createHandlers(repo, clock, { mode = 'fake' } = {}) {
       if (serve) {
         for (const [k, v] of Object.entries(body)) {
           if (!QUEST_FIELDS.has(k) && !['goal_id', 'title'].includes(k)) {
-            rec.extra[k] = structuredClone(v);
+            setExtra(rec.extra, k, v);
           }
         }
         return repo.atomic(() => {

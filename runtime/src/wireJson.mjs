@@ -162,7 +162,11 @@ export function stringifyJson(value) {
     }
     if (v === null) return 'null';
     if (typeof v === 'bigint') return v.toString();
-    if (typeof v === 'number') return Number.isFinite(v) ? JSON.stringify(v) : 'null';
+    // Overflow exponents round-trip as infinities in both Node and
+    // Python while keeping the response and stored document valid JSON.
+    if (v === Infinity) return '1e400';
+    if (v === -Infinity) return '-1e400';
+    if (typeof v === 'number') return JSON.stringify(v);
     if (typeof v === 'boolean') return v ? 'true' : 'false';
     if (typeof v === 'string') return JSON.stringify(v);
     if (typeof v !== 'object') return undefined; // undefined/function/symbol

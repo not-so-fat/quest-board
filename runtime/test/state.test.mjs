@@ -1256,3 +1256,49 @@ test('20 objective creation preserves a __proto__ extra key as own data, prototy
     await svc.close();
   }
 });
+
+for (const [kind, fields] of [
+  ['goals', { owner_quote: 'build it', source: 'owner' }],
+  ['quests', { goal_id: 'mara/G1' }],
+]) {
+  test(kind + ' retain __proto__ as ordinary creation data', async () => {
+    const { svc, repo, call } = await serve();
+    try {
+      const res = await call('POST', '/v1/leaders/mara/' + kind,
+        { ...fields, title: 'Extra field', ['__proto__']: { marker: true } });
+      assert.equal(res.status, 201);
+      const stored = kind === 'goals' ? repo.getGoal(res.body.id) : repo.getQuest(res.body.id);
+      for (const { extra } of [res.body, stored]) {
+        assert.ok(Object.hasOwn(extra, '__proto__'));
+        assert.deepEqual(extra['__proto__'], { marker: true });
+        assert.equal(Object.getPrototypeOf(extra), Object.prototype);
+      }
+    } finally { await svc.close(); }
+  });
+}
+
+test('overflow exponents survive objective response and SQLite restart', async () => {
+  const { svc, repo } = await serve();
+  const dir = mkdtempSync(join(tmpdir(), 'quest-exponents-'));
+  const db = join(dir, 'store.db');
+  try {
+    const res = await fetch(svc.baseUrl + '/v1/leaders/mara/objectives', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + REQUEST,
+        'Idempotency-Key': 'overflow' },
+      body: '{"id":"mara/EXP","form":"request","quest":"misc","title":"Range","bounds":[-1e400,1e400]}',
+    });
+    assert.equal(res.status, 201);
+    const body = await res.json();
+    const store = new SqliteRepository(db);
+    try { store.upsertObjective(repo.getObjective(body.id)); } finally { store.close(); }
+    const reopened = new SqliteRepository(db);
+    try {
+      assert.deepEqual([body.extra.bounds, reopened.getObjective(body.id).extra.bounds],
+        [[-Infinity, Infinity], [-Infinity, Infinity]]);
+    } finally { reopened.close(); }
+  } finally {
+    await svc.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
