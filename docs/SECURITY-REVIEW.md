@@ -17,14 +17,11 @@ tarball ships only the renderer, a dependency-free Node shim and
 package metadata. No private module is fetched, required, or
 referenced at install time or run time.
 
-The Git history itself is **not** cleared for public publication
-as-is: commit metadata on some commits carries host-like email
-domains (see "Commit metadata" under Findings), so this history
-must not be published or mirrored publicly. The cleared release
-path is therefore npm-only: publish the freshly packed tarball,
-which contains no `.git` directory and no commit metadata. If
-this repository is ever to be made public, cut a clean fresh root
-(or rewrite the metadata) first.
+The repository is public. On 2026-12-28 the owner accepted the
+tailnet hostname in the co-author trailer of commit `83009d3` as
+a known public exposure and chose to retain the existing history.
+This decision covers that finding only. Do not mirror the history
+publicly or include Git metadata in the npm tarball.
 
 Publication itself is an operator action, not part of this change
 (see "Operator handoff"). If any check below fails on the exact
@@ -40,34 +37,24 @@ reviewed-commit-count: 97
 metadata-host-commits: 23
 message-host-commits: 12
 
-`reviewed-commit-count` is `git rev-list --count <reviewed-sha>`
-(re-verified in repair round 4; an earlier draft of this review
-stated a smaller count, which was wrong). `metadata-host-commits`
+`reviewed-commit-count` is `git rev-list --count <reviewed-sha>`. `metadata-host-commits`
 is the number of those 97 commits whose author or committer email
 domain is a local-network or tailnet hostname (category only; no
 address values are recorded). `message-host-commits` is the
 number of those 97 commits whose message carries a structural
 pattern in a `Co-authored-by:` identity trailer (same category
-only rule). The NOT-1695 review includes the merge of main through
-PR #39. The NOT-1699 repair round merges main through PR #37 into
-the Node test-discovery branch and re-records the scope at that
-merge commit, re-deriving every count above from the history
-reachable from that SHA. See
-"Commit metadata". Credential-shaped patterns in trailer lines are not
+only rule). At the earlier main commit `b17c161`, the scan
+found 19 host-mail commits and 12 trailer commits across 80 commits.
+PR #37 added three host-mail commits with no new host domains.
+Credential-shaped patterns in trailer lines are not
 part of this categorical exception: `messages_dirty` in the scan
 script scans trailer lines for credential patterns on every
 commit, so a credential-shaped co-author trailer fails the gate
 even though a host-like structural trailer is only counted.
-The NOT-1653, NOT-1658 and NOT-1678 reviews include the latest
-mainline merge, CLI regression tests, routine scheduling tests
-and tests for stale quests and interrupted attempts. This review
-also covers chat labels and ledger matching and the Node runtime
-test-discovery change. The full history scan covers diff content, commit
-messages and metadata categories at the reviewed commit.
-Commits after the reviewed SHA are
-documentation-and-test-only corrections; more commits than the
-97 at the reviewed SHA are reachable from the final PR head, and
-`tests/security-review-scan.sh` scans that head's full diff
+The reviewed SHA merges main through PR #37 into the NOT-1699 Node
+test-discovery branch. The branch adds one host-mail commit and
+no additional host-like co-author trailers.
+`tests/security-review-scan.sh` scans the full diff
 content, every commit message reachable from HEAD, and the
 author/committer mail-domain categories of every commit reachable
 from HEAD (requiring the host-mail count through HEAD to still
@@ -83,8 +70,7 @@ commit's message, author name, or email local-part cannot leave
 the release gate green -- as well as re-deriving the count and
 metadata categories at the reviewed SHA, so the record cannot
 drift from the history -- including at the tip -- without a test
-failure. The reviewed SHA above is the previous PR head; the
-repair commit carrying this re-recorded scope is itself beyond
+failure. The commit carrying this re-recorded scope is itself beyond
 it and is covered by those through-HEAD scans when they run at
 that commit.
 
@@ -187,8 +173,7 @@ that commit.
   lines and message trailers): not in any tracked file, not in
   the packed tarball (which has no `.git` directory), and not in
   a form the published package can leak. They are
-  owner-identifying metadata, however, so the history carrying
-  them must not be published or mirrored publicly as-is; see
+  owner-identifying metadata. See the owner decision above and
   "Operator handoff". No credential, token, or secret value
   appears in commit metadata or commit messages, and no
   structural pattern appears in any message line other than
@@ -356,12 +341,8 @@ that commit.
    carry a host-like mail domain in a co-author message trailer. Do not publish or mirror this Git history
    publicly as-is. The cleared release is npm-only: publish the
    freshly packed tarball (no `.git`, no commit metadata) from a
-   clean tree. If this repository is ever to be made public, cut
-   a clean fresh root or rewrite the commit metadata first, and
-   escalate any existing exposure privately for containment and
-   credential rotation instead of disclosing values anywhere.
-   The same rule applies to any other mirror or checkout found
-   to contain secrets or owner data in its history.
+   clean tree. Report new exposures privately for review.
+
 3. Anonymous verification after publication, on a fresh machine
    with no credentials: `npm view @not-so-fat/quest-board@<version>
    version license`, `npm install @not-so-fat/quest-board@<version>`
@@ -378,7 +359,5 @@ quest-service SQLite file holds token secrets at rest; and the
 fake server's fixture tokens are public knowledge by design. The
 README states the loopback default and the prerequisites; the
 npm package adds no new exposure beyond the existing Python
-renderer. Separately, publishing this Git history publicly would
-expose the commit-metadata mail domains and co-author trailer domains
-described above, which is why the release path cleared here is
-the npm tarball only.
+renderer. The public history contains the identity metadata
+described above. Release clearance covers the npm tarball only.
