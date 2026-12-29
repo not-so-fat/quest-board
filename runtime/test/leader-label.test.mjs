@@ -201,12 +201,14 @@ test('1 shared credential: A creates, B updates/child/leftover/work, raised_in i
 test('2 robotics denied with a personal credential, signals/result cannot write, matching run submits, supervisor evidence leaves chat unchanged', async () => {
   const { svc, repo, call, versionOf } = await setup();
   try {
-    const created = await call('POST', '/v1/leaders/personal/objectives', {
-      form: 'new', title: 'Personal objective', goal_id: 'personal/G1',
-      quest: 'personal/G1/Q1', session: CHAT_A,
-    });
-    assert.equal(created.status, 201, JSON.stringify(created.body));
-    const oid = created.body.id;
+    // Seed directly through the repo: this criterion is about
+    // scope/callback denial, not the create-label path (test 1 owns
+    // that). Fixture setup must not depend on HF-1 accepting a body
+    // label under a sessionless shared token — pre-fix that create
+    // failed with session_required/immutable_field and masked every
+    // scope and callback assertion below.
+    repo.upsertObjective(fullObjective('personal/O-scope'));
+    const oid = 'personal/O-scope';
     const rev = repo.revision;
 
     // A robotics label does not widen a personal credential.
@@ -283,9 +285,15 @@ test('3 bare and full ledger ids settle rrun-2ff968706c385a1e9bfd7e28a0320a3b; o
         received_at: NOW, revision: 1,
       });
     };
+    // Use a session-bound token and no body label here: pre-fix the
+    // session_required / immutable-session gate rejected a
+    // sessionless shared token (or any body session) before settlement
+    // ever compared the stored ledger, masking the bare-id defect
+    // this criterion isolates. Record never restamps the recorded
+    // Objective's own chat — the label only names settlement children.
     const record = (oid, run) => call('POST', `/v1/leaders/personal/objectives/${oid}/record`, {
-      source: run, session: CHAT_B,
-    }, { version: versionOf(oid) });
+      source: run,
+    }, { token: MAINBOUND, version: versionOf(oid) });
 
     // Bare ledger id settles the run for personal/<id>.
     seedRun('personal/O-bare', RUN, 'O-bare');
