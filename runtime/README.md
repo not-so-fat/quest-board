@@ -655,3 +655,25 @@ scheduled-routine regression through the installed service showing
 exactly one firing. The GitHub Release attaches the tarball and
 its `.tgz.sha256` digest; publishing the tarball to npm remains an
 operator step after merge.
+
+### SQLite reads and replay retention
+
+The Node SQLite service keeps immutable projection rows in memory. Local
+writes replace the affected row or invalidate its collection, rollback
+discards snapshots, and SQLite data_version detects other writers. The
+HTTP layer retains one validated board and one objective list, keyed by
+leader, query and store state. Serve prepares these two responses for the
+leader with the most objectives before listening. Authorization runs on every request. Board
+generation time advances on hits and a signal crossing its freshness
+window forces a refresh. Work remains caller- and clock-specific.
+
+SQLite Idempotency-Key replay and payload conflict detection last 24 hours
+from the successful write. Retrying a write after that window can execute
+it again. Use durable entity, result, firing and attempt records for
+longer-lived reconciliation. The auxiliary replay_expiry index gives
+legacy undated records one full window on first open. It also tracks
+writes by older clients without changing the shared v3 record format.
+Expired rows are ignored on lookup, drained in batches on subsequent
+writes and swept before serve starts. Startup runs VACUUM when over a
+quarter of the pages and more than 1024 pages are free. No timer polls
+an idle store.

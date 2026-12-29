@@ -25,7 +25,7 @@ import {
   lstatSync, mkdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { objectEntries, parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
+import { freezeRecord, objectEntries, parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
 
 // Record columns are Python-store JSON: writing with the
 // preserving serializer keeps big ints exact and integral floats
@@ -60,6 +60,13 @@ function toPlainRecord(value) {
 }
 
 function parseRecord(text) {
+  // Ignore digits in strings (especially ISO timestamps). Native JSON
+  // preserves every small integer; route floats and large ints through
+  // the typed decoder so a replay never rounds them.
+  const tokens = /"(?:[^"\\]|\\.)*"|(-?\d{16}|-?\d+[.eE]|-0|NaN|Infinity)/g;
+  let match;
+  while ((match = tokens.exec(text)) && !match[1]) { /* quoted string */ }
+  if (!match) return JSON.parse(text);
   try {
     return toPlainRecord(parsePythonJson(text));
   } catch {
@@ -198,6 +205,12 @@ function removeFileAndSidecars(path) {
   }
 }
 
+const validatedTables = new Map(Object.entries({
+  goal: 'goals', quest: 'quests', objective: 'objectives', claim: 'claims',
+  attempt: 'attempts', signal: 'signals', import: 'imports', routine: 'routines',
+  routineFiring: 'routine_firings',
+}));
+
 export class SqliteRepository {
   constructor(path) {
     this.path = String(path);
@@ -226,6 +239,9 @@ export class SqliteRepository {
       throw new StoreUnavailable(`cannot open sqlite store at ${this.path}: ${err.message}`);
     }
     this._conn = conn;
+    this._generation = (this._generation ?? 0) + 1;
+    this._views = new Map();
+    this._dataVersion = conn.prepare('PRAGMA data_version').get().data_version;
     try {
       this._migrate();
       const row = conn.prepare("SELECT value FROM meta WHERE key = 'revision'").get();
@@ -236,6 +252,10 @@ export class SqliteRepository {
         );
       }
       this.revision = revision;
+      this._initReplayExpiry();
+      for (const table of validatedTables.values()) {
+        conn.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_revision ON ${table}(revision)`);
+      }
     } catch (err) {
       try { conn.close(); } catch { /* best effort */ }
       this._conn = null;
@@ -342,11 +362,14 @@ export class SqliteRepository {
     this._txnSavedRevision = this.revision;
     let result;
     try {
+      this._syncExternalWrites();
+      this._txnSavedRevision = this.revision;
       result = fn(this);
     } catch (err) {
       this._txnDepth = 0;
       const saved = this._txnSavedRevision;
       this._txnSavedRevision = null;
+      this._views.clear();
       try { this._conn.exec('ROLLBACK'); } finally { this.revision = saved; }
       throw err;
     }
@@ -355,6 +378,7 @@ export class SqliteRepository {
       this._txnDepth = 0;
       const saved = this._txnSavedRevision;
       this._txnSavedRevision = null;
+      this._views.clear();
       try { this._conn.exec('ROLLBACK'); } finally { this.revision = saved; }
       throw new StoreUnavailable('injected commit failure');
     }
@@ -364,6 +388,7 @@ export class SqliteRepository {
       this._txnDepth = 0;
       const saved = this._txnSavedRevision;
       this._txnSavedRevision = null;
+      this._views.clear();
       try { this._conn.exec('ROLLBACK'); } catch { /* already rolled back */ }
       this.revision = saved;
       throw err;
@@ -382,6 +407,7 @@ export class SqliteRepository {
 
   clear() {
     this.atomic(() => {
+      this._views.clear();
       for (const table of STORE_TABLES) this._conn.exec(`DELETE FROM ${table}`);
       this._conn.prepare("UPDATE meta SET value = '0' WHERE key = 'revision'").run();
       this.revision = 0;
@@ -424,6 +450,20 @@ export class SqliteRepository {
         const sets = cols.map((c) => `${c} = ?`).join(', ');
         conn.prepare(`UPDATE ${table} SET ${sets} WHERE ${where}`).run(...vals, ...keyVals);
       }
+      // Preserve rowid order and reuse unchanged rows (including their
+      // validated encodings) through frequent signal and objective writes.
+      const prior = this._views.get(table);
+      if (prior) {
+        const index = old == null ? prior.length
+          : prior.findIndex((row) => keyCols.every((key, i) => row[key] === keyVals[i]));
+        if (index < 0) this._views.delete(table);
+        else {
+          const next = prior.slice();
+          const stored = this._get(table, keyCols, keyVals);
+          next[index] = freezeRecord(table === 'objectives' ? cleanAskedAt(stored) : stored);
+          this._views.set(table, Object.freeze(next));
+        }
+      }
       return clone(rec);
     });
   }
@@ -433,6 +473,55 @@ export class SqliteRepository {
     const where = keyCols.map((c) => `${c} = ?`).join(' AND ');
     const row = conn.prepare(`SELECT record FROM ${table} WHERE ${where}`).get(...keyVals);
     return row ? parseRecord(row.record) : null;
+  }
+
+  largestLeader() {
+    return this._ensure().prepare(
+      'SELECT leader FROM objectives GROUP BY leader ORDER BY count(*) DESC, leader LIMIT 1',
+    ).get()?.leader;
+  }
+
+  // Also catches non-revision writes (objective events), other connections
+  // and a reopen at the same revision.
+  readStamp() {
+    const conn = this._ensure();
+    return [this._generation, conn.prepare('SELECT total_changes() AS n').get().n,
+      conn.prepare('PRAGMA data_version').get().data_version];
+  }
+
+  // Each Node upsert stamps a new revision inside BEGIN IMMEDIATE.
+  // Validate the final state of every changed row, including side effects.
+  changedRows(kind, since) {
+    const table = validatedTables.get(kind);
+    if (!table || !this._txnDepth) throw new Error('invalid change query');
+    const rows = this._list(table, { where: 'revision > ?', params: [since] });
+    return table === 'objectives' ? rows.map(cleanAskedAt) : rows;
+  }
+
+  _syncExternalWrites() {
+    const conn = this._ensure();
+    const version = conn.prepare('PRAGMA data_version').get().data_version;
+    if (version !== this._dataVersion) {
+      this._views.clear();
+      this._dataVersion = version;
+      this.revision = Number(conn.prepare("SELECT value FROM meta WHERE key = 'revision'").get().value);
+    }
+  }
+
+  // Internal, read-only rows for projections. Keep one snapshot per
+  // collection so a signal PUT does not evict thousands of objectives.
+  // Ordinary repository list methods still return independent values.
+  projectionRows(table) {
+    if (!this._txnDepth) this._syncExternalWrites();
+    if (!this._views.has(table)) {
+      if (!['objectives', 'attempts', 'claims', 'results', 'signals', 'objective_events'].includes(table)) {
+        throw new Error('unsupported read projection');
+      }
+      let rows = this._list(table);
+      if (table === 'objectives') rows = rows.map(cleanAskedAt);
+      this._views.set(table, Object.freeze(rows.map(freezeRecord)));
+    }
+    return this._views.get(table);
   }
 
   _list(table, { where = null, params = [], order = 'rowid' } = {}) {
@@ -563,6 +652,7 @@ export class SqliteRepository {
   }
   deleteClaim(key) {
     return this.atomic(() => {
+      this._views.delete('claims');
       const { changes } = this._ensure().prepare('DELETE FROM claims WHERE key = ?').run(key);
       if (changes === 0) return false;
       this._bump();
@@ -586,6 +676,9 @@ export class SqliteRepository {
       this._ensure().prepare(
         'INSERT INTO objective_events (objective_id, kind, record) VALUES (?, ?, ?)',
       ).run(rec.objective_id ?? null, rec.kind ?? null, serializeRecord(rec));
+      const events = this._views.get('objective_events');
+      if (events) this._views.set('objective_events',
+        Object.freeze([...events, freezeRecord(parseRecord(serializeRecord(rec)))]));
       return clone(rec);
     });
   }
@@ -603,6 +696,7 @@ export class SqliteRepository {
 
   putResult(record) {
     return this.atomic(() => {
+      this._views.delete('results');
       this._requireKeys(['run'], [record.run]);
       const rec = clone(record);
       rec.revision = this._bump();
@@ -634,8 +728,53 @@ export class SqliteRepository {
   }
   listTokens() { return this._list('tokens'); }
 
+  // Auxiliary index, independent of the shared v3 record format. Triggers
+  // also cover older writers. Undated legacy keys get a full first window.
+  _initReplayExpiry() {
+    this.atomic(() => {
+      const first = !this._tableNames().has('replay_expiry');
+      this._conn.exec(`
+        CREATE TABLE IF NOT EXISTS replay_expiry (
+          scope_key TEXT PRIMARY KEY, expires INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS replay_deadline ON replay_expiry(expires);
+        CREATE TRIGGER IF NOT EXISTS replay_insert AFTER INSERT ON idempotency BEGIN
+          INSERT OR REPLACE INTO replay_expiry VALUES (new.scope_key, unixepoch()+86400);
+        END;
+        CREATE TRIGGER IF NOT EXISTS replay_update AFTER UPDATE OF record ON idempotency BEGIN
+          UPDATE replay_expiry SET expires=unixepoch()+86400 WHERE scope_key=new.scope_key;
+        END;
+        CREATE TRIGGER IF NOT EXISTS replay_delete AFTER DELETE ON idempotency BEGIN
+          DELETE FROM replay_expiry WHERE scope_key=old.scope_key;
+        END;
+      `);
+      if (first) this._conn.exec(
+        'INSERT INTO replay_expiry SELECT scope_key, unixepoch()+86400 FROM idempotency',
+      );
+    });
+  }
+
+  _pruneReplays(limit) {
+    return this._conn.prepare(`
+      DELETE FROM idempotency WHERE scope_key IN (
+        SELECT scope_key FROM replay_expiry WHERE expires <= unixepoch()
+        ORDER BY expires LIMIT ?
+      )
+    `).run(limit).changes;
+  }
+
+  compactReplays() {
+    // Startup only, before listening. Normal operation reuses freed pages
+    // and drains even a synchronized legacy expiry in small write batches.
+    while (this._pruneReplays(1024) === 1024) { /* more expired keys */ }
+    const free = this._conn.prepare('PRAGMA freelist_count').get().freelist_count;
+    const pages = this._conn.prepare('PRAGMA page_count').get().page_count;
+    if (free > 1024 && free > pages / 4) this._conn.exec('VACUUM');
+  }
+
   putIdempotency(scopeKey, record) {
     return this.atomic(() => {
+      this._pruneReplays(64);
       this._requireKeys(['scope_key'], [scopeKey]);
       const rec = clone(record);
       this._ensure().prepare(
@@ -645,7 +784,13 @@ export class SqliteRepository {
       return clone(rec);
     });
   }
-  getIdempotency(scopeKey) { return this._get('idempotency', ['scope_key'], [scopeKey]); }
+  getIdempotency(scopeKey) {
+    const row = this._ensure().prepare(
+      'SELECT record FROM idempotency JOIN replay_expiry USING(scope_key) '
+      + 'WHERE scope_key = ? AND expires > unixepoch()',
+    ).get(scopeKey);
+    return row ? parseRecord(row.record) : null;
+  }
 
   upsertImport(record) {
     return this._upsert('imports', ['id'], [record.id], record, {

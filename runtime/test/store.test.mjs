@@ -696,3 +696,25 @@ test('10 closed store surfaces 503 store_unavailable and reopen() recovers the s
     repo.close();
   }
 });
+
+test('SQLite replay window survives restart and prunes expired keys without changing revisions', (t) => {
+  const file = join(tempDir(t), 'expiry.sqlite');
+  const repo = new SqliteRepository(file);
+  t.after(() => repo.close());
+  const record = { hash: 'h', status: 201, body: { id: 1 } };
+  repo.putIdempotency('old', record);
+  repo.putIdempotency('live', record);
+  const db = repo._conn;
+  const ttl = db.prepare("SELECT expires-unixepoch() AS ttl FROM replay_expiry WHERE scope_key='live'").get().ttl;
+  assert.ok(ttl > 86300 && ttl <= 86400);
+  db.exec("UPDATE replay_expiry SET expires=unixepoch() WHERE scope_key='old'");
+  assert.equal(repo.getIdempotency('old'), null);
+  repo.reopen();
+  repo.compactReplays();
+  assert.equal(repo._conn.prepare('SELECT count(*) AS n FROM idempotency').get().n, 1);
+  assert.deepEqual(repo.getIdempotency('live'), record);
+  repo._conn.exec('UPDATE replay_expiry SET expires=0');
+  repo.putIdempotency('new', record);
+  assert.equal(repo._conn.prepare('SELECT count(*) AS n FROM idempotency').get().n, 1);
+  assert.equal(repo.revision, 0);
+});

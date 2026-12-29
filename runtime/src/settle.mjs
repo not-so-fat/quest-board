@@ -278,14 +278,14 @@ function storedResultObj(repo, run) {
 }
 
 function runObjectiveId(repo, run) {
-  for (const att of repo.listAttempts()) {
+  for (const att of repo.projectionRows?.('attempts') ?? repo.listAttempts()) {
     if (att.run === run) return att.objective_id;
   }
   return null;
 }
 
 function resultLocked(repo, run) {
-  for (const obj of repo.listObjectives()) {
+  for (const obj of repo.projectionRows?.('objectives') ?? repo.listObjectives()) {
     if ((obj.extra?.recorded_sources ?? []).includes(run)) return true;
   }
   return false;
