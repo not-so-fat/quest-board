@@ -12,9 +12,12 @@
 // and admission and attempt transitions (NOT-1656) are implemented
 // from attempt.mjs (work.py ServeHandlers); fake mode keeps the
 // attempt operations stubbed, matching the frozen boundary's mode
-// split. Settlement (submitResult/runEnd/record/closeQuest) and
-// routines remain explicit 501 stubs (STUB_OPERATIONS) in serve
-// mode, never silently missing. Serve imports use staged activation
+// split. Scheduled routines (NOT-1658) are implemented in
+// routines.mjs and shared by both modes, as in Python
+// (FakeHandlers.routine_handlers serves both). Settlement
+// (submitResult/runEnd/record/closeQuest) remains explicit 501
+// stubs (STUB_OPERATIONS) in serve mode, never silently missing.
+// Serve imports use staged activation
 // (NOT-1654) and both modes share token creation and revocation.
 // Serve mode additionally enforces the ServiceHandlers scoped rules
 // for goals, quests and focus (leader ownership of the named goal /
@@ -33,6 +36,7 @@
 import { randomBytes } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 import { createAttemptHandlers } from './attempt.mjs';
+import { ROUTINE_OPERATIONS, createRoutineHandlers } from './routines.mjs';
 import { notImplementedHandler } from './registry.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
 import { SERVE_LIFECYCLE_OPERATIONS, createServeLifecycleHandlers, readable, restoreIntLexemes } from './lifecycle.mjs';
@@ -72,13 +76,15 @@ export const ATTEMPT_OPERATIONS = Object.freeze([
   'failAttempt', 'reconcileAttempt', 'uncertainAttempt',
 ]);
 
-// Remaining serve-mode stubs after NOT-1653 (objective lifecycle)
-// and NOT-1656 (attempts): settlement and routines stay 501.
+// Remaining serve-mode stubs after NOT-1653 (objective lifecycle),
+// NOT-1656 (attempts) and NOT-1658 (routines): settlement stays 501.
 export const STUB_OPERATIONS = Object.freeze([
-  'closeQuest', 'createRoutine', 'fireRoutine', 'listRoutines',
-  'pauseRoutine', 'recordObjective', 'resumeRoutine', 'runEnd',
-  'submitResult', 'tickRoutines',
+  'closeQuest', 'recordObjective', 'runEnd', 'submitResult',
 ]);
+
+// Scheduled routines are implemented in both modes (NOT-1658:
+// routines.mjs, shared like Python's FakeHandlers.routine_handlers).
+export { ROUTINE_OPERATIONS };
 
 // In fake mode createObjective/updateObjective are implemented
 // (FakeHandlers ports) and the other eight lifecycle operations stay
@@ -865,6 +871,11 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
   }
 
   for (const opid of FAKE_STUB_OPERATIONS) handlers[opid] = notImplementedHandler(opid);
+  // Scheduled routines (NOT-1658) use one handler in both modes, as
+  // in Python; pick only the six operations (tickAllLeaders stays
+  // internal to routines.mjs and the serve ticker hook).
+  const routineHandlers = createRoutineHandlers(repo, clock);
+  for (const opid of ROUTINE_OPERATIONS) handlers[opid] = routineHandlers[opid];
   if (serve) {
     // NOT-1653: serve lifecycle handlers replace the fake create/
     // update ports and the eight fake-stubbed lifecycle operations.

@@ -320,8 +320,9 @@ test('9 every operation has a callable handler; lifecycle stubs keep the 501 sha
       );
     }
     // Serve mode stubs only the operations whose port has not landed
-    // yet (NOT-1653 ported the ten objective lifecycle operations;
-    // attempts, settlement and routines remain stubs).
+    // yet (NOT-1653 ported the ten objective lifecycle operations,
+    // NOT-1656 the attempts, NOT-1658 the routines; settlement
+    // remains stubbed).
     const serveSvc = makeService({ mode: 'serve' });
     for (const opid of STUB_OPERATIONS) {
       assert.throws(
