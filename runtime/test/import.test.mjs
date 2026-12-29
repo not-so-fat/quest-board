@@ -850,14 +850,14 @@ test('13 integral floats and big ints survive typed-object harness bodies and th
       body: { leader: 'mara', payload: parsePythonJson(rawPayload('mara/O63', '1.0')) },
       token: ADMIN,
     });
-    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.equal(created.status, 201, created.text);
     assertOriginalBytes(created.body.extra.original_bytes, '1.0');
 
     const updated = await call(svc, 'PUT', `/v1/imports/${created.body.id}`, {
       body: { payload: parsePythonJson(rawPayload('mara/O64', '2.0')) },
       token: ADMIN, version: created.body.version,
     });
-    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    assert.equal(updated.status, 200, updated.text);
     assertOriginalBytes(updated.body.extra.original_bytes, '2.0');
 
     const cli = await runCli('bin/quest.mjs', [
@@ -890,7 +890,7 @@ test('14 staged payload and activated extra keep big ints and integral floats ex
     const created = await call(svc, 'POST', '/v1/imports', {
       body: `{"leader":"mara","payload":${rawPayload('mara/O66', '9007199254740993')}}`, token: ADMIN,
     });
-    assert.equal(created.status, 201, JSON.stringify(created.body ?? created.text));
+    assert.equal(created.status, 201, created.text);
     const staged = svc.repo.getImport(created.body.id).payload.leaders.mara.objectives[0];
     assert.equal(staged.big_seq, 9007199254740993n);
     const stagedDumps = pythonJsonDumpsSorted(staged);
@@ -906,14 +906,14 @@ test('14 staged payload and activated extra keep big ints and integral floats ex
       body: `{"payload":${rawPayload('mara/O67', '9007199254740995')}}`,
       token: ADMIN, version: created.body.version,
     });
-    assert.equal(updated.status, 200, JSON.stringify(updated.body ?? updated.text));
+    assert.equal(updated.status, 200, updated.text);
     const restaged = svc.repo.getImport(created.body.id).payload.leaders.mara.objectives[0];
     assert.equal(restaged.big_seq, 9007199254740995n);
 
     const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
       body: {}, token: ADMIN, version: updated.body.version,
     });
-    assert.equal(activated.status, 200, JSON.stringify(activated.body ?? activated.text));
+    assert.equal(activated.status, 200, activated.text);
     const obj = svc.repo.getObjective('mara/O67');
     assert.ok(obj, 'activated objective missing');
     assert.equal(obj.extra.big_seq, 9007199254740995n);
@@ -922,7 +922,7 @@ test('14 staged payload and activated extra keep big ints and integral floats ex
     assert.ok(extraDumps.includes('"legacy_score": 1.0'), extraDumps);
     assert.ok(extraDumps.includes('"neg_zero": -0.0'), extraDumps);
     const read = await call(svc, 'GET', '/v1/leaders/mara/objectives/mara/O67', { token: READ });
-    assert.equal(read.status, 200, JSON.stringify(read.body ?? read.text));
+    assert.equal(read.status, 200, read.text);
     assert.ok(read.text.includes('9007199254740995'), read.text);
     assert.equal(read.text.includes('9007199254740996'), false, read.text);
   } finally {
@@ -950,21 +950,21 @@ test('15 idempotency distinguishes 1 from 1.0 and 0 from -0.0 under one key (rep
       headers: { 'Idempotency-Key': key },
     });
     const first = await mk('idem-types-15a', 'mara/O70', '1');
-    assert.equal(first.status, 201, JSON.stringify(first.body ?? first.text));
+    assert.equal(first.status, 201, first.text);
     // Exact replay still returns the cached response.
     const replay = await mk('idem-types-15a', 'mara/O70', '1');
-    assert.equal(replay.status, 201, JSON.stringify(replay.body ?? replay.text));
+    assert.equal(replay.status, 201, replay.text);
     assert.equal(replay.body.id, first.body.id);
     // 1 -> 1.0 under the same key conflicts instead of replaying.
     const floatTwin = await mk('idem-types-15a', 'mara/O70', '1.0');
-    assert.equal(floatTwin.status, 409, JSON.stringify(floatTwin.body ?? floatTwin.text));
+    assert.equal(floatTwin.status, 409, floatTwin.text);
     assert.equal(floatTwin.body.code, 'payload_conflict');
     assert.equal(floatTwin.body.field, 'Idempotency-Key');
 
     const zero = await mk('idem-types-15b', 'mara/O71', '0');
-    assert.equal(zero.status, 201, JSON.stringify(zero.body ?? zero.text));
+    assert.equal(zero.status, 201, zero.text);
     const negZero = await mk('idem-types-15b', 'mara/O71', '-0.0');
-    assert.equal(negZero.status, 409, JSON.stringify(negZero.body ?? negZero.text));
+    assert.equal(negZero.status, 409, negZero.text);
     assert.equal(negZero.body.code, 'payload_conflict');
 
     // Only the two genuine first requests staged an import.
@@ -990,13 +990,13 @@ test('16 big int in a known integer field (goal priority) activates and reads ba
     const created = await call(svc, 'POST', '/v1/imports', {
       body: `{"leader":"mara","payload":${rawPayload(oid)}}`, token: ADMIN,
     });
-    assert.equal(created.status, 201, JSON.stringify(created.body ?? created.text));
+    assert.equal(created.status, 201, created.text);
     const stagedGoal = svc.repo.getImport(created.body.id).payload.leaders.mara.goals[0];
     assert.equal(stagedGoal.priority, 9007199254740993n);
     const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
       body: {}, token: ADMIN, version: created.body.version,
     });
-    assert.equal(activated.status, 200, JSON.stringify(activated.body ?? activated.text));
+    assert.equal(activated.status, 200, activated.text);
     assert.equal(svc.repo.getGoal('mara/G5').priority, 9007199254740993n);
     assert.equal(svc.repo.getQuest('mara/G5/Q1').extra.weight, 9007199254740997n);
     assert.equal(svc.repo.getObjective(oid).extra.big_seq, 9007199254740993n);
@@ -1004,14 +1004,14 @@ test('16 big int in a known integer field (goal priority) activates and reads ba
     // read back as an exact integer everywhere (never 503, never
     // the rounded double ...992/...996).
     const goals = await call(svc, 'GET', '/v1/leaders/mara/goals', { token: READ });
-    assert.equal(goals.status, 200, JSON.stringify(goals.body ?? goals.text));
+    assert.equal(goals.status, 200, goals.text);
     assert.ok(goals.text.includes('"priority":9007199254740993'), goals.text);
     assert.equal(goals.text.includes('9007199254740992'), false, goals.text);
     const board = await call(svc, 'GET', '/v1/leaders/mara/board', { token: READ });
-    assert.equal(board.status, 200, JSON.stringify(board.body ?? board.text));
+    assert.equal(board.status, 200, board.text);
     assert.ok(board.text.includes('"priority":9007199254740993'), board.text);
     const obj = await call(svc, 'GET', `/v1/leaders/mara/objectives/${oid}`, { token: READ });
-    assert.equal(obj.status, 200, JSON.stringify(obj.body ?? obj.text));
+    assert.equal(obj.status, 200, obj.text);
     assert.ok(obj.text.includes('9007199254740993'), obj.text);
     assert.ok(obj.text.includes('"legacy_score":1.0'), obj.text);
   };
@@ -1086,7 +1086,7 @@ test('17 CLI stdout and fake-mode imports keep big ints and integral floats exac
     const created = await call(fake, 'POST', '/v1/imports', {
       body: `{"leader":"mara","payload":${rawPayload('mara/O93', '2.0')}}`, token: ADMIN,
     });
-    assert.equal(created.status, 201, JSON.stringify(created.body ?? created.text));
+    assert.equal(created.status, 201, created.text);
     assert.ok(created.text.includes('9007199254740993'), created.text);
     assert.equal(created.text.includes('9007199254740992'), false, created.text);
     const stored = fake.repo.getImport(created.body.id);
@@ -1218,14 +1218,14 @@ test('20 imported big-int goal priority keeps its work ordering (repair round 6)
     const created = await call(svc, 'POST', '/v1/imports', {
       body: `{"leader":"mara","payload":${rawPayload}}`, token: ADMIN,
     });
-    assert.equal(created.status, 201, JSON.stringify(created.body ?? created.text));
+    assert.equal(created.status, 201, created.text);
     const staged = svc.repo.getImport(created.body.id).payload.leaders.mara;
     assert.equal(staged.goals[0].priority, 9007199254740993n);
     assert.equal(staged.goals[1].priority, 10000);
     const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
       body: {}, token: ADMIN, version: created.body.version,
     });
-    assert.equal(activated.status, 200, JSON.stringify(activated.body ?? activated.text));
+    assert.equal(activated.status, 200, activated.text);
     assert.equal(svc.repo.getGoal('mara/GA').priority, 9007199254740993n);
     assert.equal(svc.repo.getGoal('mara/GZ').priority, 10000);
     // The admin token's sessionless caller sees objectives from any
@@ -1293,15 +1293,15 @@ test('22 live board fetch round-trips the raw big-int priority exactly (repair r
     const created = await call(svc, 'POST', '/v1/imports', {
       body: `{"leader":"mara","payload":${rawPayload}}`, token: ADMIN,
     });
-    assert.equal(created.status, 201, JSON.stringify(created.body ?? created.text));
+    assert.equal(created.status, 201, created.text);
     const activated = await call(svc, 'POST', `/v1/imports/${created.body.id}/activate`, {
       body: {}, token: ADMIN, version: created.body.version,
     });
-    assert.equal(activated.status, 200, JSON.stringify(activated.body ?? activated.text));
+    assert.equal(activated.status, 200, activated.text);
     assert.equal(svc.repo.getGoal('mara/G6').priority, 9007199254740993n);
 
     const board = await call(svc, 'GET', '/v1/leaders/mara/board', { token: READ });
-    assert.equal(board.status, 200, JSON.stringify(board.body ?? board.text));
+    assert.equal(board.status, 200, board.text);
     assert.ok(board.text.includes('"priority":9007199254740993'), board.text);
     assert.equal(board.text.includes('9007199254740992'), false, board.text);
 
