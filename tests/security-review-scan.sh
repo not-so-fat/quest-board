@@ -23,7 +23,11 @@
 # HEAD must still match the recorded count, so a tip commit adding
 # a new host-like co-author trailer fails the gate until the merged
 # history is re-reviewed and the scope re-recorded, exactly like a
-# new host-mail author domain. It also pattern-scans the author/committer names
+# new host-mail author domain. Credential-shaped patterns in
+# trailer lines are scanned on every commit with no categorical
+# exception (see messages_dirty), so a credential in a co-author
+# trailer cannot pass both the prose scan and the count. It also
+# pattern-scans the author/committer names
 # and emails of every commit after the reviewed SHA through HEAD,
 # so a sensitive value in a tip commit's author name or email
 # local-part -- not just its mail domain -- cannot leave the gate
@@ -111,21 +115,32 @@ messages_dirty() {
   # clean). Messages go through a temp file
   # (not a `grep -q` pipe): with pipefail set, grep's early exit
   # would SIGPIPE a large `git log` stream and mask a match.
-  local ref="$1" dir="${2:-.}" tmp filtered rc
+  local ref="$1" dir="${2:-.}" tmp filtered trailers rc
   tmp="$(mktemp "${TMPDIR:-/tmp}/security-review-messages.XXXXXX")" || return 2
   git -C "$dir" log --format='%s%n%b' "$ref" > "$tmp" 2>/dev/null || {
     rm -f "$tmp"
     return 2
   }
-  # Co-authored-by identity trailer lines are not prose: they are
-  # counted categorically by message_host_count above, whose
-  # through-HEAD count must match the recorded count. Every other
-  # message line (subject and body) is scanned here, so a sensitive
-  # value in a tip commit's subject or body still fails the gate.
+  # Co-authored-by identity trailer lines are not prose for
+  # structural patterns: they are counted categorically by
+  # message_host_count above, whose through-HEAD count must match
+  # the recorded count (the categorical exception for previously
+  # reviewed host identities). Credential-shaped patterns get no
+  # such exception: trailer lines are scanned for them here, on
+  # every commit, so a credential-shaped value in a tip commit's
+  # co-author trailer cannot pass both checks. Every other message
+  # line (subject and body) is scanned for both pattern families.
   filtered="$tmp.filtered"
   grep -v -i -E '^Co-authored-by:' "$tmp" > "$filtered" || true
   grep -q -E "$STRUCT_RE|$CRED_RE" "$filtered"
   rc=$?
+  if [ "$rc" -eq 1 ]; then
+    trailers="$tmp.trailers"
+    grep -i -E '^Co-authored-by:' "$tmp" > "$trailers" || true
+    grep -q -E "$CRED_RE" "$trailers"
+    rc=$?
+    rm -f "$trailers"
+  fi
   rm -f "$tmp" "$filtered"
   # grep exits 1 on no match (clean); anything else above 1 is an error.
   if [ "$rc" -gt 1 ]; then
@@ -358,6 +373,16 @@ git -C "$TIPREPO" commit -q --allow-empty -m "clean message host coauthor" -m "C
 tip_msg_host_clean="$(message_host_count "$tip_clean1" "$TIPREPO")"
 tip_msg_host_head="$(message_host_count HEAD "$TIPREPO")"
 messages_dirty "$tip_bademail..HEAD" "$TIPREPO"; tip_msg_coauthor_rc=$?
+# A further tip commit whose Co-authored-by trailer carries a
+# credential-shaped value (no structural pattern, so the categorical
+# host count does not rise): the trailer lines must still be scanned
+# for credential patterns even though structural patterns there are
+# only counted categorically. The token is assembled by printf so
+# this file's own diff content carries no credential-shaped literal.
+tip_before_cred_coauthor="$(git -C "$TIPREPO" rev-parse HEAD)"
+bad_cred_coauthor="$(printf 'ghp_%s' 'abcdefghij1234567890')"
+git -C "$TIPREPO" commit -q --allow-empty -m "clean message credential coauthor" -m "Co-authored-by: probe <$bad_cred_coauthor@example.com>"
+messages_dirty "$tip_before_cred_coauthor..HEAD" "$TIPREPO"; tip_msg_cred_coauthor_rc=$?
 if [ "$tip_msg_clean_rc" -ne 1 ]; then
   fail "self-test: clean ancestor messages were flagged or unscannable (rc=$tip_msg_clean_rc)"
 elif [ "$tip_msg_head_rc" -ne 0 ]; then
@@ -376,8 +401,10 @@ elif [ "$tip_msg_host_head" -le "$tip_msg_host_clean" ]; then
   fail "self-test: host co-author trailer through HEAD was not counted"
 elif [ "$tip_msg_coauthor_rc" -ne 1 ]; then
   fail "self-test: co-author-trailer-only message was flagged or unscannable (rc=$tip_msg_coauthor_rc)"
+elif [ "$tip_msg_cred_coauthor_rc" -ne 0 ]; then
+  fail "self-test: credential-shaped co-author trailer through HEAD was not caught (rc=$tip_msg_cred_coauthor_rc)"
 else
-  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, and host co-author trailers are counted categorically"
+  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, host co-author trailers are counted categorically, and credential-shaped co-author trailers are caught"
 fi
 
 # Diff-content scan over the full history reachable from HEAD
