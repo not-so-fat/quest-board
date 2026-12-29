@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
+import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
 
 export { parseJsonText, stringifyJson } from './wireJson.mjs';
 
@@ -622,7 +623,7 @@ export function createServeLifecycleHandlers(repo, clock) {
     if (quest !== 'misc') {
       validateGoalQuest(repo, leader, body.goal_id, quest, body.no_goal_reason);
     }
-    const [, saved] = insertRoutineObjective(repo, clock, leader, canonicalBody, token.session ?? null, {
+    const [, saved] = insertRoutineObjective(repo, clock, leader, canonicalBody, sessionLabelOf(body, token), {
       validateMerged: (rec) => validateMergedObjective(repo, rec),
       floatPaths,
     });
@@ -631,8 +632,12 @@ export function createServeLifecycleHandlers(repo, clock) {
 
   function createChild(leader, body, token) {
     const parent = anchor(leader, body);
+    // HF-1: the resolved label (explicit body session wins over the
+    // token session) is the child's chat; the Dealer-link rule compares
+    // that label to the parent's chat.
+    const label = sessionLabelOf(body, token);
     const dealerNamed = readable(body.dealer_issue);
-    if (dealerNamed && token.session !== parent.session) {
+    if (dealerNamed && label !== (parent.session ?? null)) {
       throw err(422, 'other_session',
         "Dealer links move only from a session that is the parent's", 'dealer_issue');
     }
@@ -640,14 +645,14 @@ export function createServeLifecycleHandlers(repo, clock) {
     if (repo.getObjective(oid)) {
       throw err(409, 'payload_conflict', `objective ${oid} already exists`, 'id');
     }
-    const rec = baseObjective(leader, body, oid, token.session ?? null);
+    const rec = baseObjective(leader, body, oid, label);
     rec.goal_id = parent.goal_id ?? null;
     rec.quest = parent.quest ?? 'misc';
     rec.owner = parent.owner ?? null;
     rec.parent = parent.id;
     rec.dealer_issue = dealerNamed ? body.dealer_issue : null;
-    rec.session = token.session ?? null;
-    rec.raised_in = token.session ?? null;
+    rec.session = label;
+    rec.raised_in = label;
     validateMergedObjective(repo, rec);
     const saved = repo.upsertObjective(rec);
     appendEvent('objective.created', leader, oid, { form: 'child', parent: parent.id });
@@ -657,13 +662,14 @@ export function createServeLifecycleHandlers(repo, clock) {
   function createLeftover(leader, body, token) {
     const anchorRec = anchor(leader, body);
     const oid = nextOid(leader);
-    const rec = baseObjective(leader, body, oid, token.session ?? null);
+    const label = sessionLabelOf(body, token);
+    const rec = baseObjective(leader, body, oid, label);
     rec.goal_id = anchorRec.goal_id ?? null;
     rec.quest = anchorRec.quest ?? 'misc';
     rec.owner = anchorRec.owner ?? null;
     rec.parent = anchorRec.id;
-    rec.session = token.session ?? null;
-    rec.raised_in = token.session ?? null;
+    rec.session = label;
+    rec.raised_in = label;
     validateMergedObjective(repo, rec);
     const saved = repo.upsertObjective(rec);
     appendEvent('objective.created', leader, oid, { form: 'leftover', parent: anchorRec.id });
@@ -697,11 +703,12 @@ export function createServeLifecycleHandlers(repo, clock) {
         if (repo.getObjective(oid)) {
           throw err(409, 'payload_conflict', `objective ${oid} already exists`, 'id');
         }
-        const rec = baseObjective(leader, body, oid, token.session ?? null);
+        const label = sessionLabelOf(body, token);
+        const rec = baseObjective(leader, body, oid, label);
         rec.goal_id = goalId;
         rec.quest = quest;
-        rec.session = token.session ?? null;
-        rec.raised_in = token.session ?? null;
+        rec.session = label;
+        rec.raised_in = label;
         validateMergedObjective(repo, rec);
         const saved = repo.upsertObjective(rec);
         appendEvent('objective.created', leader, oid, { form: 'new' });
@@ -733,7 +740,11 @@ export function createServeLifecycleHandlers(repo, clock) {
           }
         }
         const merged = mergeObjectiveFields(obj, patch);
-        merged.session = obj.session ?? null;
+        // HF-1: an explicit session label restamps the chat (raised_in
+        // never moves); an absent label preserves the stored chat.
+        merged.session = hasExplicitSession(patch)
+          ? sessionLabelOf(patch, ctx.token ?? {})
+          : obj.session ?? null;
         merged.raised_in = obj.raised_in ?? null;
         merged.id = obj.id;
         merged.leader = obj.leader ?? null;

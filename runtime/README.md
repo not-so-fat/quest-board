@@ -595,7 +595,10 @@ command) and `backup`.
   `node:sqlite` (`src/parity-replay.mjs`, port of
   `tests/parity/replay.py`) with the unchanged mapping,
   coverage and empty accepted-differences; a deliberately
-  changed expected result fails by name.
+  changed expected result fails by name. For R04 creation without
+  a caller chat, HF-1 permits an unlabeled Objective. Node checks
+  the same input against `test/R04-unlabeled-new.then.json` while
+  Python retains the legacy refusal.
 - `scripts/browser-perf.mjs` is the Chromium gate (CI:
   `.github/workflows/quest-runtime.yml`, a separate workflow;
   the root npm wrapper, root CI and publication files are

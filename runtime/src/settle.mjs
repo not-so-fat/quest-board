@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs';
 import { ApiError } from './errors.mjs';
 import { ptDateOfTimestamp } from './clock.mjs';
 import { releaseRunClaims } from './attempt.mjs';
+import { ledgerMatchesObjective, sessionLabelOf } from './session-label.mjs';
 import { SchemaValidator, pyRepr } from './validation.mjs';
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
 import { stringifyPreservingPythonFloats } from './python-json.mjs';
@@ -247,7 +248,8 @@ export function validateResultObject(result, expectedRun = null, expectedLedger 
     if (expectedRun != null && result.run != null && result.run !== expectedRun) {
       errors.push(['/run', 'result run does not match the path run']);
     }
-    if (expectedLedger != null && result.ledger != null && result.ledger !== expectedLedger) {
+    if (expectedLedger != null && result.ledger != null
+      && !ledgerMatchesObjective(result.ledger, expectedLedger)) {
       errors.push(['/ledger', "result ledger does not match the run's objective"]);
     }
     errors.push(...validateResultEntries(result));
@@ -311,11 +313,16 @@ function keptPaths(result) {
 }
 
 function childRecord(parent, cid, title, session, form = 'leftover') {
-  const sess = session || parent.session || parent.raised_in || 'claude:quest-service';
+  // HF-1 (NOT-1695): settlement children are created by the record
+  // caller, so they take the caller's resolved label (explicit body
+  // label wins, else the legacy token session, else unlabeled) —
+  // never the parent's chat or a default. raised_in is stamped once
+  // here, from that same resolved label.
+  const sess = session ?? null;
   return {
     id: cid, leader: parent.leader ?? null, title, label: null,
     owner: `leader:${parent.leader}`, session: sess,
-    raised_in: parent.raised_in || sess, status: 'active',
+    raised_in: sess, status: 'active',
     waiting_on: 'none', check_by: null, goal_id: parent.goal_id ?? null,
     quest: parent.quest || 'misc', no_goal_reason: parent.no_goal_reason ?? null,
     parent: parent.id, depends_on: [], keys: [], skip: false,
@@ -767,6 +774,12 @@ export function createSettleHandlers(repo, clock) {
     const token = ctx.token ?? {};
     return repo.atomic(() => {
       const obj = objectiveOr404(repo, ctx.params.id);
+      // HF-1: settlement compares the stored ledger against the
+      // authorized Objective in the leader path only; an Objective of
+      // another leader is a plain 404 in this namespace.
+      if (ctx.params.l && obj.leader !== ctx.params.l) {
+        throw err(404, 'not_found', 'objective not found', 'id');
+      }
       const body = ctx.body ?? {};
       const source = body.source ?? null;
       const statusReq = body.status ?? null;
@@ -819,7 +832,7 @@ export function createSettleHandlers(repo, clock) {
         if (result.run != null && result.run !== source) {
           errors.push(['/run', 'stored result run does not match the source run']);
         }
-        if (result.ledger != null && result.ledger !== obj.id) {
+        if (result.ledger != null && !ledgerMatchesObjective(result.ledger, obj.id)) {
           errors.push(['/ledger', 'stored result ledger does not match this objective']);
         }
         const entryErrors = validateResultEntries(result);
@@ -875,7 +888,11 @@ export function createSettleHandlers(repo, clock) {
       }
       scratchPaths.push(...asArray(body.scratch_flagged));
       const effectiveResult = isRunSource && !dealerLinked ? result : null;
-      const plan = planChildren(repo, obj, effectiveResult, scratchPaths, token.session ?? null);
+      // HF-1: leftover/scratch children created by a leader record take
+      // the caller's resolved label (explicit body session wins);
+      // record itself never restamps the recorded Objective's chat.
+      const childLabel = sessionLabelOf(body, token);
+      const plan = planChildren(repo, obj, effectiveResult, scratchPaths, childLabel);
 
       let grade = null;
       if (finalStatus === 'done') {
@@ -886,7 +903,7 @@ export function createSettleHandlers(repo, clock) {
       const createdIds = [];
       for (const [cid, title, form] of plan) {
         if (repo.getObjective(cid) == null) {
-          repo.upsertObjective(childRecord(obj, cid, title, token.session ?? null, form));
+          repo.upsertObjective(childRecord(obj, cid, title, childLabel, form));
           createdIds.push(cid);
         }
       }

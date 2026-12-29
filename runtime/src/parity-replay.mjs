@@ -1271,6 +1271,11 @@ export function loadCases(parityDir = PARITY_DIR) {
   const dir = join(parityDir, 'cases');
   for (const name of readdirSync(dir).filter((n) => n.endsWith('.json')).sort()) {
     const doc = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+    // HF-1 allows unlabeled creation. Replay the original Python input
+    // and check the full Node outcome, including warnings and both labels.
+    if (parityDir === PARITY_DIR && doc.id === 'R04-refused-new-without-caller') {
+      doc.then = JSON.parse(readFileSync(new URL('../test/R04-unlabeled-new.then.json', import.meta.url), 'utf8'));
+    }
     cases[doc.id] = doc;
   }
   return cases;

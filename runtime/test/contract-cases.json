@@ -248,33 +248,37 @@
       ]
     },
     {
-      "name": "write-without-session-422",
+      "name": "write-without-session-allowed",
       "seed": "two-leaders",
       "steps": [
         {
           "request": {
             "method": "POST",
-            "path": "/v1/leaders/mara/objectives/mara/O1/accept",
+            "path": "/v1/leaders/mara/objectives/mara/O1/update",
             "token": "qs-fixture-mara-write-nosession",
             "headers": {
               "Idempotency-Key": "sess-1",
               "If-Match": "1"
             },
-            "body": {}
+            "body": {
+              "title": "Nosession writer O1"
+            }
           },
           "expect": {
-            "status": 422,
-            "json": {
-              "code": "session_required",
-              "message": "a write token bound to no session cannot drive objective transitions",
-              "field": "session"
+            "status": 200,
+            "jsonPick": {
+              "id": "mara/O1",
+              "title": "Nosession writer O1",
+              "session": "claude:session-mara-1",
+              "raised_in": "claude:session-mara-1",
+              "version": 2
             }
           }
         }
       ]
     },
     {
-      "name": "body-session-field-422",
+      "name": "body-session-label-applies",
       "seed": "two-leaders",
       "steps": [
         {
@@ -287,16 +291,18 @@
               "If-Match": "1"
             },
             "body": {
-              "session": "claude:evil",
-              "title": "Hijack"
+              "session": "claude:session-mara-2",
+              "title": "Labelled writer O1"
             }
           },
           "expect": {
-            "status": 422,
-            "json": {
-              "code": "immutable_field",
-              "message": "session is stamped by the service from the caller's token",
-              "field": "session"
+            "status": 200,
+            "jsonPick": {
+              "id": "mara/O1",
+              "title": "Labelled writer O1",
+              "session": "claude:session-mara-2",
+              "raised_in": "claude:session-mara-1",
+              "version": 2
             }
           }
         }

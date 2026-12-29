@@ -119,12 +119,14 @@ test('1 create new: session stamped, label-only, advisories, created event', asy
     assert.equal(dealer.status, 201, JSON.stringify(dealer.body));
     assert.ok(!dealer.body.warnings.includes('missing_done_check: add done_tier and done_check'));
 
-    // A write token bound to no session cannot drive transitions.
-    const rev = repo.revision;
-    assertRefused(await call('POST', '/v1/leaders/mara/objectives', {
+    // HF-1 (NOT-1695): a write token bound to no session may create —
+    // unlabeled when no explicit session label is supplied.
+    const noSession = await call('POST', '/v1/leaders/mara/objectives', {
       form: 'new', title: 'No session title', owner: 'leader:mara', quest: 'misc',
-    }, { token: WRITE_NOSESSION }), 422, 'session_required', 'session');
-    assert.equal(repo.revision, rev);
+    }, { token: WRITE_NOSESSION });
+    assert.equal(noSession.status, 201, JSON.stringify(noSession.body));
+    assert.equal(noSession.body.session, null);
+    assert.equal(noSession.body.raised_in, null);
   } finally { await svc.close(); }
 });
 
