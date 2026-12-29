@@ -918,6 +918,30 @@ class QuestHandler(BaseHTTPRequestHandler):
             existing = repo.get_idempotency(idem_scope)
             if existing:
                 if existing.get("hash") == body_hash:
+                    if route.opid == "gradeInterruptedAttempt":
+                        # Freshness before any cached replay
+                        # (NOT-1678): the handler refuses a
+                        # superseded attempt 409
+                        # not_latest_attempt even when a grade is
+                        # stored, so a same-key repeat of the
+                        # original request must not be rescued by
+                        # the HTTP cache. A still-latest replay is
+                        # the durable grade marked replayed, never
+                        # the first response verbatim
+                        # (replayed=False).
+                        obj = repo.get_objective(params.get("id") or "")
+                        att = repo.get_attempt(params.get("aid") or "")
+                        if obj and att and att.get("objective_id") == obj.get("id"):
+                            attempts = repo.list_attempts(obj["id"])
+                            if not attempts or attempts[-1].get("id") != params.get("aid"):
+                                raise ApiError(409, "not_latest_attempt",
+                                               f"attempt {params.get('aid')} is not the latest attempt of {obj['id']}",
+                                               "aid")
+                        replay_body = copy.deepcopy(existing["body"])
+                        if isinstance(replay_body, dict):
+                            replay_body["replayed"] = True
+                        self._last_body = body
+                        return existing["status"], replay_body, {}
                     self._last_body = body
                     return existing["status"], existing["body"], {}
                 raise ApiError(409, "payload_conflict",

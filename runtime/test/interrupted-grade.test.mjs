@@ -79,13 +79,13 @@ async function setup() {
   // Grade the attempt named by aid on objective oid. If-Match tracks
   // the objective version (the entity this operation settles), read
   // fresh unless a test pins a stale one.
-  const grade = (aid, body = {}, { oid = 'mara/O1', token = WRITE, ifMatch = null } = {}) => {
+  const grade = (aid, body = {}, { oid = 'mara/O1', token = WRITE, ifMatch = null, idemKey = null } = {}) => {
     const leader = oid.split('/')[0];
     const obj = repo.getObjective(oid);
     return svc.request('POST', `/v1/leaders/${leader}/objectives/${oid}/attempts/${aid}/grade-interrupted`, {
       body, token,
       headers: {
-        'Idempotency-Key': key(),
+        'Idempotency-Key': idemKey ?? key(),
         'If-Match': String(ifMatch ?? obj.version),
       },
     });
@@ -320,14 +320,35 @@ test('4 stale attempts refuse without mutation: superseded attempt and stale If-
       done_tier: 'file', done_check: 'fixture output file exists',
     }));
     h.repo.upsertAttempt(mkAttempt('mara/O9/A1', 'run-9a', { state: 'failed' }));
-    const graded = await h.grade('mara/O9/A1', { probes: [{ file_exists: false }] }, { oid: 'mara/O9' });
+    const origBody = { probes: [{ file_exists: false }] };
+    const origVersion = h.repo.getObjective('mara/O9').version;
+    const origOpts = { oid: 'mara/O9', ifMatch: origVersion, idemKey: 'ig-o9-a1-original' };
+    const graded = await h.grade('mara/O9/A1', origBody, origOpts);
     assert.equal(graded.status, 200, JSON.stringify(graded.body));
     assert.equal(graded.body.grade.state, 'unmet');
     assert.equal(graded.body.outcome, 'review');
     assert.equal(graded.body.replayed, false);
     const afterGrade = structuredClone(h.repo.getObjective('mara/O9'));
     const evidenceAfterGrade = h.evidence('mara/O9');
+    // Repeating the original request verbatim (same Idempotency-Key,
+    // same If-Match) while A1 is still latest replays the durable
+    // grade: replayed=true, not the first response's replayed=false.
+    const sameKeyReplay = await h.grade('mara/O9/A1', origBody, origOpts);
+    assert.equal(sameKeyReplay.status, 200, JSON.stringify(sameKeyReplay.body));
+    assert.equal(sameKeyReplay.body.replayed, true, 'same-key replay marks the grade replayed');
+    assert.equal(sameKeyReplay.body.grade.state, 'unmet');
+    assert.deepEqual(h.repo.getObjective('mara/O9'), afterGrade, 'same-key replay mutates nothing');
     h.repo.upsertAttempt(mkAttempt('mara/O9/A2', 'run-9b', { state: 'failed' }));
+    // The HTTP idempotency cache must not rescue a superseded attempt:
+    // repeating the original request (same key/body/If-Match) after A2
+    // exists is the stale 409, checked before any cached replay.
+    const supersededSameKey = await h.grade('mara/O9/A1', origBody, origOpts);
+    assert.equal(supersededSameKey.status, 409, JSON.stringify(supersededSameKey.body));
+    assert.equal(supersededSameKey.body.code, 'not_latest_attempt');
+    assert.equal(supersededSameKey.body.field, 'aid');
+    assert.deepEqual(h.repo.getObjective('mara/O9'), afterGrade,
+      'superseded same-key replay mutates nothing');
+    assert.deepEqual(h.evidence('mara/O9'), evidenceAfterGrade);
     const supersededReplay = await h.grade('mara/O9/A1', { probes: [{ file_exists: true }] }, { oid: 'mara/O9' });
     assert.equal(supersededReplay.status, 409, JSON.stringify(supersededReplay.body));
     assert.equal(supersededReplay.body.code, 'not_latest_attempt');
