@@ -12,6 +12,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startService } from '../src/harness.mjs';
+import { PythonFloat } from '../src/python-json.mjs';
 import { FixedClock } from '../src/clock.mjs';
 import { MemoryRepository } from '../src/repository.mjs';
 import { SqliteRepository } from '../src/sqlite_repository.mjs';
@@ -596,6 +597,9 @@ test('9 grading: file/url/verified/owner/merged tiers and missing tier grade wit
     assert.match(gradeLines[0], /ungraded \(file\):/);
     // url tier
     assert.equal((await gradeOf('mara/O24', { tier: 'url', probes: [{ url_status: 200 }] })).state, 'pass');
+    const floatGrade = await gradeOf('mara/O39', { tier: 'url', probes: [{ url_status: new PythonFloat(200) }] });
+    assert.equal(floatGrade.state, 'invalid');
+    assert.equal(floatGrade.detail, 'unusable url_status probe value 200.0');
     assert.equal((await gradeOf('mara/O25', { tier: 'url', probes: [{ url_status: 404 }] })).state, 'unmet');
     assert.equal((await gradeOf('mara/O26', { tier: 'url' })).state, 'ungraded');
     assert.equal((await gradeOf('mara/O27', { tier: 'url', probes: [{ url_status: 'banana' }] })).state, 'invalid');
@@ -635,8 +639,8 @@ test('9 grading: file/url/verified/owner/merged tiers and missing tier grade wit
 test('10 dealer-linked records: merge evidence gates done, result ignored, no grade line', async () => {
   const h = await setup();
   try {
-    const dealerObj = (oid) => {
-      h.repo.upsertObjective(objective(oid, { done_tier: 'verified', dealer_issue: 'NOT-1600' }));
+    const dealerObj = (oid, issue = 'NOT-1600') => {
+      h.repo.upsertObjective(objective(oid, { done_tier: 'verified', dealer_issue: issue }));
       h.repo.upsertAttempt(mkAttempt(`${oid}/A1`, 'run-dealer'));
       // Malformed result entries must be ignored for dealer-linked items.
       h.storeResult(agentResult({
@@ -673,13 +677,14 @@ test('10 dealer-linked records: merge evidence gates done, result ignored, no gr
     const viaSignal = await h.postObj('record', { source: 'run-dealer', status: 'done' }, { oid: 'mara/O41' });
     assert.equal(viaSignal.status, 200, JSON.stringify(viaSignal.body));
     assert.equal(viaSignal.body.done_check_grade.state, 'pass');
-    // The supervisor's own summary stating the merge is evidence too.
-    dealerObj('mara/O42');
+    // Like settle.py, a summary alone admits done, but grading reads stored evidence only.
+    dealerObj('mara/O42', 'NOT-1601');
     const viaSummary = await h.postObj('record', {
-      source: 'run-dealer', status: 'done', summary: 'Dealer NOT-1600 merged to main',
+      source: 'run-dealer', status: 'done', summary: 'Dealer NOT-1601 merged to main',
     }, { oid: 'mara/O42' });
     assert.equal(viaSummary.status, 200, JSON.stringify(viaSummary.body));
-    assert.equal(viaSummary.body.done_check_grade.state, 'pass');
+    assert.equal(viaSummary.body.status, 'done');
+    assert.equal(viaSummary.body.done_check_grade.state, 'unmet');
   } finally { await h.svc.close(); }
 });
 

@@ -742,7 +742,8 @@ export function createSettleHandlers(repo, clock) {
 
       let grade = null;
       if (finalStatus === 'done') {
-        grade = gradeDoneCheck(repo, obj, effectiveResult, probes, source);
+        // Python grades 200.0 as an invalid status even though JSON.parse yields 200.
+        grade = gradeDoneCheck(repo, obj, effectiveResult, ctx.typedBody?.probes ?? probes, source);
       }
 
       const createdIds = [];
