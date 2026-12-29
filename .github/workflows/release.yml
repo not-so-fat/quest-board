@@ -58,6 +58,7 @@ jobs:
         run: bash tests/tagged-install.sh
       - name: Pack runtime release tarball with SHA-256 digest (NOT-1670)
         run: |
+          mkdir -p dist-runtime
           npm pack ./runtime --pack-destination dist-runtime
           cd dist-runtime
           sha256sum *.tgz > "$(ls *.tgz).sha256"
