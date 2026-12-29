@@ -17,6 +17,7 @@
 // request can interleave mid-handler either way.
 
 import { ApiError } from './errors.mjs';
+import { isValidSessionLabel } from './session-label.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
 // A stored run or dealer-issue signal only authorizes treating its
@@ -477,8 +478,15 @@ function callerOf(ectx, token, explicitLabel = undefined) {
   // HF-1 (NOT-1695): an explicit ?session= label wins over any legacy
   // token session (even old main metadata) — main-ness is then derived
   // from the label's own signal, never inferred from the token. With
-  // no label the legacy token-bound caller is preserved unchanged.
-  const explicitMode = explicitLabel !== undefined && explicitLabel !== null && explicitLabel !== '';
+  // no label (undefined) the legacy token-bound caller is preserved
+  // unchanged. A present query label is validated like a JSON body
+  // label: a malformed or empty value is refused, never accepted and
+  // never falling back to the token session.
+  const explicitMode = explicitLabel !== undefined;
+  if (explicitMode && !isValidSessionLabel(explicitLabel)) {
+    throw new ApiError(422, 'validation_failed',
+      'session must be an opaque runtime:id label', 'session');
+  }
   const session = explicitMode ? explicitLabel : (token?.session ?? null);
   return {
     session,

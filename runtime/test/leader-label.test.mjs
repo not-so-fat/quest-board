@@ -198,6 +198,65 @@ test('1 shared credential: A creates, B updates/child/leftover/work, raised_in i
   } finally { await svc.close(); }
 });
 
+test('4 work query labels are validated (no malformed/empty fallback to token main) and settlement children stamp the resolved label', async () => {
+  const { svc, repo, call, versionOf } = await setup();
+  try {
+    // A malformed or empty explicit /work (and /asks) query label is
+    // refused, never silently accepted and never falling back to the
+    // token's legacy main session.
+    for (const suffix of ['chat-b', '', 'claude:', ':chat-b', 'a b:c']) {
+      const q = encodeURIComponent(suffix);
+      const badWork = await call('GET', `/v1/leaders/personal/work?session=${q}`, null, { token: MAINBOUND });
+      assert.equal(badWork.status, 422, `${JSON.stringify(suffix)}: ${JSON.stringify(badWork.body)}`);
+      assert.equal(badWork.body.code, 'validation_failed', JSON.stringify(suffix));
+      const badAsks = await call('GET', `/v1/leaders/personal/asks?session=${q}`, null, { token: MAINBOUND });
+      assert.equal(badAsks.status, 422, `asks ${JSON.stringify(suffix)}: ${JSON.stringify(badAsks.body)}`);
+      assert.equal(badAsks.body.code, 'validation_failed', `asks ${JSON.stringify(suffix)}`);
+    }
+
+    // Settlement children (leftover/scratch) take the record caller's
+    // resolved label, stamped once as both session and raised_in at
+    // the child's creation — never the parent's chat.
+    const seedChildRun = (oid, run, leftoverTitle) => {
+      repo.upsertObjective(fullObjective(oid, { session: CHAT_A, raised_in: CHAT_A }));
+      repo.upsertAttempt({
+        id: `${oid}/A1`, objective_id: oid, leader: 'personal', kind: 'manual',
+        state: 'accepted', run, version: 1, created_at: NOW, updated_at: NOW, extra: {},
+      });
+      repo.putResult({
+        run, leader: 'personal',
+        result: {
+          schema: 'agent-result/1', run, status: 'complete',
+          summary: 'result with a leftover', ledger: oid, outcome: 'done',
+          leftovers: [{ title: leftoverTitle }],
+        },
+        received_at: NOW, revision: 1,
+      });
+    };
+    const childOf = (oid) => repo.listObjectives().filter((o) => o.parent === oid);
+
+    seedChildRun('personal/O-settle-b', 'rrun-settle-b', 'B settlement leftover');
+    const recB = await call('POST', '/v1/leaders/personal/objectives/personal/O-settle-b/record', {
+      source: 'rrun-settle-b', session: CHAT_B,
+    }, { version: versionOf('personal/O-settle-b') });
+    assert.equal(recB.status, 200, JSON.stringify(recB.body));
+    assert.equal(childOf('personal/O-settle-b').length, 1);
+    assert.equal(childOf('personal/O-settle-b')[0].session, CHAT_B, 'explicit B label stamps the settlement child');
+    assert.equal(childOf('personal/O-settle-b')[0].raised_in, CHAT_B, 'child raised_in is stamped once from the resolved label, not the parent');
+    assert.equal(repo.getObjective('personal/O-settle-b').session, CHAT_A, 'record never restamps the recorded objective');
+    assert.equal(repo.getObjective('personal/O-settle-b').raised_in, CHAT_A);
+
+    seedChildRun('personal/O-settle-null', 'rrun-settle-null', 'Null settlement leftover');
+    const recNull = await call('POST', '/v1/leaders/personal/objectives/personal/O-settle-null/record', {
+      source: 'rrun-settle-null', session: null,
+    }, { version: versionOf('personal/O-settle-null') });
+    assert.equal(recNull.status, 200, JSON.stringify(recNull.body));
+    assert.equal(childOf('personal/O-settle-null').length, 1);
+    assert.equal(childOf('personal/O-settle-null')[0].session, null, 'explicit null label leaves the settlement child unlabeled, not the parent chat');
+    assert.equal(childOf('personal/O-settle-null')[0].raised_in, null);
+  } finally { await svc.close(); }
+});
+
 test('2 robotics denied with a personal credential, signals/result cannot write, matching run submits, supervisor evidence leaves chat unchanged', async () => {
   const { svc, repo, call, versionOf } = await setup();
   try {

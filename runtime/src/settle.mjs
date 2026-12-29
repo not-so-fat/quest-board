@@ -307,11 +307,16 @@ function keptPaths(result) {
 }
 
 function childRecord(parent, cid, title, session, form = 'leftover') {
-  const sess = session || parent.session || parent.raised_in || 'claude:quest-service';
+  // HF-1 (NOT-1695): settlement children are created by the record
+  // caller, so they take the caller's resolved label (explicit body
+  // label wins, else the legacy token session, else unlabeled) —
+  // never the parent's chat or a default. raised_in is stamped once
+  // here, from that same resolved label.
+  const sess = session ?? null;
   return {
     id: cid, leader: parent.leader ?? null, title, label: null,
     owner: `leader:${parent.leader}`, session: sess,
-    raised_in: parent.raised_in || sess, status: 'active',
+    raised_in: sess, status: 'active',
     waiting_on: 'none', check_by: null, goal_id: parent.goal_id ?? null,
     quest: parent.quest || 'misc', no_goal_reason: parent.no_goal_reason ?? null,
     parent: parent.id, depends_on: [], keys: [], skip: false,
