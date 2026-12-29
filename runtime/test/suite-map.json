@@ -74,6 +74,12 @@
       "covers": "Shared leader credential with explicit runtime:id chat labels: A/B create-child-leftover-update-work under one credential, immutable raised_in, absent-label preservation, no main fallback, robotics/signals/result denials, matching-run submit, supervisor evidence leaving the chat unchanged, and bare-vs-qualified ledger settlement for rrun-2ff968706c385a1e9bfd7e28a0320a3b."
     },
     {
+      "python": "tests/test_work_view.py (session scope)",
+      "node": "runtime/test/quest-owner.test.mjs",
+      "status": "ported",
+      "covers": "NOT-1689: the leader owns every Quest under one credential and `lead` is a plain routing hint — conditional lead writes race at one version (one 200, one 409, both successful labels in Quest history, foreign leader rejected), mid-run lead switches select only the current lead in /work with holds unchanged and no main duplicate/second launch, and empty-lead / ended-lead takeover (ended_lead_main_starts_work, empty_lead_main_starts_work) routes run ends, Dealer returns and eligible work to main through the /work + attempt handlers with takeover logged in Quest history without relabeling; pending sources survive reads, reopened SQLite and a failed record, replaying each source twice records once and wakes the dependent once."
+    },
+    {
       "python": "tests/test_routine_scheduler.py",
       "node": "runtime/test/routine.test.mjs",
       "status": "ported",
