@@ -77,6 +77,13 @@ h1 {
   background: var(--ink); color: var(--paper); border-color: var(--ink);
 }
 .action-result { font-size: 0.85rem; }
+.answer-input {
+  display: block; width: min(100%, 32rem); box-sizing: border-box;
+  margin: 0.4rem 0 0.5rem; padding: 0.35rem 0.5rem;
+  font: inherit; color: inherit; background: transparent;
+  border: 1px solid var(--hairline); border-radius: 0.35rem;
+}
+.session-memory { opacity: 0.85; font-variant-numeric: tabular-nums; }
 .evidence { margin: 0.35rem 0; font-size: 0.9rem; }
 .sessions { margin-top: 2.5rem; border-top: 2px solid var(--ink); padding-top: 0.75rem; }
 .sessions h2 {

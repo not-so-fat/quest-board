@@ -74,7 +74,18 @@ function actionButtons(goalId, quest, objective) {
   const objectiveId = objective ? ` data-objective-id="${esc(objective.id)}"` : '';
   if (objective) {
     if (!questId) return '';
-    return `<button type="button" class="action continue" data-action="resume" data-goal-id="${esc(goalId)}" data-quest-id="${esc(questId)}"${objectiveId}>Continue</button>`;
+    const buttons = [];
+    // A counted ask (waiting on the owner with an ask) can be
+    // answered right here: the typed value travels in the POST
+    // /actions/answer payload (see assets/board.js).
+    if (needsYou(objective)) {
+      buttons.push(
+        `<textarea class="answer-input" data-answer-input="${esc(objective.id)}" rows="2" placeholder="Your answer" aria-label="Your answer to: ${esc(objective.ask || objective.title)}"></textarea>`
+        + `<button type="button" class="action answer" data-action="answer" data-goal-id="${esc(goalId)}" data-quest-id="${esc(questId)}"${objectiveId}>Answer</button>`,
+      );
+    }
+    buttons.push(`<button type="button" class="action continue" data-action="resume" data-goal-id="${esc(goalId)}" data-quest-id="${esc(questId)}"${objectiveId}>Continue</button>`);
+    return buttons.join('');
   }
   return [['hold', 'Hold'], ['start', 'Start'], ['resume', 'Resume']]
     .map(([name, label]) => `<button type="button" class="action" data-action="${name}" data-goal-id="${esc(goalId)}" data-quest-id="${esc(questId)}">${label}</button>`)
@@ -190,24 +201,40 @@ function goalSection(goal, index) {
 }
 
 function sessionsSection(snapshot) {
+  // Sessions only: run/dealer-issue signals are not sessions and
+  // never appear here. Each row shows the lifecycle state and the
+  // memory the board response carries, each as the literal
+  // "unknown" when the response has no value for it.
   const rows = [];
   const seen = new Set();
+  const memoryOf = (sig) => {
+    const value = sig && sig.memory;
+    return typeof value === 'string' && value ? value
+      : typeof value === 'number' && Number.isFinite(value) ? String(value)
+      : 'unknown';
+  };
   for (const sig of snapshot.signals || []) {
-    const label = sig.key || sig.kind || 'unknown';
-    rows.push({ label: String(label), kind: sig.kind || 'signal', state: sig.state || 'unknown' });
+    if (!sig || sig.kind !== 'session') continue;
+    const label = sig.key || 'unknown';
+    rows.push({
+      label: String(label), kind: 'session',
+      state: sig.state ? String(sig.state) : 'unknown',
+      memory: memoryOf(sig),
+    });
     if (sig.key) seen.add(String(sig.key));
   }
   for (const goal of snapshot.goals || []) {
     for (const objective of goal.objectives || []) {
       if (objective.session && !seen.has(String(objective.session))) {
         seen.add(String(objective.session));
-        rows.push({ label: String(objective.session), kind: 'session', state: 'unknown' });
+        rows.push({ label: String(objective.session), kind: 'session', state: 'unknown', memory: 'unknown' });
       }
     }
   }
-  if (!rows.length) rows.push({ label: 'unknown', kind: 'session', state: 'unknown' });
+  if (!rows.length) rows.push({ label: 'unknown', kind: 'session', state: 'unknown', memory: 'unknown' });
   const items = rows.map((r) => (
     `<li><span class="session-kind">${esc(r.kind)}</span> <span class="session-key">${esc(r.label)}</span>`
+    + ` <span class="session-memory">memory ${esc(r.memory || 'unknown')}</span>`
     + ` <span class="session-state">${esc(r.state || 'unknown')}</span></li>`
   )).join('');
   const overall = snapshot.signal_state === 'unknown' ? ' <span class="meta">(signal state: unknown)</span>' : '';

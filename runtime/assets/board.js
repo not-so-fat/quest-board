@@ -1,7 +1,9 @@
 // Journal interactions: NEEDS YOU cycling and board actions.
 // Actions keep the POST /actions/<name> envelope (NOT-1660):
-// JSON body {goal_id, quest_id[, objective_id]}; a successful
-// write reloads so the next load reflects it.
+// JSON body {goal_id, quest_id[, objective_id][, answer]}; a
+// successful write reloads so the next load reflects it. The
+// answer action carries the value typed into that objective's
+// answer field as payload.answer.
 (function () {
   let needsIndex = -1;
 
@@ -29,6 +31,16 @@
       quest_id: button.dataset.questId,
     };
     if (button.dataset.objectiveId) payload.objective_id = button.dataset.objectiveId;
+    if (button.dataset.action === 'answer') {
+      const input = container.querySelector('[data-answer-input]')
+        || document.querySelector('[data-answer-input]');
+      const value = input ? input.value.trim() : '';
+      if (!value) {
+        if (result) result.textContent = 'Write an answer first';
+        return;
+      }
+      payload.answer = value;
+    }
     button.disabled = true;
     try {
       const response = await fetch(`/actions/${button.dataset.action}`, {
