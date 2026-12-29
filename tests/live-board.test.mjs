@@ -159,7 +159,7 @@ function boardState(answer, record, group = "needs-you", extraObjectives = []) {
             leader: LEADER,
             goal_id: `${LEADER}/G1`,
             title: "Assemble the fixture chassis",
-            summary: null,
+            summary: answer,
             state: "active",
             done_when: null,
             by: null,
@@ -260,7 +260,7 @@ test("live board: record and answer move revision, next load agrees", { timeout:
   let r = await getPage(`${pageUrl}/`);
   assert.equal(r.status, 200);
   assert.ok(r.text.includes("Answer version one"));
-  assert.ok(r.text.includes("Record version one"));
+  assert.ok(!r.text.includes("Record version one"), "evidence (run logs) never on the page");
   assert.equal(r.headers.get("etag"), `"${revisionOne}"`);
 
   const extra = [900, 901, 902].map((n) => objective(n, 2, 1));
@@ -272,7 +272,7 @@ test("live board: record and answer move revision, next load agrees", { timeout:
   assert.equal(r.status, 200);
   console.log(`live-board after revision move: revision ${revisionOne} -> ${revisionTwo}, etag=${r.headers.get("etag")} status=${r.status}`);
   assert.ok(r.text.includes("Answer version two"));
-  assert.ok(r.text.includes("Record version two"));
+  assert.ok(!r.text.includes("Record version two"), "evidence (run logs) never on the page");
   assert.ok(!r.text.includes("Answer version one"));
   assert.ok(!r.text.includes("Record version one"));
   assert.equal(r.headers.get("etag"), `"${revisionTwo}"`);

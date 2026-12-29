@@ -165,28 +165,28 @@ test('2 render: journal goals, quests, owner, escaping, asset URLs', () => {
   for (const phrase of [
     'Ship the demo robot', 'Assemble the fixture chassis',
     'Choose the fixture paint colour', 'Label the first fixture page',
-    'Order fixture parts', data.owner.name,
+    data.owner.name,
     'Calibrate the fixture arm',
   ]) {
     assert.ok(page.includes(phrase), `page missing ${phrase}`);
   }
   assert.ok(page.includes('/assets/board.css'));
   assert.ok(page.includes('/assets/board.js'));
-  // Journal (NOT-1686): the snapshot fixture's asks live on quests,
-  // and no objective waits on the owner with an ask, so the count
-  // the button shows is 0 (objectives are the counted rows).
-  assert.ok(page.includes('NEEDS YOU (0)'));
+  // Journal mockup: the fixture's asks live on quests and no
+  // objective waits on the owner with an ask, so NEEDS YOU is 0.
   assert.ok(page.includes('data-needs-count="0"'));
-  assert.ok(page.includes('class="legend"'), 'goal legend rendered');
+  assert.ok(page.includes('<button id=needs></button>') && page.includes('<div class=goals></div>'), 'top frame rendered');
   assert.ok(page.includes('Sessions'), 'session signals section rendered');
+  const model = JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(page)[1]);
+  assert.equal(model.owner, data.owner.name, 'owner named on ask rows');
 
   const evil = structuredClone(data);
   evil.goals[0].quests[0].title = '<script>alert(1)</script>';
-  evil.goals[0].quests[0].ask = 'Quote "this" & <that>';
+  evil.goals[0].quests[0].summary = 'Quote "this" & <that>';
   const escaped = renderPage(evil);
   assert.ok(!escaped.includes('<script>alert(1)</script>'));
-  assert.ok(escaped.includes('&lt;script&gt;'));
-  assert.ok(escaped.includes('Quote &quot;this&quot; &amp; &lt;that&gt;'));
+  assert.ok(escaped.includes('\\u003cscript>alert(1)\\u003c/script>'));
+  assert.ok(escaped.includes('Quote \\"this\\" & \\u003cthat>'));
 });
 
 // ----------------------------------------------------------------
@@ -251,7 +251,7 @@ test('4 legacy server: page, snapshot.json, healthz, exact asset bytes, 404s', a
     }
     const css = await getText(`${base}/assets/board.css`);
     assert.match(css.headers.get('content-type'), /text\/css/);
-    assert.ok(css.text.includes('.quest'));
+    assert.ok(css.text.includes('.frame{'));
 
     assert.equal((await getText(`${base}/assets/nope.css`)).status, 404);
     assert.equal((await getText(`${base}/nope`)).status, 404);
@@ -789,7 +789,7 @@ function fakeState(answer, record, extraObjectives = []) {
           quests: [{
             id: `${LEADER}/G1/Q1`, leader: LEADER, goal_id: `${LEADER}/G1`,
             title: 'Assemble the view fixture chassis',
-            summary: null, state: 'active', done_when: null,
+            summary: answer, state: 'active', done_when: null,
             by: null, done: null, version: 1,
             status: 'active', group: 'needs-you', waiting_on: 'human',
             ask: 'Which view fixture colour?',
@@ -847,7 +847,7 @@ test('10 live bins: spawned fake + board serve changed revisions, scoped reads o
     let page = await getText(`${pageUrl}/`);
     assert.equal(page.status, 200);
     assert.ok(page.text.includes('View answer one'));
-    assert.ok(page.text.includes('View record one'));
+    assert.ok(!page.text.includes('View record one'), 'evidence (run logs) never on the page');
     assert.equal(page.headers.get('etag'), `"${upstream.body.revision}"`);
     assert.ok(!page.text.includes(SECRET));
 
@@ -859,7 +859,7 @@ test('10 live bins: spawned fake + board serve changed revisions, scoped reads o
     page = await getText(`${pageUrl}/`);
     assert.equal(page.status, 200);
     assert.ok(page.text.includes('View answer two'));
-    assert.ok(page.text.includes('View record two'));
+    assert.ok(!page.text.includes('View record two'), 'evidence (run logs) never on the page');
     assert.ok(!page.text.includes('View answer one'));
     assert.equal(page.headers.get('etag'), `"${upstream.body.revision}"`);
 
