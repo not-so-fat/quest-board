@@ -12,8 +12,10 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
-import { canonicalJson, floatPathsFromJsonText } from './lifecycle.mjs';
-import { parseJsonText, stringifyJson } from './wireJson.mjs';
+import { parseJsonText } from './wireJson.mjs';
+import { floatPathsFromJsonText } from './lifecycle.mjs';
+import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
+import { pythonJsonDumpsSorted } from './import-staging.mjs';
 import { createFakeControl } from './fake.mjs';
 import { SchemaValidator } from './validation.mjs';
 
@@ -115,27 +117,17 @@ function resolveEntityVersion(repo, opid, params) {
   return null;
 }
 
-// Python json.dumps(body, sort_keys=True) hash input, wire-typed:
-// 1 and 1.0 hash differently, as in http_api.py, so an
-// Idempotency-Key replay with the other lexeme conflicts instead
-// of returning the cached response.
-function stableStringify(value, floatPaths = null) {
-  return canonicalJson(value ?? {}, floatPaths);
-}
-
-// A non-object top-level body is wrapped as {_value: ...} for the
-// handlers; re-root the recorded wire paths under that key so the
-// idempotency hash (and any handler hash) still follows the wire.
-function prefixPaths(floatPaths, prefix) {
-  if (!floatPaths) return floatPaths;
-  const out = new Set([...floatPaths].map((p) => JSON.stringify([prefix, ...JSON.parse(p)])));
-  const lexemes = new Map();
-  for (const [p, lexeme] of floatPaths.intLexemes ?? []) {
-    lexemes.set(JSON.stringify([prefix, ...JSON.parse(p)]), lexeme);
-  }
-  out.intLexemes = lexemes;
-  return out;
-}
+// The idempotency body hash is Python's canonical form:
+// sha256(json.dumps(body, sort_keys=True)) over the json.loads
+// payload (http_api.py). Hashing that exact string — rendered
+// from the typed parse by pythonJsonDumpsSorted — keeps 1 and
+// 1.0 (and 0 and -0.0, and arbitrary-precision ints) distinct,
+// so a float-typed twin under one Idempotency-Key conflicts
+// (409 payload_conflict) instead of replaying the cached first
+// response, and a record written by the Python store replays
+// here verbatim. An invented tagged encoding would also
+// distinguish the twins in-process, but its hashes would never
+// match a Python-written record.
 
 export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' }) {
   if (!['fake', 'serve'].includes(mode)) {
@@ -147,7 +139,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
   // mode rejects every control call and records nothing).
   const fake = createFakeControl({ repo, mode, routes, validator, doc });
 
-  function serveRoute(route, params, query, headers, body, method, pathname, floatPaths = null) {
+  function serveRoute(route, params, query, headers, body, method, pathname, typedBody = body, rawBody = '') {
     const auth = headers.authorization ?? '';
     const secret = /^bearer\s+/i.test(auth) ? auth.replace(/^bearer\s+/i, '').trim() : null;
     const token = secret ? repo.getTokenBySecret(secret) : null;
@@ -203,7 +195,12 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
     const isWrite = method !== 'GET';
     const idemKey = headers['idempotency-key'];
-    const bodyHash = createHash('sha256').update(stableStringify(body ?? {}, floatPaths)).digest('hex');
+    // Hash the typed body (ctx.typedBody) in Python's canonical
+    // dumps form: Python's boundary hash sees json.loads types,
+    // so 1 vs 1.0 / 0 vs -0.0 / big ints are different payloads
+    // under one Idempotency-Key, and Python-written records
+    // replay (see the canonical-hash note above).
+    const bodyHash = createHash('sha256').update(pythonJsonDumpsSorted(typedBody ?? body ?? {})).digest('hex');
     let idemScope = null;
     if (isWrite) {
       if (!idemKey) {
@@ -273,7 +270,8 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
-    const ctx = { params, query, body, token, headers, mode, floatPaths };
+    const floatPaths = rawBody ? floatPathsFromJsonText(rawBody) : null;
+    const ctx = { params, query, body, typedBody, rawBody, token, headers, mode, floatPaths };
     let result;
     try {
       result = handler(ctx);
@@ -309,7 +307,10 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
   const server = createServer((req, res) => {
     const send = (status, body, outHeaders = {}) => {
-      const raw = body == null ? '' : stringifyJson(body);
+      // Preserving serializer: a response carrying BigInt or
+      // PythonFloat values (staged imports, objective extras)
+      // must reach the wire exact, not throw or round.
+      const raw = body == null ? '' : (stringifyPreservingPythonFloats(body) ?? 'null');
       res.writeHead(status, {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(raw),
@@ -330,7 +331,6 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       for (const [k, v] of Object.entries(req.headers)) headers[k.toLowerCase()] = v;
       const method = req.method.toUpperCase();
       let body = {};
-      let floatPaths = null;
       let opid = null;
       try {
         const rawBody = Buffer.concat(chunks).toString('utf8');
@@ -338,20 +338,28 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         const parseBody = () => {
           if (!hasBody) return {};
           try {
-            // Wire-faithful parse (Python json semantics): unsafe
-            // integers keep their exact digits as BigInt instead of
-            // collapsing to one Number, and duplicate keys are
-            // last-wins — so stored values, responses and both
-            // hashes (idempotency here, create_hash in lifecycle)
-            // all follow the wire payload.
             const parsed = parseJsonText(rawBody);
-            const isObject = parsed && typeof parsed === 'object' && !Array.isArray(parsed);
-            floatPaths = floatPathsFromJsonText(rawBody);
-            if (!isObject) floatPaths = prefixPaths(floatPaths, '_value');
-            return isObject ? parsed : { _value: parsed };
+            return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
           } catch {
             throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');
           }
+        };
+        // Typed shadow parse: identical grammar, but float
+        // literals stay Python floats (1.0, -0.0, 1e2) instead
+        // of collapsing to JS numbers, and big ints stay exact
+        // as BigInt. Handlers read the plain body; the typed
+        // body drives import staging (so staged values keep
+        // their wire types beyond original_bytes) and the
+        // idempotency hash. If the typed parser ever disagrees
+        // with JSON.parse the plain body is the fallback,
+        // never a new refusal.
+        let typedBody = body;
+        const parseTypedBody = () => {
+          if (!hasBody) return body;
+          try {
+            const typed = parsePythonJson(rawBody);
+            return (typed && typeof typed === 'object' && !Array.isArray(typed)) ? typed : { _value: typed };
+          } catch { return body; }
         };
 
         // Fake controls: dispatched before routing/auth, and a
@@ -362,7 +370,19 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         // (_fake_control checks mode before _read_body), so a
         // malformed serve-mode body is 404, not 422.
         if (pathname.startsWith('/__fake/')) {
-          const fakeBody = mode === 'fake' && ['PUT', 'POST', 'DELETE'].includes(method) ? parseBody() : {};
+          // Typed parse, as Python's _read_body (json.loads): fake
+          // state seeding and scripted response bodies keep Python
+          // number types (big ints exact, 1.0/-0.0 floats), so a
+          // seeded import payload never rounds through JSON.parse.
+          // A typed-parse failure falls back to the plain parse,
+          // which raises the same 422 as before.
+          let fakeBody = {};
+          if (mode === 'fake' && ['PUT', 'POST', 'DELETE'].includes(method)) {
+            try {
+              const typed = parsePythonJson(rawBody);
+              fakeBody = (typed && typeof typed === 'object' && !Array.isArray(typed)) ? typed : { _value: typed };
+            } catch { fakeBody = parseBody(); }
+          }
           const [status, respBody] = fake.handle(method, pathname, fakeBody);
           send(status, respBody);
           return;
@@ -370,6 +390,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
         if (method !== 'GET' || hasBody) {
           body = parseBody();
+          typedBody = parseTypedBody();
         }
 
         let route = null;
@@ -386,7 +407,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         for (const k of Object.keys(params)) {
           try { params[k] = decodeURIComponent(params[k]); } catch { /* keep raw */ }
         }
-        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname, floatPaths);
+        const [status, respBody, outHeaders] = serveRoute(route, params, query, headers, body, method, pathname, typedBody, rawBody);
         // Python _dispatch records the response body for a
         // successful GET and the (original) request body otherwise
         // (`body if command == "GET" else _last_body`); refusals

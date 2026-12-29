@@ -692,7 +692,13 @@ function sortKeyOf(obj, ev, focus) {
   const eff = effDates.length ? effDates.reduce((a, b) => (a < b ? a : b)) : '9999-12-31';
   const idDt = idDate(obj.id) || '9999-12-31';
   let prio = ev.goal ? ev.goal.priority : null;
-  if (!Number.isInteger(prio) || typeof prio === 'boolean') prio = 9999;
+  // Python: isinstance(prio, int) and not bool. A staged/imported
+  // arbitrary-precision int arrives as BigInt and is an integer for
+  // ordering purposes; only number priorities need the integer
+  // check. Mixed BigInt/number keys compare numerically in JS
+  // relational operators, so no conversion (which would round) is
+  // needed.
+  if (typeof prio !== 'bigint' && (!Number.isInteger(prio) || typeof prio === 'boolean')) prio = 9999;
   return [tier, focusIdx, eff, idDt, prio, obj.id];
 }
 
@@ -1095,7 +1101,7 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
   for (const goal of goals) {
     const entry = { id: goal.id, title: goal.title };
     if (typeof goal.why === 'string') entry.why = goal.why;
-    if (Number.isInteger(goal.priority)) entry.priority = goal.priority;
+    if (Number.isInteger(goal.priority) || typeof goal.priority === 'bigint') entry.priority = goal.priority;
     const mapped = goalStates[goal.state];
     if (mapped) entry.state = mapped;
     if (typeof goal.banner === 'string') entry.banner = goal.banner;
