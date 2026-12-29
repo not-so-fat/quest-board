@@ -4,11 +4,6 @@
 // is given, opening existing quest databases in place; without --db it
 // stays in-memory as in the frozen boundary. fake always boots over
 // memory seeded from the two-leaders fixture, as in Python.
-// With --routine-tick-interval SECONDS (> 0) serve ticks due
-// routines in-process on that interval (NOT-1658, as in cli.py);
-// 0 (the default) disables the ticker — the routines/tick endpoint
-// still works when called explicitly, and nothing external (no
-// Tack/hosted scheduler) is ever contacted.
 // backup --db PATH --out PATH prints {"out": PATH, "revision": N},
 // the same JSON shape as the Python backup command.
 import { readFileSync, existsSync } from 'node:fs';
@@ -17,21 +12,15 @@ import { PTClock } from '../src/clock.mjs';
 import { MemoryRepository } from '../src/repository.mjs';
 import { SqliteRepository } from '../src/sqlite_repository.mjs';
 import { loadFixtureFile, makeService, TWO_LEADERS_PATH } from '../src/harness.mjs';
-import { createRoutineHandlers, startRoutineTicker } from '../src/routines.mjs';
 
 const argv = process.argv.slice(2);
 const command = argv[0];
 const flags = {};
 for (let i = 1; i < argv.length; i += 1) {
   if (argv[i].startsWith('--')) {
-    const raw = argv[i].slice(2);
-    const eq = raw.indexOf('=');
-    if (eq >= 0) {
-      flags[raw.slice(0, eq)] = raw.slice(eq + 1);
-    } else {
-      const value = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true;
-      flags[raw] = value;
-    }
+    const name = argv[i].slice(2);
+    const value = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true;
+    flags[name] = value;
   }
 }
 
@@ -54,27 +43,8 @@ if (command === 'backup') {
   process.exit(0);
 }
 if (command !== 'serve' && command !== 'fake') {
-  process.stderr.write('usage: quest-service serve|fake [--host H] [--port N] [--db PATH] [--fixtures PATH] [--token-file PATH] [--routine-tick-interval SECONDS]\n');
+  process.stderr.write('usage: quest-service serve|fake [--host H] [--port N] [--db PATH] [--fixtures PATH] [--token-file PATH]\n');
   process.exit(2);
-}
-
-// Python argparse (type=float) rejects a nonnumeric
-// --routine-tick-interval with a usage error and exit 2 before
-// serving. Mirror that here: Number('nope') is NaN, which
-// startRoutineTicker would otherwise treat as a silently disabled
-// ticker while the service starts normally.
-let routineTickInterval = 0;
-if (flags['routine-tick-interval'] !== undefined) {
-  const raw = flags['routine-tick-interval'];
-  const text = typeof raw === 'string' ? raw.trim() : '';
-  const seconds = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(text)
-    ? Number(text) : NaN;
-  if (!Number.isFinite(seconds)) {
-    process.stderr.write('usage: quest-service serve|fake [--host H] [--port N] [--db PATH] [--fixtures PATH] [--token-file PATH] [--routine-tick-interval SECONDS]\n');
-    process.stderr.write(`quest-service ${command}: error: argument --routine-tick-interval: invalid float value: ${JSON.stringify(String(raw))}\n`);
-    process.exit(2);
-  }
-  routineTickInterval = seconds;
 }
 
 const dbPath = command === 'serve' ? (flags.db ?? process.env.QUEST_SERVICE_DB) : null;
@@ -110,13 +80,6 @@ const clock = new PTClock();
 const mode = command === 'serve' ? 'serve' : 'fake';
 const { server, registry } = makeService({ repo, clock, mode });
 registry.assertComplete();
-// In-process routine ticker (serve only, as in cli.py): a positive
-// --routine-tick-interval ticks every leader's due routines on
-// that interval; 0/absent disables it and creates nothing.
-const routineTicker = command === 'serve'
-  ? startRoutineTicker(createRoutineHandlers(repo, clock), routineTickInterval)
-  : null;
-void routineTicker;
 const host = String(flags.host ?? '127.0.0.1');
 const port = Number(flags.port ?? (command === 'serve' ? 1913 : 8765));
 server.listen(port, host, () => {
