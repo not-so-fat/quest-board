@@ -743,7 +743,10 @@ test('12 quest close: open/no-done_when refusals, stored evidence keeps by, ques
     h.repo.upsertObjective(objective('mara/O1', { status: 'done' }));
     h.repo.upsertObjective(objective('mara/O51', { status: 'done' }));
     h.repo.upsertQuest(quest('mara/G1/Q3'));
-    h.repo.upsertObjective(objective('mara/O52', { quest: 'mara/G1/Q3', check_by: '2026-01-01' }));
+    h.repo.upsertObjective(objective('mara/O52', {
+      quest: 'mara/G1/Q3', check_by: '2026-01-01',
+      updated_at: '2026-01-05T12:00:00-08:00',
+    }));
     h.repo.upsertQuest(quest('mara/G1/Q4'));
     h.repo.upsertObjective(objective('mara/O53', {
       quest: 'mara/G1/Q4', status: 'review', check_by: '2026-03-01',
