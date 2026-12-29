@@ -1,3 +1,4 @@
+import { cleanAskedAt } from './asked-at.mjs';
 // Repository interface and in-memory implementation.
 // Port of src/quest_service/repository.py (InMemoryRepository).
 //
@@ -209,9 +210,9 @@ export class MemoryRepository {
   getQuest(id) { return this._get(this._quests, id); }
   listQuests(leader = null) { return this._list(this._quests, (r) => leader == null || r.leader === leader); }
 
-  upsertObjective(record) { return this._upsert(this._objectives, record.id, record); }
-  getObjective(id) { return this._get(this._objectives, id); }
-  listObjectives(leader = null) { return this._list(this._objectives, (r) => leader == null || r.leader === leader); }
+  upsertObjective(record) { return this._upsert(this._objectives, record.id, cleanAskedAt(record)); }
+  getObjective(id) { return cleanAskedAt(this._get(this._objectives, id)); }
+  listObjectives(leader = null) { return this._list(this._objectives, (r) => leader == null || r.leader === leader).map(cleanAskedAt); }
 
   getFocus(leader) { return this._get(this._focus, leader); }
   setFocus(leader, focus) {

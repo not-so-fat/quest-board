@@ -1304,3 +1304,42 @@ test('overflow exponents survive objective response and SQLite restart', async (
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('legacy asked_at values cannot break objective lists or poison updates', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'quest-asked-'));
+  const repo = new SqliteRepository(join(dir, 'store.db'));
+  const svc = await startService({ mode: 'serve', repo });
+  try {
+    seed(repo);
+    const warn = t.mock.method(console, 'warn', () => {});
+    const pt = '2026-12-29 07:10 PT';
+    const iso = '2026-12-29T07:10:00-08:00';
+    // Bypass current writes to simulate a store from before the fix.
+    const inject = repo._conn.prepare("UPDATE objectives SET record=json_set(record,'$.asked_at',?) WHERE id=?");
+    inject.run(pt, 'mara/O1');
+    inject.run(pt, 'mara/O2');
+    inject.run('unknown', 'mara/O3');
+    const path = '/v1/leaders/mara/objectives';
+    for (let i = 0; i < 2; i++) {
+      const res = await svc.request('GET', path, { token: WRITE });
+      assert.equal(res.status, 200);
+      const values = Object.fromEntries(res.body.items.map(o => [o.id, o.asked_at]));
+      assert.deepEqual(values, { 'mara/O1': iso, 'mara/O2': iso, 'mara/O3': null, 'mara/O4': null });
+    }
+    assert.equal(warn.mock.callCount(), 1);
+    const update = (asked_at, version) => svc.request('POST', path + '/mara/O1/update', {
+      token: WRITE, headers: { 'Idempotency-Key': 'update-' + version, 'If-Match': String(version) },
+      body: { asked_at },
+    });
+    const saved = await update('2026-07-01 07:10 PT', 1);
+    assert.equal(saved.status, 200);
+    const raw = () => repo._conn.prepare("SELECT record FROM objectives WHERE id='mara/O1'").get().record;
+    assert.equal(JSON.parse(raw()).asked_at, '2026-07-01T07:10:00-07:00');
+    assertRefused(await update('unknown', 2), 422, 'validation_failed', 'asked_at');
+    assert.equal(JSON.parse(raw()).version, 2);
+  } finally {
+    await svc.close();
+    repo.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

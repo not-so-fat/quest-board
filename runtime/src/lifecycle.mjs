@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 import { parseIfMatchHeader } from './quest-lead.mjs';
+import { normalizeAskedAt } from './asked-at.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
 import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
 
@@ -425,6 +426,11 @@ function withAdvisories(record) {
 }
 
 export function validateMergedObjective(repo, record) {
+  if (record?.asked_at != null) {
+    const iso = normalizeAskedAt(record.asked_at);
+    if (iso == null) throw err(422, 'validation_failed', 'invalid asked_at', 'asked_at');
+    record.asked_at = iso;
+  }
   if (record?.quest == null) {
     throw err(422, 'invalid_quest', 'missing quest', 'quest');
   }
