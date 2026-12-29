@@ -463,6 +463,35 @@ export class SqliteRepository {
       leader: record.leader ?? null, goal_id: record.goal_id ?? null, state: record.state ?? null,
     });
   }
+  // NOT-1689: single conditional write per full Quest ID — one
+  // UPDATE ... WHERE id = ? AND version = ? against the quests table.
+  // Zero matched rows (missing Quest or stale expected version)
+  // writes nothing, bumps no revision and returns null; the last
+  // successful conditional write wins.
+  conditionalUpsertQuest(record, expectedVersion) {
+    return this.atomic(() => {
+      this._requireKeys(['id'], [record.id]);
+      const conn = this._ensure();
+      const rec = clone(record);
+      const expected = Number(expectedVersion);
+      if (!Number.isInteger(expected)) return null;
+      const newVersion = expected + 1;
+      const newRevision = this.revision + 1;
+      rec.version = newVersion;
+      rec.revision = newRevision;
+      const { changes } = conn.prepare(
+        'UPDATE quests SET leader = ?, goal_id = ?, state = ?, version = ?, revision = ?, record = ? '
+        + 'WHERE id = ? AND version = ?',
+      ).run(
+        rec.leader ?? null, rec.goal_id ?? null, rec.state ?? null,
+        newVersion, newRevision, serializeRecord(rec), record.id, expected,
+      );
+      if (changes === 0) return null;
+      this.revision = newRevision;
+      conn.prepare("UPDATE meta SET value = ? WHERE key = 'revision'").run(String(newRevision));
+      return clone(rec);
+    });
+  }
   getQuest(id) { return this._get('quests', ['id'], [id]); }
   listQuests(leader = null) { return this._filterList('quests', [['leader', leader]]); }
 

@@ -1,0 +1,504 @@
+// NOT-1689: a different lead chat can finish the same Objective.
+//
+// The leader (not the chat) owns every Quest under one credential. A
+// chat is a plain label; `lead` on the Quest is only a routing hint:
+// a live lead routes /work and admission to that chat, an empty lead
+// or a lead whose chat the existing board Sessions lifecycle confirms
+// ended routes to the leader's main session (takeover, logged in
+// Quest history even when the label is unchanged). Holds, resource
+// exclusion and independent worker result ingestion are unchanged,
+// and run-end / Dealer / stall sources stay pending on the Objective
+// until recorded by stable source id (replays and failed records do
+// not duplicate or lose them).
+// Run: timeout 300 node --test runtime/test/quest-owner.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { FixedClock } from '../src/clock.mjs';
+import { startService } from '../src/harness.mjs';
+import { MemoryRepository } from '../src/repository.mjs';
+import { SqliteRepository } from '../src/sqlite_repository.mjs';
+
+const NOW = '2026-01-20T12:00:00-08:00';
+const CHAT_A = 'claude:chat-a';
+const CHAT_B = 'claude:chat-b';
+const CHAT_C = 'claude:chat-c';
+const OLD_CHAT = 'claude:old-lead';
+const MAIN = 'claude:main-1';
+const SHARED = 't-shared-personal'; // write+read personal, no session bound
+const FOREIGN = 't-foreign-jin'; // write+read jin only
+const SIGNALS = 't-signals-only';
+
+function fullObjective(oid, over = {}) {
+  return {
+    id: oid, leader: 'personal', title: `Title ${oid}`, label: null,
+    owner: 'leader:personal', session: OLD_CHAT, raised_in: OLD_CHAT,
+    status: 'active', waiting_on: 'none', check_by: null,
+    goal_id: 'personal/G1', quest: 'personal/G1/Q1', no_goal_reason: null,
+    parent: null, depends_on: [], keys: [], skip: false,
+    action_class: 'internal', done_tier: null, done_check: null, client: null,
+    wake: false, handed_over: false, reported: false, ask: null,
+    asked_at: null, proposal_ids: [], recommendations: null,
+    dealer_issue: null, routine_id: null, routine_firing_id: null,
+    form: 'new', version: 1, extra: {}, ...over,
+  };
+}
+
+async function setup(repoArg = null) {
+  const svc = await startService({
+    mode: 'serve', clock: new FixedClock(NOW), ...(repoArg ? { repo: repoArg } : {}),
+  });
+  const repo = svc.repo;
+  const tok = (id, secret, leader, scopes, session = null) => repo.putToken({
+    id, leader, label: id, scopes, session, run: null, revoked: false,
+    _secret: secret, created_at: NOW, version: 1,
+  });
+  tok('tok-shared', SHARED, 'personal', ['write:personal', 'read:personal']);
+  tok('tok-foreign', FOREIGN, 'jin', ['write:jin', 'read:jin']);
+  tok('tok-signals', SIGNALS, null, ['signals']);
+  repo.upsertGoal({
+    id: 'personal/G1', leader: 'personal', title: 'Personal goal', why: null,
+    priority: 1, review_date: null, state: 'active', banner: null, color: null,
+    version: 1, extra: {},
+  });
+  let n = 0;
+  const call = async (method, path, body = null, { token = SHARED, version = null } = {}) => {
+    n += 1;
+    const headers = {};
+    if (method !== 'GET') headers['Idempotency-Key'] = `qo-${n}`;
+    if (version != null) headers['If-Match'] = String(version);
+    return svc.request(method, path, { body, token, headers });
+  };
+  const signal = (kind, key, body, leader = 'personal') => repo.putSignal({
+    kind, key, leader, body, observed_at: NOW, version: 1, extra: {},
+  });
+  const addQuest = (lead, over = {}) => repo.upsertQuest({
+    id: 'personal/G1/Q1', leader: 'personal', goal_id: 'personal/G1',
+    title: 'Personal quest', summary: null, state: 'active',
+    done_when: 'done line', by: '2026-02-01', done: null,
+    lead, version: 1, extra: {}, ...over,
+  });
+  const workAs = async (session) => {
+    const res = await call('GET', `/v1/leaders/personal/work?session=${encodeURIComponent(session)}`);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    return res.body;
+  };
+  const candIds = (w) => w.candidates.map((c) => c.objective_id);
+  const questHistory = (qid = 'personal/G1/Q1') => repo.getQuest(qid)?.extra?.history ?? [];
+  const takeovers = (qid) => questHistory(qid).filter((h) => h.action === 'takeover');
+  const setLead = (lead, { session = CHAT_A, version, token = SHARED } = {}) =>
+    call('POST', '/v1/leaders/personal/quests/personal/G1/Q1/update',
+      { lead, session }, { token, version });
+  return { svc, repo, call, signal, addQuest, workAs, candIds, questHistory, takeovers, setLead };
+}
+
+function mainLive(h) {
+  h.signal('session', MAIN, { state: 'live', main: true });
+}
+
+test('race: two lead writes at one quest version — one wins, other 409; reread and change; both labels in history; foreign leader rejected', async () => {
+  const h = await setup();
+  try {
+    mainLive(h);
+    h.signal('session', CHAT_A, { state: 'live' });
+    h.signal('session', CHAT_B, { state: 'live' });
+    h.signal('session', CHAT_C, { state: 'live' });
+    h.addQuest(CHAT_A);
+    const q0 = h.repo.getQuest('personal/G1/Q1');
+    assert.equal(q0.lead, CHAT_A);
+    assert.equal(q0.version, 1);
+
+    // The repository conditional write itself refuses a stale version
+    // without mutating (single conditional write per full Quest ID).
+    const staleRec = structuredClone(q0);
+    staleRec.lead = CHAT_B;
+    assert.equal(h.repo.conditionalUpsertQuest(staleRec, 99), null);
+    assert.equal(h.repo.getQuest('personal/G1/Q1').lead, CHAT_A);
+
+    // Race two writes at version 1: exactly one succeeds, the loser
+    // gets 409 version_conflict; last successful write wins.
+    const [r1, r2] = await Promise.all([
+      h.setLead(CHAT_B, { session: CHAT_B, version: 1 }),
+      h.setLead(CHAT_C, { session: CHAT_C, version: 1 }),
+    ]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 409], JSON.stringify([r1.body, r2.body]));
+    const loser = r1.status === 409 ? r1 : r2;
+    assert.equal(loser.body.code, 'version_conflict');
+    const winnerLead = r1.status === 200 ? CHAT_B : CHAT_C;
+    const winner = r1.status === 200 ? r1 : r2;
+    assert.equal(winner.body.lead, winnerLead);
+    assert.equal(h.repo.getQuest('personal/G1/Q1').lead, winnerLead);
+
+    // Reread and change the lead again at the fresh version.
+    const cur = h.repo.getQuest('personal/G1/Q1');
+    const again = await h.setLead(CHAT_A, { session: CHAT_A, version: cur.version });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(again.body.lead, CHAT_A);
+
+    // Both successful labels are preserved in Quest history, in order;
+    // the refused race write left no history entry.
+    const changes = h.questHistory().filter((e) => e.action === 'lead_change');
+    assert.deepEqual(changes.map((e) => e.to), [winnerLead, CHAT_A]);
+    assert.equal(changes[0].from, CHAT_A);
+
+    // A foreign leader's credential cannot set this Quest's lead.
+    const rev = h.repo.revision;
+    const foreign = await h.setLead(CHAT_B, {
+      session: CHAT_B, version: h.repo.getQuest('personal/G1/Q1').version, token: FOREIGN,
+    });
+    assert.ok([403, 404].includes(foreign.status), JSON.stringify(foreign.body));
+    assert.equal(h.repo.revision, rev, 'foreign write mutates nothing');
+    assert.equal(h.repo.getQuest('personal/G1/Q1').lead, CHAT_A);
+
+    // Malformed lead labels are refused without mutation.
+    const bad = await h.setLead('no-colon-here', {
+      version: h.repo.getQuest('personal/G1/Q1').version,
+    });
+    assert.equal(bad.status, 422, JSON.stringify(bad.body));
+    assert.equal(h.repo.getQuest('personal/G1/Q1').lead, CHAT_A);
+  } finally { await h.svc.close(); }
+});
+
+test('switch live leads mid-run: /work selects only the current lead, holds unchanged, main gets no duplicate work or second launch', async () => {
+  const h = await setup();
+  try {
+    mainLive(h);
+    for (const s of [CHAT_A, CHAT_B]) h.signal('session', s, { state: 'live' });
+    h.addQuest(CHAT_A);
+    h.repo.upsertObjective(fullObjective('personal/O-run', {
+      session: CHAT_A, raised_in: CHAT_A, keys: ['k-run'], title: 'Mid-run objective',
+    }));
+    h.repo.upsertObjective(fullObjective('personal/O-held', {
+      session: CHAT_A, raised_in: CHAT_A, status: 'hold', keys: ['k-held'], title: 'Held objective',
+    }));
+
+    // Lead A sees its eligible work; B and main do not (no duplicate
+    // work for main while a live lead exists).
+    assert.ok(h.candIds(await h.workAs(CHAT_A)).includes('personal/O-run'));
+    assert.ok(!h.candIds(await h.workAs(CHAT_B)).includes('personal/O-run'));
+    assert.ok(!h.candIds(await h.workAs(MAIN)).includes('personal/O-run'), 'main gets no duplicate while lead A is live');
+
+    // A launches the worker; the attempt is accepted with a run.
+    const att = await h.call('POST', '/v1/leaders/personal/objectives/personal/O-run/attempts',
+      { session: CHAT_A }, { version: h.repo.getObjective('personal/O-run').version });
+    assert.equal(att.status, 201, JSON.stringify(att.body));
+    const aid = att.body.id;
+    const acc = await h.call('POST', `/v1/leaders/personal/objectives/personal/O-run/attempts/${aid}/accept`,
+      { run: 'run-mid-1', session: CHAT_A },
+      { version: h.repo.getAttempt(aid).version });
+    assert.equal(acc.status, 200, JSON.stringify(acc.body));
+
+    // Switch the lead A -> B mid-run.
+    const sw = await h.setLead(CHAT_B, {
+      session: CHAT_B, version: h.repo.getQuest('personal/G1/Q1').version,
+    });
+    assert.equal(sw.status, 200, JSON.stringify(sw.body));
+
+    // Only the current lead's /work selects the objective (blocked
+    // in-flight for B, invisible entirely for A and for main).
+    const wB = await h.workAs(CHAT_B);
+    assert.ok(!h.candIds(wB).includes('personal/O-run'));
+    assert.ok(wB.blocked.some((b) => b.objective_id === 'personal/O-run'), 'current lead sees the in-flight objective blocked');
+    const wA = await h.workAs(CHAT_A);
+    assert.ok(!h.candIds(wA).includes('personal/O-run'));
+    assert.ok(!wA.blocked.some((b) => b.objective_id === 'personal/O-run'), 'old lead no longer selects it');
+    const wM = await h.workAs(MAIN);
+    assert.ok(!h.candIds(wM).includes('personal/O-run'), 'main gets no duplicate work after the switch');
+    assert.ok(!wM.blocked.some((b) => b.objective_id === 'personal/O-run'));
+
+    // Neither the new lead nor main can launch a second attempt.
+    const secondB = await h.call('POST', '/v1/leaders/personal/objectives/personal/O-run/attempts',
+      { session: CHAT_B }, { version: h.repo.getObjective('personal/O-run').version });
+    assert.equal(secondB.status, 409, JSON.stringify(secondB.body));
+    const secondM = await h.call('POST', '/v1/leaders/personal/objectives/personal/O-run/attempts',
+      { session: MAIN }, { version: h.repo.getObjective('personal/O-run').version });
+    assert.equal(secondM.status, 409, JSON.stringify(secondM.body));
+    assert.equal(secondM.body.code, 'other_session');
+    assert.equal(h.repo.listAttempts('personal/O-run').length, 1, 'exactly one launch');
+
+    // Holds remain unchanged under the new lead.
+    assert.ok(wB.blocked.some((b) => b.objective_id === 'personal/O-held'
+      && b.reasons.some((r) => r.includes('on hold'))));
+    const heldClaim = await h.call('POST', '/v1/leaders/personal/objectives/personal/O-held/claim',
+      { session: CHAT_B }, { version: h.repo.getObjective('personal/O-held').version });
+    assert.equal(heldClaim.status, 422, JSON.stringify(heldClaim.body));
+    assert.equal(heldClaim.body.code, 'on_hold');
+    assert.equal(h.repo.getObjective('personal/O-held').status, 'hold');
+    assert.equal(h.repo.getClaim('k-held'), null, 'hold took no claim');
+
+    // Closing the current lead's chat leaves the work in place: the
+    // fresh eligible objective now routes to main (blocked in-flight
+    // objective visible to main as blocked, never as fresh work).
+    h.repo.upsertObjective(fullObjective('personal/O-fresh', {
+      session: CHAT_B, raised_in: CHAT_B, keys: ['k-fresh'], title: 'Fresh after close',
+    }));
+    h.signal('session', CHAT_B, { state: 'ended' });
+    const wM2 = await h.workAs(MAIN);
+    assert.ok(h.candIds(wM2).includes('personal/O-fresh'), 'main fallback sees fresh work once the lead chat ended');
+    assert.ok(!h.candIds(wM2).includes('personal/O-run'));
+    assert.ok(!h.candIds(await h.workAs(CHAT_B)).includes('personal/O-fresh'), 'ended chat no longer selects work');
+  } finally { await h.svc.close(); }
+});
+
+// One takeover sub-scenario against a fresh service. `kind` gives the
+// lead routing situation; `source` is which pending source main must
+// settle/dispatch without opening the old chat.
+async function takeoverScenario(kind, source) {
+  const h = await setup();
+  try {
+    mainLive(h);
+    if (kind === 'ended') {
+      h.addQuest(OLD_CHAT);
+      h.signal('session', OLD_CHAT, { state: 'ended' }); // board Sessions lifecycle: chat ended
+    } else {
+      h.addQuest(null); // empty lead
+    }
+    h.signal('session', CHAT_B, { state: 'live' });
+    const qid = 'personal/G1/Q1';
+
+    if (source === 'eligible') {
+      h.repo.upsertObjective(fullObjective('personal/O-eligible', {
+        keys: ['k-eligible'], title: 'Eligible takeover work',
+      }));
+      const w = await h.workAs(MAIN);
+      assert.ok(h.candIds(w).includes('personal/O-eligible'), 'main sees eligible work via fallback');
+      assert.ok(!h.candIds(await h.workAs(CHAT_B)).includes('personal/O-eligible'), 'non-main live chat gets no fallback work');
+      const att = await h.call('POST', '/v1/leaders/personal/objectives/personal/O-eligible/attempts',
+        { session: MAIN }, { version: h.repo.getObjective('personal/O-eligible').version });
+      assert.equal(att.status, 201, JSON.stringify(att.body));
+      assert.equal(h.repo.listAttempts('personal/O-eligible').length, 1, 'main dispatched the worker');
+      // No second launch from main.
+      const again = await h.call('POST', '/v1/leaders/personal/objectives/personal/O-eligible/attempts',
+        { session: MAIN }, { version: h.repo.getObjective('personal/O-eligible').version });
+      assert.equal(again.status, 409, JSON.stringify(again.body));
+      assert.equal(h.repo.listAttempts('personal/O-eligible').length, 1);
+    } else if (source === 'run_end') {
+      const oid = 'personal/O-runend';
+      const run = 'run-takeover-1';
+      h.repo.upsertObjective(fullObjective(oid, { keys: ['k-runend'], title: 'Run-end takeover work' }));
+      h.repo.upsertAttempt({
+        id: `${oid}/A1`, objective_id: oid, leader: 'personal', kind: 'manual',
+        state: 'accepted', run, version: 1, created_at: NOW, updated_at: NOW, extra: {},
+      });
+      // Independent worker result ingestion (no lead/session gate).
+      h.repo.putResult({
+        run, leader: 'personal',
+        result: {
+          schema: 'agent-result/1', run, status: 'complete',
+          summary: 'worker finished', ledger: oid, outcome: 'done',
+        },
+        received_at: NOW, revision: 1,
+      });
+      const end = await h.call('POST', `/v1/leaders/personal/objectives/${oid}/run-end`,
+        { run, state: 'complete' }, { token: SIGNALS, version: h.repo.getObjective(oid).version });
+      assert.equal(end.status, 200, JSON.stringify(end.body));
+      // Pending survives repeated main reads until main records it.
+      for (let i = 0; i < 2; i += 1) {
+        const w = await h.workAs(MAIN);
+        assert.ok(w.returned.some((o) => o.id === oid), 'main sees the returned run end (read does not consume)');
+      }
+      assert.ok(!(await h.workAs(CHAT_B)).returned.some((o) => o.id === oid));
+      const rec = await h.call('POST', `/v1/leaders/personal/objectives/${oid}/record`,
+        { source: run, session: MAIN }, { version: h.repo.getObjective(oid).version });
+      assert.equal(rec.status, 200, JSON.stringify(rec.body));
+      assert.equal(rec.body.status, 'done', 'main settles the original attempt once');
+      // Replay: still exactly one recorded source and one takeover.
+      const rec2 = await h.call('POST', `/v1/leaders/personal/objectives/${oid}/record`,
+        { source: run, session: MAIN }, { version: h.repo.getObjective(oid).version });
+      assert.equal(rec2.status, 200, JSON.stringify(rec2.body));
+      assert.deepEqual(h.repo.getObjective(oid).extra.recorded_sources, [run]);
+    } else { // dealer
+      const oid = 'personal/O-dealer';
+      h.repo.upsertObjective(fullObjective(oid, {
+        status: 'review', dealer_issue: 'NOT-777', title: 'Dealer takeover work',
+      }));
+      h.signal('dealer-issue', 'NOT-777', { state: 'done' });
+      const w = await h.workAs(MAIN);
+      assert.ok(h.candIds(w).includes(oid)
+        || w.returned.some((o) => o.id === oid), 'main sees the Dealer return via fallback');
+      const rec = await h.call('POST', `/v1/leaders/personal/objectives/${oid}/record`,
+        { source: 'NOT-777', status: 'done', session: MAIN },
+        { version: h.repo.getObjective(oid).version });
+      assert.equal(rec.status, 200, JSON.stringify(rec.body));
+      assert.equal(rec.body.status, 'done', 'main settles the Dealer return');
+      assert.deepEqual(h.repo.getObjective(oid).extra.recorded_sources, ['NOT-777']);
+    }
+
+    // Takeover is logged in Quest history even though the label was
+    // never changed, exactly once.
+    const tos = h.takeovers(qid);
+    assert.equal(tos.length, 1, `takeover logged once: ${JSON.stringify(h.questHistory())}`);
+    assert.equal(tos[0].by, MAIN);
+    assert.equal(tos[0].lead, kind === 'ended' ? OLD_CHAT : null);
+    assert.equal(h.repo.getQuest(qid).lead, kind === 'ended' ? OLD_CHAT : null,
+      'label stays unchanged through takeover');
+    const evs = h.repo.listEvents().filter((e) => e.type === 'quest.takeover' && e.entity_id === qid);
+    assert.equal(evs.length, 1, 'takeover event recorded once');
+
+    // Main may set itself as lead afterwards (label change is a
+    // separate, conditional, history-recorded write).
+    const self = await h.setLead(MAIN, {
+      session: MAIN, version: h.repo.getQuest(qid).version,
+    });
+    assert.equal(self.status, 200, JSON.stringify(self.body));
+    assert.equal(h.repo.getQuest(qid).lead, MAIN);
+  } finally { await h.svc.close(); }
+}
+
+test('ended_lead_main_starts_work: ended lead routes run end, Dealer return and eligible work to main', async () => {
+  for (const source of ['run_end', 'dealer', 'eligible']) {
+    await takeoverScenario('ended', source);
+  }
+});
+
+test('empty_lead_main_starts_work: empty lead routes run end, Dealer return and eligible work to main', async () => {
+  for (const source of ['run_end', 'dealer', 'eligible']) {
+    await takeoverScenario('empty', source);
+  }
+});
+
+test('pending sources survive reads, reopened sqlite and a failed record; replaying each source records once and wakes the dependent once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'quest-owner-'));
+  const runScenario = async (makeRepo, reopen) => {
+    let h = await setup(makeRepo());
+    let repo = h.repo;
+    try {
+      mainLive(h);
+      h.signal('session', CHAT_A, { state: 'live' });
+      h.addQuest(CHAT_A);
+      const oid = 'personal/O-src';
+      const run = 'run-ci-1';
+      h.repo.upsertObjective(fullObjective(oid, {
+        session: CHAT_A, raised_in: CHAT_A, keys: ['k-src'], title: 'Source objective',
+      }));
+      h.repo.upsertObjective(fullObjective('personal/O-dep', {
+        session: CHAT_A, raised_in: CHAT_A, quest: 'personal/G1/Q1',
+        depends_on: [oid], title: 'Dependent objective',
+      }));
+      h.repo.upsertAttempt({
+        id: `${oid}/A1`, objective_id: oid, leader: 'personal', kind: 'manual',
+        state: 'accepted', run, version: 1, created_at: NOW, updated_at: NOW, extra: {},
+      });
+      // Independent worker ingestion, then a stall-style run end,
+      // replayed twice: the run-end source is recorded once.
+      h.repo.putResult({
+        run, leader: 'personal',
+        result: {
+          schema: 'agent-result/1', run, status: 'complete',
+          summary: 'source done', ledger: oid, outcome: 'done',
+        },
+        received_at: NOW, revision: 1,
+      });
+      for (let i = 0; i < 2; i += 1) {
+        const end = await h.call('POST', `/v1/leaders/personal/objectives/${oid}/run-end`,
+          { run, state: 'complete' }, { token: SIGNALS, version: h.repo.getObjective(oid).version });
+        assert.equal(end.status, 200, JSON.stringify(end.body));
+      }
+      const runEndEvidence = h.repo.listObjectiveEvents(oid, 'evidence')
+        .filter((e) => String(e.body).includes(`run-end ${run}:`));
+      assert.equal(runEndEvidence.length, 1, 'replayed run end recorded once');
+
+      // Pending survives repeated /work reads and a reopen (sqlite).
+      assert.ok((await h.workAs(CHAT_A)).returned.some((o) => o.id === oid));
+      assert.ok((await h.workAs(CHAT_A)).returned.some((o) => o.id === oid));
+      if (reopen) {
+        await h.svc.close();
+        repo.close();
+        h = await setup(makeRepo(true));
+        repo = h.repo;
+        assert.equal(h.repo.getObjective(oid).status, 'review', 'pending survives reopen');
+        assert.ok((await h.workAs(CHAT_A)).returned.some((o) => o.id === oid), 'pending still returned after reopen');
+      }
+
+      // A failed record leaves the pending source in place; retry wins.
+      repo.failNextCommit = true;
+      const failed = await h.call('POST', `/v1/leaders/personal/objectives/${oid}/record`,
+        { source: run, session: CHAT_A }, { version: h.repo.getObjective(oid).version });
+      assert.equal(failed.status, 503, JSON.stringify(failed.body));
+      assert.equal(h.repo.getObjective(oid).status, 'review', 'failure does not consume pending');
+      assert.deepEqual(h.repo.getObjective(oid).extra.recorded_sources ?? [], []);
+
+      // Retry, then replay twice more: one record per source.
+      for (let i = 0; i < 3; i += 1) {
+        const rec = await h.call('POST', `/v1/leaders/personal/objectives/${oid}/record`,
+          { source: run, session: CHAT_A }, { version: h.repo.getObjective(oid).version });
+        assert.equal(rec.status, 200, JSON.stringify(rec.body));
+        assert.equal(rec.body.status, 'done');
+      }
+      assert.deepEqual(h.repo.getObjective(oid).extra.recorded_sources, [run]);
+      const automated = h.repo.listObjectiveEvents(oid, 'evidence')
+        .filter((e) => String(e.body).includes(`automated ${run}:`));
+      assert.equal(automated.length, 1, 'one evidence record per source');
+
+      // The dependent wakes exactly once in the current lead's work.
+      const depWakes = (await h.workAs(CHAT_A)).candidates
+        .filter((c) => c.objective_id === 'personal/O-dep');
+      assert.equal(depWakes.length, 1, 'one dependent wake');
+
+      // Dealer return source: replayed records still record once.
+      const doid = 'personal/O-dealer-ci';
+      h.repo.upsertObjective(fullObjective(doid, {
+        session: CHAT_A, raised_in: CHAT_A, status: 'review',
+        dealer_issue: 'NOT-4242', title: 'Dealer source objective',
+      }));
+      h.signal('dealer-issue', 'NOT-4242', { state: 'done' });
+      for (let i = 0; i < 2; i += 1) {
+        const rec = await h.call('POST', `/v1/leaders/personal/objectives/${doid}/record`,
+          { source: 'NOT-4242', status: 'done', session: CHAT_A },
+          { version: h.repo.getObjective(doid).version });
+        assert.equal(rec.status, 200, JSON.stringify(rec.body));
+      }
+      assert.deepEqual(h.repo.getObjective(doid).extra.recorded_sources, ['NOT-4242']);
+    } finally {
+      await h.svc.close().catch(() => {});
+      try { repo.close?.(); } catch { /* memory repos have no close */ }
+    }
+  };
+  await runScenario(() => new MemoryRepository(), false);
+  const dbPath = join(dir, 'quest-owner.db');
+  await runScenario(() => new SqliteRepository(dbPath), true);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+for (const [name, ended] of [
+  ['objective_lead_overrides_quest_lead', false],
+  ['ended_objective_lead_falls_back_to_quest_lead', true],
+]) {
+  test(name, async () => {
+    const h = await setup();
+    try {
+      mainLive(h);
+      h.addQuest(CHAT_A);
+      h.signal('session', CHAT_A, { state: 'live' });
+      h.signal('session', CHAT_B, { state: 'live' });
+      const id = 'personal/O-route';
+      const sibling = 'personal/O-sibling';
+      for (const oid of [id, sibling]) h.repo.upsertObjective(fullObjective(oid));
+      const path = '/v1/leaders/personal/objectives/' + id;
+      const update = (lead, version) => h.call('POST', path + '/update', { lead }, { version });
+      const saved = await update(CHAT_B, 1);
+      assert.equal(saved.status, 200, JSON.stringify(saved.body));
+      assert.equal(saved.body.lead, CHAT_B);
+      assert.equal((await update(null, 1)).status, 409);
+      assert.equal((await update('invalid', 2)).status, 422);
+      assert.equal(h.repo.getObjective(id).lead, CHAT_B);
+      if (ended) h.signal('session', CHAT_B, { state: 'ended' });
+      const target = ended ? CHAT_A : CHAT_B;
+      for (const session of [CHAT_A, CHAT_B, MAIN]) {
+        const ids = h.candIds(await h.workAs(session));
+        assert.equal(ids.includes(id), session === target);
+        assert.equal(ids.includes(sibling), session === CHAT_A);
+        if (session !== target) {
+          const denied = await h.call('POST', path + '/attempts', { session }, { version: 2 });
+          assert.equal(denied.status, 409, JSON.stringify(denied.body));
+        }
+      }
+      const launched = await h.call('POST', path + '/attempts', { session: target }, { version: 2 });
+      assert.equal(launched.status, 201, JSON.stringify(launched.body));
+      assert.deepEqual(h.takeovers(), []);
+    } finally { await h.svc.close(); }
+  });
+}

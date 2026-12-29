@@ -13,7 +13,7 @@
 export const REPOSITORY_METHODS = Object.freeze([
   'clear',
   'upsertGoal', 'getGoal', 'listGoals',
-  'upsertQuest', 'getQuest', 'listQuests',
+  'upsertQuest', 'getQuest', 'listQuests', 'conditionalUpsertQuest',
   'upsertObjective', 'getObjective', 'listObjectives',
   'getFocus', 'setFocus',
   'appendEvent', 'listEvents',
@@ -34,7 +34,7 @@ export const REPOSITORY_METHODS = Object.freeze([
 // Field sets checked against openapi schemas by the drift scenario;
 // mirrors domain.py dataclass fields.
 export const OBJECTIVE_FIELDS = new Set([
-  'id', 'leader', 'title', 'label', 'owner', 'session', 'raised_in',
+  'id', 'leader', 'title', 'label', 'owner', 'lead', 'session', 'raised_in',
   'status', 'waiting_on', 'check_by', 'goal_id', 'quest', 'no_goal_reason',
   'parent', 'depends_on', 'keys', 'skip', 'action_class', 'done_tier',
   'done_check', 'client', 'wake', 'handed_over', 'reported', 'ask',
@@ -193,6 +193,19 @@ export class MemoryRepository {
   listGoals(leader = null) { return this._list(this._goals, (r) => leader == null || r.leader === leader); }
 
   upsertQuest(record) { return this._upsert(this._quests, record.id, record); }
+  // NOT-1689: single conditional write per full Quest ID. The stored
+  // Quest is replaced (version+1, one revision) only when its current
+  // version still equals `expectedVersion`; a mismatch (or a missing
+  // Quest) writes nothing and returns null, so the last successful
+  // conditional write wins and a stale writer can never clobber it.
+  conditionalUpsertQuest(record, expectedVersion) {
+    return this.atomic(() => {
+      const old = this._quests.get(record.id);
+      if (old == null) return null;
+      if (Number(old.version ?? 1) !== Number(expectedVersion)) return null;
+      return this._upsert(this._quests, record.id, record);
+    });
+  }
   getQuest(id) { return this._get(this._quests, id); }
   listQuests(leader = null) { return this._list(this._quests, (r) => leader == null || r.leader === leader); }
 

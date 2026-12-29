@@ -55,6 +55,7 @@ runtime/
     board-server.mjs    board HTTP server: live fetch, legacy modes, actions
     board-cli.mjs       quest-board CLI: --version, serve, validate
     work.mjs            serve-mode read projections (work.py + getBoard)
+    quest-lead.mjs      NOT-1689 Quest lead routing hint + takeover history
   openapi/               vendored quest-service.openapi.json (byte-identical to repo root)
   schema/                vendored agent-result-1.schema.json (byte-identical)
   fixtures/              vendored two-leaders.json fake seed (byte-identical)
@@ -67,6 +68,7 @@ runtime/
   test/
     contract.test.mjs   focused boundary/contract scenarios (see below)
     attempt.test.mjs    13 focused admission/attempt scenarios (NOT-1656)
+    quest-owner.test.mjs  NOT-1689 Quest lead routing + main takeover (7 scenarios)
     routine.test.mjs    8 focused routine-scheduler scenarios (NOT-1658)
     work.test.mjs       ported work-view/board scenarios (NOT-1655)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
@@ -473,6 +475,31 @@ before writing any claim, and the manual claim path refusing
 live-claimed requested/declared keys under string-normalized
 comparison (numeric recorded key vs string request and vice
 versa), re-checked inside the claim's atomic commit.
+
+Each Objective can override its Quest with a plain `lead` label. Set or
+clear it with the Objective update and `If-Match` (409 on stale version).
+Work and attempts choose the first non-ended label on the Objective,
+then the Quest, then fall back to main. Tests `objective_lead_overrides_quest_lead`
+and `ended_objective_lead_falls_back_to_quest_lead` cover the two overrides.
+
+`quest-owner.test.mjs` (NOT-1689) holds 7 scenarios: (1) two lead
+writes raced at one Quest version through the repository conditional
+write — one succeeds, the other is `409 version_conflict`, a reread
+and change succeeds, both successful labels are preserved in Quest
+history and a foreign leader is rejected without mutation; (2) a
+mid-run switch between live leads — `/work` selects only the current
+lead, holds and their claims are unchanged, and main gets no
+duplicate work or second launch; (3–4)
+`ended_lead_main_starts_work` / `empty_lead_main_starts_work` — for
+each routing case independently, the next run end, Dealer return and
+eligible Objective each reach the leader's main session through
+`/work` and the attempt/settle handlers with no chat opened, main
+dispatches/records exactly once and Quest history logs the takeover
+even though the `lead` label stays unchanged (main may then set
+itself as lead); (5) pending run-end/Dealer sources survive `/work`
+reads, a reopened SQLite store and an injected failed record, and
+replaying each source twice records one entry per source and wakes
+the dependent Objective exactly once, on memory and SQLite alike.
 
 `routine.test.mjs` (NOT-1658) holds 8 focused scenarios porting
 `tests/test_routine_scheduler.py`: (1) create/list/pause/resume

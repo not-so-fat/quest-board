@@ -130,7 +130,7 @@ test('1 shared credential: A creates, B updates/child/leftover/work, raised_in i
 
     // B files a child and a leftover on A's anchored objective.
     const child = await call('POST', '/v1/leaders/personal/objectives', {
-      form: 'child', title: 'B child item', parent: oid, session: CHAT_B,
+      form: 'child', title: 'B child item', parent: oid, session: CHAT_B, lead: CHAT_B,
     });
     assert.equal(child.status, 201, JSON.stringify(child.body));
     assert.equal(child.body.session, CHAT_B);
@@ -138,7 +138,7 @@ test('1 shared credential: A creates, B updates/child/leftover/work, raised_in i
     assert.equal(child.body.parent, oid);
 
     const leftover = await call('POST', '/v1/leaders/personal/objectives', {
-      form: 'leftover', title: 'B leftover item', parent: oid, session: CHAT_B,
+      form: 'leftover', title: 'B leftover item', parent: oid, session: CHAT_B, lead: CHAT_B,
     });
     assert.equal(leftover.status, 201, JSON.stringify(leftover.body));
     assert.equal(leftover.body.session, CHAT_B);
@@ -155,7 +155,7 @@ test('1 shared credential: A creates, B updates/child/leftover/work, raised_in i
 
     // An A-labelled objective stays A-labelled until B updates it.
     const aOnly = await call('POST', '/v1/leaders/personal/objectives', {
-      form: 'new', title: 'A only objective', goal_id: 'personal/G1',
+      form: 'new', lead: CHAT_A, title: 'A only objective', goal_id: 'personal/G1',
       quest: 'personal/G1/Q1', session: CHAT_A,
     });
     assert.equal(aOnly.status, 201, JSON.stringify(aOnly.body));
@@ -169,7 +169,9 @@ test('1 shared credential: A creates, B updates/child/leftover/work, raised_in i
     const candB = workB.body.candidates.map((c) => c.objective_id);
     assert.ok(candB.includes(child.body.id), 'B sees its child');
     assert.ok(candB.includes(leftover.body.id), 'B sees its leftover');
-    assert.ok(candB.includes(unlabeled.body.id), 'unlabeled shared work is in the shared pool');
+    assert.ok(!candB.includes(unlabeled.body.id), 'unled Quest work is reserved for main');
+    const mainWork = await call('GET', `/v1/leaders/personal/work?session=${MAIN}`);
+    assert.ok(mainWork.body.candidates.some(c => c.objective_id === unlabeled.body.id));
     assert.ok(!candB.includes(aOnly.body.id), 'B does not get A-labelled work as a candidate');
     assert.ok(workB.body.objectives.some((o) => o.id === aOnly.body.id), 'leader scope still lists every objective');
 

@@ -18,6 +18,7 @@
 // automatic admission.
 
 import { ApiError } from './errors.mjs';
+import { workLeadOf, maybeLogQuestTakeover, routeForLead } from './quest-lead.mjs';
 import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
@@ -570,7 +571,21 @@ export function callerInfo(ctx, token, body = null) {
   };
 }
 
+export function questRouteFor(ctx, obj, caller) {
+  const quest = obj.quest ? ctx.quests.get(obj.quest) : null;
+  const { present, lead } = workLeadOf(obj, quest, id => sessionConfirmedGone(ctx, id), caller.explicitMode);
+  return routeForLead({
+    present, lead,
+    leadEnded: lead ? sessionConfirmedGone(ctx, lead) : false,
+    callerSession: caller.session,
+    callerIsMain: caller.isMain,
+    adminNoSession: caller.adminNoSession,
+  });
+}
+
 export function scopeOk(ctx, obj, caller) {
+  const route = questRouteFor(ctx, obj, caller);
+  if (route.present) return route.visible;
   if (caller.adminNoSession) return true;
   const session = caller.session;
   if (session == null) return false;
@@ -960,6 +975,11 @@ export function createAttemptHandlers(repo, clock) {
       const attempt = createAttemptRecord(repo, clock, obj, 'manual', body.run ?? null, extra);
       const claims = takeClaims(repo, clock, obj, attempt, keys, extra);
       appendAttemptEvent(repo, clock, leader, attempt, 'manual', oid, keys);
+      // NOT-1689: a main dispatch under the empty/ended-lead fallback
+      // logs the takeover in Quest history (label unchanged).
+      if (caller.isMain && questRouteFor(ectx, obj, caller).fallbackMain) {
+        maybeLogQuestTakeover(repo, clock, obj.quest, caller.session, 'claim');
+      }
       return [200, {
         attempt_id: attempt.id, objective_id: oid,
         key: keys[0], attempt: clean(attempt),
@@ -1020,6 +1040,9 @@ export function createAttemptHandlers(repo, clock) {
       const attempt = createAttemptRecord(repo, clock, obj, 'automatic', body.run ?? null, attemptExtra);
       if (keys.length) takeClaims(repo, clock, obj, attempt, keys);
       appendAttemptEvent(repo, clock, leader, attempt, 'automatic', oid, keys);
+      if (caller.isMain && questRouteFor(ectx, obj, caller).fallbackMain) {
+        maybeLogQuestTakeover(repo, clock, obj.quest, caller.session, 'create_attempt');
+      }
       return [201, clean(attempt), {}];
     });
   }
