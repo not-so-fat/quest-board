@@ -50,7 +50,13 @@ export function mergeObjectiveFields(record, patch) {
   for (const [k, v] of Object.entries(patch ?? {})) {
     if (RESERVED.has(k)) continue;
     if (OBJECTIVE_FIELDS.has(k)) out[k] = structuredClone(v);
-    else extra[k] = structuredClone(v);
+    else if (k === '__proto__') {
+      // A plain assignment would retarget extra's prototype and drop
+      // the field; keep it an own property, as a Python dict would.
+      Object.defineProperty(extra, k, {
+        value: structuredClone(v), writable: true, enumerable: true, configurable: true,
+      });
+    } else extra[k] = structuredClone(v);
   }
   out.extra = extra;
   return out;

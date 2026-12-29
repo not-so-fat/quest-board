@@ -24,6 +24,46 @@ import {
   lstatSync, mkdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { objectEntries, parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
+
+// Record columns are Python-store JSON: writing with the
+// preserving serializer keeps big ints exact and integral floats
+// float-typed (plain JSON.stringify throws on BigInt and renders
+// a PythonFloat as an int), and reading back through the typed
+// parser restores those types. A record the typed parser refuses
+// (e.g. a Python-written Infinity literal) falls back to plain
+// JSON.parse, never a new refusal.
+const serializeRecord = (rec) => stringifyPreservingPythonFloats(rec);
+
+// The typed parser returns PythonObject trees (wire-order entry
+// lists); store records are plain objects, exactly as the memory
+// repository holds them, so convert the object nodes (leaves —
+// PythonFloat, BigInt, plain scalars — keep their types).
+function toPlainRecord(value) {
+  if (Array.isArray(value)) return value.map(toPlainRecord);
+  if (value !== null && typeof value === 'object' && !(value instanceof Number)) {
+    const out = {};
+    for (const [key, item] of objectEntries(value)) {
+      if (key === '__proto__') {
+        Object.defineProperty(out, key, {
+          value: toPlainRecord(item), writable: true, enumerable: true, configurable: true,
+        });
+      } else {
+        out[key] = toPlainRecord(item);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function parseRecord(text) {
+  try {
+    return toPlainRecord(parsePythonJson(text));
+  } catch {
+    return JSON.parse(text);
+  }
+}
 
 // Migrations mirror MIGRATIONS in src/quest_service/sqlite_repository.py
 // statement for statement. Do not edit applied migrations; append only.
@@ -367,7 +407,7 @@ export class SqliteRepository {
         const cols = [...keyCols, ...indexedCols, 'version', 'revision', 'record'];
         const vals = [
           ...keyVals, ...indexedCols.map((c) => indexed[c]),
-          rec.version, rec.revision, JSON.stringify(rec),
+          rec.version, rec.revision, serializeRecord(rec),
         ];
         const placeholders = cols.map(() => '?').join(', ');
         conn.prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`).run(...vals);
@@ -377,7 +417,7 @@ export class SqliteRepository {
         const cols = [...indexedCols, 'version', 'revision', 'record'];
         const vals = [
           ...indexedCols.map((c) => indexed[c]),
-          rec.version, rec.revision, JSON.stringify(rec),
+          rec.version, rec.revision, serializeRecord(rec),
         ];
         const sets = cols.map((c) => `${c} = ?`).join(', ');
         conn.prepare(`UPDATE ${table} SET ${sets} WHERE ${where}`).run(...vals, ...keyVals);
@@ -390,7 +430,7 @@ export class SqliteRepository {
     const conn = this._ensure();
     const where = keyCols.map((c) => `${c} = ?`).join(' AND ');
     const row = conn.prepare(`SELECT record FROM ${table} WHERE ${where}`).get(...keyVals);
-    return row ? JSON.parse(row.record) : null;
+    return row ? parseRecord(row.record) : null;
   }
 
   _list(table, { where = null, params = [], order = 'rowid' } = {}) {
@@ -398,7 +438,7 @@ export class SqliteRepository {
     const sql = `SELECT record FROM ${table}`
       + (where ? ` WHERE ${where}` : '')
       + ` ORDER BY ${order}`;
-    return conn.prepare(sql).all(...params).map((r) => JSON.parse(r.record));
+    return conn.prepare(sql).all(...params).map((r) => parseRecord(r.record));
   }
 
   _filterList(table, clauses) {
@@ -456,7 +496,7 @@ export class SqliteRepository {
         'INSERT INTO focus (leader, version, revision, record) VALUES (?, ?, ?, ?) '
         + 'ON CONFLICT(leader) DO UPDATE SET version = excluded.version, '
         + 'revision = excluded.revision, record = excluded.record',
-      ).run(leader, rec.version, rec.revision, JSON.stringify(rec));
+      ).run(leader, rec.version, rec.revision, serializeRecord(rec));
       return clone(rec);
     });
   }
@@ -471,7 +511,7 @@ export class SqliteRepository {
       rec.seq = Math.max(rec.revision, Number(last ?? 0) + 1);
       this._conn.prepare(
         'INSERT INTO events (seq, revision, type, leader, entity_id, record) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(rec.seq, rec.revision, rec.type ?? null, rec.leader ?? null, rec.entity_id ?? null, JSON.stringify(rec));
+      ).run(rec.seq, rec.revision, rec.type ?? null, rec.leader ?? null, rec.entity_id ?? null, serializeRecord(rec));
       return clone(rec);
     });
   }
@@ -513,7 +553,7 @@ export class SqliteRepository {
       const rec = clone(record);
       this._ensure().prepare(
         'INSERT INTO objective_events (objective_id, kind, record) VALUES (?, ?, ?)',
-      ).run(rec.objective_id ?? null, rec.kind ?? null, JSON.stringify(rec));
+      ).run(rec.objective_id ?? null, rec.kind ?? null, serializeRecord(rec));
       return clone(rec);
     });
   }
@@ -540,7 +580,7 @@ export class SqliteRepository {
         'INSERT INTO results (run, leader, revision, record) VALUES (?, ?, ?, ?) '
         + 'ON CONFLICT(run) DO UPDATE SET leader = excluded.leader, '
         + 'revision = excluded.revision, record = excluded.record',
-      ).run(rec.run, rec.leader ?? null, rec.revision, JSON.stringify(rec));
+      ).run(rec.run, rec.leader ?? null, rec.revision, serializeRecord(rec));
       return clone(rec);
     });
   }
@@ -558,7 +598,7 @@ export class SqliteRepository {
     const row = this._ensure().prepare(
       'SELECT record FROM tokens WHERE secret = ? AND revoked = 0',
     ).get(secret);
-    return row ? JSON.parse(row.record) : null;
+    return row ? parseRecord(row.record) : null;
   }
   listTokens() { return this._list('tokens'); }
 
@@ -569,7 +609,7 @@ export class SqliteRepository {
       this._ensure().prepare(
         'INSERT INTO idempotency (scope_key, record) VALUES (?, ?) '
         + 'ON CONFLICT(scope_key) DO UPDATE SET record = excluded.record',
-      ).run(scopeKey, JSON.stringify(rec));
+      ).run(scopeKey, serializeRecord(rec));
       return clone(rec);
     });
   }

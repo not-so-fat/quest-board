@@ -35,6 +35,7 @@ runtime/
     http.mjs            routing + cross-cutting boundary checks
     fake.mjs            /__fake/* controls, scripted responses, request recording, state loading
     repository.mjs      repository interface + MemoryRepository + mergeObjectiveFields
+    import-staging.mjs  staged import normalization/report + objective import rows (NOT-1654)
     attempt.mjs         admission + attempt transitions (NOT-1656, work.py port)
     sqlite_repository.mjs node:sqlite adapter over the Python store schema (NOT-1651)
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
@@ -53,6 +54,7 @@ runtime/
     attempt.test.mjs    13 focused admission/attempt scenarios (NOT-1656)
     work.test.mjs       ported work-view/board scenarios (NOT-1655)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
+    import.test.mjs     9 token/import scenarios plus repair regressions (NOT-1654)
     repository-conformance.test.mjs   ported conformance regression
     cli.test.mjs        NOT-1659 CLI/client replay (12 scenarios, fixture transport)
     view.test.mjs       board scenarios: ported test_board/test_live_board (NOT-1660)
@@ -154,8 +156,18 @@ runtime/
   `getRunResult`, `listEvents`, `getWork` projection) and the simple
   writes (`createGoal`, `changeGoal`, `createQuest`, `updateQuest`,
   `setFocus`, `putSignal`, `putAutoStart`, `createToken`,
-  `deleteToken`, `createImport`, `updateImport`, `getImport`,
-  `activateImport`, `abortImport`). Leader ownership is a boundary
+  `deleteToken`). Serve-mode imports (NOT-1654) are the
+  `ServiceHandlers` ports over `import-staging.mjs`
+  (`createImport`, `updateImport`, `getImport`, `activateImport`,
+  `abortImport`): legacy-alias/synonym normalization with a
+  fix report, `original_bytes`/`invalid_ids`/`leaders`/history in
+  `extra`, counts validation, unsupported `action_class` rows
+  (direct or via the `actionClass` alias) staged as invalid and
+  blocking activation, and atomic activation/abort. Fake mode
+  keeps the plain FakeHandlers import surface. Tokens keep the
+  shared semantics in both modes: the secret is returned once at
+  creation, stored only as `_secret`, and revocation is a cleaned
+  `{id, revoked: true}`. Leader ownership is a boundary
   rule in both modes: a quest's `goal_id`, a changed/updated goal or
   quest, and focus entries must belong to the leader in the path
   (cross-leader: `422 invalid_quest` / `404 not_found`, focus entries
@@ -278,6 +290,7 @@ node --test runtime/test/contract.test.mjs
 node --test runtime/test/work.test.mjs
 node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
+node --test runtime/test/import.test.mjs
 node --test runtime/test/cli.test.mjs
 node --test runtime/test/attempt.test.mjs
 node --test runtime/test/view.test.mjs
@@ -322,7 +335,41 @@ Python serve handlers seeded the same way); HTTP cases compare
 status, headers, and exact JSON, CLI cases compare exit codes and
 exact stdout/stderr, so a mutated status or a missing operation
 fails. Node-only stub expectations live under `nodeOnly`, separate
-from the Python baseline arrays.
+from the Python baseline arrays. Current run:
+14 tests pass (13 contract scenarios + ported conformance).
+
+`import.test.mjs` (NOT-1654) holds 9 focused scenarios plus 8
+repair-round regressions replaying
+`TestTokens`/`TestImports` from `tests/test_quest_service_store.py`
+over loopback HTTP against the memory repository in serve mode:
+(1) token creation secrecy + wrong-scope refusal, (2) revocation
+with secret-free responses/logs, (3) session-bound/request/routine
+token stamps and form restriction (fake-mode createObjective
+port, since serve lifecycle lands separately), (4) legacy
+normalization report + `original_bytes` + pre-activation
+invisibility, (5) unsupported `action_class` (direct and
+camelCase alias) blocking activation, then the `deploy` fix
+promoting, (6) absent/null/documented enum values staging and
+activating, (7) partial/duplicate/empty manifest refusals and an
+invalid row blocking activation, (8) abort leaving every read
+(including seeded active attempt/claim) unchanged plus state
+guards, (9) a mixed legacy fixture with seeded active attempts
+and claims activating atomically and idempotently with focus
+diagnostics. Current run: 22 tests pass. The repair regressions
+cover a `__proto__` leader key, Python float formatting in
+`original_bytes`, and integral-valued float (`1.0`/`-0.0`/`1e2`)
+plus arbitrary-precision int preservation through the HTTP
+parser, typed-object harness bodies and the CLI client — in the
+staged payload and activated records (unknown and known fields,
+memory and SQLite), the CLI's printed output, fake-mode import
+storage, and the Idempotency-Key body hash (a `1` → `1.0` twin
+under one key is a 409 `payload_conflict`, never a cached replay),
+and big-int goal priorities keeping their Python work ordering
+(test 20: `9007199254740993` ranks after a `10000` priority, not at
+the `9999` invalid fallback) and passing board-snapshot validation
+(test 21), and the live board fetch parsing the raw service
+response losslessly so the priority survives the fetch path
+exactly (test 22).
 
 `attempt.test.mjs` holds 13 focused NOT-1656 scenarios ported from
 `tests/test_work_view.py` admission/attempt cases: automatic and

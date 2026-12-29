@@ -19,6 +19,7 @@ import { MemoryRepository } from './repository.mjs';
 import { HandlerRegistry, loadOpenApi } from './registry.mjs';
 import { registerHandlers } from './handlers.mjs';
 import { createServiceServer } from './http.mjs';
+import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const RUNTIME_ROOT = resolve(here, '..');
@@ -39,13 +40,20 @@ export function loadState(repo, state) {
 }
 
 export function loadFixtureFile(repo, path) {
-  return loadState(repo, JSON.parse(readFileSync(path, 'utf8')));
+  // Typed parse, as Python's json.loads fixture load: big ints
+  // stay exact and integral floats stay floats in seeded
+  // records (a plain JSON.parse would round them). Fixtures the
+  // typed parser refuses fall back to plain JSON.parse.
+  const text = readFileSync(path, 'utf8');
+  let state;
+  try { state = parsePythonJson(text); } catch { state = JSON.parse(text); }
+  return loadState(repo, state);
 }
 
 export function makeService({ repo = new MemoryRepository(), clock = new FixedClock(FIXED_NOW), doc = null, mode = 'fake' } = {}) {
   const openapi = doc ?? loadOpenApi(OPENAPI_PATH);
   const registry = new HandlerRegistry(openapi);
-  registerHandlers(registry, repo, clock, { mode });
+  registerHandlers(registry, repo, clock, { mode, doc: openapi });
   const server = createServiceServer({ repo, clock, registry, doc: openapi, mode });
   return {
     repo, clock, registry, server, doc: openapi, mode,
@@ -68,7 +76,14 @@ export async function startService(options = {}) {
       const res = await fetch(`${baseUrl}${path}`, {
         method,
         headers: h,
-        body: rawBody ?? (body == null ? undefined : JSON.stringify(body)),
+        // A string body is sent verbatim (raw wire JSON), so tests can
+        // put literals like 1.0 on the wire that a JS object cannot
+        // distinguish from 1. Object bodies serialize PythonFloat /
+        // BigInt values with their Python types intact (1.0, -0.0,
+        // exact big ints) instead of collapsing them via JSON.stringify.
+        // rawBody (NOT-1652 transport tests) is sent verbatim and
+        // takes precedence over both.
+        body: rawBody ?? (body == null ? undefined : typeof body === 'string' ? body : stringifyPreservingPythonFloats(body)),
       });
       const text = await res.text();
       let json = null;
