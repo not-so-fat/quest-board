@@ -44,6 +44,13 @@ else
   fail "security-review history scan"
 fi
 
+echo "== release workflow pack step (NOT-1670) =="
+if bash tests/release-workflow-pack.sh; then
+  ok "release workflow creates dist-runtime before npm pack and packs+digests the runtime tarball"
+else
+  fail "release workflow pack step"
+fi
+
 echo "== CI reuse guard fixtures =="
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/run-tests.XXXXXX")" || exit 2
 trap 'rm -rf "$WORK"' EXIT

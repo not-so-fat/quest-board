@@ -20,6 +20,7 @@ import {
 } from './python-json.mjs';
 
 import { RESULT_SCHEMA_PATH } from './paths.mjs';
+import { RUNTIME_VERSION } from './version.mjs';
 export { RESULT_SCHEMA_PATH };
 
 export const GROUPS = {
@@ -740,6 +741,18 @@ export async function runQuest(argv, {
   fetchImpl = null,
   env = process.env,
 } = {}) {
+  // Top-level `--version` (before the group) prints the runtime
+  // package version and exits 0 without touching stdin, the
+  // network, or any credential handling — mirroring quest-board
+  // and quest-service so a tagged install reports one version on
+  // all three CLIs (NOT-1670). Later positions stay unrecognized
+  // arguments, as in the Python parser.
+  const firstPositional = argv.findIndex((a) => !a.startsWith('-'));
+  const topLevel = firstPositional === -1 ? argv : argv.slice(0, firstPositional);
+  if (topLevel.includes('--version')) {
+    writeStdout(`${RUNTIME_VERSION}\n`);
+    return 0;
+  }
   let parsed;
   try {
     parsed = parseQuestArgs(argv);
