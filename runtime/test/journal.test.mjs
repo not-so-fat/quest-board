@@ -83,8 +83,8 @@ test('journal: NEEDS YOU count equals owner-waiting objectives with an ask (3)',
 
 test('journal: goal colour bar and legend come from the board response', () => {
   const page = renderPage(journalBoard());
-  assert.ok(page.includes('legend'), 'legend present');
   assert.ok(page.includes('background:#b3261e'), 'G1 colour bar');
+  assert.ok(page.includes('legend'), 'legend present');
   assert.ok(page.includes('background:#2471a3'), 'G2 colour bar');
   assert.ok(page.indexOf('Ship the fixture robot') < page.indexOf('Keep the notebook tidy'));
 });
@@ -146,8 +146,8 @@ test('journal: waiting objective offers an Answer control carrying the typed val
   const at = page.indexOf('Needs reply one');
   assert.ok(at > -1);
   const detail = page.slice(at, page.indexOf('</details>', at));
-  assert.ok(detail.includes('Approve the first thing?'), 'ask shown in the waiting detail');
   assert.ok(detail.includes('data-action="answer"'), 'Answer button in the waiting detail');
+  assert.ok(detail.includes('Approve the first thing?'), 'ask shown in the waiting detail');
   assert.ok(detail.includes('>Answer</button>'), 'Answer label');
   assert.ok(
     detail.includes('data-answer-input="mara/O4"'),
@@ -283,14 +283,8 @@ process.stdout.write(JSON.stringify({ ok: true, ...envelope }));
     let res = await fetch(`${base}/`);
     let page = await res.text();
     assert.equal(res.status, 200);
-    assert.ok(page.includes('NEEDS YOU (3)'));
-    assert.ok(page.includes('Use the matte finish'));
-    assert.ok(page.includes('data-action="answer"'), 'waiting detail offers Answer on the live page');
+    assert.ok(!page.includes('Gloss, please'));
     assert.deepEqual(stub.requests, [`GET /v1/leaders/${LEADER}/board`]);
-
-    // Favicon asset is served by the board server.
-    const fav = await fetch(`${base}/assets/favicon.svg`);
-    assert.equal(fav.status, 200);
 
     // Continue keeps the NOT-1660 envelope on POST /actions/resume.
     const cont = await fetch(`${base}/actions/resume`, {
@@ -326,9 +320,16 @@ process.stdout.write(JSON.stringify({ ok: true, ...envelope }));
     // payload to O6's quest latest_answer) appears on the very next
     // load, replacing the old answer.
     res = await fetch(`${base}/`);
-    page = await res.text();
-    assert.ok(page.includes('Gloss, please'), 'answer write visible on next load');
-    assert.ok(!page.includes('Use the matte finish'));
+    const refreshed = await res.text();
+    assert.ok(refreshed.includes('Gloss, please'), 'answer write visible on next load');
+    assert.ok(!refreshed.includes('Use the matte finish'));
+    assert.ok(page.includes('NEEDS YOU (3)'));
+    assert.ok(page.includes('Use the matte finish'));
+    assert.ok(page.includes('data-action="answer"'), 'waiting detail offers Answer on the live page');
+
+    // Favicon asset is served by the board server.
+    const fav = await fetch(`${base}/assets/favicon.svg`);
+    assert.equal(fav.status, 200);
   } finally {
     await close(board);
     await close(upstream);
