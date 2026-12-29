@@ -24,6 +24,7 @@ development oracles.
 runtime/
   package.json          private, type=module, bin: quest / quest-service / quest-board
   bin/
+    quest                     symlink to quest.mjs (the `quest` command)
     quest.mjs           thin HTTP client CLI (exit 0/1/2 contract)
     quest-service.mjs   serve|fake server commands
     quest-board         board page server + validator (NOT-1660)
@@ -40,6 +41,7 @@ runtime/
     clock.mjs           PTClock / FixedClock (America/Los_Angeles)
     errors.mjs          ApiError wire shape, RegistryError
     validation.mjs      OpenAPI request-schema validator (port of validation.py)
+    client.mjs          QuestClient port of client.py (one method per operation)
     cli.mjs             quest CLI dispatch + agent-result/1 --check validator
     harness.mjs         fixture loading, loopback service, CLI capture, case comparator
     board-snapshot.mjs  quest-board-snapshot/1 validation, board adapt, scoped fetch
@@ -54,6 +56,7 @@ runtime/
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
     import.test.mjs     9 token/import scenarios plus repair regressions (NOT-1654)
     repository-conformance.test.mjs   ported conformance regression
+    cli.test.mjs        NOT-1659 CLI/client replay (12 scenarios, fixture transport)
     view.test.mjs       board scenarios: ported test_board/test_live_board (NOT-1660)
     store.test.mjs      NOT-1651 node:sqlite store scenarios (10)
     contract-cases.json portable HTTP/CLI cases captured from Python
@@ -208,11 +211,25 @@ runtime/
   cannot mix revisions into a response and a fresh signal
   changes the next read. `quest_close` rows are computed from
   the same snapshot in serve mode.
-- **CLI** (`cli.mjs`): exit `0` ok (JSON on stdout), `1` refused
-  (service error JSON `{code,message,field}` on stdout), `2`
-  transport/usage/input errors (diagnostics on stderr).
-  `quest result submit --check` validates stdin/file input
-  offline against `schema/agent-result-1.schema.json`.
+- **CLI** (`cli.mjs` + `client.mjs`, NOT-1659 port of `client.py` /
+  `cli.py`): argparse-shaped scopes — globals (`--base-url`,
+  `--token`, `--token-file`, `--json`) before the group, common and
+  leaf-scoped flags after `group action`, unique-prefix abbreviations
+  and `--flag=value` supported; wire-identical requests through
+  `QuestClient` (raw slash-containing ids, Python query encoding,
+  uuid-hex auto Idempotency-Key, If-Match only where cli.py passes an
+  expected version, no body on token revoke). Token sources in
+  Python order: `--token` / `$QUEST_SERVICE_TOKEN`, overridden by a
+  plain-text `--token-file` / `$QUEST_SERVICE_TOKEN_FILE` (stripped);
+  base URL from `--base-url` / `$QUEST_SERVICE_URL` with its path
+  prefix and the Python default port 8765. Exit `0` ok (JSON on
+  stdout), `1` refused (service error JSON `{code,message,field}` on
+  stdout), `2` transport/usage/input errors (diagnostics on stderr,
+  never echoing credential values).
+  `quest result submit --check` validates stdin/file input offline
+  against `schema/agent-result-1.schema.json` with `validation.py`
+  messages; non-`--check` submission reads stdin (or `--input`) and
+  posts to `/v1/runs/{run}/result`.
 
 ## Security constraints carried to Node
 
@@ -273,7 +290,11 @@ node --test runtime/test/contract.test.mjs
 node --test runtime/test/work.test.mjs
 node --test runtime/test/http.test.mjs
 node --test runtime/test/repository-conformance.test.mjs
+<<<<<<< HEAD
 node --test runtime/test/import.test.mjs
+=======
+node --test runtime/test/cli.test.mjs
+>>>>>>> origin/main
 node --test runtime/test/attempt.test.mjs
 node --test runtime/test/view.test.mjs
 node --test tests/live-board.test.mjs
@@ -398,6 +419,18 @@ ETag, (8) scopes and form limits, (9) revoked access,
 state unchanged, (11) idempotency replay/conflict with
 independent-entity commits, (12) serve-mode rejection of fake
 controls.
+
+`cli.test.mjs` (NOT-1659) replays the `test_quest_service.py` CLI
+matrix through a fixture transport: it records the exact requests
+(method, path, headers, body) the Node CLI/client emits for recorded
+responses and compares them with the Python wire shape — raw
+slash ids, query encoding, explicit/auto retry (Idempotency-Key)
+values, If-Match suppression where cli.py passes none, token
+sources, `--set`/flag body collection, result submission from
+stdin/`--input`, imports/events/claims — and compares stdout,
+stderr and exit codes for success, invalid flags, field refusals
+and unavailable service (no credentials or store warnings in
+output). Current run: 12 tests pass.
 
 `view.test.mjs` (NOT-1660) holds 12 focused board scenarios
 porting `tests/test_board.py` and `tests/test_live_board.py`:

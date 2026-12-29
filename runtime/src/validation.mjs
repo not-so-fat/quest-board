@@ -8,16 +8,23 @@
 // messages as the Python validator, so the HTTP boundary can render
 // the frozen `invalid request at <path>: <message>` refusal.
 
+import { objectEntries, PythonFloat, pythonFloatRepr } from './python-json.mjs';
+
 function pyTypeName(value) {
   if (value === null) return 'NoneType';
+  if (value instanceof PythonFloat) return 'float';
   if (Array.isArray(value)) return 'list';
   if (typeof value === 'boolean') return 'bool';
   if (typeof value === 'string') return 'str';
+<<<<<<< HEAD
   // BigInt is a Python int beyond the JS safe range; a Number
   // object is a PythonFloat whose subclass structuredClone dropped
   // (JSON.parse never produces Number objects).
   if (typeof value === 'bigint') return 'int';
   if (value instanceof Number) return 'float';
+=======
+  if (typeof value === 'bigint') return 'int';
+>>>>>>> origin/main
   if (typeof value === 'number') return Number.isInteger(value) ? 'int' : 'float';
   return 'dict';
 }
@@ -25,6 +32,7 @@ function pyTypeName(value) {
 function typeOk(instance, t) {
   if (t === 'null') return instance === null;
   if (t === 'boolean') return typeof instance === 'boolean';
+<<<<<<< HEAD
   if (t === 'integer') return (typeof instance === 'number' && Number.isInteger(instance))
     || typeof instance === 'bigint';
   if (t === 'number') return (typeof instance === 'number' && !Number.isNaN(instance))
@@ -47,6 +55,42 @@ function numericEqual(a, b) {
   const na = num(a);
   const nb = num(b);
   return na !== null && nb !== null && na === nb;
+=======
+  // PythonFloat is a float: never an integer, always a number (NaN
+  // excluded, as for plain JS numbers). BigInt is a Python int.
+  if (t === 'integer') return (typeof instance === 'number' && Number.isInteger(instance)) || typeof instance === 'bigint';
+  if (t === 'number') return (typeof instance === 'number' && !Number.isNaN(instance))
+    || typeof instance === 'bigint'
+    || (instance instanceof PythonFloat && !Number.isNaN(instance.value));
+  if (t === 'string') return typeof instance === 'string';
+  if (t === 'array') return Array.isArray(instance);
+  if (t === 'object') return instance !== null && typeof instance === 'object' && !Array.isArray(instance) && !(instance instanceof PythonFloat);
+  return true;
+}
+
+// Python equality across int/float spellings (1 == 1.0 == 10**0)
+// for const/enum, with exact BigInt comparison for huge ints.
+function jsonEquals(a, b) {
+  const num = (v) => {
+    if (v instanceof PythonFloat) return { kind: 'num', value: v.value };
+    if (typeof v === 'bigint') return { kind: 'bigint', value: v };
+    if (typeof v === 'number') return { kind: 'num', value: v };
+    return null;
+  };
+  const na = num(a);
+  const nb = num(b);
+  if (na && nb) {
+    if (na.kind === 'bigint' || nb.kind === 'bigint') {
+      const toBig = (n) => (n.kind === 'bigint' ? n.value
+        : (Number.isInteger(n.value) ? BigInt(n.value) : null));
+      const x = toBig(na);
+      const y = toBig(nb);
+      return x !== null && y !== null && x === y;
+    }
+    return na.value === nb.value;
+  }
+  return a === b;
+>>>>>>> origin/main
 }
 
 function validDate(s) {
@@ -106,10 +150,14 @@ export class SchemaValidator {
       const ok = schema.oneOf.filter((s) => this.validate(instance, s, path).length === 0).length;
       if (ok !== 1) err(path, `matches ${ok} of oneOf, want 1`);
     }
-    if ('const' in schema && instance !== schema.const) {
+    if ('const' in schema && !jsonEquals(instance, schema.const)) {
       err(path, `must equal ${pyRepr(schema.const)}`);
     }
+<<<<<<< HEAD
     if ('enum' in schema && !schema.enum.some((v) => numericEqual(instance, v))) {
+=======
+    if ('enum' in schema && !schema.enum.some((allowed) => jsonEquals(instance, allowed))) {
+>>>>>>> origin/main
       err(path, `${pyRepr(instance)} not in ${pyListRepr(schema.enum)}`);
     }
     const expected = schema.type;
@@ -129,11 +177,17 @@ export class SchemaValidator {
       if (schema.format === 'date' && !validDate(instance)) err(path, 'not a YYYY-MM-DD date');
       else if (schema.format === 'date-time' && !validDateTime(instance)) err(path, 'not an ISO date-time');
     }
+<<<<<<< HEAD
     if (schema.minimum !== undefined) {
       const numeric = typeof instance === 'bigint' ? Number(instance)
         : instance instanceof Number ? instance.valueOf()
         : typeof instance === 'number' ? instance : null;
       if (numeric !== null && !Number.isNaN(numeric) && numeric < schema.minimum) err(path, 'below minimum');
+=======
+    const numericInstance = instance instanceof PythonFloat ? instance.value : instance;
+    if ((typeof numericInstance === 'number' && !Number.isNaN(numericInstance)) || typeof numericInstance === 'bigint') {
+      if (schema.minimum !== undefined && numericInstance < schema.minimum) err(path, 'below minimum');
+>>>>>>> origin/main
     }
     if (Array.isArray(instance)) {
       if (schema.minItems !== undefined && instance.length < schema.minItems) err(path, 'fewer than minItems');
@@ -142,12 +196,18 @@ export class SchemaValidator {
         instance.forEach((item, i) => errors.push(...this.validate(item, schema.items, `${path}/${i}`)));
       }
     }
+<<<<<<< HEAD
     if (instance !== null && typeof instance === 'object' && !Array.isArray(instance) && !(instance instanceof Number)) {
+=======
+    if (instance !== null && typeof instance === 'object' && !Array.isArray(instance) && !(instance instanceof PythonFloat)) {
+      const entries = objectEntries(instance);
+      const keys = new Set(entries.map(([key]) => key));
+>>>>>>> origin/main
       for (const key of schema.required ?? []) {
-        if (!(key in instance)) err(`${path}/${key}`, 'required field missing');
+        if (!keys.has(key)) err(`${path}/${key}`, 'required field missing');
       }
       const props = schema.properties ?? {};
-      for (const [key, value] of Object.entries(instance)) {
+      for (const [key, value] of entries) {
         if (key in props) errors.push(...this.validate(value, props[key], `${path}/${key}`));
         else {
           const addl = schema.additionalProperties ?? true;
@@ -162,6 +222,8 @@ export class SchemaValidator {
 
 export function pyRepr(value) {
   if (value === null) return 'None';
+  if (value instanceof PythonFloat) return pythonFloatRepr(value.value);
+  if (typeof value === 'bigint') return String(value);
   if (value === true) return 'True';
   if (value === false) return 'False';
   if (typeof value === 'string') return `'${value.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`;
@@ -169,7 +231,7 @@ export function pyRepr(value) {
   if (value instanceof Number) return String(value.valueOf());
   if (Array.isArray(value)) return `[${value.map(pyRepr).join(', ')}]`;
   if (typeof value === 'object') {
-    return `{${Object.entries(value).map(([k, v]) => `${pyRepr(k)}: ${pyRepr(v)}`).join(', ')}}`;
+    return `{${objectEntries(value).map(([k, v]) => `${pyRepr(k)}: ${pyRepr(v)}`).join(', ')}}`;
   }
   return String(value);
 }
