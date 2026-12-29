@@ -335,8 +335,11 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       try {
         result = handler(ctx);
       } catch (err) {
-        if (err instanceof ApiError) throw err;
-        if (err && err.apiStatus) throw new ApiError(err.apiStatus, err.apiCode, err.message, err.apiField ?? null);
+        if (err instanceof ApiError) return [err.status, err.body(), {}, err];
+        if (err && err.apiStatus) {
+          const refusal = new ApiError(err.apiStatus, err.apiCode, err.message, err.apiField ?? null);
+          return [refusal.status, refusal.body(), {}, refusal];
+        }
         throw err;
       }
       const [status, respBody, outHeaders] = result;
@@ -356,9 +359,19 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
       return [status, respBody, outHeaders ?? {}];
     };
-    const [status, respBody, outHeaders] = (isWrite && typeof repo.atomic === 'function')
+    // A handler refusal (ApiError) is returned through the
+    // transaction, not thrown inside it: handlers deliberately
+    // persist cleanup writes before refusing (an expired attempt is
+    // marked failed, ended claims are purged, then the request is
+    // refused), and those writes commit exactly as they did when
+    // the handler ran unwrapped. Only the schema refusals above —
+    // raised by this boundary, not the handler — roll back. The
+    // deferred refusal is rethrown after commit, before any
+    // idempotency store.
+    const [status, respBody, outHeaders, refusal] = (isWrite && typeof repo.atomic === 'function')
       ? repo.atomic(execute)
       : execute();
+    if (refusal) throw refusal;
     if (status < 400 && idemScope) {
       repo.putIdempotency(idemScope, {
         hash: bodyHash, status, body: structuredClone(respBody),

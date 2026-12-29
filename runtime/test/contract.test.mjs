@@ -400,11 +400,12 @@ test('11 ported regressions: revoked-token flow and leader-bound admin claims', 
   }
 });
 
-test('12 invalid success response becomes 503 store_unavailable and is never idempotency-stored', async () => {
-  // Python parity (http_api.py response validation): a handler success
-  // body that fails the operation's OpenAPI response schema is turned
-  // into 503 store_unavailable carrying the schema path, in both
-  // modes, before any idempotency result is stored.
+test('12 invalid stored rows are omitted from lists with diagnostics; invalid writes refuse 422 before commit (NOT-1709)', async () => {
+  // NOT-1709 supersedes the old 503-after-write boundary: a write
+  // whose resulting object fails its response schema is refused
+  // 422 validation_failed inside the transaction and stores
+  // nothing; a list leaves a schema-invalid stored row out, names
+  // it in `diagnostics`, and returns 200. Both modes.
   const svc = await startService();
   seedTwoLeaders(svc.repo);
   try {
@@ -414,10 +415,15 @@ test('12 invalid success response becomes 503 store_unavailable and is never ide
       color: null, version: 1, extra: {},
     });
     const res = await svc.request('GET', '/v1/leaders/mara/goals', { token: 'qs-fixture-mara-read' });
-    assert.equal(res.status, 503, JSON.stringify(res.body));
-    assert.equal(res.body.code, 'store_unavailable');
-    assert.equal(res.body.field, '/items/2/state');
-    assert.match(res.body.message, /^fake produced invalid response at \/items\/2\/state: /);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.ok(!res.body.items.some((g) => g.id === 'mara/G9'),
+      'invalid goal omitted from the list');
+    assert.ok(res.body.items.some((g) => g.id === 'mara/G1'), 'valid goals still listed');
+    assert.ok(
+      (res.body.diagnostics ?? []).some((d) => JSON.stringify(d).includes('mara/G9')
+        && JSON.stringify(d).includes('/state')),
+      `diagnostics name the bad goal: ${JSON.stringify(res.body.diagnostics)}`,
+    );
     // Write path: an objective whose stored session breaks the
     // Objective schema pattern makes the update response invalid.
     const obj = svc.repo.getObjective('mara/O1');
@@ -427,13 +433,15 @@ test('12 invalid success response becomes 503 store_unavailable and is never ide
       token: 'qs-fixture-mara-write',
       headers: { 'Idempotency-Key': 'badresp-1', 'If-Match': String(bumped.version) },
     });
-    assert.equal(write.status, 503, JSON.stringify(write.body));
-    assert.equal(write.body.code, 'store_unavailable');
+    assert.equal(write.status, 422, JSON.stringify(write.body));
+    assert.equal(write.body.code, 'validation_failed');
     assert.equal(write.body.field, '/session');
-    assert.match(write.body.message, /^fake produced invalid response at \/session: /);
-    // The invalid success was not stored: no replay record exists and
-    // a retry under a fresh key (at the now-current version) is
-    // evaluated again as 503, never replayed as a stored success.
+    assert.equal(svc.repo.getObjective('mara/O1').version, bumped.version,
+      'refused write stored nothing (version unchanged)');
+    assert.notEqual(svc.repo.getObjective('mara/O1').title, 'Nope');
+    // The refusal was not idempotency-stored: no replay record
+    // exists and a retry under a fresh key at the current version
+    // is evaluated again as 422, never replayed as a stored success.
     const scope = 'tok-mara-write|POST|/v1/leaders/mara/objectives/mara/O1/update|badresp-1';
     assert.equal(svc.repo.getIdempotency(scope), null);
     const current = svc.repo.getObjective('mara/O1');
@@ -442,12 +450,12 @@ test('12 invalid success response becomes 503 store_unavailable and is never ide
       token: 'qs-fixture-mara-write',
       headers: { 'Idempotency-Key': 'badresp-2', 'If-Match': String(current.version) },
     });
-    assert.equal(retry.status, 503, JSON.stringify(retry.body));
-    assert.equal(retry.body.code, 'store_unavailable');
+    assert.equal(retry.status, 422, JSON.stringify(retry.body));
+    assert.equal(retry.body.code, 'validation_failed');
   } finally {
     await svc.close();
   }
-  // Serve mode renders the same refusal with its own mode prefix.
+  // Serve mode renders the same list tolerance.
   const serveSvc = await startService({ mode: 'serve' });
   seedTwoLeaders(serveSvc.repo);
   try {
@@ -457,10 +465,12 @@ test('12 invalid success response becomes 503 store_unavailable and is never ide
       color: null, version: 1, extra: {},
     });
     const res = await serveSvc.request('GET', '/v1/leaders/mara/goals', { token: 'qs-fixture-mara-read' });
-    assert.equal(res.status, 503, JSON.stringify(res.body));
-    assert.equal(res.body.code, 'store_unavailable');
-    assert.equal(res.body.field, '/items/2/state');
-    assert.match(res.body.message, /^serve produced invalid response at \/items\/2\/state: /);
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.ok(!res.body.items.some((g) => g.id === 'mara/G9'));
+    assert.ok(
+      (res.body.diagnostics ?? []).some((d) => JSON.stringify(d).includes('mara/G9')),
+      `diagnostics name the bad goal: ${JSON.stringify(res.body.diagnostics)}`,
+    );
   } finally {
     await serveSvc.close();
   }
