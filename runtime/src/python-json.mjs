@@ -175,11 +175,15 @@ export function parsePythonJson(text) {
   };
   function parseString() {
     pos += 1; // opening quote
+    // Unescaped runs are appended as one slice each (not char by
+    // char): same result and error positions, linear on big boards.
     let out = '';
+    let run = pos;
     while (pos < src.length) {
-      const ch = src[pos];
-      if (ch === '"') { pos += 1; return out; }
-      if (ch === '\\') {
+      const code = src.charCodeAt(pos);
+      if (code === 0x22) { out += src.slice(run, pos); pos += 1; return out; }
+      if (code === 0x5c) {
+        out += src.slice(run, pos);
         pos += 1;
         const esc = src[pos];
         pos += 1;
@@ -201,10 +205,10 @@ export function parsePythonJson(text) {
           // the pair in the resulting JS string.
           out += String.fromCharCode(Number.parseInt(hex, 16));
         } else fail(`Invalid escape '\\${esc ?? ''}'`);
+        run = pos;
         continue;
       }
-      if (ch.charCodeAt(0) < 0x20) fail('Invalid control character in string');
-      out += ch;
+      if (code < 0x20) fail('Invalid control character in string');
       pos += 1;
     }
     fail('Unterminated string');
