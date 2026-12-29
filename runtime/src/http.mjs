@@ -6,9 +6,9 @@
 // request/routine form restriction, raised_in immutability (stamped
 // once on create from the resolved label), Idempotency-Key,
 // per-entity If-Match, request validation, fake-mode scripted
-// responses (fake.mjs), then the operation handler from the registry,
-// then OpenAPI response validation (an invalid success body becomes
-// 503 store_unavailable before any idempotency store, as in Python).
+// responses (fake.mjs), then the operation handler from the registry
+// inside the response-schema check — writes validate their resulting
+// object inside the transaction, before commit (NOT-1709).
 // Error rendering and the 503 store_unavailable fallback match the
 // Python wire shape.
 
@@ -321,31 +321,44 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
 
     const floatPaths = rawBody ? floatPathsFromJsonText(rawBody) : null;
     const ctx = { params, query, body, typedBody, rawBody, token, headers, mode, floatPaths };
-    let result;
-    try {
-      result = handler(ctx);
-    } catch (err) {
-      if (err instanceof ApiError) throw err;
-      if (err && err.apiStatus) throw new ApiError(err.apiStatus, err.apiCode, err.message, err.apiField ?? null);
-      throw err;
-    }
-    const [status, respBody, outHeaders] = result;
-    // Response validation against the document (Python parity):
-    // a success — or any handler-returned — body that fails the
-    // operation's response schema for its status becomes 503
-    // store_unavailable carrying the schema path, before the body
-    // is stored for idempotency replay or sent. 304 carries no body
-    // schema and is exempt, exactly as in Python.
-    const respSchema = route.operation.responses?.[String(status)]
-      ?.content?.['application/json']?.schema;
-    if (respSchema !== undefined && status !== 304) {
-      const errors = validator.validate(respBody, respSchema);
-      if (errors.length) {
-        const e = errors[0];
-        throw new ApiError(503, 'store_unavailable',
-          `${mode} produced invalid response at ${e.path}: ${e.message}`, e.path);
+    // NOT-1709 (P-05): a write runs inside one repository transaction
+    // and its resulting object is validated against the operation's
+    // response schema BEFORE commit. A success body that fails the
+    // schema is a bad write, not a broken store: inside the
+    // transaction it refuses 422 validation_failed and the atomic
+    // rollback stores nothing (no row, no event, no revision move).
+    // Reads keep the frozen boundary: an invalid success body becomes
+    // 503 store_unavailable carrying the schema path, exactly as in
+    // Python. 304 carries no body schema and is exempt either way.
+    const execute = () => {
+      let result;
+      try {
+        result = handler(ctx);
+      } catch (err) {
+        if (err instanceof ApiError) throw err;
+        if (err && err.apiStatus) throw new ApiError(err.apiStatus, err.apiCode, err.message, err.apiField ?? null);
+        throw err;
       }
-    }
+      const [status, respBody, outHeaders] = result;
+      const respSchema = route.operation.responses?.[String(status)]
+        ?.content?.['application/json']?.schema;
+      if (respSchema !== undefined && status !== 304) {
+        const errors = validator.validate(respBody, respSchema);
+        if (errors.length) {
+          const e = errors[0];
+          if (isWrite && status < 400) {
+            throw new ApiError(422, 'validation_failed',
+              `invalid ${mode} response at ${e.path}: ${e.message}`, e.path);
+          }
+          throw new ApiError(503, 'store_unavailable',
+            `${mode} produced invalid response at ${e.path}: ${e.message}`, e.path);
+        }
+      }
+      return [status, respBody, outHeaders ?? {}];
+    };
+    const [status, respBody, outHeaders] = (isWrite && typeof repo.atomic === 'function')
+      ? repo.atomic(execute)
+      : execute();
     if (status < 400 && idemScope) {
       repo.putIdempotency(idemScope, {
         hash: bodyHash, status, body: structuredClone(respBody),

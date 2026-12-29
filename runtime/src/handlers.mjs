@@ -51,6 +51,7 @@ import {
   actionClassesFromDoc, importObjective, pythonJsonDumpsSorted, setOwn, stageImport,
 } from './import-staging.mjs';
 import { parsePythonJson } from './python-json.mjs';
+import { partitionStoredRows } from './stored-validation.mjs';
 import { hasExplicitSession, isValidSessionLabel, sessionLabelOf } from './session-label.mjs';
 import { parseIfMatchHeader, questLeadOf, withQuestHistoryEntry } from './quest-lead.mjs';
 
@@ -213,13 +214,23 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
 
   const handlers = {
     // ---- reads (repository projections) ----
+    // NOT-1709: a stored row that fails its entity schema is left
+    // out of the list and named in `diagnostics` (present only when
+    // such rows exist, so valid lists keep their frozen shape);
+    // one bad row never breaks the list.
     listGoals(ctx) {
       const leader = ctx.params.l;
-      return [200, { leader, items: repo.listGoals(leader).map(clean), revision: repo.revision }, {}];
+      const { valid, diagnostics } = partitionStoredRows('goal', repo.listGoals(leader));
+      const body = { leader, items: valid.map(clean), revision: repo.revision };
+      if (diagnostics.length) body.diagnostics = diagnostics;
+      return [200, body, {}];
     },
     listQuests(ctx) {
       const leader = ctx.params.l;
-      return [200, { leader, items: repo.listQuests(leader).map(clean), revision: repo.revision }, {}];
+      const { valid, diagnostics } = partitionStoredRows('quest', repo.listQuests(leader));
+      const body = { leader, items: valid.map(clean), revision: repo.revision };
+      if (diagnostics.length) body.diagnostics = diagnostics;
+      return [200, body, {}];
     },
     listObjectives(ctx) {
       const leader = ctx.params.l;
@@ -228,7 +239,12 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       const quest = ctx.query.quest?.[0];
       if (status) items = items.filter((o) => o.status === status);
       if (quest) items = items.filter((o) => o.quest === quest);
-      return [200, { leader, items: items.map(clean), revision: repo.revision }, {}];
+      const { valid, diagnostics } = partitionStoredRows('objective', items);
+      const body = {
+        leader, items: valid.map(clean), revision: repo.revision,
+      };
+      if (diagnostics.length) body.diagnostics = diagnostics;
+      return [200, body, {}];
     },
     getObjective(ctx) {
       return [200, clean(objectiveOr404(repo, ctx.params.id)), {}];
@@ -271,20 +287,30 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       }
       const objectives = repo.listObjectives(leader)
         .filter((o) => !['done', 'canceled'].includes(o.status));
-      return [200, {
+      const objParts = partitionStoredRows('objective', objectives);
+      const claimParts = partitionStoredRows('claim', repo.listClaims(leader));
+      const attemptParts = partitionStoredRows(
+        'attempt', repo.listAttempts().filter((a) => a.leader === leader));
+      const diagnostics = [
+        ...objParts.diagnostics, ...claimParts.diagnostics, ...attemptParts.diagnostics,
+      ];
+      const body = {
         leader,
         revision: repo.revision,
-        objectives: objectives.map(clean),
-        claims: repo.listClaims(leader).map(clean),
-        attempts: repo.listAttempts().filter((a) => a.leader === leader).map(clean),
+        objectives: objParts.valid.map(clean),
+        claims: claimParts.valid.map(clean),
+        attempts: attemptParts.valid.map(clean),
         quest_close: questClose,
-      }, {}];
+      };
+      if (diagnostics.length) body.diagnostics = diagnostics;
+      return [200, body, {}];
     },
     getAsks(ctx) {
       const leader = ctx.params.l;
       if (serve) return serveGetAsks(repo, clock, leader, ctx.token, ctx.query?.session?.[0]);
       const asks = [];
-      for (const o of repo.listObjectives(leader)) {
+      const { valid, diagnostics } = partitionStoredRows('objective', repo.listObjectives(leader));
+      for (const o of valid) {
         if (o.ask && !['done', 'canceled'].includes(o.status)) {
           asks.push({
             objective_id: o.id, ask: o.ask, asked_at: o.asked_at ?? null,
@@ -292,7 +318,9 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
           });
         }
       }
-      return [200, { leader, revision: repo.revision, asks }, {}];
+      const asksBody = { leader, revision: repo.revision, asks };
+      if (diagnostics.length) asksBody.diagnostics = diagnostics;
+      return [200, asksBody, {}];
     },
     getBoard(ctx) {
       const leader = ctx.params.l;
@@ -308,24 +336,35 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         body.revision ??= repo.revision;
         return [200, body, { ETag: etag }];
       }
-      const goals = repo.listGoals(leader).map((g) => ({
+      const goalParts = partitionStoredRows('goal', repo.listGoals(leader));
+      const questParts = partitionStoredRows('quest', repo.listQuests(leader));
+      const objParts = partitionStoredRows('objective', repo.listObjectives(leader));
+      const diagnostics = [
+        ...goalParts.diagnostics, ...questParts.diagnostics, ...objParts.diagnostics,
+      ];
+      const goals = goalParts.valid.map((g) => ({
         ...clean(g),
-        quests: repo.listQuests(leader).filter((q) => q.goal_id === g.id).map(clean),
-        objectives: repo.listObjectives(leader).filter((o) => o.goal_id === g.id).map(clean),
+        quests: questParts.valid.filter((q) => q.goal_id === g.id).map(clean),
+        objectives: objParts.valid.filter((o) => o.goal_id === g.id).map(clean),
       }));
-      return [200, {
+      const boardBody = {
         schema: 'quest-board-snapshot/1',
         generated_at: clock.nowIso(),
         leader,
         revision: repo.revision,
         goals,
-      }, { ETag: etag }];
+      };
+      if (diagnostics.length) boardBody.diagnostics = diagnostics;
+      return [200, boardBody, { ETag: etag }];
     },
     listClaims(ctx) {
       if (serve) return serveListClaims(repo, clock, ctx.token, ctx.query.key?.[0] ?? null);
       const leader = (ctx.token.scopes ?? []).includes('admin') ? null : (ctx.token.leader ?? null);
       const key = ctx.query.key?.[0] ?? null;
-      return [200, { items: repo.listClaims(leader, key).map(clean), revision: repo.revision }, {}];
+      const { valid, diagnostics } = partitionStoredRows('claim', repo.listClaims(leader, key));
+      const body = { items: valid.map(clean), revision: repo.revision };
+      if (diagnostics.length) body.diagnostics = diagnostics;
+      return [200, body, {}];
     },
     getRunResult(ctx) {
       const rec = repo.getResult(ctx.params.run);
@@ -682,6 +721,16 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       return [200, clean(repo.setFocus(ctx.params.l, focus)), {}];
     },
     putSignal(ctx) {
+      // NOT-1709: an unknown signal kind is refused 422 before
+      // anything is stored (the Signal schema enum, as the Python
+      // serve handler checks it). Direct callers without a document
+      // fall back to the same frozen kind list.
+      const kinds = doc?.components?.schemas?.Signal?.properties?.kind?.enum
+        ?? ['run', 'dealer-issue', 'session', 'client-cap'];
+      if (!kinds.includes(ctx.params.kind)) {
+        throw new ApiError(422, 'validation_failed',
+          `unknown signal kind ${ctx.params.kind}`, 'kind');
+      }
       const body = ctx.body ?? {};
       const rec = {
         kind: ctx.params.kind, key: ctx.params.key,
