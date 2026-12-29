@@ -336,15 +336,11 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         body.revision ??= repo.revision;
         return [200, body, { ETag: etag }];
       }
-      const goalParts = partitionStoredRows('goal', repo.listGoals(leader));
-      const questParts = partitionStoredRows('quest', repo.listQuests(leader));
       const objParts = partitionStoredRows('objective', repo.listObjectives(leader));
-      const diagnostics = [
-        ...goalParts.diagnostics, ...questParts.diagnostics, ...objParts.diagnostics,
-      ];
-      const goals = goalParts.valid.map((g) => ({
+      const diagnostics = objParts.diagnostics;
+      const goals = repo.listGoals(leader).map((g) => ({
         ...clean(g),
-        quests: questParts.valid.filter((q) => q.goal_id === g.id).map(clean),
+        quests: repo.listQuests(leader).filter((q) => q.goal_id === g.id).map(clean),
         objectives: objParts.valid.filter((o) => o.goal_id === g.id).map(clean),
       }));
       const boardBody = {

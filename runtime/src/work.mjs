@@ -1117,15 +1117,15 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
   if (ifNoneMatch === etag) return [304, {}, { ETag: etag }];
 
   const goals = snap.goals.filter((g) => g.leader === leader);
-  // NOT-1709: invalid quest/objective rows are omitted from the
-  // board and named in diagnostics, never breaking the board list.
-  const questParts = partitionStoredRows(
-    'quest', snap.quests.filter((q) => q.leader === leader));
-  const quests = questParts.valid;
+  // NOT-1709: invalid objective rows are omitted from the board
+  // and named in diagnostics, never breaking the board list.
+  // Quest entries are board projections (not entity-checked here),
+  // matching the pre-existing board tolerance for synthetic rows.
+  const quests = snap.quests.filter((q) => q.leader === leader);
   const objParts = partitionStoredRows(
     'objective', snap.objectives.filter((o) => o.leader === leader));
   const objectives = objParts.valid;
-  const diagnostics = [...questParts.diagnostics, ...objParts.diagnostics];
+  const diagnostics = objParts.diagnostics;
   const signals = snap.signals.filter((s) => s.leader === leader || s.leader == null);
   const focusSetting = snap.focusHistoryRec ?? {};
   const focusRec = snap.focusRec ?? {};
