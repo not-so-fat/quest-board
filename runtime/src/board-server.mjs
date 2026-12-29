@@ -35,7 +35,9 @@ import {
   shlexSplit,
 } from './board-snapshot.mjs';
 
-export const BOARD_VERSION = '0.1.0';
+import { RUNTIME_VERSION } from './version.mjs';
+
+export const BOARD_VERSION = RUNTIME_VERSION;
 
 const ACTION_NAME_RE = /^[a-z][a-z0-9-]*$/;
 export const ASSETS = {

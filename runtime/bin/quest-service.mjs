@@ -22,8 +22,15 @@ import { MemoryRepository } from '../src/repository.mjs';
 import { SqliteRepository } from '../src/sqlite_repository.mjs';
 import { loadFixtureFile, makeService, TWO_LEADERS_PATH } from '../src/harness.mjs';
 import { createRoutineHandlers, startRoutineTicker } from '../src/routines.mjs';
+import { RUNTIME_VERSION } from '../src/version.mjs';
 
 const argv = process.argv.slice(2);
+// Top-level `--version` prints the runtime package version and
+// exits 0 (NOT-1670), matching `quest` and `quest-board`.
+if (argv[0] === '--version') {
+  process.stdout.write(`${RUNTIME_VERSION}\n`);
+  process.exit(0);
+}
 const command = argv[0];
 const flags = {};
 for (let i = 1; i < argv.length; i += 1) {
