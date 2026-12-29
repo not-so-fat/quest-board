@@ -79,7 +79,6 @@ function seedRecords() {
   ];
   for (const leader of LEADERS) {
     tokens.push(
-      { id: `tok-${leader}-read`, secret: `perf-${leader}-read`, leader, label: 'perf reader', scopes: [`read:${leader}`], session: null, run: null, revoked: false, version: 1 },
       { id: `tok-${leader}-write`, secret: `perf-${leader}-write`, leader, label: 'perf writer', scopes: [`write:${leader}`, `read:${leader}`], session: `claude:perf-${leader}`, run: null, revoked: false, version: 1 },
     );
     goals.push({
@@ -147,7 +146,7 @@ async function startServer(scratch, records) {
     throw new Error(`unknown --target ${target} (serve|fake)`);
   }
   child.stderr.on('data', (d) => process.stderr.write(`${target}: ${d}`));
-  await waitFor(`${serviceUrl}/v1/leaders/${LEADERS[0]}/board`, { token: `perf-${LEADERS[0]}-read` });
+  await waitFor(`${serviceUrl}/v1/leaders/${LEADERS[0]}/board`, { token: `perf-${LEADERS[0]}-write` });
   return { child, serviceUrl, servicePort };
 }
 
@@ -295,7 +294,7 @@ async function main() {
   const boardPort = await freePort();
   const board = spawn(join(RUNTIME_ROOT, 'bin', 'quest-board'), [
     'serve', '--quest-url', serviceUrl, '--leader', LEADERS[0],
-    '--quest-token', `perf-${LEADERS[0]}-read`,
+    '--quest-token', `perf-${LEADERS[0]}-write`,
     '--host', '127.0.0.1', '--port', String(boardPort),
   ], { cwd: scratch, stdio: ['ignore', 'pipe', 'pipe'] });
   board.stderr.on('data', (d) => process.stderr.write(`board: ${d}`));

@@ -214,7 +214,12 @@ runtime/
   `failAttempt`, `completeAttempt`, `reconcileAttempt`, with the
   shared `preflightCommon` and claim-release primitives
   (`releaseRunClaims`, `releaseClaimsForAttempt`, `purgeClaims`)
-  exported for the settlement port. Scheduled routines
+  exported for the settlement port. Settlement
+  (`submitResult`, `runEnd`, `recordObjective`, `closeQuest`, and
+  `gradeInterruptedAttempt` — pre-resume grading of one interrupted
+  attempt by objective + attempt id, reusing the done-check tiers
+  with exactly one durable grade per attempt) is implemented in
+  `settle.mjs` and shared by both modes. Scheduled routines
   (`routines.mjs`, NOT-1658) are implemented in both modes with one
   handler, as in Python: `createRoutine` (canonical schedule forms
   — `daily HH:MM`, `HH:MM`, `weekly <day> HH:MM`, cron
@@ -570,7 +575,7 @@ closed store surfaces `503 store_unavailable` until `reopen()`.
 ## Bundle gate (NOT-1661)
 
 `runtime/` is self-contained and versioned (package version
-0.2.0): the OpenAPI document, agent-result schema and
+0.1.0): the OpenAPI document, agent-result schema and
 two-leaders fixture are vendored byte-identically under
 `openapi/`, `schema/` and `fixtures/` (`src/paths.mjs` resolves
 them first, falling back to the repo root), and the three

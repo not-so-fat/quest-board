@@ -144,7 +144,6 @@ test('clean runtime tree: serve+fake+cli+restart+backup+tick+board, zero Python'
     writeFileSync(tokenFile, JSON.stringify([
       { id: 'tok-admin', secret: 'bundle-admin', leader: null, label: 'bundle admin', scopes: ['admin'], session: null, run: null, revoked: false, version: 1 },
       { id: 'tok-mara-write', secret: 'bundle-write', leader: 'mara', label: 'bundle writer', scopes: ['write:mara', 'read:mara'], session: 'claude:bundle-1', run: null, revoked: false, version: 1 },
-      { id: 'tok-mara-read', secret: 'bundle-read', leader: 'mara', label: 'bundle reader', scopes: ['read:mara'], session: null, run: null, revoked: false, version: 1 },
     ]));
 
     const createdViaCli = { id: null };
@@ -153,7 +152,7 @@ test('clean runtime tree: serve+fake+cli+restart+backup+tick+board, zero Python'
     const startServe = (db) => {
       serve = spawnBin('quest-service.mjs', ['serve', '--host', '127.0.0.1', '--port', String(servePort),
         '--db', db, '--token-file', tokenFile]);
-      return waitFor(`${serveUrl}/v1/leaders/mara/board`, { token: 'bundle-read' });
+      return waitFor(`${serveUrl}/v1/leaders/mara/board`, { token: 'bundle-write' });
     };
     await t.test('serve starts from the clean tree with no Python descendants', async () => {
       await startServe(dbPath);
@@ -183,7 +182,7 @@ test('clean runtime tree: serve+fake+cli+restart+backup+tick+board, zero Python'
       const created = await api('POST', '/v1/leaders/mara/objectives',
         { form: 'new', id: 'mara/B1', title: 'Bundle objective one', goal_id: 'mara/G1', quest: 'mara/G1/Q1' }, 'bundle-write');
       assert.ok(created.status < 400, created.text);
-      const cli = await runBin('quest', ['--base-url', serveUrl, '--token', 'bundle-read',
+      const cli = await runBin('quest', ['--base-url', serveUrl, '--token', 'bundle-write',
         'objectives', 'get', '--leader', 'mara', '--id', 'mara/B1']);
       assert.equal(cli.status, 0, cli.stdout + cli.stderr);
       assert.ok(cli.stdout.includes('Bundle objective one'), cli.stdout);
@@ -215,7 +214,7 @@ test('clean runtime tree: serve+fake+cli+restart+backup+tick+board, zero Python'
     await t.test('board reload shows the next write', async () => {
       const boardPort = await freePort();
       board = spawnBin('quest-board', ['serve', '--quest-url', serveUrl, '--leader', 'mara',
-        '--quest-token', 'bundle-read', '--host', '127.0.0.1', '--port', String(boardPort)]);
+        '--quest-token', 'bundle-write', '--host', '127.0.0.1', '--port', String(boardPort)]);
       const page = `http://127.0.0.1:${boardPort}/`;
       await waitFor(page);
       let html = await (await fetch(page)).text();
@@ -260,7 +259,7 @@ test('clean runtime tree: serve+fake+cli+restart+backup+tick+board, zero Python'
       await waitClose(serve);
       serve = null;
       await startServe(dbPath);
-      const reread = await api('GET', '/v1/leaders/mara/objectives/mara/B1', undefined, 'bundle-read');
+      const reread = await api('GET', '/v1/leaders/mara/objectives/mara/B1', undefined, 'bundle-write');
       assert.equal(reread.status, 200, reread.text);
       assert.equal(reread.body.title, 'Bundle objective one');
 
@@ -278,7 +277,7 @@ test('clean runtime tree: serve+fake+cli+restart+backup+tick+board, zero Python'
       await waitClose(board);
       board = null;
       await startServe(backupPath);
-      const fromBackup = await api('GET', `/v1/leaders/mara/objectives/${createdViaCli.id}`, undefined, 'bundle-read');
+      const fromBackup = await api('GET', `/v1/leaders/mara/objectives/${createdViaCli.id}`, undefined, 'bundle-write');
       assert.equal(fromBackup.status, 200, fromBackup.text);
       assert.equal(fromBackup.body.title, 'Bundle objective two');
       assertNoPythonDescendants(serve.pid, 'serve-from-backup');

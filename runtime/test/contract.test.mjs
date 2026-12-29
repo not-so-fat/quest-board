@@ -79,9 +79,9 @@ function seedWorkRanking(repo, spec) {
 test('1 registry enumerates every OpenAPI operation and rejects duplicates', () => {
   const registry = new HandlerRegistry(doc);
   const ids = registry.operationIds();
-  assert.equal(ids.length, 52);
+  assert.equal(ids.length, 53);
   assert.equal(new Set(ids).size, ids.length, 'operationIds must be unique in the document');
-  for (const required of ['listGoals', 'createObjective', 'getBoard', 'submitResult', 'tickRoutines', 'fireRoutine']) {
+  for (const required of ['listGoals', 'createObjective', 'getBoard', 'submitResult', 'tickRoutines', 'fireRoutine', 'gradeInterruptedAttempt']) {
     assert.ok(ids.includes(required), required);
   }
   // Duplicate registration is rejected.
