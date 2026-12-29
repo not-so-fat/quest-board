@@ -51,7 +51,8 @@ import {
   actionClassesFromDoc, importObjective, pythonJsonDumpsSorted, setOwn, stageImport,
 } from './import-staging.mjs';
 import { parsePythonJson } from './python-json.mjs';
-import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
+import { hasExplicitSession, isValidSessionLabel, sessionLabelOf } from './session-label.mjs';
+import { questLeadOf, withQuestHistoryEntry } from './quest-lead.mjs';
 
 // The payload as parsed from the wire with Python number types
 // intact (float literals as PythonFloat, big ints as BigInt), for
@@ -151,7 +152,30 @@ function applyPatch(rec, body, fields) {
 }
 
 const GOAL_FIELDS = new Set(['id', 'leader', 'title', 'why', 'priority', 'review_date', 'state', 'banner', 'color', 'version', 'revision', 'extra']);
-const QUEST_FIELDS = new Set(['id', 'leader', 'goal_id', 'title', 'summary', 'state', 'done_when', 'by', 'done', 'version', 'revision', 'extra']);
+const QUEST_FIELDS = new Set(['id', 'leader', 'goal_id', 'title', 'summary', 'state', 'done_when', 'by', 'done', 'lead', 'version', 'revision', 'extra']);
+
+// NOT-1689: `lead` is a plain runtime:id routing hint on the Quest
+// (or null for explicitly empty). Any chat of the leader may set it;
+// malformed values are refused before any write.
+function validateLead(body) {
+  if (!body || !('lead' in body)) return;
+  if (body.lead !== null && !isValidSessionLabel(body.lead)) {
+    throw new ApiError(422, 'validation_failed',
+      'lead must be an opaque runtime:id label or null', 'lead');
+  }
+}
+
+function leadHistoryEntry(clock, from, to, by) {
+  return {
+    action: 'lead_change', from, to, lead: to, by: by ?? null, at: clock.nowIso(),
+  };
+}
+
+function parseIfMatchHeader(value) {
+  if (value == null) return null;
+  const v = String(value).trim().replace(/^(W\/)?"?/, '').replace(/"$/, '');
+  return /^-?\d+$/.test(v) ? Number(v) : null;
+}
 
 // Operations stubbed in fake mode: the serve stubs plus the eight
 // serve-lifecycle operations fake mode does not implement (fake
@@ -485,6 +509,18 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         done_when: body.done_when ?? null, by: body.by ?? null,
         done: null, version: 1, extra: {},
       };
+      // NOT-1689: an explicitly supplied `lead` (label or null) is
+      // stamped as the plain routing hint; omitted stays absent so
+      // legacy Quest rows keep their exact pre-lead shape.
+      validateLead(body);
+      if ('lead' in body) {
+        rec.lead = body.lead ?? null;
+        if (rec.lead !== null) {
+          rec.extra.history = [leadHistoryEntry(
+            clock, null, rec.lead, sessionLabelOf(body, ctx.token ?? {}),
+          )];
+        }
+      }
       if (serve) {
         for (const [k, v] of Object.entries(body)) {
           if (!QUEST_FIELDS.has(k) && !['goal_id', 'title'].includes(k)) {
@@ -503,12 +539,15 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       const leader = ctx.params.l;
       const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (serve) {
-        const mutable = new Set(['title', 'summary', 'done_when', 'by']);
+        const mutable = new Set(['title', 'summary', 'done_when', 'by', 'lead']);
         for (const k of Object.keys(body)) {
-          if (!mutable.has(k)) {
+          // `session` is the caller's plain chat label (HF-1), never a
+          // stored quest field; it only names who is setting `lead`.
+          if (k !== 'session' && !mutable.has(k)) {
             throw new ApiError(422, 'immutable_field', `${k} cannot change via quest update`, k);
           }
         }
+        validateLead(body);
         return repo.atomic(() => {
           const quest = repo.getQuest(ctx.params.id);
           if (!quest || quest.leader !== leader) {
@@ -517,16 +556,76 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
           if ('title' in body && body.title !== null && !readable(body.title)) {
             throw new ApiError(422, 'title_required', 'quest title must be readable', 'title');
           }
-          const rec = structuredClone(quest);
-          for (const [k, v] of Object.entries(body)) rec[k] = structuredClone(v);
-          const saved = repo.upsertQuest(rec);
-          appendEvent('quest.updated', leader, saved.id, { fields: Object.keys(body).sort() });
+          // NOT-1689: a lead-bearing update is the single conditional
+          // write per full Quest ID. The HTTP layer leaves the
+          // If-Match pre-check to this handler for such writes; a
+          // stale (or missing) expected version is a 409
+          // version_conflict and the last successful write wins.
+          const hasLead = 'lead' in body;
+          const fromLead = questLeadOf(quest).lead;
+          const toLead = hasLead ? (body.lead ?? null) : fromLead;
+          let expected = null;
+          if (hasLead) {
+            expected = parseIfMatchHeader(ctx.headers?.['if-match']);
+            if (expected == null || expected !== Number(quest.version ?? 1)) {
+              throw new ApiError(409, 'version_conflict',
+                `expected If-Match ${quest.version}`, 'If-Match');
+            }
+          }
+          let rec = structuredClone(quest);
+          for (const [k, v] of Object.entries(body)) {
+            if (k !== 'session') rec[k] = structuredClone(v);
+          }
+          const leadChanged = hasLead && toLead !== fromLead;
+          if (leadChanged) {
+            rec = withQuestHistoryEntry(rec, leadHistoryEntry(
+              clock, fromLead, toLead, sessionLabelOf(body, ctx.token ?? {}),
+            ));
+          }
+          const saved = hasLead
+            ? repo.conditionalUpsertQuest(rec, expected)
+            : repo.upsertQuest(rec);
+          if (!saved) {
+            throw new ApiError(409, 'version_conflict',
+              `expected If-Match ${quest.version}`, 'If-Match');
+          }
+          const eventBody = { fields: Object.keys(body).sort() };
+          if (hasLead) { eventBody.lead_from = fromLead; eventBody.lead_to = toLead; }
+          appendEvent('quest.updated', leader, saved.id, eventBody);
+          if (leadChanged) {
+            appendEvent('quest.lead_changed', leader, saved.id,
+              { from_lead: fromLead, lead_to: toLead, lead: toLead });
+          }
           return [200, clean(saved), {}];
         });
       }
       const quest = repo.getQuest(ctx.params.id);
       if (!quest || quest.leader !== leader) {
         throw new ApiError(404, 'not_found', 'quest not found', 'id');
+      }
+      validateLead(body);
+      if ('lead' in body) {
+        const expected = parseIfMatchHeader(ctx.headers?.['if-match']);
+        if (expected == null || expected !== Number(quest.version ?? 1)) {
+          throw new ApiError(409, 'version_conflict',
+            `expected If-Match ${quest.version}`, 'If-Match');
+        }
+        const fromLead = questLeadOf(quest).lead;
+        const toLead = body.lead ?? null;
+        const patchBody = { ...body };
+        delete patchBody.session; // caller label, not a stored field
+        let rec = applyPatch(quest, patchBody, QUEST_FIELDS);
+        if (toLead !== fromLead) {
+          rec = withQuestHistoryEntry(rec, leadHistoryEntry(
+            clock, fromLead, toLead, sessionLabelOf(body, ctx.token ?? {}),
+          ));
+        }
+        const saved = repo.conditionalUpsertQuest(rec, expected);
+        if (!saved) {
+          throw new ApiError(409, 'version_conflict',
+            `expected If-Match ${quest.version}`, 'If-Match');
+        }
+        return [200, clean(saved), {}];
       }
       return [200, clean(repo.upsertQuest(applyPatch(quest, ctx.body, QUEST_FIELDS))), {}];
     },
@@ -752,6 +851,8 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
               title: getOr(row, 'title', ''), summary: row.summary ?? null,
               state: getOr(row, 'state', 'active'), done_when: row.done_when ?? null,
               by: row.by ?? null, done: row.done ?? null, version: 1, extra: {},
+              // NOT-1689: an imported plain `lead` hint stays top-level.
+              ...('lead' in row ? { lead: row.lead ?? null } : {}),
             };
             for (const [k, v] of Object.entries(row)) {
               if (!QUEST_FIELDS.has(k)) setOwn(rec.extra, k, structuredClone(v));

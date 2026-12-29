@@ -266,6 +266,14 @@
             "format": "date",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
           },
+          "lead": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$",
+            "description": "Plain runtime:id routing hint naming the chat that currently leads this Quest (NOT-1689); null routes work to the leader main session. Absent on legacy rows."
+          },
           "version": {
             "type": "integer",
             "minimum": 1
@@ -2429,6 +2437,14 @@
             ],
             "format": "date",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "lead": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$",
+            "description": "Plain runtime:id routing hint for the Quest lead chat (NOT-1689); null means explicitly no lead (main fallback)."
           }
         }
       },
@@ -2467,6 +2483,22 @@
               "active",
               "done"
             ]
+          },
+          "lead": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$",
+            "description": "Set the Quest lead routing hint (NOT-1689): a plain runtime:id chat label or null. Written as one conditional write at the If-Match quest version; a lost race is 409 version_conflict and successful changes are preserved in Quest history."
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[^\\s:]+:\\S+$",
+            "description": "Caller chat label (HF-1); names who is setting lead in Quest history, never a stored quest field."
           }
         }
       },

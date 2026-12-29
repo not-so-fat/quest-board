@@ -18,6 +18,7 @@
 
 import { ApiError } from './errors.mjs';
 import { isValidSessionLabel } from './session-label.mjs';
+import { questLeadOf, routeForLead } from './quest-lead.mjs';
 import { isStaleByUpdatedAt } from './settle.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
@@ -498,7 +499,7 @@ function callerOf(ectx, token, explicitLabel = undefined) {
   };
 }
 
-function visible(ectx, obj, caller) {
+function legacyVisible(ectx, obj, caller) {
   if (caller.adminNoSession) return true;
   const session = caller.session;
   if (session == null) return false;
@@ -513,6 +514,32 @@ function visible(ectx, obj, caller) {
   if (target && target === session) return true;
   if (!target) return caller.isMain;
   return Boolean(caller.isMain && ectx.sessionConfirmedGone(target));
+}
+
+// NOT-1689 effective route: when the Objective's Quest carries a
+// `lead` hint, selection follows the hint (live lead chat only, or
+// the leader's main session when the hint is empty / its chat is
+// confirmed ended by the board Sessions lifecycle) INSTEAD of the
+// Objective's own session gate — that is what lets a different chat
+// of the same leader finish the Objective, and keeps main from
+// receiving duplicate work while a live lead exists. Quests without
+// the hint (legacy rows, misc) keep the legacy session visibility.
+function questRoute(ectx, obj, caller) {
+  const quest = obj.quest ? ectx.quests.get(obj.quest) : null;
+  const { present, lead } = questLeadOf(quest);
+  return routeForLead({
+    present, lead,
+    leadEnded: lead ? ectx.sessionConfirmedGone(lead) : false,
+    callerSession: caller.session,
+    callerIsMain: caller.isMain,
+    adminNoSession: caller.adminNoSession,
+  });
+}
+
+function visible(ectx, obj, caller) {
+  const route = questRoute(ectx, obj, caller);
+  if (route.present) return route.visible;
+  return legacyVisible(ectx, obj, caller);
 }
 
 function isUptime(obj) {
@@ -826,6 +853,7 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
         unknowns,
       });
     } else {
+      const route = questRoute(ectx, o, caller);
       candidates.push([sortKeyOf(o, ev, focus), {
         id: o.id, objective_id: o.id,
         objective: cleanRecord(o),
@@ -839,6 +867,10 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
         unknowns,
         check_by: o.check_by ?? null,
         session: o.session ?? null,
+        // NOT-1689: the effective route that selected this row
+        // (live Quest lead, main fallback, or legacy session gate).
+        lead: route.present ? route.lead : null,
+        route: route.mode,
       }]);
     }
   }

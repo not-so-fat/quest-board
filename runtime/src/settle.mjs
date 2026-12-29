@@ -15,6 +15,9 @@ import { readFileSync } from 'node:fs';
 import { ApiError } from './errors.mjs';
 import { ptDateOfTimestamp } from './clock.mjs';
 import { releaseRunClaims } from './attempt.mjs';
+import {
+  maybeLogQuestTakeover, questLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
+} from './quest-lead.mjs';
 import { ledgerMatchesObjective, sessionLabelOf } from './session-label.mjs';
 import { SchemaValidator, pyRepr } from './validation.mjs';
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
@@ -963,6 +966,18 @@ export function createSettleHandlers(repo, clock) {
 
       appendEvent('objective.recorded', obj.leader ?? null, obj.id,
         { source, status: finalStatus });
+
+      // NOT-1689: main recording a pending source (run end, Dealer
+      // return, stall) under the empty/ended-lead fallback logs the
+      // takeover in Quest history once, without relabeling the Quest.
+      // Replays dedupe on the same (lead, main) pair in the helper.
+      if (childLabel && obj.quest && obj.quest !== 'misc'
+        && sessionIsMainInRepo(repo, childLabel)) {
+        const { present, lead } = questLeadOf(repo.getQuest(obj.quest));
+        if (present && (!lead || sessionConfirmedGoneInRepo(repo, lead))) {
+          maybeLogQuestTakeover(repo, clock, obj.quest, childLabel, 'record');
+        }
+      }
 
       const out = clean(saved);
       out.recorded_source = source;
