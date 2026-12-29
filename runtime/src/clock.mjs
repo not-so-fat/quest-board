@@ -49,3 +49,41 @@ export class FixedClock {
 }
 
 export function systemClock() { return new PTClock(); }
+
+// PT calendar date (YYYY-MM-DD) of a stored timestamp, or null when
+// the value carries no usable date. A date-only string is already a
+// calendar date; a naive datetime is read as PT wall time; an
+// offset/Z datetime is converted to PT first. Numeric values are
+// epoch seconds (the parseDt convention in work.mjs).
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const TZ_SUFFIX_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+export function ptDateOfTimestamp(value) {
+  if (value == null) return null;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const d = new Date(value * 1000);
+    return Number.isNaN(d.getTime()) ? null : todayPT(d);
+  }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : todayPT(value);
+  }
+  let text = String(value).trim();
+  if (text.endsWith(' PT')) text = text.slice(0, -3).trim();
+  const dateOnly = DATE_ONLY_RE.exec(text);
+  if (dateOnly) {
+    const ms = Date.parse(`${text}T00:00:00Z`);
+    if (Number.isNaN(ms)) return null;
+    const d = new Date(ms);
+    const valid = d.getUTCFullYear() === Number(dateOnly[1])
+      && d.getUTCMonth() === Number(dateOnly[2]) - 1
+      && d.getUTCDate() === Number(dateOnly[3]);
+    return valid ? text : null;
+  }
+  const zoned = text.replace(/^(\d{4}-\d{2}-\d{2})[ ]/, '$1T');
+  if (!TZ_SUFFIX_RE.test(zoned)) {
+    // Naive datetime: its date part is the PT wall-clock date.
+    return ptDateOfTimestamp(zoned.slice(0, 10));
+  }
+  const ms = Date.parse(zoned);
+  return Number.isNaN(ms) ? null : todayPT(new Date(ms));
+}
