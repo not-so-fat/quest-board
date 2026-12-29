@@ -705,8 +705,8 @@ test('14 CLI --set preserves wire float and unsafe integer identity on create re
   ]);
   const refuse = (res, field) => {
     assert.equal(res.status, 1, `stdout: ${res.stdout} stderr: ${res.stderr}`);
-    assert.ok(res.stdout.includes('"code":"payload_conflict"'), res.stdout);
-    assert.ok(res.stdout.includes(`"field":"${field}"`), res.stdout);
+    assert.ok(res.stdout.includes('"code": "payload_conflict"'), res.stdout);
+    assert.ok(res.stdout.includes(`"field": "${field}"`), res.stdout);
   };
 
   const created = await cli([
@@ -741,7 +741,7 @@ test('14 CLI --set preserves wire float and unsafe integer identity on create re
     '--idempotency-key', 'rc2',
   ]);
   assert.equal(big.status, 0, `stdout: ${big.stdout} stderr: ${big.stderr}`);
-  assert.ok(big.stdout.includes('"effort":9007199254740993'), big.stdout);
+  assert.ok(big.stdout.includes('"effort": 9007199254740993'), big.stdout);
   assert.equal(svc.repo.getObjective('mara/RC2').extra.effort, 9007199254740993n);
   const revBig = svc.repo.revision;
   refuse(await cli([
@@ -794,8 +794,8 @@ test('15 CLI --set inherited-property keys stay valid JSON and Python int spelli
   assert.equal(JSON.parse(await priorityBody('+1')).priority, 1);
   assert.equal(JSON.parse(await priorityBody('01')).priority, 1);
   assert.equal(JSON.parse(await priorityBody('1_0')).priority, 10);
-  assert.ok((await priorityBody('+9007199254740993')).includes('"priority":9007199254740993'));
-  assert.ok((await priorityBody('09007199254740993')).includes('"priority":9007199254740993'));
+  assert.ok((await priorityBody('+9007199254740993')).includes('"priority": 9007199254740993'));
+  assert.ok((await priorityBody('09007199254740993')).includes('"priority": 9007199254740993'));
   assert.equal(await runQuest([
     '--base-url', 'http://127.0.0.1:1', '--token', 't', 'objectives', 'create', '--leader', 'mara',
     '--priority', '1__0',
@@ -833,9 +833,9 @@ test('16 CLI equals-form flags, Python int spellings, inherited --set keys throu
   const base = ['--base-url', 'http://127.0.0.1:1', '--token', 't'];
 
   assert.equal(await runQuest([...base, 'goals', 'create', '--leader=mara', '--priority=+1'], quiet), 0);
-  assert.ok(captured.body.includes('"priority":1'), captured.body);
+  assert.ok(captured.body.includes('"priority": 1'), captured.body);
   assert.equal(await runQuest([...base, 'goals', 'create', '--leader', 'mara', '--priority=01'], quiet), 0);
-  assert.ok(captured.body.includes('"priority":1'), captured.body);
+  assert.ok(captured.body.includes('"priority": 1'), captured.body);
 
   assert.equal(await runQuest([...base, 'events', 'list', '--after=+01'], quiet), 0);
   assert.ok(captured.url.endsWith('/v1/events?after=1'), captured.url);
@@ -845,18 +845,18 @@ test('16 CLI equals-form flags, Python int spellings, inherited --set keys throu
 
   // Unicode Nd digits: Python int() accepts them for --priority.
   assert.equal(await runQuest([...base, 'goals', 'create', '--leader', 'mara', '--priority', '١٢'], quiet), 0);
-  assert.ok(captured.body.includes('"priority":12'), captured.body);
+  assert.ok(captured.body.includes('"priority": 12'), captured.body);
 
   // Equals-form --set with an inherited-property key: valid JSON
   // string value, raw float segment spliced verbatim.
   assert.equal(await runQuest([...base, 'objectives', 'create', '--leader', 'mara', '--set=effort=1.0', '--set=toString=hello'], quiet), 0);
-  assert.ok(captured.body.includes('"effort":1.0'), captured.body);
+  assert.ok(captured.body.includes('"effort": 1.0'), captured.body);
   assert.equal(JSON.parse(captured.body).toString, 'hello');
 
   // Auto-start rebuilds its body by spreading the collected body;
   // the raw segment (1.0, not 1) and the toString string must both
   // survive, and the emitted body must be parseable JSON.
-  assert.equal(await runQuest([...base, 'auto-start', '--leader', 'mara', '--set', 'effort=1.0', '--set', 'toString=hello'], quiet), 0);
-  assert.ok(captured.body.includes('"effort":1.0'), captured.body);
+  assert.equal(await runQuest([...base, 'auto-start', 'put', '--leader', 'mara', '--set', 'effort=1.0', '--set', 'toString=hello'], quiet), 0);
+  assert.ok(captured.body.includes('"effort": 1.0'), captured.body);
   assert.equal(JSON.parse(captured.body).toString, 'hello');
 });
