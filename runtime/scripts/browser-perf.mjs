@@ -310,9 +310,12 @@ async function main() {
     await session('Runtime.enable');
     await session('Network.enable');
     await session('Network.setCacheDisabled', { cacheDisabled: true });
+    // The journal draws objective rows from its data script into
+    // #page under an uppercase transform, so read #page's text (the
+    // rendered rows, not the JSON and not the upper-cased innerText).
     const populated = `document.readyState === 'complete'
       && document.body != null
-      && document.body.innerText.includes('PerfObjective-${LEADERS[0]}-001')`;
+      && (document.getElementById('page')?.textContent ?? '').includes('PerfObjective-${LEADERS[0]}-001')`;
     for (let i = 0; i < runs; i += 1) {
       await session('Network.clearBrowserCache');
       const started = performance.now();
@@ -344,7 +347,7 @@ async function main() {
     try {
       await navigateAndWaitForPopulated({
         session, cdp, sessionId, url: pageUrl,
-        populatedExpr: `document.body != null && document.body.innerText.includes('PerfObjective-WRITE')`,
+        populatedExpr: `(document.getElementById('page')?.textContent ?? '').includes('PerfObjective-WRITE')`,
         nonce: `perf-write-${Date.now()}`,
       });
       result.writeVisibleAfterReload = true;
