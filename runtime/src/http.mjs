@@ -21,6 +21,7 @@ import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
 import { createFakeControl } from './fake.mjs';
 import { SchemaValidator } from './validation.mjs';
+import { storedRowErrors } from './stored-validation.mjs';
 import { isValidSessionLabel } from './session-label.mjs';
 
 export const OBJECTIVE_OPS = new Set([
@@ -88,6 +89,76 @@ function parseIfMatch(value) {
   if (value == null) return null;
   const v = String(value).trim().replace(/^(W\/)?"?/, '').replace(/"$/, '');
   return /^-?\d+$/.test(v) ? Number(v) : -1;
+}
+
+// NOT-1709: entity stores with a global list method, validated as
+// the records they would store before a write commits. The route
+// response is not the whole write — createAttempt returns only the
+// Attempt while also storing Claims — so every record created or
+// changed during the transaction is schema-checked, not just the
+// response body. Stores without a global list (objective events,
+// results, settings, tokens, idempotency) are not diffed here;
+// objective-event writes return the event as their response.
+const WRITE_VALIDATED_KINDS = [
+  ['goal', (r) => r.listGoals(null), (rec) => String(rec?.id)],
+  ['quest', (r) => r.listQuests(null), (rec) => String(rec?.id)],
+  ['objective', (r) => r.listObjectives(null), (rec) => String(rec?.id)],
+  ['claim', (r) => r.listClaims(null), (rec) => String(rec?.key)],
+  ['attempt', (r) => r.listAttempts(null), (rec) => String(rec?.id)],
+  ['signal', (r) => r.listSignals(null), (rec) => JSON.stringify([rec?.kind, rec?.key])],
+  ['import', (r) => r.listImports(null), (rec) => String(rec?.id)],
+  ['routine', (r) => r.listRoutines(null), (rec) => JSON.stringify([rec?.leader, rec?.id])],
+  ['routineFiring', (r) => r.listRoutineFirings(null), (rec) => String(rec?.key)],
+];
+
+function serializeStoredRecord(record) {
+  try {
+    const text = stringifyPreservingPythonFloats(record);
+    if (text != null) return text;
+  } catch { /* fall through */ }
+  try {
+    return JSON.stringify(record, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)) ?? '';
+  } catch {
+    return `${record?.version}:${record?.revision}`;
+  }
+}
+
+function snapshotStoredRecords(repo) {
+  const snapshot = new Map();
+  for (const [kind, list, idOf] of WRITE_VALIDATED_KINDS) {
+    const byId = new Map();
+    try {
+      for (const record of list(repo) ?? []) {
+        byId.set(idOf(record), serializeStoredRecord(record));
+      }
+    } catch { /* a store the adapter cannot list is not diffed */ }
+    snapshot.set(kind, byId);
+  }
+  return snapshot;
+}
+
+// The first created/changed stored record failing its entity
+// schema, or null. Records untouched by the transaction — including
+// pre-existing invalid rows — are never judged here.
+function firstInvalidChangedStoredRecord(repo, before, validator) {
+  for (const [kind, list, idOf] of WRITE_VALIDATED_KINDS) {
+    let records;
+    try { records = list(repo) ?? []; } catch { continue; }
+    const beforeById = before.get(kind);
+    for (const record of records) {
+      if (beforeById?.get(idOf(record)) === serializeStoredRecord(record)) continue;
+      let errors = storedRowErrors(kind, record, validator);
+      // Goal/Quest id patterns are the internal id-naming
+      // convention, not a stored-data invariant: imports carry
+      // external ids (mara/GA, mara/GA/QA) that the board renders.
+      // Every other schema failure still refuses the write.
+      if (kind === 'goal' || kind === 'quest') {
+        errors = errors.filter((e) => !(e.path === '/id' && /does not match/.test(e.message)));
+      }
+      if (errors.length) return { kind, record, errors };
+    }
+  }
+  return null;
 }
 
 function resolveEntityVersion(repo, opid, params) {
@@ -327,10 +398,23 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
     // schema is a bad write, not a broken store: inside the
     // transaction it refuses 422 validation_failed and the atomic
     // rollback stores nothing (no row, no event, no revision move).
+    // Every other record the write stores is judged the same way:
+    // the stores are snapshotted before the handler runs and every
+    // created/changed record is validated against its entity schema
+    // before commit, so a side-effect row the response never carries
+    // (createAttempt's Claims) cannot commit schema-invalid either.
     // Reads keep the frozen boundary: an invalid success body becomes
     // 503 store_unavailable carrying the schema path, exactly as in
     // Python. 304 carries no body schema and is exempt either way.
     const execute = () => {
+      // activateImport is the bulk-load path: it stores the staged
+      // snapshot records verbatim — including given states that
+      // downstream validators exist to refuse (a questless objective
+      // the ledger check must reject) — so its entity records are
+      // not diff-checked here. Its Import record and response still
+      // are, on this and the other import routes.
+      const beforeStored = isWrite && route.opid !== 'activateImport'
+        ? snapshotStoredRecords(repo) : null;
       let result;
       try {
         result = handler(ctx);
@@ -355,6 +439,14 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
           }
           throw new ApiError(503, 'store_unavailable',
             `${mode} produced invalid response at ${e.path}: ${e.message}`, e.path);
+        }
+      }
+      if (isWrite && status < 400 && beforeStored) {
+        const bad = firstInvalidChangedStoredRecord(repo, beforeStored, validator);
+        if (bad) {
+          const e = bad.errors[0];
+          throw new ApiError(422, 'validation_failed',
+            `invalid stored ${bad.kind} at ${e.path}: ${e.message}`, e.path);
         }
       }
       return [status, respBody, outHeaders ?? {}];

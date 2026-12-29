@@ -51,7 +51,9 @@ import {
   actionClassesFromDoc, importObjective, pythonJsonDumpsSorted, setOwn, stageImport,
 } from './import-staging.mjs';
 import { parsePythonJson } from './python-json.mjs';
-import { partitionStoredRows } from './stored-validation.mjs';
+import {
+  invalidRowDiagnostic, partitionStoredRows, renderedEntryErrors,
+} from './stored-validation.mjs';
 import { hasExplicitSession, isValidSessionLabel, sessionLabelOf } from './session-label.mjs';
 import { parseIfMatchHeader, questLeadOf, withQuestHistoryEntry } from './quest-lead.mjs';
 
@@ -337,12 +339,34 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         return [200, body, { ETag: etag }];
       }
       const objParts = partitionStoredRows('objective', repo.listObjectives(leader));
-      const diagnostics = objParts.diagnostics;
-      const goals = repo.listGoals(leader).map((g) => ({
-        ...clean(g),
-        quests: repo.listQuests(leader).filter((q) => q.goal_id === g.id).map(clean),
-        objectives: objParts.valid.filter((o) => o.goal_id === g.id).map(clean),
-      }));
+      // NOT-1709: goal headers and quest entries that would fail
+      // the schemas the board response nests them under are omitted
+      // and named in diagnostics, never breaking the board list.
+      const diagnostics = [...objParts.diagnostics];
+      const goals = [];
+      for (const g of repo.listGoals(leader)) {
+        const entry = clean(g);
+        const goalErrors = renderedEntryErrors('BoardGoal', entry);
+        if (goalErrors.length) {
+          diagnostics.push(invalidRowDiagnostic('goal', entry, goalErrors));
+          continue;
+        }
+        const quests = [];
+        for (const q of repo.listQuests(leader).filter((qq) => qq.goal_id === g.id)) {
+          const qe = clean(q);
+          const questErrors = renderedEntryErrors('Quest', qe, { ignoreIdPattern: true });
+          if (questErrors.length) {
+            diagnostics.push(invalidRowDiagnostic('quest', qe, questErrors));
+            continue;
+          }
+          quests.push(qe);
+        }
+        goals.push({
+          ...entry,
+          quests,
+          objectives: objParts.valid.filter((o) => o.goal_id === g.id).map(clean),
+        });
+      }
       const boardBody = {
         schema: 'quest-board-snapshot/1',
         generated_at: clock.nowIso(),

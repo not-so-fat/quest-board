@@ -51,12 +51,11 @@ export function cleanForValidation(record) {
   return out;
 }
 
-// Schema errors ({path, message}) for one stored record, [] when the
-// row passes its entity schema. A validator supplied by the caller
-// (the HTTP boundary's own) wins over the lazily loaded default.
-export function storedRowErrors(kind, record, validator = null) {
-  const schemaName = STORED_KIND_SCHEMAS[kind];
-  if (!schemaName) return [];
+// Schema errors ({path, message}) for `record` against the named
+// component schema, [] when it passes. A validator supplied by the
+// caller (the HTTP boundary's own) wins over the lazily loaded
+// default.
+export function schemaErrorsByName(schemaName, record, validator = null) {
   const v = validator ?? defaultValidator();
   const schema = v.root?.components?.schemas?.[schemaName];
   if (!schema) return [];
@@ -68,6 +67,27 @@ export function storedRowErrors(kind, record, validator = null) {
     // it through the same diagnostics shape.
     return [{ path: '/', message: 'record could not be validated' }];
   }
+}
+
+// Schema errors ({path, message}) for one stored record, [] when the
+// row passes its entity schema.
+export function storedRowErrors(kind, record, validator = null) {
+  const schemaName = STORED_KIND_SCHEMAS[kind];
+  if (!schemaName) return [];
+  return schemaErrorsByName(schemaName, record, validator);
+}
+
+// Schema errors for a rendered board entry against the schema the
+// board response nests it under (BoardGoal for a goal header, Quest
+// for a quest entry). `ignoreIdPattern` drops only the /id pattern
+// error: synthetic quest ids the journal renders (e.g. Qold) have
+// never matched the Quest id naming pattern, and dropping such a
+// row would blank a board that previously rendered it — while a
+// wrong-typed field (a numeric title) still fails and is omitted.
+export function renderedEntryErrors(schemaName, entry, { ignoreIdPattern = false } = {}) {
+  const errors = schemaErrorsByName(schemaName, entry);
+  if (!ignoreIdPattern) return errors;
+  return errors.filter((e) => !(e.path === '/id' && /does not match/.test(e.message)));
 }
 
 export function storedRowId(kind, record) {
