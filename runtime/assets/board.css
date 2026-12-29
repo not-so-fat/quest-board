@@ -1,0 +1,100 @@
+/* Journal board (NOT-1686): goal colour bar + legend, NEEDS YOU,
+   quest blocks with objective rows, session signals below. */
+:root {
+  color-scheme: light;
+  --ink: #1c1917;
+  --paper: #faf8f4;
+  --hairline: #ddd6cc;
+  --accent: #b3261e;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+body { margin: 0; background: var(--paper); color: var(--ink); }
+.board { max-width: 56rem; margin: 0 auto; padding: 1rem 1.25rem 3rem; }
+.topbar {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 1rem; flex-wrap: wrap; padding-bottom: 0.75rem;
+  border-bottom: 2px solid var(--ink);
+}
+.legend { display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; align-items: center; }
+.legend-item {
+  font-family: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  font-size: 1.05rem; letter-spacing: 0.04em; text-transform: uppercase;
+  display: inline-flex; align-items: center; gap: 0.35rem;
+}
+.legend-swatch { width: 0.9rem; height: 0.9rem; display: inline-block; border-radius: 0.15rem; }
+.needs-you {
+  font-family: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  font-size: 1.15rem; letter-spacing: 0.06em; font-weight: 700;
+  background: var(--accent); color: #fff; border: 0; border-radius: 0.35rem;
+  padding: 0.35rem 0.9rem; cursor: pointer; white-space: nowrap;
+}
+.needs-you:hover { filter: brightness(1.1); }
+h1 {
+  font-family: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  font-size: 2rem; letter-spacing: 0.03em; text-transform: uppercase; margin: 0.9rem 0 0.2rem;
+}
+.goal { margin: 1.75rem 0; }
+.goal-bar { padding: 0.3rem 0.8rem; border-radius: 0.25rem; }
+.goal-bar h2 {
+  margin: 0; color: #fff; font-size: 1.35rem; letter-spacing: 0.04em;
+  font-family: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  text-transform: uppercase; font-weight: 700;
+}
+.why, .done-when { margin: 0.45rem 0 0; font-size: 0.95rem; }
+.quest { margin: 1.1rem 0 0; }
+.quest-head { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+.quest-head h3 {
+  margin: 0; font-size: 1.25rem;
+  font-family: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  letter-spacing: 0.03em; text-transform: uppercase;
+}
+.quest-done { font-size: 0.9rem; font-variant-numeric: tabular-nums; opacity: 0.8; white-space: nowrap; }
+.meta { opacity: 0.72; font-size: 0.85rem; }
+.quest p, .objective-detail p { margin: 0.35rem 0; }
+.objective { border-top: 1px solid var(--hairline); }
+.objective summary { cursor: pointer; padding: 0.5rem 0.2rem; list-style: none; }
+.objective summary::-webkit-details-marker { display: none; }
+.objective-head { display: flex; align-items: center; gap: 0.6rem; }
+.objective-title { font-size: 1.05rem; }
+.mark { width: 1.1rem; text-align: center; flex: none; }
+.mark-running { color: var(--accent); }
+.mark-done { color: #229954; }
+.ask-badge {
+  margin-left: auto; font-size: 0.78rem; font-weight: 700; color: var(--accent);
+  border: 1px solid var(--accent); border-radius: 999px; padding: 0.05rem 0.5rem;
+  text-transform: uppercase; letter-spacing: 0.05em; flex: none;
+}
+.objective-detail { padding: 0.1rem 0.2rem 0.8rem 1.7rem; font-size: 0.98rem; }
+.objective.needs-focus { background: #fbf0ee; outline: 2px solid var(--accent); border-radius: 0.3rem; }
+.action {
+  border: 1px solid color-mix(in srgb, currentColor 40%, transparent);
+  border-radius: 0.35rem; background: transparent; color: inherit;
+  padding: 0.2rem 0.7rem; margin-right: 0.4rem; cursor: pointer;
+}
+.action.continue {
+  font-family: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  font-size: 1.05rem; letter-spacing: 0.05em; text-transform: uppercase; font-weight: 700;
+  background: var(--ink); color: var(--paper); border-color: var(--ink);
+}
+.action-result { font-size: 0.85rem; }
+.evidence { margin: 0.35rem 0; font-size: 0.9rem; }
+.sessions { margin-top: 2.5rem; border-top: 2px solid var(--ink); padding-top: 0.75rem; }
+.sessions h2 {
+  margin: 0 0 0.4rem; font-size: 1.3rem;
+  font-family: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  letter-spacing: 0.04em; text-transform: uppercase;
+}
+.sessions ul { list-style: none; margin: 0; padding: 0; }
+.sessions li { padding: 0.3rem 0; border-top: 1px solid var(--hairline); font-size: 0.95rem; }
+.session-kind { opacity: 0.7; text-transform: uppercase; font-size: 0.8rem; letter-spacing: 0.05em; }
+.session-state { float: right; font-variant-numeric: tabular-nums; }
+.done-list { opacity: 0.8; }
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark; --ink: #f3efe8; --paper: #171412; --hairline: #3a352f; }
+  .objective.needs-focus { background: #2b1d1a; }
+}
+@media (max-width: 480px) {
+  .board { padding: 0.75rem 0.85rem 2.5rem; }
+  h1 { font-size: 1.6rem; }
+  .objective-title { font-size: 1rem; }
+}

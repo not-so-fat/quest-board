@@ -159,20 +159,26 @@ test('1 snapshot validation: fixture, schema file, and Python refusals', () => {
 // ----------------------------------------------------------------
 // 2. Rendering (ported RenderTest) + escaping and asset URLs
 // ----------------------------------------------------------------
-test('2 render: goals, quests, groups, owner, escaping, asset URLs', () => {
+test('2 render: journal goals, quests, owner, escaping, asset URLs', () => {
   const data = loadFixture();
   const page = renderPage(data);
   for (const phrase of [
     'Ship the demo robot', 'Assemble the fixture chassis',
     'Choose the fixture paint colour', 'Label the first fixture page',
     'Order fixture parts', data.owner.name,
-    'Needs you', 'Left to do', 'In flight',
+    'Calibrate the fixture arm',
   ]) {
     assert.ok(page.includes(phrase), `page missing ${phrase}`);
   }
   assert.ok(page.includes('/assets/board.css'));
   assert.ok(page.includes('/assets/board.js'));
-  assert.ok(page.includes('<p class="needs" data-count="1">Needs you (1)</p>'));
+  // Journal (NOT-1686): the snapshot fixture's asks live on quests,
+  // and no objective waits on the owner with an ask, so the count
+  // the button shows is 0 (objectives are the counted rows).
+  assert.ok(page.includes('NEEDS YOU (0)'));
+  assert.ok(page.includes('data-needs-count="0"'));
+  assert.ok(page.includes('class="legend"'), 'goal legend rendered');
+  assert.ok(page.includes('Sessions'), 'session signals section rendered');
 
   const evil = structuredClone(data);
   evil.goals[0].quests[0].title = '<script>alert(1)</script>';
@@ -237,11 +243,11 @@ test('4 legacy server: page, snapshot.json, healthz, exact asset bytes, 404s', a
     assert.equal(health.status, 200);
     assert.deepEqual(JSON.parse(health.text), { ok: true, version: BOARD_VERSION });
 
-    for (const name of ['board.css', 'board.js']) {
+    for (const name of ['board.css', 'board.js', 'favicon.svg']) {
       const asset = await getText(`${base}/assets/${name}`);
       assert.equal(asset.status, 200);
-      const expected = readFileSync(path.join(REPO_ROOT, 'src', 'quest_board', 'assets', name), 'utf8');
-      assert.equal(asset.text, expected, `${name} must be the existing package asset`);
+      const expected = readFileSync(path.join(RUNTIME_ROOT, 'assets', name), 'utf8');
+      assert.equal(asset.text, expected, `${name} must be the runtime journal asset`);
     }
     const css = await getText(`${base}/assets/board.css`);
     assert.match(css.headers.get('content-type'), /text\/css/);
