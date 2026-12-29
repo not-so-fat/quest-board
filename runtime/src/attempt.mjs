@@ -342,6 +342,11 @@ export function dealerInfo(ctx, obj) {
 }
 
 export function depReasons(ctx, obj) {
+  // Recursive completion check (NOT-1664), mirroring work.mjs:
+  // every reachable descendant must exist, be done (never
+  // canceled) and carry evidence — a done parent does not clear a
+  // done-but-unevidenced (or missing/unfinished/canceled/cyclic)
+  // descendant. Admission fails closed on any reason.
   const reasons = [];
   const visiting = [];
   const seen = new Set();
@@ -354,18 +359,26 @@ export function depReasons(ctx, obj) {
     seen.add(nodeId);
     visiting.push(nodeId);
     const node = ctx.byId.get(nodeId);
-    if (node) for (const dep of node.depends_on ?? []) visit(dep);
+    if (!node) {
+      reasons.push(`depends_on ${nodeId} missing`);
+    } else {
+      if (node.status === 'canceled') reasons.push(`depends_on ${nodeId} invalid (canceled)`);
+      else if (node.status !== 'done') reasons.push(`depends_on ${nodeId} not done`);
+      else if (!ctx.evidenceIds.has(nodeId)) reasons.push(`depends_on ${nodeId} done without evidence`);
+      for (const dep of node.depends_on ?? []) visit(dep);
+    }
     visiting.pop();
   };
   for (const dep of obj.depends_on ?? []) visit(dep);
-  for (const depId of obj.depends_on ?? []) {
-    const dep = ctx.byId.get(depId);
-    if (!dep) reasons.push(`depends_on ${depId} missing`);
-    else if (dep.status === 'canceled') reasons.push(`depends_on ${depId} invalid (canceled)`);
-    else if (dep.status !== 'done') reasons.push(`depends_on ${depId} not done`);
-    else if (!ctx.evidenceIds.has(depId)) reasons.push(`depends_on ${depId} done without evidence`);
-  }
   return [...new Set(reasons)];
+}
+
+export function waitingOnImplicit(obj) {
+  // Stored 'none' plus the implicit marker is imported, not
+  // authored (NOT-1664): it never establishes a fresh-start wait.
+  return obj.waiting_on != null
+    && String(obj.waiting_on).trim().toLowerCase() === 'none'
+    && (obj.extra ?? {}).waiting_on_implicit === true;
 }
 
 export function otherOpenKeyHolders(ctx, obj) {
@@ -469,6 +482,7 @@ export function evaluate(ctx, obj, focus) {
       block('not_auto_startable', `status ${status} is not a fresh start`);
     }
     if (isWaiting && !dueHandle) block('not_auto_startable', `waiting_on: ${waitingOn}`);
+    if (waitingOnImplicit(obj)) block('not_auto_startable', 'waiting_on: none (implicit)');
   }
 
   const extra = obj.extra ?? {};
@@ -593,6 +607,13 @@ export function preflightCommon(ctx, obj) {
   const reasons = depReasons(ctx, obj);
   if (reasons.length) {
     throw new ApiError(422, 'blocked_dependency', reasons.join('; '), 'depends_on');
+  }
+  // NOT-1664: implicit stored 'none' is not an authored wait
+  // clearance — refuse fresh admission (manual and automatic)
+  // until the marker is cleared. Review returns keep their
+  // work-view handling; the marker alone never blocks them here.
+  if (obj.status !== 'review' && waitingOnImplicit(obj)) {
+    throw new ApiError(422, 'not_auto_startable', 'waiting_on: none (implicit)', 'waiting_on');
   }
   if (['done', 'canceled'].includes(obj.status)) {
     throw new ApiError(422, 'validation_failed', `objective is ${obj.status}`, 'status');
