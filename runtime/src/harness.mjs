@@ -19,6 +19,7 @@ import { MemoryRepository } from './repository.mjs';
 import { HandlerRegistry, loadOpenApi } from './registry.mjs';
 import { registerHandlers } from './handlers.mjs';
 import { createServiceServer } from './http.mjs';
+import { parseJsonText } from './wireJson.mjs';
 import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -87,7 +88,7 @@ export async function startService(options = {}) {
       });
       const text = await res.text();
       let json = null;
-      try { json = text ? JSON.parse(text) : null; } catch { json = { raw: text }; }
+      try { json = text ? parseJsonText(text) : null; } catch { json = { raw: text }; }
       const hdrs = {};
       res.headers.forEach((v, k) => { hdrs[k] = v; });
       return { status: res.status, body: json, headers: hdrs, text };

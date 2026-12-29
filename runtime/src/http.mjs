@@ -12,6 +12,8 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
+import { parseJsonText } from './wireJson.mjs';
+import { floatPathsFromJsonText } from './lifecycle.mjs';
 import { parsePythonJson, stringifyPreservingPythonFloats } from './python-json.mjs';
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
 import { createFakeControl } from './fake.mjs';
@@ -268,7 +270,8 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       }
     }
 
-    const ctx = { params, query, body, typedBody, rawBody, token, headers, mode };
+    const floatPaths = rawBody ? floatPathsFromJsonText(rawBody) : null;
+    const ctx = { params, query, body, typedBody, rawBody, token, headers, mode, floatPaths };
     let result;
     try {
       result = handler(ctx);
@@ -335,7 +338,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         const parseBody = () => {
           if (!hasBody) return {};
           try {
-            const parsed = JSON.parse(rawBody);
+            const parsed = parseJsonText(rawBody);
             return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : { _value: parsed };
           } catch {
             throw new ApiError(422, 'validation_failed', 'request body is not valid JSON', '/');

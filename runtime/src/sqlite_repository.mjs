@@ -40,6 +40,7 @@ const serializeRecord = (rec) => stringifyPreservingPythonFloats(rec);
 // repository holds them, so convert the object nodes (leaves —
 // PythonFloat, BigInt, plain scalars — keep their types).
 function toPlainRecord(value) {
+  if (value instanceof Number && !Number.isFinite(value.valueOf())) return value.valueOf();
   if (Array.isArray(value)) return value.map(toPlainRecord);
   if (value !== null && typeof value === 'object' && !(value instanceof Number)) {
     const out = {};

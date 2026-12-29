@@ -319,8 +319,9 @@ test('9 every operation has a callable handler; lifecycle stubs keep the 501 sha
         opid,
       );
     }
-    // Serve mode stubs the full lifecycle list, including the two
-    // objective writes that fake mode implements.
+    // Serve mode stubs only the operations whose port has not landed
+    // yet (NOT-1653 ported the ten objective lifecycle operations;
+    // attempts, settlement and routines remain stubs).
     const serveSvc = makeService({ mode: 'serve' });
     for (const opid of STUB_OPERATIONS) {
       assert.throws(

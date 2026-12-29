@@ -406,14 +406,15 @@ export function pythonJsonDumps(value) {
 export function stringifyPreservingPythonFloats(value) {
   if (value instanceof Number) {
     const v = value.valueOf();
-    // Wire JSON cannot carry Infinity/NaN; JSON.stringify emits
-    // null for them, and so does this serializer.
-    return Number.isFinite(v) ? pythonFloatRepr(v) : 'null';
+    return Number.isFinite(v) ? pythonFloatRepr(v) : stringifyPreservingPythonFloats(v);
   }
   if (value === null) return 'null';
   if (typeof value === 'bigint') return value.toString();
   if (typeof value === 'string') return JSON.stringify(value);
-  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : 'null';
+  // Use valid JSON overflow exponents for both wire and SQLite.
+  if (value === Infinity) return '1e400';
+  if (value === -Infinity) return '-1e400';
+  if (typeof value === 'number') return JSON.stringify(value);
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (Array.isArray(value)) {
     const parts = value.map((item) => stringifyPreservingPythonFloats(item) ?? 'null');

@@ -35,18 +35,18 @@ tree being published, stop: do not publish that tree.
 Reviewed at `package.json` version `0.1.1` against the full
 repository history reachable from the reviewed commit:
 
-reviewed-sha: 7cfe1ce55ca8eb125d4f2303b97818a29750dbda
-reviewed-commit-count: 34
-metadata-host-commits: 3
+reviewed-sha: 25dcd7206d44b9b3c11a22163b7051f6d6125a46
+reviewed-commit-count: 66
+metadata-host-commits: 17
 message-host-commits: 11
 
 `reviewed-commit-count` is `git rev-list --count <reviewed-sha>`
 (re-verified in repair round 4; an earlier draft of this review
 stated a smaller count, which was wrong). `metadata-host-commits`
-is the number of those 34 commits whose author or committer email
+is the number of those 66 commits whose author or committer email
 domain is a local-network or tailnet hostname (category only; no
 address values are recorded). `message-host-commits` is the
-number of those 34 commits whose message carries a structural
+number of those 66 commits whose message carries a structural
 pattern in a `Co-authored-by:` identity trailer (same category
 only rule; re-recorded in this round after the latest mainline
 merge brought in one further such commit -- see "Commit
@@ -55,14 +55,12 @@ part of this categorical exception: `messages_dirty` in the scan
 script scans trailer lines for credential patterns on every
 commit, so a credential-shaped co-author trailer fails the gate
 even though a host-like structural trailer is only counted.
-(Re-recorded for NOT-1686: the previously recorded reviewed SHA
-is not reachable from current main after its squash merge, so
-the scope above names the merge of main into this PR and
-the counts re-derived from the history reachable from it; the
-through-HEAD scans below cover every later commit.)
+The NOT-1653 review includes the latest mainline merge and CLI
+regression tests. The full history scan covers diff content, commit
+messages and metadata categories at the reviewed commit.
 Commits after the reviewed SHA are
 documentation-and-test-only corrections; more commits than the
-34 at the reviewed SHA are reachable from the final PR head, and
+66 at the reviewed SHA are reachable from the final PR head, and
 `tests/security-review-scan.sh` scans that head's full diff
 content, every commit message reachable from HEAD, and the
 author/committer mail-domain categories of every commit reachable
@@ -91,7 +89,7 @@ that commit.
   literals), personal home paths, vault-style paths, tailnet-range
   addresses, room identifiers and concrete tailnet hostnames.
 - Full Git history, diff content: the same greps over the
-  added/removed lines of `git log -p` for all 34 commits reachable
+  added/removed lines of `git log -p` for all 66 commits reachable
   from the reviewed SHA, plus the correction commits' diffs
   through the final head. No concrete tailnet-range address, room identifier,
   tailnet hostname, or personal home path appears in any file
@@ -106,7 +104,7 @@ that commit.
   credential, vault, or key-file path.
 - Full Git history, commit metadata: checked separately (below),
   because author/committer lines are not file content and never
-  reach the npm tarball. Three of the 34 commits at the reviewed
+  reach the npm tarball. Seventeen of the 66 commits at the reviewed
   SHA carry a local-network or tailnet hostname as an email
   domain, and eleven carry a host-like mail domain in a
   `Co-authored-by:` trailer in the message body (identity
@@ -169,11 +167,11 @@ that commit.
 ### Commit metadata (history only, never in the tarball)
 
 - Commit author/committer email domains were scanned by category
-  for all 34 commits reachable from the reviewed SHA and through
+  for all 66 commits reachable from the reviewed SHA and through
   HEAD, author/committer names and full emails of commits after
   the reviewed SHA are pattern-scanned through HEAD, and
   `Co-authored-by:` identity trailers in commit messages are
-  counted by the same category. Three commits carry a
+  counted by the same category. Seventeen commits carry a
   local-network or tailnet hostname as the author/committer mail
   domain, and eleven (mainline commits brought in by the merges
   recorded at and before the reviewed SHA) carry a host-like mail domain in
@@ -313,14 +311,14 @@ that commit.
   validates and renders, default bind is loopback.
   CI additionally runs the same script on Ubuntu 24.04 and macOS.
 - Full-history diff-content and commit-message greps as described
-  under "Scope and method" (34 commits at the reviewed SHA, diff
+  under "Scope and method" (66 commits at the reviewed SHA, diff
   content, messages and metadata through HEAD), plus
-  the commit-metadata category scans (3 of 34 with a local-network
-  or tailnet author/committer mail domain, and 11 of 34 with a
+  the commit-metadata category scans (17 of 66 with a local-network
+  or tailnet author/committer mail domain, and 11 of 66 with a
   host-like co-author trailer; credential-shaped patterns in
   co-author trailers: none).
 - `bash tests/security-review-scan.sh` — passed: re-derives the
-  reviewed-sha count (34) and metadata categories from history,
+  reviewed-sha count (66) and metadata categories from history,
   re-scans diff content and commit messages through HEAD and
   metadata (domain categories, plus author/committer names and
   emails after the reviewed SHA) through HEAD, catches
@@ -346,9 +344,9 @@ that commit.
    through the existing release process, with fresh install and
    upgrade evidence on Ubuntu 24.04 and macOS.
 2. History hygiene: the file contents in this repository's history
-   are clean (scan above), but commit metadata on 3 of the 34
+   are clean (scan above), but commit metadata on 17 of the 66
    reviewed commits carries local-network or tailnet hostname
-   author/committer mail domains, and 11 reviewed commits
+   author/committer mail domains, and 11 further reviewed commits
    carry a host-like mail domain in a co-author message trailer. Do not publish or mirror this Git history
    publicly as-is. The cleared release is npm-only: publish the
    freshly packed tarball (no `.git`, no commit metadata) from a

@@ -13,6 +13,6 @@
     "quest-board": "./bin/quest-board"
   },
   "scripts": {
-    "test": "node --test test/contract.test.mjs test/http.test.mjs test/repository-conformance.test.mjs test/import.test.mjs test/attempt.test.mjs test/view.test.mjs test/journal.test.mjs test/store.test.mjs test/cli.test.mjs test/work.test.mjs"
+    "test": "node --test test/contract.test.mjs test/http.test.mjs test/repository-conformance.test.mjs test/import.test.mjs test/state.test.mjs test/attempt.test.mjs test/view.test.mjs test/journal.test.mjs test/store.test.mjs test/cli.test.mjs test/work.test.mjs"
   }
 }

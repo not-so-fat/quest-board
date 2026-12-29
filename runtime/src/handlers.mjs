@@ -3,20 +3,19 @@
 // Implemented here (frozen boundary, NOT-1650): the repository
 // projection reads and the simple goal/quest/token/import/signal
 // writes, ported from FakeHandlers in http_api.py — these carry no
-// lifecycle rules. Serve-mode imports/tokens are the
-// ServiceHandlers ports (NOT-1654): staged normalization, report
-// and atomic activation live in import-staging.mjs plus the
-// import handlers below; tokens keep the shared FakeHandlers
-// create/revoke semantics in both modes. Fake-mode objective
-// create/update are the FakeHandlers ports (they stamp the token session and emit the
-// created/updated event); in serve mode they stay explicit
-// notImplementedHandler stubs until the serve lifecycle port lands,
-// as do the remaining objective transitions, settlement
-// (submitResult/runEnd/record/closeQuest) and routines — enumerated
-// stubs (the frozen 501 shape), never silently missing. Admission
-// and attempt transitions (NOT-1656) are implemented in serve mode
-// from attempt.mjs (work.py ServeHandlers); fake mode keeps them
-// stubbed, matching the frozen boundary's mode split.
+// lifecycle rules. Fake-mode objective create/update are the
+// FakeHandlers ports (they stamp the token session and emit the
+// created/updated event); the remaining fake-mode lifecycle
+// operations stay enumerated stubs. In serve mode the objective
+// lifecycle (create/update/evidence/ask/answer/reported/hold/
+// resume/handover/accept) is ported in lifecycle.mjs (NOT-1653),
+// and admission and attempt transitions (NOT-1656) are implemented
+// from attempt.mjs (work.py ServeHandlers); fake mode keeps the
+// attempt operations stubbed, matching the frozen boundary's mode
+// split. Settlement (submitResult/runEnd/record/closeQuest) and
+// routines remain explicit 501 stubs (STUB_OPERATIONS) in serve
+// mode, never silently missing. Serve imports use staged activation
+// (NOT-1654) and both modes share token creation and revocation.
 // Serve mode additionally enforces the ServiceHandlers scoped rules
 // for goals, quests and focus (leader ownership of the named goal /
 // quest / focus entries, quest-update mutability, and the owner
@@ -36,6 +35,7 @@ import { ApiError } from './errors.mjs';
 import { createAttemptHandlers } from './attempt.mjs';
 import { notImplementedHandler } from './registry.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
+import { SERVE_LIFECYCLE_OPERATIONS, createServeLifecycleHandlers, readable, restoreIntLexemes } from './lifecycle.mjs';
 import {
   actionClassesFromDoc, importObjective, pythonJsonDumpsSorted, setOwn, stageImport,
 } from './import-staging.mjs';
@@ -63,6 +63,8 @@ import {
   serveGetAsks, serveGetBoard, serveGetObjectiveContext, serveGetWork, serveListClaims,
 } from './work.mjs';
 
+export { insertRoutineObjective, baseObjective } from './lifecycle.mjs';
+
 // Admission + attempt transitions implemented in serve mode
 // (NOT-1656, attempt.mjs); fake mode stubs them.
 export const ATTEMPT_OPERATIONS = Object.freeze([
@@ -70,24 +72,22 @@ export const ATTEMPT_OPERATIONS = Object.freeze([
   'failAttempt', 'reconcileAttempt', 'uncertainAttempt',
 ]);
 
-// Remaining serve-mode stubs (settlement, routines, objective
-// lifecycle writes/transitions).
+// Remaining serve-mode stubs after NOT-1653 (objective lifecycle)
+// and NOT-1656 (attempts): settlement and routines stay 501.
 export const STUB_OPERATIONS = Object.freeze([
-  'acceptObjective', 'addEvidence', 'answerObjective',
-  'askObjective', 'closeQuest',
-  'createObjective', 'createRoutine',
-  'fireRoutine', 'handoverObjective', 'holdObjective', 'listRoutines',
-  'pauseRoutine', 'recordObjective', 'reportObjective',
-  'resumeObjective', 'resumeRoutine', 'runEnd', 'submitResult',
-  'tickRoutines', 'updateObjective',
+  'closeQuest', 'createRoutine', 'fireRoutine', 'listRoutines',
+  'pauseRoutine', 'recordObjective', 'resumeRoutine', 'runEnd',
+  'submitResult', 'tickRoutines',
 ]);
 
 // In fake mode createObjective/updateObjective are implemented
-// (FakeHandlers ports); STUB_OPERATIONS lists the operations that
-// are stubs in fake mode, and serve mode stubs those two as well.
+// (FakeHandlers ports) and the other eight lifecycle operations stay
+// stubs, as do the serve stubs above.
 export const FAKE_IMPLEMENTED_OBJECTIVE_OPS = Object.freeze([
   'createObjective', 'updateObjective',
 ]);
+
+export const SERVE_IMPLEMENTED_LIFECYCLE_OPS = SERVE_LIFECYCLE_OPERATIONS;
 
 const clean = (rec) => {
   if (rec == null) return rec;
@@ -145,13 +145,20 @@ export function questCloseRows(repo, leader, today = '') {
   return rows;
 }
 
+// An extra named "__proto__" must never invoke the inherited setter.
+function setExtra(extra, key, value) {
+  Object.defineProperty(extra, key, {
+    value: structuredClone(value), enumerable: true, configurable: true, writable: true,
+  });
+}
+
 function applyPatch(rec, body, fields) {
   const out = structuredClone(rec);
   const extra = { ...(out.extra ?? {}) };
   for (const [k, v] of Object.entries(body ?? {})) {
     if (['id', 'leader', 'version', 'revision'].includes(k)) continue;
     if (fields.has(k)) out[k] = structuredClone(v);
-    else extra[k] = structuredClone(v);
+    else setExtra(extra, k, v);
   }
   out.extra = extra;
   return out;
@@ -160,20 +167,17 @@ function applyPatch(rec, body, fields) {
 const GOAL_FIELDS = new Set(['id', 'leader', 'title', 'why', 'priority', 'review_date', 'state', 'banner', 'color', 'version', 'revision', 'extra']);
 const QUEST_FIELDS = new Set(['id', 'leader', 'goal_id', 'title', 'summary', 'state', 'done_when', 'by', 'done', 'version', 'revision', 'extra']);
 
-// Operations stubbed in fake mode: the serve stubs (minus the two
-// fake-implemented objective writes) plus the serve-only attempt ops.
+// Operations stubbed in fake mode: the serve stubs plus the eight
+// serve-lifecycle operations fake mode does not implement (fake
+// create/updateObjective above are the FakeHandlers ports) plus
+// the serve-only attempt ops.
 export const FAKE_STUB_OPERATIONS = Object.freeze([
-  ...STUB_OPERATIONS.filter((op) => !FAKE_IMPLEMENTED_OBJECTIVE_OPS.includes(op)),
+  ...STUB_OPERATIONS,
+  ...SERVE_LIFECYCLE_OPERATIONS.filter((op) => !FAKE_IMPLEMENTED_OBJECTIVE_OPS.includes(op)),
   ...ATTEMPT_OPERATIONS,
-]);
+].sort());
 
-const PLACEHOLDERS = new Set(['', '?', '...', 'todo', 'tbd', 'wip', 'n/a', 'none', 'null']);
-
-function readable(value) {
-  return typeof value === 'string'
-    && !PLACEHOLDERS.has(value.trim().toLowerCase())
-    && /[0-9A-Za-z]/.test(value.trim());
-}
+// readable (the Python _readable rule) is shared with lifecycle.mjs.
 
 function requireOwnerQuote(body) {
   const b = body ?? {};
@@ -351,11 +355,11 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     },
 
     // ---- fake-mode objective writes (FakeHandlers ports) ----
-    // Registered in fake mode only; serve mode stubs these until the
-    // serve lifecycle port lands (see the stub loop below).
+    // Served in fake mode only; serve mode replaces these with the
+    // lifecycle.mjs ports (see the assign below).
     createObjective(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       const existing = repo.listObjectives(leader).map((o) => o.id);
       const oid = `${leader}/O${nextNumbered(existing, `${leader}/O`)}`;
       const record = {
@@ -384,7 +388,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       if (obj.leader !== ctx.params.l) {
         throw new ApiError(404, 'not_found', `objective ${ctx.params.id} not found`, 'id');
       }
-      const merged = mergeObjectiveFields(obj, ctx.body ?? {});
+      const merged = mergeObjectiveFields(obj, restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null));
       merged.session = obj.session ?? null;
       merged.raised_in = obj.raised_in ?? null;
       validateMergedCheck(merged);
@@ -396,7 +400,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     // ---- simple writes (no lifecycle rules) ----
     createGoal(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (serve) {
         const [ownerQuote, source] = requireOwnerQuote(body);
         return repo.atomic(() => {
@@ -409,7 +413,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
             color: body.color ?? null, version: 1, extra: {},
           };
           for (const [k, v] of Object.entries(body)) {
-            if (!GOAL_FIELDS.has(k)) rec.extra[k] = structuredClone(v);
+            if (!GOAL_FIELDS.has(k)) setExtra(rec.extra, k, v);
           }
           rec.extra.history = [{ action: 'create', owner_quote: ownerQuote, source, at: clock.nowIso() }];
           const saved = repo.upsertGoal(rec);
@@ -426,13 +430,13 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         color: body.color ?? null, version: 1, extra: {},
       };
       for (const [k, v] of Object.entries(body)) {
-        if (!GOAL_FIELDS.has(k)) rec.extra[k] = structuredClone(v);
+        if (!GOAL_FIELDS.has(k)) setExtra(rec.extra, k, v);
       }
       return [201, clean(repo.upsertGoal(rec)), {}];
     },
     changeGoal(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (serve) {
         const [ownerQuote, source] = requireOwnerQuote(body);
         return repo.atomic(() => {
@@ -450,7 +454,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
           for (const [k, v] of Object.entries(body)) {
             if (['owner_quote', 'source', 'id', 'leader', 'version', 'revision'].includes(k)) continue;
             if (GOAL_FIELDS.has(k)) rec[k] = structuredClone(v);
-            else extra[k] = structuredClone(v);
+            else setExtra(extra, k, v);
           }
           if ('title' in body && body.title !== null && !readable(body.title)) {
             throw new ApiError(422, 'title_required', 'goal title must be readable', 'title');
@@ -477,7 +481,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     },
     createQuest(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (serve && !readable(body.title)) {
         throw new ApiError(422, 'title_required', 'quest title is required', 'title');
       }
@@ -503,7 +507,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       if (serve) {
         for (const [k, v] of Object.entries(body)) {
           if (!QUEST_FIELDS.has(k) && !['goal_id', 'title'].includes(k)) {
-            rec.extra[k] = structuredClone(v);
+            setExtra(rec.extra, k, v);
           }
         }
         return repo.atomic(() => {
@@ -516,7 +520,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     },
     updateQuest(ctx) {
       const leader = ctx.params.l;
-      const body = ctx.body ?? {};
+      const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (serve) {
         const mutable = new Set(['title', 'summary', 'done_when', 'by']);
         for (const k of Object.keys(body)) {
@@ -862,10 +866,9 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
 
   for (const opid of FAKE_STUB_OPERATIONS) handlers[opid] = notImplementedHandler(opid);
   if (serve) {
-    // Serve-mode objective lifecycle remains the stubbed port surface.
-    for (const opid of FAKE_IMPLEMENTED_OBJECTIVE_OPS) {
-      handlers[opid] = notImplementedHandler(opid);
-    }
+    // NOT-1653: serve lifecycle handlers replace the fake create/
+    // update ports and the eight fake-stubbed lifecycle operations.
+    Object.assign(handlers, createServeLifecycleHandlers(repo, clock));
     // Admission + attempt transitions are serve-implemented (NOT-1656).
     Object.assign(handlers, createAttemptHandlers(repo, clock));
   }

@@ -47,16 +47,21 @@ const RESERVED = new Set(['id', 'leader', 'version', 'revision', 'session', 'rai
 export function mergeObjectiveFields(record, patch) {
   const out = structuredClone(record ?? {});
   const extra = { ...(out.extra ?? {}) };
+  // defineProperty, not assignment: a JSON-parsed "__proto__" key
+  // is ordinary data (Python dicts keep it as a key). Assignment
+  // would invoke the Object.prototype __proto__ setter, silently
+  // dropping a primitive value or replacing extra's prototype
+  // with an object value, and the key would never persist even
+  // though the create hash includes it.
+  const defineOwn = (target, key, value) => {
+    Object.defineProperty(target, key, {
+      value, enumerable: true, configurable: true, writable: true,
+    });
+  };
   for (const [k, v] of Object.entries(patch ?? {})) {
     if (RESERVED.has(k)) continue;
-    if (OBJECTIVE_FIELDS.has(k)) out[k] = structuredClone(v);
-    else if (k === '__proto__') {
-      // A plain assignment would retarget extra's prototype and drop
-      // the field; keep it an own property, as a Python dict would.
-      Object.defineProperty(extra, k, {
-        value: structuredClone(v), writable: true, enumerable: true, configurable: true,
-      });
-    } else extra[k] = structuredClone(v);
+    if (OBJECTIVE_FIELDS.has(k)) defineOwn(out, k, structuredClone(v));
+    else defineOwn(extra, k, structuredClone(v));
   }
   out.extra = extra;
   return out;
