@@ -69,9 +69,9 @@
     },
     {
       "python": "tests/test_routine_scheduler.py",
-      "node": "runtime/test/routine.test.mjs",
-      "status": "ported",
-      "covers": "NOT-1658: routine create/list, pause/resume, manual fire and due tick ported from routines.py into runtime/src/routines.mjs (shared insertRoutineObjective creator, firing ledger keyed by due instant, hosted-scheduler and paused skips), with timezone-boundary/DST, missed-tick catch-up, weekly/cron, CLI round-trip, node:sqlite restart exactly-once and serve --routine-tick-interval hook scenarios (8). The Python scenario's settlement grading half remains with the settlement port."
+      "node": "runtime/test/contract.test.mjs",
+      "status": "boundary",
+      "covers": "Routine operations enumerated as explicit 501 stubs; scheduler port is a follow-up ticket."
     },
     {
       "python": "tests/test_board.py",
