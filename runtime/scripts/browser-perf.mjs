@@ -14,7 +14,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUNTIME_ROOT = resolve(HERE, '..');
@@ -157,8 +157,13 @@ class Cdp {
     this.ws = ws;
     this.nextId = 0;
     this.pending = new Map();
+    this.eventListeners = new Set();
     ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(ev.data);
+      if (msg.method) {
+        for (const fn of [...this.eventListeners]) fn(msg);
+        return;
+      }
       if (msg.id != null && this.pending.has(msg.id)) {
         const { resolvePromise, reject } = this.pending.get(msg.id);
         this.pending.delete(msg.id);
@@ -166,6 +171,12 @@ class Cdp {
         else resolvePromise(msg.result);
       }
     });
+  }
+  // Subscribe to CDP events (messages with a method and no id).
+  // Returns an unsubscribe function.
+  onEvent(fn) {
+    this.eventListeners.add(fn);
+    return () => this.eventListeners.delete(fn);
   }
   send(method, params = {}) {
     const id = ++this.nextId;
@@ -208,13 +219,70 @@ async function launchChrome(chrome) {
     cdp.pending.set(id, { resolvePromise, reject });
     ws.send(JSON.stringify({ id, sessionId, method, params }));
   });
-  return { child, ws, session, cleanup: () => rmSync(userDataDir, { recursive: true, force: true }) };
+  return { child, ws, session, cdp, sessionId, cleanup: () => rmSync(userDataDir, { recursive: true, force: true }) };
 }
 
 async function evalJs(session, expression) {
   const res = await session('Runtime.evaluate', { expression, returnByValue: true });
   if (res.exceptionDetails) throw new Error(JSON.stringify(res.exceptionDetails).slice(0, 400));
   return res.result?.value;
+}
+
+// Page.navigate resolves as soon as the navigation is requested; it
+// does not wait for the new document. On run two and later the
+// previous document already satisfies the populated check, so polling
+// that check alone can record a "cold" time for a load that has not
+// happened yet. Tie the wait to this navigation's own new document
+// two ways, either of which alone would suffice:
+//   1. a Page.frameNavigated event for the main frame whose loaderId
+//      matches the loaderId returned by this Page.navigate (the
+//      listener is registered before the navigate is sent, so an
+//      event racing the navigate response is not lost), and
+//   2. a per-navigation marker property set on the old document's
+//      window before navigating: it is present in the old document
+//      (so the populated check cannot pass there) and absent in the
+//      new document, whose window starts fresh.
+export function newDocumentPopulatedExpression(nonce, populatedExpr) {
+  void nonce;
+  return `(window.__questPerfNonce === undefined && (${populatedExpr}))`;
+}
+
+export async function navigateAndWaitForPopulated({
+  session, cdp, sessionId, url, populatedExpr, nonce,
+  evalInPage = evalJs, timeoutMs = 15000, pollMs = 25,
+}) {
+  const seenFrames = [];
+  const off = cdp.onEvent((msg) => {
+    if (msg.sessionId != null && sessionId != null && msg.sessionId !== sessionId) return;
+    if (msg.method !== 'Page.frameNavigated') return;
+    const frame = msg.params?.frame;
+    if (frame && !frame.parentId) seenFrames.push(frame);
+  });
+  try {
+    try {
+      await evalInPage(session, `window.__questPerfNonce = ${JSON.stringify(nonce)}; true`);
+    } catch { /* old document already gone; the loaderId gate remains */ }
+    const nav = await session('Page.navigate', { url });
+    if (nav?.errorText) throw new Error(`navigation failed: ${nav.errorText}`);
+    const loaderId = nav?.loaderId || null;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const hasNewFrame = loaderId
+        ? seenFrames.some((f) => f.loaderId === loaderId)
+        : seenFrames.length > 0;
+      if (hasNewFrame) {
+        let visible = false;
+        try {
+          visible = await evalInPage(session, newDocumentPopulatedExpression(nonce, populatedExpr));
+        } catch { visible = false; }
+        if (visible) return { loaderId, frameId: nav?.frameId ?? null };
+      }
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+    throw new Error(`populated board never became visible on the new document for ${url}`);
+  } finally {
+    off?.();
+  }
 }
 
 async function main() {
@@ -232,7 +300,7 @@ async function main() {
   await waitFor(pageUrl);
 
   const chrome = findChrome(chromeOpt);
-  const { child: chromeChild, ws, session, cleanup } = await launchChrome(chrome);
+  const { child: chromeChild, ws, session, cdp, sessionId, cleanup } = await launchChrome(chrome);
   const timings = [];
   const result = { target, url: pageUrl, serviceUrl, runs, thresholdMs, timings, writeVisibleAfterReload: false };
   try {
@@ -246,15 +314,14 @@ async function main() {
     for (let i = 0; i < runs; i += 1) {
       await session('Network.clearBrowserCache');
       const started = performance.now();
-      await session('Page.navigate', { url: pageUrl });
-      const deadline = Date.now() + 15000;
-      let visible = false;
-      while (Date.now() < deadline && !visible) {
-        try { visible = await evalJs(session, populated); } catch { visible = false; }
-        if (!visible) await new Promise((r) => setTimeout(r, 25));
-      }
+      // Wait for THIS navigation's new document (frameNavigated with
+      // its loaderId, marker absent) before recording the time; the
+      // previous run's populated board must never satisfy the check.
+      await navigateAndWaitForPopulated({
+        session, cdp, sessionId, url: pageUrl, populatedExpr: populated,
+        nonce: `perf-run-${i}-${Date.now()}`,
+      });
       const ms = Math.round((performance.now() - started) * 10) / 10;
-      if (!visible) throw new Error(`run ${i + 1}: populated board never became visible`);
       timings.push(ms);
       console.log(`cold run ${i + 1}: ${ms} ms`);
     }
@@ -272,16 +339,16 @@ async function main() {
         title: 'PerfObjective-WRITE after reload check', goal_id: `${leader}/G1`, quest: `${leader}/G1/Q1` }),
     });
     if (res.status >= 400) throw new Error(`perf write refused: ${res.status} ${await res.text()}`);
-    await session('Page.navigate', { url: pageUrl });
-    const deadline = Date.now() + 15000;
-    let seen = false;
-    while (Date.now() < deadline && !seen) {
-      try { seen = await evalJs(session, `document.body != null && document.body.innerText.includes('PerfObjective-WRITE')`); }
-      catch { seen = false; }
-      if (!seen) await new Promise((r) => setTimeout(r, 25));
+    try {
+      await navigateAndWaitForPopulated({
+        session, cdp, sessionId, url: pageUrl,
+        populatedExpr: `document.body != null && document.body.innerText.includes('PerfObjective-WRITE')`,
+        nonce: `perf-write-${Date.now()}`,
+      });
+      result.writeVisibleAfterReload = true;
+    } catch {
+      throw new Error('write did not appear on next reload');
     }
-    result.writeVisibleAfterReload = Boolean(seen);
-    if (!seen) throw new Error('write did not appear on next reload');
   } finally {
     try { ws.close(); } catch { /* gone */ }
     chromeChild.kill('SIGKILL');
@@ -298,4 +365,6 @@ async function main() {
   if (!result.pass) process.exit(1);
 }
 
-await main();
+const invokedDirectly = process.argv[1] != null
+  && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (invokedDirectly) await main();
