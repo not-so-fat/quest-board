@@ -16,6 +16,7 @@
 // The Node server dispatches handlers synchronously, so no other
 // request can interleave mid-handler either way.
 
+import { freezeRecord, isImmutableRecord } from './python-json.mjs';
 import { ApiError } from './errors.mjs';
 import { isValidSessionLabel } from './session-label.mjs';
 import { workLeadOf, routeForLead } from './quest-lead.mjs';
@@ -49,12 +50,17 @@ const GONE_STATES = new Set([
 ]);
 const DATE_RE = /(\d{4}-\d{2}-\d{2})/;
 
+const publicRows = new WeakMap();
+const boardRows = new WeakMap();
+
 export function cleanRecord(record) {
+  if (publicRows.has(record)) return publicRows.get(record);
   if (record == null) return record;
   const out = {};
   for (const [k, v] of Object.entries(structuredClone(record))) {
     if (!k.startsWith('_')) out[k] = v;
   }
+  if (isImmutableRecord(record)) publicRows.set(record, freezeRecord(out));
   return out;
 }
 
@@ -104,23 +110,33 @@ function signalStateOf(signal) {
 // Capture one consistent read snapshot inside a single atomic
 // transaction. repo.atomic joins an outer transaction when the
 // caller already opened one (nested calls join, as in Python).
-export function captureReadSnapshot(repo, leader = null) {
+export function captureReadSnapshot(repo, leader = null, boardOnly = false) {
   return repo.atomic(() => {
+    const objectives = repo.projectionRows?.('objectives') ?? repo.listObjectives();
     const revision = repo.revision;
-    const objectives = repo.listObjectives();
     const goals = repo.listGoals();
     const quests = repo.listQuests();
-    const attempts = repo.listAttempts();
-    const claims = repo.listClaims();
+    const attempts = boardOnly ? [] : (repo.projectionRows?.('attempts') ?? repo.listAttempts());
+    const claims = boardOnly ? [] : (repo.projectionRows?.('claims') ?? repo.listClaims());
     let results = null;
     try {
-      results = typeof repo.listResults === 'function' ? repo.listResults() : null;
+      results = !boardOnly && typeof repo.listResults === 'function' ? (repo.projectionRows?.('results') ?? repo.listResults()) : null;
     } catch {
       results = null;
     }
-    const signals = repo.listSignals();
+    const signals = (repo.projectionRows?.('signals') ?? repo.listSignals());
     const objectiveEvents = [];
+    const events = new Map();
+    for (const ev of repo.projectionRows?.('objective_events') ?? []) {
+      const list = events.get(ev.objective_id) ?? [];
+      list.push(ev);
+      events.set(ev.objective_id, list);
+    }
     for (const o of objectives) {
+      if (repo.projectionRows) {
+        objectiveEvents.push(...(events.get(o.id) ?? []));
+        continue;
+      }
       try {
         objectiveEvents.push(...(repo.listObjectiveEvents(o.id) ?? []));
       } catch { /* repos without objective events read as empty */ }
@@ -1112,8 +1128,8 @@ export function serveListClaims(repo, clock, token, key) {
 // ----- GET /board (serve) -----
 // Port of ServiceHandlers.getBoard: one read transaction over
 // committed state plus stored signals at one revision.
-export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
-  const snap = captureReadSnapshot(repo, leader);
+export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
+  const snap = captureReadSnapshot(repo, leader, true);
   const revision = snap.revision;
   const etag = `"${revision}"`;
   if (ifNoneMatch === etag) return [304, {}, { ETag: etag }];
@@ -1141,6 +1157,13 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
   // 'unknown' instead of its stored state, so an old terminal
   // signal never reads as current on the live board either.
   const nowDt = parseDt(clock.nowIso());
+  timing.nextSignalChange = Infinity;
+  for (const sig of signals) {
+    const start = parseDt(sig.observed_at)?.getTime();
+    const end = start + RUN_SIGNAL_TTL_SECONDS * 1000 + 1;
+    if (start > nowDt) timing.nextSignalChange = Math.min(timing.nextSignalChange, start);
+    else if (end > nowDt) timing.nextSignalChange = Math.min(timing.nextSignalChange, end);
+  }
   const signalFresh = (sig) => {
     if (!sig || !nowDt) return false;
     const observed = parseDt(sig.observed_at);
@@ -1165,9 +1188,13 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch) {
   };
 
   const objectiveEntry = (obj) => {
-    const oe = cleanRecord(obj);
+    const state = objectiveSignal(obj);
+    const cached = boardRows.get(obj);
+    if (cached && cached.signal_state === state) return cached;
+    const oe = { ...cleanRecord(obj) };
     if (oe.detail == null) delete oe.detail;
-    oe.signal_state = objectiveSignal(obj);
+    oe.signal_state = state;
+    if (isImmutableRecord(obj)) boardRows.set(obj, freezeRecord(oe));
     return oe;
   };
 

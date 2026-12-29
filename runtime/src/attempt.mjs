@@ -116,17 +116,17 @@ function signalState(signal) {
 // ---------- evaluation context (one consistent read) ----------
 
 export function buildContext(repo, clock) {
-  const objectives = repo.listObjectives();
+  const objectives = repo.projectionRows?.('objectives') ?? repo.listObjectives();
   const byId = new Map(objectives.map((o) => [o.id, o]));
-  const attempts = repo.listAttempts();
+  const attempts = repo.projectionRows?.('attempts') ?? repo.listAttempts();
   const attemptsById = new Map(attempts.map((a) => [a.id, a]));
   const attemptsByObj = new Map();
   for (const a of attempts) {
     if (!attemptsByObj.has(a.objective_id)) attemptsByObj.set(a.objective_id, []);
     attemptsByObj.get(a.objective_id).push(a);
   }
-  const claims = repo.listClaims();
-  const signals = repo.listSignals();
+  const claims = repo.projectionRows?.('claims') ?? repo.listClaims();
+  const signals = repo.projectionRows?.('signals') ?? repo.listSignals();
   const signalsByKind = new Map();
   for (const s of signals) {
     if (!signalsByKind.has(s.kind)) signalsByKind.set(s.kind, []);

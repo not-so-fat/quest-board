@@ -8,7 +8,7 @@
 // messages as the Python validator, so the HTTP boundary can render
 // the frozen `invalid request at <path>: <message>` refusal.
 
-import { objectEntries, pythonFloatRepr } from './python-json.mjs';
+import { isImmutableRecord, objectEntries, pythonFloatRepr } from './python-json.mjs';
 
 function pyTypeName(value) {
   if (value === null) return 'NoneType';
@@ -83,6 +83,7 @@ export function validDateTime(s) {
 export class SchemaValidator {
   constructor(root) {
     this.root = root || {};
+    this.validRecords = new WeakMap();
   }
 
   _ref(ref) {
@@ -97,6 +98,22 @@ export class SchemaValidator {
   // Returns [{path, message}] with paths like '/title' ('/' for root),
   // matching Python SchemaError rendering.
   validate(instance, schema, path = '') {
+    // Only successful checks are path-independent. Keep the schema
+    // identity in the key (board and work use different projections).
+    if (isImmutableRecord(instance) && schema && typeof schema === 'object') {
+      const known = this.validRecords.get(instance) ?? new WeakSet();
+      if (known.has(schema)) return [];
+      const errors = this._validate(instance, schema, path);
+      if (!errors.length) {
+        known.add(schema);
+        this.validRecords.set(instance, known);
+      }
+      return errors;
+    }
+    return this._validate(instance, schema, path);
+  }
+
+  _validate(instance, schema, path) {
     const errors = [];
     const err = (p, message) => errors.push({ path: p || '/', message });
     if (schema === true || schema == null) return errors;

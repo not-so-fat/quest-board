@@ -113,6 +113,7 @@ const dbPath = command === 'serve' ? (flags.db ?? process.env.QUEST_SERVICE_DB) 
 let repo;
 try {
   repo = dbPath ? new SqliteRepository(String(dbPath)) : new MemoryRepository();
+  repo.compactReplays?.();
 } catch (err) {
   process.stderr.write(`quest-service ${command}: ${err.message}\n`);
   process.exit(2);

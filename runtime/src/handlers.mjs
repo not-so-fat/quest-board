@@ -76,7 +76,7 @@ function wirePayload(ctx, body) {
   return body?.payload;
 }
 import {
-  serveGetAsks, serveGetBoard, serveGetObjectiveContext, serveGetWork, serveListClaims,
+  cleanRecord, serveGetAsks, serveGetBoard, serveGetObjectiveContext, serveGetWork, serveListClaims,
 } from './work.mjs';
 
 export { insertRoutineObjective, baseObjective } from './lifecycle.mjs';
@@ -223,27 +223,29 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     listGoals(ctx) {
       const leader = ctx.params.l;
       const { valid, diagnostics } = partitionStoredRows('goal', repo.listGoals(leader));
-      const body = { leader, items: valid.map(clean), revision: repo.revision };
+      const body = { leader, items: valid.map(cleanRecord), revision: repo.revision };
       if (diagnostics.length) body.diagnostics = diagnostics;
       return [200, body, {}];
     },
     listQuests(ctx) {
       const leader = ctx.params.l;
       const { valid, diagnostics } = partitionStoredRows('quest', repo.listQuests(leader));
-      const body = { leader, items: valid.map(clean), revision: repo.revision };
+      const body = { leader, items: valid.map(cleanRecord), revision: repo.revision };
       if (diagnostics.length) body.diagnostics = diagnostics;
       return [200, body, {}];
     },
     listObjectives(ctx) {
       const leader = ctx.params.l;
-      let items = repo.listObjectives(leader);
+      let items = repo.projectionRows
+        ? repo.projectionRows('objectives').filter((o) => o.leader === leader)
+        : repo.listObjectives(leader);
       const status = ctx.query.status?.[0];
       const quest = ctx.query.quest?.[0];
       if (status) items = items.filter((o) => o.status === status);
       if (quest) items = items.filter((o) => o.quest === quest);
       const { valid, diagnostics } = partitionStoredRows('objective', items);
       const body = {
-        leader, items: valid.map(clean), revision: repo.revision,
+        leader, items: valid.map(cleanRecord), revision: repo.revision,
       };
       if (diagnostics.length) body.diagnostics = diagnostics;
       return [200, body, {}];
@@ -326,7 +328,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     },
     getBoard(ctx) {
       const leader = ctx.params.l;
-      if (serve) return serveGetBoard(repo, clock, leader, ctx.headers['if-none-match']);
+      if (serve) return serveGetBoard(repo, clock, leader, ctx.headers['if-none-match'], ctx);
       const etag = `"${repo.revision}"`;
       const override = repo.getSetting('board', leader);
       // A scripted board override is test state the revision does

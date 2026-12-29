@@ -1033,3 +1033,43 @@ test('14 missing objective context keeps the prior wire message naming the id', 
     assert.equal(cross.body.message, 'objective not found');
   } finally { await c.svc.close(); }
 });
+
+test('SQLite projections reuse validated reads but respect filters, expiry, authorization and writes', async (t) => {
+  const { SqliteRepository } = await import('../src/sqlite_repository.mjs');
+  const repo = new SqliteRepository(':memory:');
+  const clock = new FixedClock(NOW);
+  const svc = await startService({ mode: 'serve', clock, repo });
+  t.after(async () => { await svc.close(); repo.close(); });
+  const token = { id: 'reader', leader: 'mara', scopes: ['read:mara'], _secret: 'reader' };
+  repo.putToken(token);
+  repo.upsertObjective(objective('mara/A', { dealer_issue: 'issue' }));
+  repo.putSignal({ kind: 'dealer-issue', key: 'issue', leader: 'mara', observed_at: NOW, body: { state: 'live' } });
+  const get = (path, headers = {}) => svc.request('GET', '/v1/leaders/mara/' + path, { token: 'reader', headers });
+  const first = await get('board');
+  assert.equal(first.status, 200);
+  assert.equal(first.body.signals[0].state, 'live');
+  const rows = repo.projectionRows('objectives');
+  assert.throws(() => { rows[0].title = 'poison'; });
+  clock._ms += 1000;
+  const second = await get('board');
+  assert.equal(second.body.generated_at, clock.nowIso());
+  assert.equal((await get('board', { 'If-None-Match': first.headers.etag })).status, 304);
+  clock._ms += 3600000;
+  assert.equal((await get('board')).body.signals[0].state, 'unknown');
+  assert.equal((await get('objectives')).body.items.length, 1);
+  assert.equal((await get('objectives?status=done')).body.items.length, 0);
+  repo.putObjectiveEvent({ objective_id: 'mara/A', kind: 'evidence', body: 'proof' });
+  assert.equal(repo.projectionRows('objectives'), rows);
+  assert.equal(repo.projectionRows('objective_events').length, 1);
+  assert.throws(() => repo.atomic(() => {
+    repo.upsertObjective(objective('mara/B'));
+    assert.equal(repo.projectionRows('objectives').length, 2);
+    throw new Error('rollback');
+  }), /rollback/);
+  assert.equal((await get('objectives')).body.items.length, 1);
+  repo.upsertObjective(objective('mara/B'));
+  assert.equal((await get('objectives')).body.items.length, 2);
+  assert.equal((await get('board')).body.goals[0].objectives.length, 2);
+  repo.putToken({ ...token, revoked: true });
+  assert.equal((await get('board')).status, 401);
+});

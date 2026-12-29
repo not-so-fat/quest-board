@@ -407,7 +407,31 @@ export function pythonJsonDumps(value) {
 // PythonObject keeps its integer-like key order here too. This is
 // the service-side serializer: HTTP response bodies and store
 // records, with compact separators and JSON.stringify strings.
+// Only records explicitly frozen throughout by the projection layer
+// can reuse an encoding. Weak keys die with the corresponding snapshot.
+const immutableRecords = new WeakSet();
+const encodings = new WeakMap();
+
+export function freezeRecord(record) {
+  function freeze(value) {
+    if (!value || typeof value !== 'object' || immutableRecords.has(value)) return;
+    for (const child of Object.values(value)) freeze(child);
+    Object.freeze(value);
+  }
+  freeze(record);
+  immutableRecords.add(record);
+  return record;
+}
+
+export function isImmutableRecord(value) { return immutableRecords.has(value); }
+
 export function stringifyPreservingPythonFloats(value) {
+  if (!immutableRecords.has(value)) return encode(value);
+  if (!encodings.has(value)) encodings.set(value, encode(value));
+  return encodings.get(value);
+}
+
+function encode(value) {
   if (value instanceof Number) {
     const v = value.valueOf();
     return Number.isFinite(v) ? pythonFloatRepr(v) : stringifyPreservingPythonFloats(v);
