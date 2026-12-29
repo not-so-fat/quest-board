@@ -355,7 +355,7 @@ invalid row blocking activation, (8) abort leaving every read
 (including seeded active attempt/claim) unchanged plus state
 guards, (9) a mixed legacy fixture with seeded active attempts
 and claims activating atomically and idempotently with focus
-diagnostics. Current run: 21 tests pass. The repair regressions
+diagnostics. Current run: 22 tests pass. The repair regressions
 cover a `__proto__` leader key, Python float formatting in
 `original_bytes`, and integral-valued float (`1.0`/`-0.0`/`1e2`)
 plus arbitrary-precision int preservation through the HTTP
@@ -367,7 +367,9 @@ under one key is a 409 `payload_conflict`, never a cached replay),
 and big-int goal priorities keeping their Python work ordering
 (test 20: `9007199254740993` ranks after a `10000` priority, not at
 the `9999` invalid fallback) and passing board-snapshot validation
-(test 21).
+(test 21), and the live board fetch parsing the raw service
+response losslessly so the priority survives the fetch path
+exactly (test 22).
 
 `attempt.test.mjs` holds 13 focused NOT-1656 scenarios ported from
 `tests/test_work_view.py` admission/attempt cases: automatic and
