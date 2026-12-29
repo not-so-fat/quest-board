@@ -18,6 +18,7 @@
 
 import { ApiError } from './errors.mjs';
 import { isValidSessionLabel } from './session-label.mjs';
+import { isStaleByUpdatedAt } from './settle.mjs';
 
 export const ATTEMPT_TTL_SECONDS = 3600;
 // A stored run or dealer-issue signal only authorizes treating its
@@ -746,9 +747,11 @@ function isStale(ectx, obj) {
 }
 
 // quest_close rows from captured records (settle.py parity, as in
-// handlers.questCloseRows but over the read snapshot).
+// handlers.questCloseRows but over the read snapshot). Staleness is
+// the shared NOT-1665 predicate: every non-held open member last
+// updated at least seven PT calendar days ago (held members do not
+// affect sibling age; held-only quests stay open without a row).
 export function questCloseRowsFromSnapshot(quests, objectives, leader, today) {
-  const isStaleRow = (obj) => Boolean(today && obj.check_by && String(obj.check_by) < String(today));
   const rows = [];
   for (const quest of quests) {
     if (quest.leader !== leader) continue;
@@ -756,9 +759,11 @@ export function questCloseRowsFromSnapshot(quests, objectives, leader, today) {
     if (!qid || qid === 'misc' || quest.state !== 'active') continue;
     const inQuest = objectives.filter((o) => o.leader === leader && o.quest === qid);
     const open = inQuest.filter((o) => !['done', 'canceled'].includes(o.status));
+    const nonHeld = open.filter((o) => o.status !== 'hold');
     let reason;
     if (open.length === 0) reason = 'no_open';
-    else if (open.every(isStaleRow)) reason = 'stale';
+    else if (nonHeld.length
+      && nonHeld.every((o) => isStaleByUpdatedAt(o, today))) reason = 'stale';
     else if (open.every((o) => o.status === 'review')) reason = 'verification';
     else continue;
     rows.push({

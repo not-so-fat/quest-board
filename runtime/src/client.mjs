@@ -347,6 +347,9 @@ export class QuestClient {
   recordObjective(leader, objectiveId, body = null, idempotencyKey = null, expectedVersion = null, kw = null) {
     return this._request('POST', `${this._obj(leader, objectiveId)}/record`, this._body(body, kw), idempotencyKey, expectedVersion);
   }
+  gradeInterruptedAttempt(leader, objectiveId, attemptId, body = null, idempotencyKey = null, expectedVersion = null, kw = null) {
+    return this._request('POST', `${this._obj(leader, objectiveId)}/attempts/${attemptId}/grade-interrupted`, this._body(body, kw), idempotencyKey, expectedVersion);
+  }
 
   // -- results
   submitResult(run, result, idempotencyKey = null, expectedVersion = null) {
@@ -435,6 +438,7 @@ const SNAKE_ALIASES = {
   accept_attempt: 'acceptAttempt', uncertain_attempt: 'uncertainAttempt',
   fail_attempt: 'failAttempt', complete_attempt: 'completeAttempt',
   reconcile_attempt: 'reconcileAttempt', run_end: 'runEnd', record_objective: 'recordObjective',
+  grade_interrupted_attempt: 'gradeInterruptedAttempt',
   submit_result: 'submitResult', create_quest: 'createQuest', update_quest: 'updateQuest',
   close_quest: 'closeQuest', create_goal: 'createGoal', change_goal: 'changeGoal',
   set_focus: 'setFocus', put_signal: 'putSignal', put_auto_start: 'putAutoStart',

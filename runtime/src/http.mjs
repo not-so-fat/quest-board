@@ -28,7 +28,7 @@ export const OBJECTIVE_OPS = new Set([
   'answerObjective', 'reportObjective', 'holdObjective', 'resumeObjective',
   'handoverObjective', 'acceptObjective', 'claimObjective', 'createAttempt',
   'acceptAttempt', 'uncertainAttempt', 'failAttempt', 'completeAttempt',
-  'reconcileAttempt', 'runEnd', 'recordObjective',
+  'reconcileAttempt', 'runEnd', 'recordObjective', 'gradeInterruptedAttempt',
 ]);
 
 const IF_MATCH_REQUIRED_OPS = new Set([
@@ -222,7 +222,32 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       idemScope = `${token.id}|${method}|${pathname}|${idemKey}`;
       const existing = repo.getIdempotency(idemScope);
       if (existing) {
-        if (existing.hash === bodyHash) return [existing.status, existing.body, {}];
+        if (existing.hash === bodyHash) {
+          if (route.opid === 'gradeInterruptedAttempt') {
+            // Freshness before any cached replay (NOT-1678): the
+            // handler refuses a superseded attempt 409
+            // not_latest_attempt even when a grade is stored, so a
+            // same-key repeat of the original request must not be
+            // rescued by the HTTP cache. A still-latest replay is
+            // the durable grade marked replayed, never the first
+            // response verbatim (replayed:false).
+            const obj = params.id ? repo.getObjective(params.id) : null;
+            const att = params.aid ? repo.getAttempt(params.aid) : null;
+            if (obj && att && att.objective_id === obj.id) {
+              const attempts = repo.listAttempts(obj.id);
+              if (!attempts.length || attempts[attempts.length - 1].id !== params.aid) {
+                throw new ApiError(409, 'not_latest_attempt',
+                  `attempt ${params.aid} is not the latest attempt of ${obj.id}`, 'aid');
+              }
+            }
+            const replayBody = structuredClone(existing.body);
+            if (replayBody && typeof replayBody === 'object' && !Array.isArray(replayBody)) {
+              replayBody.replayed = true;
+            }
+            return [existing.status, replayBody, {}];
+          }
+          return [existing.status, existing.body, {}];
+        }
         throw new ApiError(409, 'payload_conflict',
           'Idempotency-Key was already used with a different body', 'Idempotency-Key');
       }

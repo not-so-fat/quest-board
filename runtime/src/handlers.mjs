@@ -12,8 +12,16 @@
 // and admission and attempt transitions (NOT-1656) are implemented
 // from attempt.mjs (work.py ServeHandlers); fake mode keeps the
 // attempt operations stubbed, matching the frozen boundary's mode
-// split. Both modes share settlement (settle.mjs, NOT-1657) and
-// scheduled routines (routines.mjs, NOT-1658). Serve imports use staged activation
+// split. Settlement (submitResult/runEnd/record/closeQuest,
+// gradeInterruptedAttempt — NOT-1678 pre-resume grading of an
+// interrupted attempt — plus getRunResult) is ported in settle.mjs
+// (NOT-1657) and shared by both modes, exactly as Python's
+// FakeHandlers delegates to the settle handlers; its quest_close
+// rows and merged-tier update check are consumed here (fake
+// getWork/update) and in work.mjs / lifecycle.mjs (serve
+// overrides). Scheduled routines (routines.mjs, NOT-1658) are also
+// implemented in both modes with one handler. Serve imports use
+// staged activation
 // (NOT-1654) and both modes share token creation and revocation.
 // Serve mode additionally enforces the ServiceHandlers scoped rules
 // for goals, quests and focus (leader ownership of the named goal /

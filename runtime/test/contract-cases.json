@@ -2943,6 +2943,601 @@
           }
         }
       ]
+    },
+    {
+      "name": "serve-work-quest-close-stale-by-updated-at",
+      "mode": "serve",
+      "seedWorkRanking": {
+        "clock": "2026-12-15T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-stale-a",
+            "secret": "qs-stale-a",
+            "leader": "mara",
+            "scopes": [
+              "read:mara",
+              "write:mara"
+            ],
+            "session": "claude:stale-a"
+          },
+          {
+            "id": "tok-stale-b",
+            "secret": "qs-stale-b",
+            "leader": "mara",
+            "scopes": [
+              "read:mara"
+            ],
+            "session": "claude:stale-b"
+          }
+        ],
+        "goals": [
+          {
+            "id": "mara/G1",
+            "title": "Stale goal"
+          }
+        ],
+        "quests": [
+          {
+            "id": "mara/G1/QS1",
+            "title": "QS1",
+            "goal_id": "mara/G1",
+            "done_when": "q1 done"
+          },
+          {
+            "id": "mara/G1/QS2",
+            "title": "QS2",
+            "goal_id": "mara/G1",
+            "done_when": "q2 done"
+          },
+          {
+            "id": "mara/G1/QS3",
+            "title": "QS3",
+            "goal_id": "mara/G1",
+            "done_when": "q3 done"
+          },
+          {
+            "id": "mara/G1/QS4",
+            "title": "QS4",
+            "goal_id": "mara/G1",
+            "done_when": "q4 done"
+          },
+          {
+            "id": "mara/G1/QS5",
+            "title": "QS5 six day",
+            "goal_id": "mara/G1",
+            "done_when": "q5 done"
+          },
+          {
+            "id": "mara/G1/QS6",
+            "title": "QS6 unknown",
+            "goal_id": "mara/G1",
+            "done_when": "q6 done"
+          },
+          {
+            "id": "mara/G1/QS7",
+            "title": "QS7 held only",
+            "goal_id": "mara/G1",
+            "done_when": "q7 done"
+          },
+          {
+            "id": "mara/G1/QS8",
+            "title": "QS8 empty",
+            "goal_id": "mara/G1",
+            "done_when": "q8 done"
+          },
+          {
+            "id": "mara/G1/QS9",
+            "title": "QS9 closed",
+            "goal_id": "mara/G1",
+            "done_when": "q9 done",
+            "state": "done"
+          },
+          {
+            "id": "mara/G1/QS10",
+            "title": "QS10 malformed update",
+            "goal_id": "mara/G1",
+            "done_when": "q10 done"
+          },
+          {
+            "id": "mara/G1/QS11",
+            "title": "QS11 malformed imported update",
+            "goal_id": "mara/G1",
+            "done_when": "q11 done"
+          },
+          {
+            "id": "mara/G1/QS12",
+            "title": "QS12 valid naive datetime",
+            "goal_id": "mara/G1",
+            "done_when": "q12 done"
+          },
+          {
+            "id": "mara/G1/QS13",
+            "title": "QS13 malformed zoned update",
+            "goal_id": "mara/G1",
+            "done_when": "q13 done"
+          },
+          {
+            "id": "mara/G1/QS14",
+            "title": "QS14 malformed zoned imported update",
+            "goal_id": "mara/G1",
+            "done_when": "q14 done"
+          }
+        ],
+        "objectives": [
+          {
+            "id": "mara/stale-1",
+            "title": "exactly seven days, no check",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS1",
+            "updated_at": "2026-12-08T09:00:00-08:00"
+          },
+          {
+            "id": "mara/stale-2",
+            "title": "PT boundary seven days, future check",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS2",
+            "check_by": "2027-01-15",
+            "updated_at": "2026-12-09T07:30:00Z"
+          },
+          {
+            "id": "mara/stale-3a",
+            "title": "old member a",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS3",
+            "check_by": "2026-12-10",
+            "updated_at": "2026-12-01T12:00:00-08:00"
+          },
+          {
+            "id": "mara/stale-3b",
+            "title": "imported old member b",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS3",
+            "check_by": "2026-12-14",
+            "extra": {
+              "updated_at": "2026-12-05T12:00:00-08:00"
+            }
+          },
+          {
+            "id": "mara/stale-4",
+            "title": "old member with held sibling",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS4",
+            "updated_at": "2026-12-02T12:00:00-08:00"
+          },
+          {
+            "id": "mara/held-4",
+            "title": "recent held sibling",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS4",
+            "status": "hold",
+            "updated_at": "2026-12-15T08:00:00-08:00"
+          },
+          {
+            "id": "mara/fresh-5",
+            "title": "six days suppresses",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS5",
+            "check_by": "2026-12-01",
+            "updated_at": "2026-12-09T12:00:00-08:00"
+          },
+          {
+            "id": "mara/unknown-6",
+            "title": "unknown update suppresses",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS6",
+            "check_by": "2026-12-01"
+          },
+          {
+            "id": "mara/held-7",
+            "title": "held only old",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS7",
+            "status": "hold",
+            "updated_at": "2026-11-01T12:00:00-08:00"
+          },
+          {
+            "id": "mara/closed-9",
+            "title": "closed quest member",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS9",
+            "updated_at": "2026-11-01T12:00:00-08:00"
+          },
+          {
+            "id": "mara/malformed-10",
+            "title": "malformed update suppresses despite overdue check",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS10",
+            "check_by": "2026-12-01",
+            "updated_at": "2026-12-01-not-a-timestamp"
+          },
+          {
+            "id": "mara/malformed-11",
+            "title": "malformed imported update suppresses despite overdue check",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS11",
+            "check_by": "2026-12-01",
+            "extra": {
+              "updated_at": "2026-12-02T25:99:99"
+            }
+          },
+          {
+            "id": "mara/naive-12",
+            "title": "valid naive datetime is stale",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS12",
+            "updated_at": "2026-12-01T12:00:00"
+          },
+          {
+            "id": "mara/malformed-zoned-13",
+            "title": "malformed zoned update suppresses despite overdue check",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS13",
+            "check_by": "2026-12-01",
+            "updated_at": "2026-02-30T12:00:00-08:00"
+          },
+          {
+            "id": "mara/malformed-zoned-14",
+            "title": "malformed zoned imported update suppresses despite overdue check",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS14",
+            "check_by": "2026-12-01",
+            "extra": {
+              "updated_at": "2026-04-31T12:00:00Z"
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-stale-a"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "quest_close[].id": [
+                "mara/G1/QS1",
+                "mara/G1/QS2",
+                "mara/G1/QS3",
+                "mara/G1/QS4",
+                "mara/G1/QS8",
+                "mara/G1/QS12"
+              ],
+              "quest_close[].reason": [
+                "stale",
+                "stale",
+                "stale",
+                "stale",
+                "no_open",
+                "stale"
+              ],
+              "quest_close[].open_objective_ids": [
+                [
+                  "mara/stale-1"
+                ],
+                [
+                  "mara/stale-2"
+                ],
+                [
+                  "mara/stale-3a",
+                  "mara/stale-3b"
+                ],
+                [
+                  "mara/stale-4",
+                  "mara/held-4"
+                ],
+                [],
+                [
+                  "mara/naive-12"
+                ]
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-stale-b"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "quest_close[].id": [
+                "mara/G1/QS1",
+                "mara/G1/QS2",
+                "mara/G1/QS3",
+                "mara/G1/QS4",
+                "mara/G1/QS8",
+                "mara/G1/QS12"
+              ],
+              "quest_close[].reason": [
+                "stale",
+                "stale",
+                "stale",
+                "stale",
+                "no_open",
+                "stale"
+              ],
+              "quest_close[].open_objective_ids": [
+                [
+                  "mara/stale-1"
+                ],
+                [
+                  "mara/stale-2"
+                ],
+                [
+                  "mara/stale-3a",
+                  "mara/stale-3b"
+                ],
+                [
+                  "mara/stale-4",
+                  "mara/held-4"
+                ],
+                [],
+                [
+                  "mara/naive-12"
+                ]
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "work-quest-close-stale-by-updated-at-fake",
+      "seedWorkRanking": {
+        "clock": "2026-12-15T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-stale-fake",
+            "secret": "qs-stale-fake",
+            "leader": "mara",
+            "scopes": [
+              "read:mara"
+            ],
+            "session": "claude:stale-fake"
+          }
+        ],
+        "goals": [
+          {
+            "id": "mara/G1",
+            "title": "Stale goal"
+          }
+        ],
+        "quests": [
+          {
+            "id": "mara/G1/QF1",
+            "title": "QF1",
+            "goal_id": "mara/G1",
+            "done_when": "qf1 done"
+          },
+          {
+            "id": "mara/G1/QF5",
+            "title": "QF5 six day",
+            "goal_id": "mara/G1",
+            "done_when": "qf5 done"
+          },
+          {
+            "id": "mara/G1/QF8",
+            "title": "QF8 empty",
+            "goal_id": "mara/G1",
+            "done_when": "qf8 done"
+          }
+        ],
+        "objectives": [
+          {
+            "id": "mara/fake-stale-1",
+            "title": "fake stale",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QF1",
+            "updated_at": "2026-12-07T12:00:00-08:00"
+          },
+          {
+            "id": "mara/fake-fresh-5",
+            "title": "fake six day",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QF5",
+            "check_by": "2026-12-01",
+            "updated_at": "2026-12-09T12:00:00-08:00"
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-stale-fake"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "quest_close[].id": [
+                "mara/G1/QF1",
+                "mara/G1/QF8"
+              ],
+              "quest_close[].reason": [
+                "stale",
+                "no_open"
+              ],
+              "quest_close[].open_objective_ids": [
+                [
+                  "mara/fake-stale-1"
+                ],
+                []
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-stale-fake"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "quest_close[].id": [
+                "mara/G1/QF1",
+                "mara/G1/QF8"
+              ],
+              "quest_close[].reason": [
+                "stale",
+                "no_open"
+              ],
+              "quest_close[].open_objective_ids": [
+                [
+                  "mara/fake-stale-1"
+                ],
+                []
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "serve-work-quest-close-stale-clears-on-update",
+      "mode": "serve",
+      "seedWorkRanking": {
+        "clock": "2026-12-15T12:00:00-08:00",
+        "tokens": [
+          {
+            "id": "tok-clear",
+            "secret": "qs-clear",
+            "leader": "mara",
+            "scopes": [
+              "read:mara",
+              "write:mara"
+            ],
+            "session": "claude:main-1"
+          }
+        ],
+        "goals": [
+          {
+            "id": "mara/G1",
+            "title": "Clear goal"
+          }
+        ],
+        "quests": [
+          {
+            "id": "mara/G1/QC1",
+            "title": "QC1",
+            "goal_id": "mara/G1",
+            "done_when": "qc1 done"
+          },
+          {
+            "id": "mara/G1/QC2",
+            "title": "QC2 imported",
+            "goal_id": "mara/G1",
+            "done_when": "qc2 done"
+          }
+        ],
+        "objectives": [
+          {
+            "id": "mara/clear-1",
+            "title": "clear member one",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QC1",
+            "updated_at": "2026-12-01T12:00:00-08:00"
+          },
+          {
+            "id": "mara/clear-2",
+            "title": "clear member two",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QC1",
+            "updated_at": "2026-12-01T12:00:00-08:00"
+          },
+          {
+            "id": "mara/imported-2",
+            "title": "imported member",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QC2",
+            "extra": {
+              "updated_at": "2026-12-01T12:00:00-08:00"
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-clear"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "quest_close[].id": [
+                "mara/G1/QC1",
+                "mara/G1/QC2"
+              ],
+              "quest_close[].reason": [
+                "stale",
+                "stale"
+              ],
+              "quest_close[].open_objective_ids": [
+                [
+                  "mara/clear-1",
+                  "mara/clear-2"
+                ],
+                [
+                  "mara/imported-2"
+                ]
+              ]
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/leaders/mara/objectives/mara/clear-1/update",
+            "token": "qs-clear",
+            "headers": {
+              "Idempotency-Key": "clear-upd-1",
+              "If-Match": "1"
+            },
+            "body": {
+              "updated_at": "2026-12-15T12:00:00-08:00"
+            }
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "id": "mara/clear-1",
+              "extra.updated_at": "2026-12-15T12:00:00-08:00"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/v1/leaders/mara/work",
+            "token": "qs-clear"
+          },
+          "expect": {
+            "status": 200,
+            "jsonPick": {
+              "quest_close[].id": [
+                "mara/G1/QC2"
+              ],
+              "quest_close[].reason": [
+                "stale"
+              ],
+              "quest_close[].open_objective_ids": [
+                [
+                  "mara/imported-2"
+                ]
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }

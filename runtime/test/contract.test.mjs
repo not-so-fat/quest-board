@@ -79,9 +79,9 @@ function seedWorkRanking(repo, spec) {
 test('1 registry enumerates every OpenAPI operation and rejects duplicates', () => {
   const registry = new HandlerRegistry(doc);
   const ids = registry.operationIds();
-  assert.equal(ids.length, 52);
+  assert.equal(ids.length, 53);
   assert.equal(new Set(ids).size, ids.length, 'operationIds must be unique in the document');
-  for (const required of ['listGoals', 'createObjective', 'getBoard', 'submitResult', 'tickRoutines', 'fireRoutine']) {
+  for (const required of ['listGoals', 'createObjective', 'getBoard', 'submitResult', 'tickRoutines', 'fireRoutine', 'gradeInterruptedAttempt']) {
     assert.ok(ids.includes(required), required);
   }
   // Duplicate registration is rejected.
@@ -481,10 +481,13 @@ test('13 serve projections: quest_close rows, board evidence/done/unlinked, cont
     id: 'gr-1', objective_id: 'mara/O1', leader: 'mara',
     kind: 'grade', body: 'pass', at: '2026-01-15T12:00:00-08:00',
   });
-  // Stale open objective -> stale quest_close row for Q2; an empty
-  // active quest -> no_open row.
+  // Stale open objective (last updated 2026-01-01, NOT-1665: the
+  // overdue check_by alone no longer flags staleness) -> stale
+  // quest_close row for Q2; an empty active quest -> no_open row.
   const o2 = repo.getObjective('mara/O2');
-  repo.upsertObjective({ ...o2, check_by: '2026-01-10' });
+  repo.upsertObjective({
+    ...o2, check_by: '2026-01-10', updated_at: '2026-01-01T12:00:00-08:00',
+  });
   const q3 = repo.getQuest('mara/G1/Q2');
   repo.upsertQuest({
     ...q3, id: 'mara/G1/Q3', title: 'Empty quest', done_when: 'nothing left',

@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ApiError } from './errors.mjs';
+import { ptDateOfTimestamp } from './clock.mjs';
 import { releaseRunClaims } from './attempt.mjs';
 import { ledgerMatchesObjective, sessionLabelOf } from './session-label.mjs';
 import { SchemaValidator, pyRepr } from './validation.mjs';
@@ -34,6 +35,12 @@ const RESULT_VALIDATOR = new SchemaValidator(RESULT_SCHEMA);
 
 export const TERMINAL_RUN_STATES = new Set(['complete', 'failed', 'uncertain', 'lost']);
 const ATTEMPT_STATES = new Set(['pending', 'accepted', 'uncertain', 'failed', 'complete']);
+// Attempts that may be graded after interruption (NOT-1678): the run
+// was accepted (or later settled uncertain/failed/complete, the
+// run-end mapping for a lost run) but produced no successful result
+// for the supervisor to record. A pending attempt never launched, so
+// there is nothing to grade.
+const INTERRUPTED_ATTEMPT_STATES = new Set(['accepted', 'uncertain', 'failed', 'complete']);
 export const OUTCOME_TO_STATUS = Object.freeze({
   done: 'done', partial: 'review', blocked: 'review', failed: 'review',
 });
@@ -495,7 +502,36 @@ export function gradeDoneCheck(repo, obj, result, probes, source) {
   return { state: 'invalid', tier, detail: `unknown done tier ${pyRepr(tier)}`, source };
 }
 
-// ---------- quest_close rows for GET /work (R36) ----------
+// ---------- quest_close rows for GET /work (R36, NOT-1665) ----------
+
+// A quest is stale when every non-held open member was last updated
+// at least this many PT calendar days ago. Held (status 'hold')
+// members neither contribute nor block: they are excluded from the
+// age check entirely. The signal reads only the stored updated_at
+// (top-level, or extra.updated_at for imported rows whose source
+// date arrived through that field and was preserved in extra); an
+// unknown or unparseable update suppresses stale, as does a fresh
+// (< 7 days) one. check_by plays no part: a due check is not
+// inactivity, and a future/absent check_by does not hide inactivity.
+export const STALE_MIN_AGE_DAYS = 7;
+
+export function objectiveLastUpdatedPTDate(obj) {
+  const dates = [
+    ptDateOfTimestamp(obj?.updated_at),
+    ptDateOfTimestamp(obj?.extra?.updated_at),
+  ].filter((d) => d != null);
+  if (!dates.length) return null;
+  return dates.reduce((a, b) => (b > a ? b : a));
+}
+
+export function isStaleByUpdatedAt(obj, today) {
+  const todayDate = ptDateOfTimestamp(today);
+  const updatedDate = objectiveLastUpdatedPTDate(obj);
+  if (!todayDate || !updatedDate) return false;
+  const days = (Date.parse(`${todayDate}T00:00:00Z`)
+    - Date.parse(`${updatedDate}T00:00:00Z`)) / 86400000;
+  return Number.isFinite(days) && days >= STALE_MIN_AGE_DAYS;
+}
 
 export function questCloseRows(repo, leader, today = '') {
   const rows = [];
@@ -505,9 +541,11 @@ export function questCloseRows(repo, leader, today = '') {
     if (!qid || qid === 'misc' || quest.state !== 'active') continue;
     const inQuest = objectives.filter((o) => o.quest === qid);
     const open = inQuest.filter((o) => !['done', 'canceled'].includes(o.status));
+    const nonHeld = open.filter((o) => o.status !== 'hold');
     let reason;
     if (!open.length) reason = 'no_open';
-    else if (open.every((o) => today && o.check_by && String(o.check_by) < String(today))) {
+    else if (nonHeld.length
+      && nonHeld.every((o) => isStaleByUpdatedAt(o, today))) {
       reason = 'stale';
     } else if (open.every((o) => o.status === 'review')) reason = 'verification';
     else continue;
@@ -630,6 +668,106 @@ export function createSettleHandlers(repo, clock) {
       releaseRunClaims(repo, { objectiveId: obj.id, run });
       appendEvent('objective.run_end', obj.leader ?? null, obj.id, { run, state });
       return [200, clean(saved), {}];
+    });
+  }
+
+  // Grade one interrupted attempt against the objective's existing
+  // done check, without a successful run result (NOT-1678). Keyed by
+  // objective + attempt; reuses gradeDoneCheck (so Dealer-linked
+  // objectives are graded from merge evidence alone, never from
+  // probes or a result). A pass closes the objective done; any
+  // other grade lands in review with an explicit review reason.
+  // The grade is durable exactly once per attempt: replaying
+  // returns the stored grade (replayed) with no new evidence, no
+  // new attempt and no further status change. The latest-attempt
+  // check runs first, so a superseded attempt is refused 409
+  // not_latest_attempt — never a replay of its stored grade — and
+  // mutates nothing.
+  function gradeInterruptedAttempt(ctx) {
+    return repo.atomic(() => {
+      const obj = objectiveOr404(repo, ctx.params.id);
+      const leader = ctx.params.l ?? null;
+      if (leader && obj.leader !== leader) {
+        throw err(404, 'not_found', `objective ${obj.id} not found`, 'id');
+      }
+      const aid = ctx.params.aid ?? null;
+      const attempt = aid ? repo.getAttempt(aid) : null;
+      if (attempt == null || attempt.objective_id !== obj.id
+        || (leader && attempt.leader !== leader)) {
+        throw err(404, 'not_found', `attempt ${pyFmt(aid)} not found`, 'aid');
+      }
+      const attempts = repo.listAttempts(obj.id);
+      if (!attempts.length || attempts[attempts.length - 1].id !== aid) {
+        throw err(409, 'not_latest_attempt',
+          `attempt ${aid} is not the latest attempt of ${obj.id}`, 'aid');
+      }
+      const priorGrades = obj.extra?.interrupted_grades ?? {};
+      if (Object.hasOwn(priorGrades, aid)) {
+        const out = structuredClone(priorGrades[aid]);
+        out.replayed = true;
+        return [200, out, {}];
+      }
+      const state = attempt.state ?? null;
+      if (!INTERRUPTED_ATTEMPT_STATES.has(state)) {
+        throw err(422, 'validation_failed',
+          `attempt ${aid} is ${pyFmt(state)}; interrupted grading needs `
+          + 'an accepted, uncertain, failed or complete attempt', 'state');
+      }
+      if (['done', 'canceled'].includes(obj.status)) {
+        throw err(422, 'validation_failed', `objective is ${pyFmt(obj.status)}`, 'status');
+      }
+      const body = ctx.body ?? {};
+      const probes = body.probes ?? [];
+      const run = attempt.run ?? null;
+      const source = run ?? aid;
+      const [, storedResult] = storedResultObj(repo, run);
+      let result = storedResult;
+      if (result !== null && typeof result === 'object' && !Array.isArray(result)
+        && result.ledger != null && result.ledger !== obj.id) {
+        result = null; // another objective's result never passes this one
+      }
+      if (dealerIssueId(obj) !== null) {
+        result = null; // Dealer-linked: merge evidence alone (R51)
+      }
+      const grade = gradeDoneCheck(repo, obj, result, ctx.typedBody?.probes ?? probes, source);
+
+      const extraAtt = attempt.extra ?? {};
+      const capped = Boolean(extraAtt.capped || extraAtt.cap_reason);
+      const context = `interrupted attempt ${aid} (${state}${capped ? ', capped' : ''}): ${grade.detail}`;
+      const passed = grade.state === 'pass';
+      const outcome = passed ? 'done' : 'review';
+      const reviewReason = passed ? null : context;
+      const line = `${ptStamp()} interrupted done check ${grade.state} (${grade.tier}): `
+        + `attempt ${aid} source ${pyFmt(source)}: ${passed ? grade.detail : reviewReason}`;
+      const record = {
+        objective_id: obj.id, attempt_id: aid, run,
+        source, outcome, status: outcome,
+        grade: structuredClone(grade),
+        done_check_grade: structuredClone(grade),
+        review_reason: reviewReason, evidence: line,
+        graded_at: clock.nowIso(), replayed: false,
+      };
+
+      const rec = structuredClone(obj);
+      const newExtra = structuredClone(rec.extra ?? {});
+      const grades = { ...(newExtra.interrupted_grades ?? {}) };
+      Object.defineProperty(grades, String(aid), {
+        value: structuredClone(record), enumerable: true, configurable: true, writable: true,
+      });
+      newExtra.interrupted_grades = grades;
+      newExtra.last_interrupted_grade = structuredClone(record);
+      rec.status = outcome;
+      rec.waiting_on = 'none';
+      rec.extra = newExtra;
+      repo.upsertObjective(rec);
+      const already = evidenceLines(repo, obj.id, 'evidence')
+        .some((l) => l.includes('interrupted done check ') && l.includes(`attempt ${aid}`));
+      if (!already) appendEvidence(repo, clock, obj, line);
+      if (run) releaseRunClaims(repo, { objectiveId: obj.id, run });
+      else releaseRunClaims(repo, { objectiveId: obj.id, run: null });
+      appendEvent('objective.interrupted_grade', obj.leader ?? null, obj.id,
+        { attempt_id: aid, outcome, grade_state: grade.state });
+      return [200, structuredClone(record), {}];
     });
   }
 
@@ -879,9 +1017,10 @@ export function createSettleHandlers(repo, clock) {
 
   return Object.freeze({
     submitResult, getRunResult, runEnd, recordObjective, closeQuest,
+    gradeInterruptedAttempt,
   });
 }
 
 export const SETTLE_OPERATIONS = Object.freeze([
-  'closeQuest', 'getRunResult', 'recordObjective', 'runEnd', 'submitResult',
+  'closeQuest', 'getRunResult', 'gradeInterruptedAttempt', 'recordObjective', 'runEnd', 'submitResult',
 ]);
