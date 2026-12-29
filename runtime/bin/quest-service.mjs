@@ -58,6 +58,25 @@ if (command !== 'serve' && command !== 'fake') {
   process.exit(2);
 }
 
+// Python argparse (type=float) rejects a nonnumeric
+// --routine-tick-interval with a usage error and exit 2 before
+// serving. Mirror that here: Number('nope') is NaN, which
+// startRoutineTicker would otherwise treat as a silently disabled
+// ticker while the service starts normally.
+let routineTickInterval = 0;
+if (flags['routine-tick-interval'] !== undefined) {
+  const raw = flags['routine-tick-interval'];
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  const seconds = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(text)
+    ? Number(text) : NaN;
+  if (!Number.isFinite(seconds)) {
+    process.stderr.write('usage: quest-service serve|fake [--host H] [--port N] [--db PATH] [--fixtures PATH] [--token-file PATH] [--routine-tick-interval SECONDS]\n');
+    process.stderr.write(`quest-service ${command}: error: argument --routine-tick-interval: invalid float value: ${JSON.stringify(String(raw))}\n`);
+    process.exit(2);
+  }
+  routineTickInterval = seconds;
+}
+
 const dbPath = command === 'serve' ? (flags.db ?? process.env.QUEST_SERVICE_DB) : null;
 let repo;
 try {
@@ -95,8 +114,7 @@ registry.assertComplete();
 // --routine-tick-interval ticks every leader's due routines on
 // that interval; 0/absent disables it and creates nothing.
 const routineTicker = command === 'serve'
-  ? startRoutineTicker(createRoutineHandlers(repo, clock),
-    Number(flags['routine-tick-interval'] ?? 0))
+  ? startRoutineTicker(createRoutineHandlers(repo, clock), routineTickInterval)
   : null;
 void routineTicker;
 const host = String(flags.host ?? '127.0.0.1');

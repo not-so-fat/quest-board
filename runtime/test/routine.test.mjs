@@ -11,7 +11,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -431,6 +431,33 @@ test('5 timezone boundaries, DST shift, missed-tick catch-up, before-creation an
       assert.equal(firedObjectives().length, 2);
     } finally { await svc.close(); }
   }
+
+  // (d) Spring-forward gap: daily 02:30 does not exist on
+  // 2026-03-08 in America/Los_Angeles (02:00 PST jumps to 03:00
+  // PDT). Python latest_due compares candidate and local in the
+  // same zone (wall time, tzinfo ignored), so at 10:00Z (03:00
+  // PDT) it selects March 8 02:30 fold=0 — 10:30Z — not March 7.
+  // Comparing the converted UTC candidate to now would miss today.
+  {
+    const { svc, clock, tick, firedObjectives, create } = await routineService({
+      iso: '2026-03-07T05:00:00-08:00',
+    });
+    try {
+      const made = await create(routineBody({ schedule: 'daily 02:30' }));
+      assert.equal(made.status, 201, JSON.stringify(made.body));
+      clock.set('2026-03-08T10:00:00+00:00'); // 03:00 PDT, after the gap
+      const body = await tick();
+      assert.equal(body.fired.length, 1, JSON.stringify(body));
+      assert.equal(body.fired[0].due_at, '2026-03-08T10:30:00+00:00');
+      assert.equal(body.fired[0].routine_firing_id,
+        'mara/morning-check@2026-03-08T10:30:00+00:00');
+      assert.equal(body.fired[0].objective_id,
+        'mara/routine-morning-check-20260308T103000Z');
+      assert.equal(firedObjectives().length, 1);
+      assert.deepEqual((await tick()).fired, []);
+      assert.equal(firedObjectives().length, 1);
+    } finally { await svc.close(); }
+  }
 });
 
 test('6 weekly and cron schedule forms fire only on their local weekdays', async () => {
@@ -654,6 +681,35 @@ test('8 tick interval hook: disabled creates none (endpoint still works); enable
   // the seeded due routine fires exactly once.
   const dir = mkdtempSync(join(tmpdir(), 'quest-routine-tick-'));
   try {
+    // A nonnumeric --routine-tick-interval is a usage error (exit
+    // 2, as Python argparse type=float), never a silently disabled
+    // ticker on a serving process — and it fails before serving.
+    {
+      const badDb = join(dir, 'bad-interval.db');
+      const badBin = resolve(RUNTIME_ROOT, 'bin/quest-service.mjs');
+      const badProc = spawn(process.execPath,
+        [badBin, 'serve', '--db', badDb, '--port', '0', '--routine-tick-interval', 'nope'],
+        { stdio: ['ignore', 'pipe', 'pipe'] });
+      let badStderr = '';
+      badProc.stderr.on('data', (d) => { badStderr += d; });
+      try {
+        const code = await new Promise((resolveExit, reject) => {
+          const timer = setTimeout(() => {
+            badProc.kill('SIGKILL');
+            reject(new Error(`invalid tick interval did not exit: ${badStderr}`));
+          }, 5000);
+          badProc.on('exit', (c) => { clearTimeout(timer); resolveExit(c); });
+        });
+        assert.equal(code, 2, badStderr);
+        assert.match(badStderr, /--routine-tick-interval/);
+        assert.match(badStderr, /invalid float value/);
+        assert.doesNotMatch(badStderr, /listening/);
+        assert.equal(existsSync(badDb), false);
+      } finally {
+        if (badProc.exitCode === null) badProc.kill('SIGKILL');
+      }
+    }
+
     const disabledDb = join(dir, 'disabled.db');
     seedDueRoutine(disabledDb);
     const off = await spawnServe(disabledDb, []);

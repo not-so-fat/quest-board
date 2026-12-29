@@ -255,16 +255,33 @@ export function parseSchedule(schedule) {
 }
 
 // Most recent due instant (UTC ms) at or before nowMs, in tz.
+// Selection mirrors Python latest_due: candidate and local are both
+// in `tz`, and Python compares aware datetimes sharing one tzinfo
+// by wall time (tzinfo ignored). Comparing the converted UTC
+// candidate instead changes gap/overlap behavior — e.g. daily
+// 02:30 on the 2026-03-08 spring-forward day in
+// America/Los_Angeles is nonexistent, fold=0 converts to 10:30Z,
+// yet at 10:00Z (03:00 PDT) Python selects March 8, not March 7.
+// The returned instant is still the candidate's UTC conversion
+// (fold=0), which keys the firing ledger downstream.
 export function latestDue(spec, tz, nowMs) {
   const local = zonedParts(nowMs, tz);
+  const localWall = [local.year, local.month, local.day,
+    local.hour, local.minute, local.second];
   for (let back = 0; back < 8; back += 1) {
     const d = new Date(Date.UTC(local.year, local.month - 1, local.day - back));
     const year = d.getUTCFullYear();
     const month = d.getUTCMonth() + 1;
     const day = d.getUTCDate();
     if (spec.weekdays == null || spec.weekdays.has(pythonWeekday(year, month, day))) {
-      const candidate = wallTimeToUtcMs(year, month, day, spec.hour, spec.minute, tz);
-      if (candidate <= nowMs) return candidate;
+      const wall = [year, month, day, spec.hour, spec.minute, 0];
+      let cmp = 0;
+      for (let i = 0; i < wall.length && cmp === 0; i += 1) {
+        cmp = Math.sign(wall[i] - localWall[i]);
+      }
+      if (cmp <= 0) {
+        return wallTimeToUtcMs(year, month, day, spec.hour, spec.minute, tz);
+      }
     }
   }
   return null;
