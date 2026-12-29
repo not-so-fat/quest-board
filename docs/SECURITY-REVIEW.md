@@ -32,7 +32,6 @@ tree being published, stop: do not publish that tree.
 Reviewed at `package.json` version `0.1.1` against the full
 repository history reachable from the reviewed commit:
 
-<<<<<<< HEAD
 reviewed-sha: 732cc686dd85404a5d8f313e96dc7d22029fbdec
 reviewed-commit-count: 97
 metadata-host-commits: 25
@@ -45,18 +44,6 @@ is the number of those 97 commits whose author or committer email
 domain is a local-network or tailnet hostname (category only; no
 address values are recorded). `message-host-commits` is the
 number of those 97 commits whose message carries a structural
-=======
-reviewed-sha: d408e1d192ab320f9ad8de6399c82e1285e7481b
-reviewed-commit-count: 94
-metadata-host-commits: 22
-message-host-commits: 12
-
-`reviewed-commit-count` is `git rev-list --count <reviewed-sha>`. `metadata-host-commits`
-is the number of those 94 commits whose author or committer email
-domain is a local-network or tailnet hostname (category only; no
-address values are recorded). `message-host-commits` is the
-number of those 94 commits whose message carries a structural
->>>>>>> origin/main
 pattern in a `Co-authored-by:` identity trailer (same category
 only rule). At the earlier main commit `b17c161`, the scan
 found 19 host-mail commits and 12 trailer commits across 80 commits.
@@ -66,21 +53,22 @@ part of this categorical exception: `messages_dirty` in the scan
 script scans trailer lines for credential patterns on every
 commit, so a credential-shaped co-author trailer fails the gate
 even though a host-like structural trailer is only counted.
-<<<<<<< HEAD
 The NOT-1653, NOT-1658 and NOT-1678 reviews include the latest
 mainline merge, CLI regression tests, routine scheduling tests
 and tests for stale quests and interrupted attempts. This review also covers chat labels and ledger matching. It
 also covers Quest lead routing (NOT-1689): the plain lead label,
-the effective-route fallback to main, and takeover history. The full history scan covers diff content, commit
+the effective-route fallback to main, and takeover history. Main
+previously recorded the merge of PR #37 (`d408e1d`, 94 commits, 22
+host-mail) as its reviewed SHA; this record supersedes that count
+with the descendant reviewed SHA above (97 commits, 25 host-mail),
+which includes the PR #37 merge plus the NOT-1689 lead-routing
+commits, and the through-HEAD counts still match it after merging
+main. The full history scan covers diff content, commit
 messages and metadata categories at the reviewed commit.
 Commits after the reviewed SHA are
 documentation-and-test-only corrections; more commits than the
 97 at the reviewed SHA are reachable from the final PR head, and
 `tests/security-review-scan.sh` scans that head's full diff
-=======
-The reviewed SHA is the merge of PR #37 on main.
-`tests/security-review-scan.sh` scans the full diff
->>>>>>> origin/main
 content, every commit message reachable from HEAD, and the
 author/committer mail-domain categories of every commit reachable
 from HEAD (requiring the host-mail count through HEAD to still
@@ -107,11 +95,7 @@ that commit.
   literals), personal home paths, vault-style paths, tailnet-range
   addresses, room identifiers and concrete tailnet hostnames.
 - Full Git history, diff content: the same greps over the
-<<<<<<< HEAD
   added/removed lines of `git log -p` for all 97 commits reachable
-=======
-  added/removed lines of `git log -p` for all 94 commits reachable
->>>>>>> origin/main
   from the reviewed SHA, plus the correction commits' diffs
   through the final head. No concrete tailnet-range address, room identifier,
   tailnet hostname, or personal home path appears in any file
@@ -126,11 +110,7 @@ that commit.
   credential, vault, or key-file path.
 - Full Git history, commit metadata: checked separately (below),
   because author/committer lines are not file content and never
-<<<<<<< HEAD
   reach the npm tarball. Twenty-five of the 97 commits at the reviewed
-=======
-  reach the npm tarball. Twenty-two of the 94 commits at the reviewed
->>>>>>> origin/main
   SHA carry a local-network or tailnet hostname as an email
   domain, and twelve carry a host-like mail domain in a
   `Co-authored-by:` trailer in the message body (identity
@@ -193,11 +173,7 @@ that commit.
 ### Commit metadata (history only, never in the tarball)
 
 - Commit author/committer email domains were scanned by category
-<<<<<<< HEAD
   for all 97 commits reachable from the reviewed SHA and through
-=======
-  for all 94 commits reachable from the reviewed SHA and through
->>>>>>> origin/main
   HEAD, author/committer names and full emails of commits after
   the reviewed SHA are pattern-scanned through HEAD, and
   `Co-authored-by:` identity trailers in commit messages are
@@ -340,7 +316,6 @@ that commit.
   validates and renders, default bind is loopback.
   CI additionally runs the same script on Ubuntu 24.04 and macOS.
 - Full-history diff-content and commit-message greps as described
-<<<<<<< HEAD
   under "Scope and method" (97 commits at the reviewed SHA, diff
   content, messages and metadata through HEAD), plus
   the commit-metadata category scans (25 of 97 with a local-network
@@ -349,16 +324,6 @@ that commit.
   co-author trailers: none).
 - `bash tests/security-review-scan.sh` — passed: re-derives the
   reviewed-sha count (97) and metadata categories from history,
-=======
-  under "Scope and method" (94 commits at the reviewed SHA, diff
-  content, messages and metadata through HEAD), plus
-  the commit-metadata category scans (22 of 94 with a local-network
-  or tailnet author/committer mail domain, and 12 of 94 with a
-  host-like co-author trailer; credential-shaped patterns in
-  co-author trailers: none).
-- `bash tests/security-review-scan.sh` — passed: re-derives the
-  reviewed-sha count (94) and metadata categories from history,
->>>>>>> origin/main
   re-scans diff content and commit messages through HEAD and
   metadata (domain categories, plus author/committer names and
   emails after the reviewed SHA) through HEAD, catches
@@ -384,11 +349,7 @@ that commit.
    through the existing release process, with fresh install and
    upgrade evidence on Ubuntu 24.04 and macOS.
 2. History hygiene: the file contents in this repository's history
-<<<<<<< HEAD
    are clean (scan above), but commit metadata on 25 of the 97
-=======
-   are clean (scan above), but commit metadata on 22 of the 94
->>>>>>> origin/main
    reviewed commits carries local-network or tailnet hostname
    author/committer mail domains, and 12 further reviewed commits
    carry a host-like mail domain in a co-author message trailer. Do not publish or mirror this Git history
