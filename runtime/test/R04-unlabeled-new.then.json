@@ -1,0 +1,34 @@
+{
+  "accepted": true,
+  "refusal": null,
+  "state_after": {
+    "attempts": [],
+    "objectives": {
+      "personal/orphan-new": {
+        "evidence": [],
+        "goal_id": "personal/G1",
+        "id": "orphan-new",
+        "keys": [],
+        "owner": "leader:personal",
+        "quest": "personal/G1/Q1",
+        "raised_in": null,
+        "reported": false,
+        "session": null,
+        "status": "active",
+        "title": "Callerless deliverable",
+        "waiting_on": "none"
+      }
+    }
+  },
+  "view": {
+    "stdout": [
+      "Ledger: orphan-new"
+    ]
+  },
+  "warnings": [
+    "created <tmp>/leaders/personal/ledger/orphan-new.md (quest personal/G1/Q1); record its run on this item",
+    "add a short `label:` (verb + object, about 8 words / 50 characters)",
+    "add done_tier: and done_check: (the cheapest honest pass/fail check; see ledger/README.md)",
+    "ledger-child: warning: orphan-new has no action_class (missing action_class never auto-starts); set action_class: internal only for unrestricted independent work, or the fitting protected class (which needs owner approval)"
+  ]
+}
