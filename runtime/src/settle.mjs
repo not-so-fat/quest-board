@@ -13,6 +13,7 @@
 
 import { readFileSync } from 'node:fs';
 import { ApiError } from './errors.mjs';
+import { ptDateOfTimestamp } from './clock.mjs';
 import { releaseRunClaims } from './attempt.mjs';
 import { SchemaValidator, pyRepr } from './validation.mjs';
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
@@ -487,7 +488,36 @@ export function gradeDoneCheck(repo, obj, result, probes, source) {
   return { state: 'invalid', tier, detail: `unknown done tier ${pyRepr(tier)}`, source };
 }
 
-// ---------- quest_close rows for GET /work (R36) ----------
+// ---------- quest_close rows for GET /work (R36, NOT-1665) ----------
+
+// A quest is stale when every non-held open member was last updated
+// at least this many PT calendar days ago. Held (status 'hold')
+// members neither contribute nor block: they are excluded from the
+// age check entirely. The signal reads only the stored updated_at
+// (top-level, or extra.updated_at for imported rows whose source
+// date arrived through that field and was preserved in extra); an
+// unknown or unparseable update suppresses stale, as does a fresh
+// (< 7 days) one. check_by plays no part: a due check is not
+// inactivity, and a future/absent check_by does not hide inactivity.
+export const STALE_MIN_AGE_DAYS = 7;
+
+export function objectiveLastUpdatedPTDate(obj) {
+  const dates = [
+    ptDateOfTimestamp(obj?.updated_at),
+    ptDateOfTimestamp(obj?.extra?.updated_at),
+  ].filter((d) => d != null);
+  if (!dates.length) return null;
+  return dates.reduce((a, b) => (b > a ? b : a));
+}
+
+export function isStaleByUpdatedAt(obj, today) {
+  const todayDate = ptDateOfTimestamp(today);
+  const updatedDate = objectiveLastUpdatedPTDate(obj);
+  if (!todayDate || !updatedDate) return false;
+  const days = (Date.parse(`${todayDate}T00:00:00Z`)
+    - Date.parse(`${updatedDate}T00:00:00Z`)) / 86400000;
+  return Number.isFinite(days) && days >= STALE_MIN_AGE_DAYS;
+}
 
 export function questCloseRows(repo, leader, today = '') {
   const rows = [];
@@ -497,9 +527,11 @@ export function questCloseRows(repo, leader, today = '') {
     if (!qid || qid === 'misc' || quest.state !== 'active') continue;
     const inQuest = objectives.filter((o) => o.quest === qid);
     const open = inQuest.filter((o) => !['done', 'canceled'].includes(o.status));
+    const nonHeld = open.filter((o) => o.status !== 'hold');
     let reason;
     if (!open.length) reason = 'no_open';
-    else if (open.every((o) => today && o.check_by && String(o.check_by) < String(today))) {
+    else if (nonHeld.length
+      && nonHeld.every((o) => isStaleByUpdatedAt(o, today))) {
       reason = 'stale';
     } else if (open.every((o) => o.status === 'review')) reason = 'verification';
     else continue;
