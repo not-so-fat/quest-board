@@ -3025,6 +3025,24 @@
             "goal_id": "mara/G1",
             "done_when": "q9 done",
             "state": "done"
+          },
+          {
+            "id": "mara/G1/QS10",
+            "title": "QS10 malformed update",
+            "goal_id": "mara/G1",
+            "done_when": "q10 done"
+          },
+          {
+            "id": "mara/G1/QS11",
+            "title": "QS11 malformed imported update",
+            "goal_id": "mara/G1",
+            "done_when": "q11 done"
+          },
+          {
+            "id": "mara/G1/QS12",
+            "title": "QS12 valid naive datetime",
+            "goal_id": "mara/G1",
+            "done_when": "q12 done"
           }
         ],
         "objectives": [
@@ -3105,6 +3123,31 @@
             "goal_id": "mara/G1",
             "quest": "mara/G1/QS9",
             "updated_at": "2026-11-01T12:00:00-08:00"
+          },
+          {
+            "id": "mara/malformed-10",
+            "title": "malformed update suppresses despite overdue check",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS10",
+            "check_by": "2026-12-01",
+            "updated_at": "2026-12-01-not-a-timestamp"
+          },
+          {
+            "id": "mara/malformed-11",
+            "title": "malformed imported update suppresses despite overdue check",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS11",
+            "check_by": "2026-12-01",
+            "extra": {
+              "updated_at": "2026-12-02T25:99:99"
+            }
+          },
+          {
+            "id": "mara/naive-12",
+            "title": "valid naive datetime is stale",
+            "goal_id": "mara/G1",
+            "quest": "mara/G1/QS12",
+            "updated_at": "2026-12-01T12:00:00"
           }
         ]
       },
@@ -3123,14 +3166,16 @@
                 "mara/G1/QS2",
                 "mara/G1/QS3",
                 "mara/G1/QS4",
-                "mara/G1/QS8"
+                "mara/G1/QS8",
+                "mara/G1/QS12"
               ],
               "quest_close[].reason": [
                 "stale",
                 "stale",
                 "stale",
                 "stale",
-                "no_open"
+                "no_open",
+                "stale"
               ],
               "quest_close[].open_objective_ids": [
                 [
@@ -3147,7 +3192,10 @@
                   "mara/stale-4",
                   "mara/held-4"
                 ],
-                []
+                [],
+                [
+                  "mara/naive-12"
+                ]
               ]
             }
           }
@@ -3166,14 +3214,16 @@
                 "mara/G1/QS2",
                 "mara/G1/QS3",
                 "mara/G1/QS4",
-                "mara/G1/QS8"
+                "mara/G1/QS8",
+                "mara/G1/QS12"
               ],
               "quest_close[].reason": [
                 "stale",
                 "stale",
                 "stale",
                 "stale",
-                "no_open"
+                "no_open",
+                "stale"
               ],
               "quest_close[].open_objective_ids": [
                 [
@@ -3190,7 +3240,10 @@
                   "mara/stale-4",
                   "mara/held-4"
                 ],
-                []
+                [],
+                [
+                  "mara/naive-12"
+                ]
               ]
             }
           }
