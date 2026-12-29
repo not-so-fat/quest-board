@@ -3,10 +3,11 @@ name: Quest Runtime (Node)
 # Separate from the root CI (NOT-1645 wrapper/publication untouched):
 # gates the Python-free runtime/ tree on Node 22 — the full
 # runtime/test suite (contract suites, parity replay over real
-# Node HTTP + node:sqlite, clean-tree bundle gate) plus the
-# Chromium board gate (two-leader 500-objective store, five cold
-# loads < 2000 ms, write visible on reload) against both the
-# serve and fake service targets.
+# Node HTTP + node:sqlite, clean-tree bundle gate), the tagged
+# clean-install gate (NOT-1670), plus the Chromium board gate
+# (two-leader 500-objective store, five cold loads < 2000 ms,
+# write visible on reload) against both the serve and fake
+# service targets.
 
 on:
   push:
@@ -15,12 +16,14 @@ on:
       - "runtime/**"
       - "tests/live-board.test.mjs"
       - "tests/parity/**"
+      - "tests/tagged-install.sh"
       - ".github/workflows/quest-runtime.yml"
   pull_request:
     paths:
       - "runtime/**"
       - "tests/live-board.test.mjs"
       - "tests/parity/**"
+      - "tests/tagged-install.sh"
       - ".github/workflows/quest-runtime.yml"
 
 permissions:
@@ -45,6 +48,20 @@ jobs:
           node --version
           npm --prefix runtime test
           node --test tests/live-board.test.mjs
+
+  tagged-install:
+    name: tagged-install
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Tagged clean-install gate (NOT-1670)
+        run: |
+          node --version
+          bash tests/tagged-install.sh
 
   browser-perf:
     name: browser-perf (${{ matrix.target }})
