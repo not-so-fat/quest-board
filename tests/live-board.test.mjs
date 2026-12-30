@@ -1716,6 +1716,10 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
         };
         await cdp.send("Page.navigate", { url: `${base}/routines?leader=mara` });
         await waitFor2(`!!document.getElementById('tack-routine-composer')`, "routines composer present");
+        // The composer markup is server-rendered; wait for the
+        // client script too, or the Preview click below can race
+        // ahead of the listener registration.
+        await waitFor2(`document.readyState === 'complete' && !!document.getElementById('tack-routine-preview-btn')`, "routines client script loaded");
         const countBefore = (await listUpstream(LEADER, SECRET)).length;
         // Open the composer (secondary choice invoked), describe a
         // routine, and preview it.
