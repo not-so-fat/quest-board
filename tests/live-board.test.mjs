@@ -1384,6 +1384,7 @@ test("live board: CLI configured grants (--leader repeated + --leader-token) rea
   child.kill("SIGTERM");
 });
 
+<<<<<<< HEAD
 // NOT-1783: tack.board.v1 — goals and running work first on Board.
 // Board order is Needs-you strip -> goal cards (quest progress and
 // state pips) -> Misc below the goals, with Running, Stuck and
@@ -1497,6 +1498,24 @@ function boardFirstState({ maraRunningSignal = "running", jinRoutine = false } =
 
 test("live board: tack.board.v1 goals and running work first; filter counts/rail/empty state follow; running turns stuck once", { timeout: 90000 }, async () => {
   assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+=======
+// NOT-1787: tack.routine.v1 — preview and manage installed routines
+// through the live Node board. Preview writes nothing (no routines
+// write reaches the quest service). One routine of each trigger
+// kind (schedule, event, by hand) saves through the board's
+// server-side scoped grant and reads back after reload with its
+// next firing; pause/resume toggle the scheduled one; a duplicate
+// manual fire under one idempotency key yields exactly one firing;
+// a failed save answers definitive and (in the browser segment)
+// retains the draft for editing instead of losing it.
+test("live board: tack.routine.v1 preview writes nothing, one of each trigger saves, pause and single manual firing", { timeout: 90000 }, async (t) => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara", "routine:mara"] };
+  const JIN_RW = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin", "routine:jin"] };
+  let put = await httpJson("PUT", `${fakeUrl}/__fake/state`, { tokens: [MARA_RW, JIN_RW] });
+  assert.equal(put.status, 200, put.text);
+
+>>>>>>> origin/main
   const port = await freePort();
   const srv = createBoardServer({
     questUrl: fakeUrl,
@@ -1509,6 +1528,7 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
     host: "127.0.0.1", port,
   });
+<<<<<<< HEAD
   const sectionOf = (html, slot) => {
     const m = html.match(new RegExp(`<section[^>]*data-route-slot="${slot}"[^>]*>([\\s\\S]*?)</section>`));
     assert.ok(m, `rail/section ${slot} present`);
@@ -1705,11 +1725,425 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.ok(!partialRoutines.includes("No upcoming routines"), "partial failure is not dressed as a successful empty read");
     console.log("board-first routines-partial observed: jin routine visible + mara unavailable explicit, count Routines (1)");
 
+=======
+  const postBoard = async (path2, body, headers = {}) => {
+    const res = await fetch(`${base}${path2}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, headers: res.headers, body: parsed, text };
+  };
+  const listUpstream = async (leader, secret) => {
+    const r = await httpJson("GET", `${fakeUrl}/v1/leaders/${leader}/routines`, undefined, secret);
+    assert.equal(r.status, 200, r.text);
+    return r.body.items;
+  };
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+
+    // --- Page shape: contract, columns, groups, filters, closed
+    // secondary choices, Dealer first among opt-in procedures.
+    let r = await getPage(`${base}/routines?leader=mara`);
+    console.log(`routines page: status=${r.status} routineHeader=${r.headers.get("x-tack-routine")}`);
+    // Behaviour first: the Routines surface itself (the red-first
+    // failure on a pre-fix tree is the 404 here).
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-routine"), "tack.routine.v1");
+    assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1");
+    assert.ok(r.text.includes('<meta name="tack-routine" content="tack.routine.v1">'), "routine contract meta");
+    assert.ok(r.text.includes('data-route="routines"'), "routines route landmark");
+    for (const col of ["Routine", "Trigger", "Last result", "Files under", "On"]) {
+      assert.ok(r.text.includes(`<th scope="col">${col}</th>`), `column ${col} present`);
+      assert.ok(r.text.includes(`data-label="${col}"`), `stacked label ${col}`);
+    }
+    // One grouped section per trigger kind, in flow order.
+    const gSched = r.text.indexOf('data-trigger-group="schedule"');
+    const gEvent = r.text.indexOf('data-trigger-group="event"');
+    const gManual = r.text.indexOf('data-trigger-group="manual"');
+    assert.ok(gSched >= 0 && gEvent > gSched && gManual > gEvent, "groups ordered schedule, event, by hand");
+    // Trigger filters preserve the leader scope.
+    assert.ok(/href="\/routines\?leader=mara(&amp;|&)trigger=all"/.test(r.text), "All filter preserves leader");
+    assert.ok(/href="\/routines\?leader=mara(&amp;|&)trigger=schedule"/.test(r.text), "Scheduled filter preserves leader");
+    assert.ok(/href="\/routines\?leader=mara(&amp;|&)trigger=event"/.test(r.text), "Events filter preserves leader");
+    assert.ok(/href="\/routines\?leader=mara(&amp;|&)trigger=manual"/.test(r.text), "By hand filter preserves leader");
+    // Secondary choices (composer, procedures) closed until invoked.
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "no details starts open");
+    assert.ok(r.text.includes('id="tack-routine-composer"'), "composer present but closed");
+    assert.ok(r.text.includes('id="tack-routine-procedures"'), "procedures present but closed");
+    // Dealer first among procedures, opt-in only.
+    const dealerAt = r.text.indexOf('data-procedure="dealer"');
+    const otherAt = Math.min(
+      ...["data-procedure=\"morning-check\"", "data-procedure=\"daily-check\""]
+        .map((s) => { const i = r.text.indexOf(s); return i < 0 ? Infinity : i; }),
+    );
+    assert.ok(dealerAt >= 0, "Dealer procedure listed");
+    assert.ok(dealerAt < otherAt, "Dealer is first among procedures");
+    assert.ok(r.text.slice(dealerAt, dealerAt + 600).includes("Optional"), "Dealer marked opt-in/optional");
+    // Board nav gains Routines and returns with scope preserved.
+    assert.ok(/href="\/routines\?[^"]*leader=mara/.test(r.text), "Routines nav link preserves scope");
+    assert.ok(/href="\/tack\?[^"]*leader=mara/.test(r.text), "Board return link preserves scope");
+    // Without --tack the surface stays unavailable (plain server).
+    const plainRoutines = await getPage(`${pageUrl}/routines`);
+    assert.equal(plainRoutines.status, 404, "without --tack /routines is unavailable");
+
+    // --- Preview writes nothing (all three kinds + a refusal).
+    const drafts = {
+      schedule: {
+        leader: LEADER, title: "Morning check", id: "morning-check",
+        trigger_kind: "schedule", frequency: "daily", time: "06:00",
+        weekday: "mon", cron: "0 6 * * 1,4", timezone: "America/Los_Angeles",
+        event_description: "",
+        instructions: "Run the morning check. Report what changed.",
+        files_under: "misc", enabled: true,
+      },
+      event: {
+        leader: LEADER, title: "Dealer queue watch", id: "dealer-queue-watch",
+        trigger_kind: "event", frequency: "daily", time: "06:00",
+        weekday: "mon", cron: "0 6 * * 1,4", timezone: "America/Los_Angeles",
+        event_description: "a Dealer pass lands",
+        instructions: "Work the Dealer queue in order. Record the result on its objective.",
+        files_under: "misc", enabled: true,
+      },
+      manual: {
+        leader: LEADER, title: "Tidy-up run", id: "tidy-up-run",
+        trigger_kind: "manual", frequency: "daily", time: "06:00",
+        weekday: "mon", cron: "0 6 * * 1,4", timezone: "America/Los_Angeles",
+        event_description: "",
+        instructions: "Tidy the fixture workspace. Summarise what moved.",
+        files_under: "misc", enabled: true,
+      },
+    };
+    const beforeIds = (await listUpstream(LEADER, SECRET)).map((x) => x.id);
+    assert.deepEqual(beforeIds, [], "no routines seeded upstream");
+    for (const [kind, draft] of Object.entries(drafts)) {
+      const preview = await postBoard("/routines/preview", draft);
+      console.log(`preview ${kind}: status=${preview.status} first=${preview.body?.preview?.firstFiring?.label}`);
+      assert.equal(preview.status, 200, preview.text);
+      assert.equal(preview.body.ok, true);
+      assert.equal(preview.body.preview.triggerKind, kind);
+      assert.ok(preview.body.preview.steps.length >= 2, `${kind}: steps split from the described work`);
+      assert.ok(preview.body.preview.firstFiring.label, `${kind}: first firing labelled`);
+    }
+    const schedPreview = (await postBoard("/routines/preview", drafts.schedule)).body.preview;
+    assert.equal(schedPreview.firstFiring.kind, "scheduled");
+    const dueMs = Date.parse(schedPreview.firstFiring.at);
+    assert.ok(dueMs > Date.now() - 60000 && dueMs <= Date.now() + 8 * 86400000, `scheduled first firing is the next occurrence (${schedPreview.firstFiring.at})`);
+    const wall = new Intl.DateTimeFormat("en-GB", { timeZone: "America/Los_Angeles", hour: "2-digit", minute: "2-digit", hour12: false })
+      .format(new Date(dueMs));
+    assert.equal(wall, "06:00", "first firing lands at the described local time");
+    // Off state: a scheduled routine saved off is skipped as paused
+    // by the local tick (routines.mjs), so its preview must not
+    // promise a dated automatic firing — it says none occurs until
+    // resumed and carries no firing instant.
+    const offPreviewRes = await postBoard("/routines/preview", { ...drafts.schedule, enabled: false });
+    console.log(`preview schedule-off: status=${offPreviewRes.status} first=${offPreviewRes.body?.preview?.firstFiring?.label} at=${offPreviewRes.body?.preview?.firstFiring?.at}`);
+    assert.equal(offPreviewRes.status, 200, offPreviewRes.text);
+    assert.equal(offPreviewRes.body.ok, true);
+    const offPreview = offPreviewRes.body.preview;
+    assert.equal(offPreview.enabled, false, "off draft previews as disabled");
+    assert.equal(offPreview.on, false, "off draft previews as off");
+    assert.equal(offPreview.firstFiring.kind, "paused", "off scheduled preview is paused, not scheduled");
+    assert.equal(offPreview.firstFiring.at, null, "off scheduled preview promises no firing instant");
+    assert.match(offPreview.firstFiring.label, /No automatic firing until resumed/, "off preview says no automatic firing occurs until resumed");
+    assert.doesNotMatch(offPreview.firstFiring.label, /First firing (Mon|Tue|Wed|Thu|Fri|Sat|Sun)/, "off preview names no dated first firing");
+    const badPreview = await postBoard("/routines/preview", { ...drafts.schedule, time: "24:00", instructions: " " });
+    assert.equal(badPreview.status, 422, badPreview.text);
+    assert.equal(badPreview.body.ok, false);
+    assert.equal(badPreview.body.definitive, true, "preview refusal is definitive and editable");
+    assert.ok(badPreview.body.errors.some((e) => e.field === "schedule"), "bad time refuses on the schedule field");
+    assert.ok(badPreview.body.errors.some((e) => e.field === "instructions"), "blank work refuses on instructions");
+    assert.deepEqual((await listUpstream(LEADER, SECRET)).map((x) => x.id), beforeIds, "preview persisted nothing upstream");
+    const recorded = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    const routinePosts = recorded.body.requests.filter((x) => x.method === "POST" && x.path.includes("/routines"));
+    assert.deepEqual(routinePosts, [], "no routines write reached the quest service during preview");
+
+    // --- Save one of each trigger through the board (server-side
+    // scoped grant; the token never reaches the page).
+    const saved = {};
+    for (const [kind, draft] of Object.entries(drafts)) {
+      const created = await postBoard("/routines", draft, { "Idempotency-Key": `routines-save-${kind}-1` });
+      console.log(`save ${kind}: status=${created.status} id=${created.body?.routine?.id} trigger=${created.body?.routine?.extra?.tack_trigger}`);
+      assert.equal(created.status, 201, created.text);
+      assert.equal(created.body.ok, true);
+      assert.equal(created.body.routine.id, draft.id);
+      assert.equal(created.body.routine.leader, LEADER);
+      saved[kind] = created.body.routine;
+    }
+    assert.equal(saved.schedule.schedule, "daily 06:00");
+    assert.equal(saved.schedule.enabled, true);
+    assert.equal(saved.event.extra.tack_trigger, "event");
+    assert.equal(saved.event.extra.event_description, "a Dealer pass lands");
+    assert.equal(saved.event.enabled, false, "event routines are not locally scheduled on");
+    assert.equal(saved.manual.extra.tack_trigger, "manual");
+    assert.equal(saved.manual.enabled, false, "by-hand routines are not locally scheduled on");
+    assert.ok(!JSON.stringify(saved).includes(SECRET), "no grant token in board responses");
+
+    // Duplicate submission of the same save replays, never doubles.
+    const dupSave = await postBoard("/routines", drafts.schedule, { "Idempotency-Key": "routines-save-schedule-1" });
+    assert.equal(dupSave.body.ok, true, dupSave.text);
+    assert.equal((await listUpstream(LEADER, SECRET)).length, 3, "duplicate save under one key created exactly one routine");
+
+    // --- Reload: grouped rows read back with next firing verified.
+    r = await getPage(`${base}/routines?leader=mara`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Morning check") && r.text.includes("Dealer queue watch") && r.text.includes("Tidy-up run"), "all three triggers read back after reload");
+    assert.ok(r.text.includes("daily 06:00") || /every day/i.test(r.text), "scheduled trigger describes its cadence");
+    assert.ok(/Next:/.test(r.text), "scheduled row shows its next firing after reload");
+    assert.ok(r.text.includes("a Dealer pass lands"), "event row shows its event");
+    assert.ok(r.text.includes("Never fired"), "last result explicit before any firing");
+    const schedAt = r.text.indexOf("Morning check");
+    const eventAt = r.text.indexOf("Dealer queue watch");
+    const manualAt = r.text.indexOf("Tidy-up run");
+    assert.ok(schedAt < eventAt && eventAt < manualAt, "reloaded rows stay grouped schedule, event, by hand");
+    assert.ok(/data-routine-id="morning-check"[^>]*data-version="\d+"/.test(r.text), "row actions carry the routine version for audited writes");
+
+    // Trigger filter keeps only its group (and its context).
+    r = await getPage(`${base}/routines?leader=mara&trigger=event`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Dealer queue watch"), "event filter keeps event rows");
+    assert.ok(!r.text.includes('data-routine-id="morning-check"'), "event filter hides scheduled rows");
+    assert.ok(/href="\/routines\?leader=mara(&amp;|&)trigger=event"/.test(r.text), "active filter link preserves context");
+
+    // --- Pause + resume the scheduled routine (audited, versioned).
+    const pause = await postBoard("/routines/morning-check/pause", { leader: LEADER, version: saved.schedule.version });
+    console.log(`pause: status=${pause.status} enabled=${pause.body?.routine?.enabled}`);
+    assert.equal(pause.status, 200, pause.text);
+    assert.equal(pause.body.routine.enabled, false);
+    r = await getPage(`${base}/routines?leader=mara`);
+    assert.ok(r.text.includes("Paused"), "paused state reads back on reload");
+    const resume = await postBoard("/routines/morning-check/resume", { leader: LEADER, version: pause.body.routine.version });
+    assert.equal(resume.status, 200, resume.text);
+    assert.equal(resume.body.routine.enabled, true);
+    r = await getPage(`${base}/routines?leader=mara`);
+    assert.ok(/Next:/.test(r.text), "resumed routine shows its next firing again");
+
+    // --- Manual fire: duplicate submission yields one firing.
+    const fire1 = await postBoard("/routines/tidy-up-run/fire", { leader: LEADER }, { "Idempotency-Key": "routines-fire-manual-1" });
+    console.log(`fire #1: status=${fire1.status} objective=${fire1.body?.objective?.id}`);
+    assert.equal(fire1.status, 201, fire1.text);
+    assert.equal(fire1.body.ok, true);
+    const fire2 = await postBoard("/routines/tidy-up-run/fire", { leader: LEADER }, { "Idempotency-Key": "routines-fire-manual-1" });
+    assert.equal(fire2.body.ok, true, fire2.text);
+    assert.equal(fire2.body.objective.id, fire1.body.objective.id, "duplicate fire replays the same firing");
+    const objectives = await httpJson("GET", `${fakeUrl}/v1/leaders/${LEADER}/objectives`, undefined, SECRET);
+    assert.equal(objectives.status, 200, objectives.text);
+    const fired = (objectives.body.items || []).filter((o) => o.routine_id === "tidy-up-run");
+    assert.equal(fired.length, 1, "exactly one firing objective exists after duplicate submission");
+    r = await getPage(`${base}/routines?leader=mara`);
+    assert.ok(r.text.includes("tidy-up-run-manual"), "last result names the firing objective after reload");
+
+    // --- Failed save: definitive refusal upstream, nothing stored.
+    const failed = await postBoard("/routines", {
+      ...drafts.schedule, id: "doomed-check", goal_id: `${LEADER}/G404`, quest: "misc",
+    }, { "Idempotency-Key": "routines-save-doomed-1" });
+    console.log(`failed save: status=${failed.status} definitive=${failed.body?.definitive} code=${failed.body?.code}`);
+    assert.equal(failed.body.ok, false);
+    assert.equal(failed.body.definitive, true, "upstream refusal is definitive: safe explicit retry, draft retained");
+    assert.ok(!(await listUpstream(LEADER, SECRET)).some((x) => x.id === "doomed-check"), "refused save persisted nothing");
+    // An unconfigured leader is refused without any upstream call
+    // or another scope's token.
+    const foreign = await postBoard("/routines", { ...drafts.manual, leader: "nobody", id: "foreign-check" }, { "Idempotency-Key": "routines-save-foreign-1" });
+    assert.equal(foreign.body.ok, false);
+    assert.equal(foreign.body.definitive, true);
+    assert.ok(!(await listUpstream(LEADER, SECRET)).some((x) => x.id === "foreign-check"), "foreign leader save stored nothing in mara scope");
+
+    // --- Partial data: jin's grant is revoked upstream (expired).
+    // State reload wipes routines, so recreate mara's scheduled
+    // one through the board first; the All view then shows mara
+    // readable beside an explicit unavailable jin section with
+    // no mara data in it, and restoring the grant recovers.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, { tokens: [MARA_RW, { ...JIN_RW, revoked: true }] });
+    assert.equal(put.status, 200, put.text);
+    const recreated = await postBoard("/routines", drafts.schedule, { "Idempotency-Key": "routines-save-schedule-partial-1" });
+    assert.equal(recreated.status, 201, recreated.text);
+    r = await getPage(`${base}/routines?leader=all`);
+    console.log(`routines partial: status=${r.status} unavailable=${/data-unavailable="true"/.test(r.text)}`);
+    assert.equal(r.status, 200, "one leader down degrades to a section, not a whole-page failure");
+    assert.ok(r.text.includes("Partial data:"), "partial data stated explicitly");
+    assert.ok(/data-leader="jin"[^>]*data-unavailable="true"/.test(r.text), "jin section marked unavailable");
+    assert.ok(r.text.includes("Morning check"), "healthy leader's routines still readable");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, { tokens: [MARA_RW, JIN_RW] });
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/routines?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(!/data-unavailable="true"/.test(r.text), "restored grant recovers on refresh");
+    // Recreate for the browser segment's starting point.
+    const restored = await postBoard("/routines", drafts.schedule, { "Idempotency-Key": "routines-save-schedule-restored-1" });
+    assert.equal(restored.status, 201, restored.text);
+    // Unconfigured leader: unavailable, never another scope's rows.
+    r = await getPage(`${base}/routines?leader=nobody`);
+    assert.equal(r.status, 200);
+    assert.ok(/data-leader="nobody"[^>]*data-unavailable="true"/.test(r.text), "unconfigured leader is unavailable");
+    assert.ok(!r.text.includes('data-routine-id="morning-check"'), "unavailable scope leaks no other leader's routines");
+
+    // Client contract: preview/save/fire wiring, draft retention on
+    // definitive refusal, no blind replay after an ambiguous one.
+    const js = await getPage(`${base}/assets/tack.js`);
+    assert.equal(js.status, 200);
+    assert.ok(js.text.includes("/routines/preview"), "composer previews server-side");
+    assert.ok(js.text.includes("tack-routine-save"), "composer save control wired");
+    assert.ok(js.text.includes("definitive"), "definitive verdict drives retry handling");
+    assert.ok(js.text.includes("tack-routine-action"), "row actions wired");
+    console.log("routines client: preview/save/action wiring present; draft kept on definitive refusal");
+
+    // --- Browser segment: preview writes nothing in the real UI,
+    // a refused save retains the typed draft, and the corrected
+    // save lands. Skips only when no browser binary exists.
+    const browser = findBrowserBinary();
+    if (!browser) {
+      t.skip("no Chrome/Chromium binary available; CI owns browser proof");
+    } else {
+      const debugPort = await freePort();
+      const profile = mkdtempSync(path.join(tmpdir(), "tack-routines-browser-"));
+      const chrome = spawn(browser, [
+        "--headless=new", "--disable-gpu", "--no-sandbox",
+        `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
+        `--user-data-dir=${profile}`, "about:blank",
+      ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+      children.push(chrome);
+      let cdp;
+      try {
+        let target = null;
+        const deadline = Date.now() + 20000;
+        while (Date.now() < deadline && !target) {
+          try {
+            const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+            if (res.ok) target = (await res.json()).find((x) => x.type === "page");
+          } catch { /* not up yet */ }
+          if (!target) await new Promise((res2) => setTimeout(res2, 250));
+        }
+        assert.ok(target, "browser did not expose a page target");
+        const ws = new WebSocket(target.webSocketDebuggerUrl);
+        await new Promise((resolve, reject) => {
+          ws.addEventListener("open", resolve, { once: true });
+          ws.addEventListener("error", reject, { once: true });
+        });
+        cdp = new Cdp(ws);
+        await cdp.send("Page.enable");
+        await cdp.send("Runtime.enable");
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
+        });
+        const evaluate = async (expression) => {
+          const out = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+          if (out.exceptionDetails) throw new Error(out.exceptionDetails.exception?.description || "evaluate failed");
+          return out.result.value;
+        };
+        const waitFor2 = async (expression, label, timeoutMs = 10000) => {
+          const end = Date.now() + timeoutMs;
+          let last;
+          while (Date.now() < end) {
+            last = await evaluate(expression);
+            if (last) return last;
+            await new Promise((res2) => setTimeout(res2, 150));
+          }
+          throw new Error(`timed out waiting for ${label}; last=${JSON.stringify(last)}`);
+        };
+        await cdp.send("Page.navigate", { url: `${base}/routines?leader=mara` });
+        await waitFor2(`!!document.getElementById('tack-routine-composer')`, "routines composer present");
+        // The composer markup is server-rendered; wait for the
+        // client script too, or the Preview click below can race
+        // ahead of the listener registration.
+        await waitFor2(`document.readyState === 'complete' && !!document.getElementById('tack-routine-preview-btn')`, "routines client script loaded");
+        const countBefore = (await listUpstream(LEADER, SECRET)).length;
+        // Open the composer (secondary choice invoked), describe a
+        // routine, and preview it.
+        await evaluate(`document.querySelector('#tack-routine-composer summary').click()`);
+        await evaluate(`(() => {
+          const f = document.getElementById('tack-routine-form');
+          const set = (name, v) => { const el = f.querySelector('[name="' + name + '"]'); el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); };
+          set('title', 'Browser check');
+          set('instructions', 'Check the browser routine. Report the result.');
+          set('time', '06:00');
+          f.querySelector('[name="trigger_kind"][value="schedule"]').checked = true;
+          f.querySelector('[name="trigger_kind"][value="schedule"]').dispatchEvent(new Event('change', { bubbles: true }));
+          document.getElementById('tack-routine-preview-btn').click();
+        })()`);
+        await waitFor2(`document.getElementById('tack-routine-preview').textContent.includes('First firing')`, "preview panel shows first firing");
+        console.log("routines browser: preview rendered from the real UI");
+        assert.equal((await listUpstream(LEADER, SECRET)).length, countBefore, "browser preview wrote nothing upstream");
+        // Off state in the real UI: unchecking "On when saved" and
+        // re-previewing must show no automatic firing (and no dated
+        // first firing), then re-checking restores the dated preview.
+        await evaluate(`(() => {
+          const el = document.querySelector('#tack-routine-form [name="enabled"]');
+          el.checked = false;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          document.getElementById('tack-routine-preview-btn').click();
+        })()`);
+        await waitFor2(`document.getElementById('tack-routine-preview').textContent.includes('No automatic firing until resumed')`, "off preview panel shows no automatic firing");
+        const offPanelText = await evaluate(`document.getElementById('tack-routine-preview').textContent`);
+        console.log(`routines browser off preview: ${offPanelText.replace(/\s+/g, " ").trim()}`);
+        assert.doesNotMatch(offPanelText, /First firing (Mon|Tue|Wed|Thu|Fri|Sat|Sun)/, "off browser preview names no dated first firing");
+        assert.equal((await listUpstream(LEADER, SECRET)).length, countBefore, "off browser preview wrote nothing upstream");
+        await evaluate(`(() => {
+          const el = document.querySelector('#tack-routine-form [name="enabled"]');
+          el.checked = true;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          document.getElementById('tack-routine-preview-btn').click();
+        })()`);
+        await waitFor2(`document.getElementById('tack-routine-preview').textContent.includes('First firing') && !document.getElementById('tack-routine-save').disabled`, "re-enabled preview shows first firing again");
+        // Force a definitive refusal: the id slugs from the title
+        // and collides with nothing yet — use a duplicate by first
+        // saving via HTTP under the same id, then saving in the UI.
+        await postBoard("/routines", { ...drafts.schedule, id: "browser-check", title: "Browser check" }, { "Idempotency-Key": "routines-save-browser-pre-1" });
+        await evaluate(`document.getElementById('tack-routine-save').click()`);
+        await waitFor2(`document.getElementById('tack-routine-status').textContent.includes('not saved')`, "definitive refusal shown in the UI");
+        const retained = await evaluate(`(() => {
+          const f = document.getElementById('tack-routine-form');
+          return {
+            title: f.querySelector('[name="title"]').value,
+            instructions: f.querySelector('[name="instructions"]').value,
+            open: document.getElementById('tack-routine-composer').open,
+          };
+        })()`);
+        console.log(`routines browser after refused save: ${JSON.stringify(retained)}`);
+        assert.equal(retained.title, "Browser check", "failed save retains the draft title");
+        assert.ok(retained.instructions.includes("browser routine"), "failed save retains the draft instructions");
+        assert.equal(retained.open, true, "composer stays open after a refused save");
+        // Correct the draft (new title re-slugs the id) and save.
+        await evaluate(`(() => {
+          const el = document.querySelector('#tack-routine-form [name="title"]');
+          el.value = 'Browser check saved';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          document.getElementById('tack-routine-preview-btn').click();
+        })()`);
+        await waitFor2(`document.getElementById('tack-routine-preview').textContent.includes('First firing') && !document.getElementById('tack-routine-save').disabled`, "re-preview enables save");
+        await evaluate(`document.getElementById('tack-routine-save').click()`);
+        await waitFor2(`document.body.innerText.includes('Browser check saved')`, "saved routine reads back after reload");
+        assert.ok((await listUpstream(LEADER, SECRET)).some((x) => x.id === "browser-check-saved"), "corrected draft saved upstream");
+        console.log("routines browser: refused save retained draft; corrected save landed and read back");
+        // Mobile width: no horizontal scrolling on the routines page.
+        await cdp.send("Emulation.setDeviceMetricsOverride", {
+          width: 390, height: 844, deviceScaleFactor: 1, mobile: true,
+        });
+        await new Promise((res2) => setTimeout(res2, 400));
+        const overflow = await evaluate(`({
+          innerWidth, doc: document.documentElement.scrollWidth, body: document.body.scrollWidth,
+        })`);
+        assert.ok(overflow.doc <= overflow.innerWidth && overflow.body <= overflow.innerWidth,
+          `mobile routines page has no horizontal scroll (${JSON.stringify(overflow)})`);
+        console.log(`routines browser mobile overflow check: ${JSON.stringify(overflow)}`);
+      } finally {
+        try { if (cdp) cdp.ws.close(); } catch { /* already gone */ }
+        chrome.kill("SIGTERM");
+      }
+    }
+>>>>>>> origin/main
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }
 });
 
+<<<<<<< HEAD
 // Repair: a 200 routines response without an array or an items
 // array is a malformed read — unavailable with retry on the real
 // Board page, never a fabricated "No upcoming routines" success;
@@ -1835,3 +2269,5 @@ test("live board: malformed routines response is unavailable, valid shapes still
   }
 });
 
+=======
+>>>>>>> origin/main
