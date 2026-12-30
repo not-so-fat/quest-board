@@ -787,3 +787,56 @@ test('12 quest close: open/no-done_when refusals, stored evidence keeps by, ques
     assert.ok(!work2.body.quest_close.some((r) => r.quest_id === 'mara/G1/Q1'));
   } finally { await h.svc.close(); }
 });
+
+test('13 settlement children take the recording chat as lead (NOT-1734): leftover + scratch stamped once on replay, parent stays main', async () => {
+  const h = await setup();
+  try {
+    const SIDE = 'orca:side';
+    const MAIN = 'claude:main-1';
+    // Main parent under mara/G1/Q1, a Quest carrying no lead at all.
+    h.repo.upsertObjective(objective('mara/O1', {
+      session: MAIN, raised_in: MAIN, lead: MAIN,
+    }));
+    h.repo.putSignal({
+      kind: 'session', key: MAIN, leader: 'mara',
+      body: { state: 'live', main: true }, observed_at: NOW, version: 1, extra: {},
+    });
+    h.repo.putSignal({
+      kind: 'session', key: SIDE, leader: 'mara',
+      body: { state: 'live' }, observed_at: NOW, version: 1, extra: {},
+    });
+    h.storeResult(agentResult({
+      leftovers: [{ title: 'Side follow-up leftover' }],
+    }));
+    // Record the stored result twice as the side chat: the replay must
+    // create nothing new and restamp nothing.
+    for (let i = 0; i < 2; i += 1) {
+      const res = await h.postObj('record', {
+        source: 'run-1', session: SIDE, scratch_flagged: ['tmp/scratch.txt'],
+      });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.equal(res.body.children.length, 2, 'one leftover + one scratch child planned');
+      assert.deepEqual(
+        res.body.created_children.sort(),
+        i === 0
+          ? ['mara/O1-cleanup-tmp-scratch-txt', 'mara/O1-side-follow-up-leftover']
+          : [],
+        i === 0 ? 'first record creates both children' : 'replay creates nothing',
+      );
+    }
+    const kids = h.children();
+    assert.equal(kids.length, 2, 'each settlement child exists exactly once after replay');
+    for (const kid of kids) {
+      assert.equal(kid.session, SIDE, `${kid.id} session is the recording chat`);
+      assert.equal(kid.raised_in, SIDE, `${kid.id} raised_in is the recording chat`);
+      assert.equal(kid.lead, SIDE, `${kid.id} lead is the recording chat`);
+      assert.equal(kid.parent, 'mara/O1');
+    }
+    assert.match(kids.find((k) => k.id.includes('cleanup')).title, /scratch leftover tmp\/scratch\.txt/);
+    // The recorded parent is never restamped to the recording chat.
+    const parent = h.repo.getObjective('mara/O1');
+    assert.equal(parent.session, MAIN, 'parent stays main');
+    assert.equal(parent.raised_in, MAIN, 'parent stays main');
+    assert.equal(parent.lead, MAIN, 'parent lead stays main');
+  } finally { await h.svc.close(); }
+});

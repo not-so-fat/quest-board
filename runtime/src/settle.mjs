@@ -321,10 +321,20 @@ function childRecord(parent, cid, title, session, form = 'leftover') {
   // label wins, else the legacy token session, else unlabeled) —
   // never the parent's chat or a default. raised_in is stamped once
   // here, from that same resolved label.
+  // NOT-1734: the same label is also the child's Objective `lead`.
+  // Routing decides on an Objective's live lead before any Quest
+  // hint (workLeadOf), so without it a follow-up recorded by a side
+  // chat under a main parent / lead-less Quest fell into the Quest's
+  // main fallback and the recording chat got other_session despite
+  // session === caller. An unlabeled record stamps lead null (no
+  // synthetic lead: Quest/main fallback is preserved), and a lead
+  // whose chat is later confirmed ended falls back through the
+  // existing routing exactly like any other Objective lead. The
+  // parent's own session/lead are never restamped here.
   const sess = session ?? null;
   return {
     id: cid, leader: parent.leader ?? null, title, label: null,
-    owner: `leader:${parent.leader}`, session: sess,
+    owner: `leader:${parent.leader}`, lead: sess, session: sess,
     raised_in: sess, status: 'active',
     waiting_on: 'none', check_by: null, goal_id: parent.goal_id ?? null,
     quest: parent.quest || 'misc', no_goal_reason: parent.no_goal_reason ?? null,
