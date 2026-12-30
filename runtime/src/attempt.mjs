@@ -24,10 +24,17 @@ import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
 export const ATTEMPT_TTL_SECONDS = 3600;
 export const FALLBACK_CLIENTS = Object.freeze(['codex', 'cursor', 'muse', 'claude']);
 export const ANY_CLIENT_ORDER = Object.freeze(['codex', 'claude']);
-const TERMINAL_RUN_STATES = new Set([
+// One shared terminal run-state set (NOT-1752), including 'lost':
+// Runner reports a lost run after heartbeat expiry, and admission
+// must recognize it without waiting for an older settlement signal.
+// work.mjs imports this same set object so the work view and claim
+// admission can never drift apart on what counts as ended.
+export const TERMINAL_RUN_STATES = new Set([
   'complete', 'completed', 'done', 'failed', 'failure',
-  'canceled', 'cancelled', 'ended', 'error',
+  'canceled', 'cancelled', 'ended', 'error', 'lost',
 ]);
+// Attempt states that resolve an attempt (and therefore end its run).
+export const RESOLVED_ATTEMPT_STATES = new Set(['complete', 'failed']);
 const LIVE_RUN_STATES = new Set([
   'running', 'live', 'pending', 'accepted', 'uncertain',
   'active', 'in-flight', 'inflight', 'queued', 'open',
@@ -258,11 +265,72 @@ export function unresolvedAttempts(ctx, objectiveId) {
   return out;
 }
 
+// Canonical attempt order (NOT-1752): by attempt number in the id
+// (`<objective>/A<n>`), never by storage/iteration order and never
+// lexicographically (A10 follows A9). Unnumbered ids fall back to
+// creation time, then id, so ordering stays total and deterministic.
+function attemptOrdinal(attempt) {
+  const m = /\/A(\d+)$/.exec(attempt?.id ?? '');
+  return m ? Number(m[1]) : null;
+}
+
+export function compareAttemptsCanonical(a, b) {
+  const ao = attemptOrdinal(a);
+  const bo = attemptOrdinal(b);
+  if (ao != null && bo != null && ao !== bo) return ao - bo;
+  if ((ao == null) !== (bo == null)) return ao == null ? 1 : -1;
+  const at = parseDt(a?.created_at ?? a?.updated_at)?.getTime();
+  const bt = parseDt(b?.created_at ?? b?.updated_at)?.getTime();
+  if (at != null && bt != null && at !== bt) return at - bt;
+  const ai = String(a?.id ?? '');
+  const bi = String(b?.id ?? '');
+  return ai < bi ? -1 : ai > bi ? 1 : 0;
+}
+
+export function sortAttemptsCanonical(attempts) {
+  return [...(attempts ?? [])].sort(compareAttemptsCanonical);
+}
+
+// Shared attempt-evidence check (NOT-1752) used by both admission
+// (runEnded below) and the work view (work.mjs WorkCtx.runEnded), so
+// the two paths agree on which runs have ended. A run has ended by
+// attempt evidence when, matching by objective AND run:
+// - an attempt on this objective that owns the run (directly, or via
+//   a claim for this objective naming the run and that attempt) is
+//   resolved (complete/failed), or
+// - a later attempt on this objective in canonical order is resolved,
+//   superseding the earlier run.
+// A resolved attempt on another objective, or for a different run,
+// has no effect. Runs with no owning attempt on the objective are
+// untouched here (last_run_end and signal checks still apply), and
+// unresolved-attempt safeguards are unaffected: an accepted earlier
+// attempt still blocks admission as unresolved even when its run is
+// superseded.
+export function runEndedByAttemptEvidence(ctx, objective, run) {
+  if (!run || !objective?.id) return false;
+  const attempts = sortAttemptsCanonical(ctx?.attemptsByObj?.get(objective.id) ?? []);
+  if (!attempts.length) return false;
+  const claims = ctx?.claims ?? [];
+  const ownerIndexes = [];
+  attempts.forEach((attempt, idx) => {
+    const owns = attempt.run === run
+      || claims.some((c) => c.objective_id === objective.id && c.run === run
+        && c.attempt_id === attempt.id);
+    if (owns) ownerIndexes.push(idx);
+  });
+  if (!ownerIndexes.length) return false;
+  if (ownerIndexes.some((i) => RESOLVED_ATTEMPT_STATES.has(attempts[i].state))) return true;
+  const lastOwner = Math.max(...ownerIndexes);
+  return attempts.slice(lastOwner + 1)
+    .some((a) => RESOLVED_ATTEMPT_STATES.has(a.state));
+}
+
 export function runEnded(ctx, run, objective = null) {
   if (!run) return false;
   if (objective) {
     const last = objective.extra?.last_run_end;
     if (last && typeof last === 'object' && last.run === run) return true;
+    if (runEndedByAttemptEvidence(ctx, objective, run)) return true;
   }
   const sig = ctx.runSignals.get(run);
   if (sig) return TERMINAL_RUN_STATES.has(signalState(sig));
