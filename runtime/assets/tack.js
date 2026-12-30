@@ -311,8 +311,11 @@
       });
       previewPanel.appendChild(steps);
       var firing = document.createElement('p');
-      firing.innerHTML = '<strong>First firing:</strong> ';
-      firing.appendChild(document.createTextNode((preview.firstFiring && preview.firstFiring.label) || ''));
+      var firingInfo = preview.firstFiring || {};
+      // A routine saved off has no automatic firing until resumed;
+      // do not head that line "First firing:".
+      firing.innerHTML = '<strong>' + (firingInfo.kind === 'paused' ? 'Firing: ' : 'First firing:') + '</strong> ';
+      firing.appendChild(document.createTextNode(firingInfo.label || ''));
       previewPanel.appendChild(firing);
       var files = document.createElement('p');
       files.innerHTML = '<strong>Files under:</strong> ';

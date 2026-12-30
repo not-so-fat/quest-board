@@ -1521,6 +1521,21 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
     const wall = new Intl.DateTimeFormat("en-GB", { timeZone: "America/Los_Angeles", hour: "2-digit", minute: "2-digit", hour12: false })
       .format(new Date(dueMs));
     assert.equal(wall, "06:00", "first firing lands at the described local time");
+    // Off state: a scheduled routine saved off is skipped as paused
+    // by the local tick (routines.mjs), so its preview must not
+    // promise a dated automatic firing — it says none occurs until
+    // resumed and carries no firing instant.
+    const offPreviewRes = await postBoard("/routines/preview", { ...drafts.schedule, enabled: false });
+    console.log(`preview schedule-off: status=${offPreviewRes.status} first=${offPreviewRes.body?.preview?.firstFiring?.label} at=${offPreviewRes.body?.preview?.firstFiring?.at}`);
+    assert.equal(offPreviewRes.status, 200, offPreviewRes.text);
+    assert.equal(offPreviewRes.body.ok, true);
+    const offPreview = offPreviewRes.body.preview;
+    assert.equal(offPreview.enabled, false, "off draft previews as disabled");
+    assert.equal(offPreview.on, false, "off draft previews as off");
+    assert.equal(offPreview.firstFiring.kind, "paused", "off scheduled preview is paused, not scheduled");
+    assert.equal(offPreview.firstFiring.at, null, "off scheduled preview promises no firing instant");
+    assert.match(offPreview.firstFiring.label, /No automatic firing until resumed/, "off preview says no automatic firing occurs until resumed");
+    assert.doesNotMatch(offPreview.firstFiring.label, /First firing (Mon|Tue|Wed|Thu|Fri|Sat|Sun)/, "off preview names no dated first firing");
     const badPreview = await postBoard("/routines/preview", { ...drafts.schedule, time: "24:00", instructions: " " });
     assert.equal(badPreview.status, 422, badPreview.text);
     assert.equal(badPreview.body.ok, false);
@@ -1737,6 +1752,29 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
         await waitFor2(`document.getElementById('tack-routine-preview').textContent.includes('First firing')`, "preview panel shows first firing");
         console.log("routines browser: preview rendered from the real UI");
         assert.equal((await listUpstream(LEADER, SECRET)).length, countBefore, "browser preview wrote nothing upstream");
+        // Off state in the real UI: unchecking "On when saved" and
+        // re-previewing must show no automatic firing (and no dated
+        // first firing), then re-checking restores the dated preview.
+        await evaluate(`(() => {
+          const el = document.querySelector('#tack-routine-form [name="enabled"]');
+          el.checked = false;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          document.getElementById('tack-routine-preview-btn').click();
+        })()`);
+        await waitFor2(`document.getElementById('tack-routine-preview').textContent.includes('No automatic firing until resumed')`, "off preview panel shows no automatic firing");
+        const offPanelText = await evaluate(`document.getElementById('tack-routine-preview').textContent`);
+        console.log(`routines browser off preview: ${offPanelText.replace(/\s+/g, " ").trim()}`);
+        assert.doesNotMatch(offPanelText, /First firing (Mon|Tue|Wed|Thu|Fri|Sat|Sun)/, "off browser preview names no dated first firing");
+        assert.equal((await listUpstream(LEADER, SECRET)).length, countBefore, "off browser preview wrote nothing upstream");
+        await evaluate(`(() => {
+          const el = document.querySelector('#tack-routine-form [name="enabled"]');
+          el.checked = true;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          document.getElementById('tack-routine-preview-btn').click();
+        })()`);
+        await waitFor2(`document.getElementById('tack-routine-preview').textContent.includes('First firing') && !document.getElementById('tack-routine-save').disabled`, "re-enabled preview shows first firing again");
         // Force a definitive refusal: the id slugs from the title
         // and collides with nothing yet — use a duplicate by first
         // saving via HTTP under the same id, then saving in the UI.

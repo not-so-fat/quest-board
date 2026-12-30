@@ -181,7 +181,10 @@ function composeSchedule(draft) {
 // input comes back as per-field errors so the draft stays
 // editable in the composer; a valid draft returns the trigger
 // interpretation, the steps read from the described work, and
-// the first firing. Event and by-hand routines have no local
+// the first firing. A scheduled draft saved off (enabled false)
+// is skipped as paused by the local tick, so its preview promises
+// no automatic firing until resumed and carries no firing
+// instant. Event and by-hand routines have no local
 // schedule: they are saved disabled with their trigger kind in
 // extra.tack_trigger, so the local tick never fires them and
 // only an explicit Run once (manual fire) creates an objective.
@@ -230,14 +233,25 @@ export function previewRoutineDraft(draft = {}, { grants = null, nowMs = Date.no
   let firstFiring;
   if (triggerKind === 'schedule') {
     triggerLabel = `${routineScheduleLabel(schedule)} (${timezone})`;
-    const due = nextRoutineDue(spec, timezone, nowMs);
-    const at = due == null ? null : new Date(due).toISOString();
-    firstFiring = {
-      kind: 'scheduled', at,
-      label: due == null
-        ? 'No upcoming firing time'
-        : `First firing ${routineDueLabel(due, timezone)}`,
-    };
+    if (!enabled) {
+      // Saved off, the tick skips this routine as paused, so no
+      // automatic firing occurs until it is resumed (resume
+      // re-stamps enabled_at, which can move the next due time).
+      // Promise no dated firing and carry no firing instant.
+      firstFiring = {
+        kind: 'paused', at: null,
+        label: 'No automatic firing until resumed',
+      };
+    } else {
+      const due = nextRoutineDue(spec, timezone, nowMs);
+      const at = due == null ? null : new Date(due).toISOString();
+      firstFiring = {
+        kind: 'scheduled', at,
+        label: due == null
+          ? 'No upcoming firing time'
+          : `First firing ${routineDueLabel(due, timezone)}`,
+      };
+    }
   } else if (triggerKind === 'event') {
     triggerLabel = `Event: ${eventDescription}`;
     firstFiring = {
