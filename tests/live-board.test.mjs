@@ -636,7 +636,27 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
     // which is the keyboard defect, recorded as such.
     await setViewport(390, 844);
     await cdp.send("Page.navigate", { url: `${tackUrl}/` });
-    await waitFor(`!!document.getElementById('tack-menu')`, "tack menu trigger present and keyboard-focusable at mobile width");
+    // Preflight with diagnostics: if the shell is absent the
+    // failure names the observed page (URL, title, body snippet)
+    // instead of a bare timeout, so a red run distinguishes
+    // "no shell served" from "menu present but keyboard/screen
+    // behaviour broken" — the assertions below (Space open,
+    // Escape focus return, resize, overflow) are only reached
+    // once this preflight passes, and a mutation of the keyboard
+    // handling in tack.js fails at those steps, not here.
+    try {
+      await waitFor(`!!document.getElementById('tack-menu')`, "tack menu trigger present and keyboard-focusable at mobile width");
+    } catch (err) {
+      let diag = null;
+      try {
+        diag = await evaluate(`(() => ({
+          href: location.href, title: document.title,
+          readyState: document.readyState,
+          body: (document.body && document.body.innerText || "").slice(0, 200),
+        }))()`);
+      } catch { /* page itself errored; diag stays null */ }
+      assert.fail(`tack shell absent at mobile width (preflight): ${err.message}; page=${JSON.stringify(diag)}`);
+    }
     await waitFor(`!!document.querySelector('.tack-shell')`, "tack shell at mobile width");
     let s = await shellState();
     console.log(`tack browser mobile initial: ${JSON.stringify(s)}`);
@@ -645,6 +665,8 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
     assertNoHScroll(s, "mobile initial");
 
     await evaluate(`document.getElementById('tack-menu').focus()`);
+    s = await shellState();
+    assert.equal(s.activeId, "tack-menu", "menu trigger is keyboard/focus reachable before Space is pressed");
     await key(" ", "Space", 32);
     s = await waitFor(`document.querySelector('.tack-shell').classList.contains('nav-open') && document.getElementById('tack-menu').getAttribute('aria-expanded') === 'true'`, "menu opened by Space key");
     s = await shellState();
@@ -725,6 +747,27 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
             responseHeaders: [{ name: "Content-Type", value: "application/json" }],
             body,
           });
+        } else if (answerMode === "missingverdict") {
+          // A parsable {ok:false} JSON error with NO definitive
+          // verdict at all (e.g. a proxy 502): an absent verdict
+          // does not establish that no write occurred, so tack.js
+          // must treat it as unconfirmed, never as a safe retry.
+          const body = Buffer.from(JSON.stringify({ ok: false, error: "bad gateway" })).toString("base64");
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId, responseCode: 502,
+            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+            body,
+          });
+        } else if (answerMode === "okfalse200") {
+          // Same absent verdict on an HTTP 200 {ok:false} body (an
+          // action command that answered 200 without confirming):
+          // still not proof the write did not happen.
+          const body = Buffer.from(JSON.stringify({ ok: false, error: "not confirmed" })).toString("base64");
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId, responseCode: 200,
+            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+            body,
+          });
         } else {
           await cdp.send("Fetch.continueRequest", { requestId });
         }
@@ -790,6 +833,30 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
     assert.equal(answerPosts.length, 1, "exactly one answer POST was attempted");
     assert.notEqual(a.buttonText, "Retry answer", "definitive:false never offers a blind retry");
     assert.equal(a.buttonType, "button", "structured ambiguity also lands on the check-status action");
+
+    // Missing verdict: a parsable {ok:false} error body with NO
+    // definitive field at all (502 proxy shape, and the HTTP 200
+    // {ok:false} shape) must also land in the no-replay path.
+    // Only an explicit definitive:true may offer a retry; an
+    // absent verdict does not prove the write did not happen.
+    const runMissingVerdictMode = async (mode, answer, label) => {
+      await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+      await waitFor(`!!document.querySelector('.tack-answer-form') && document.readyState === 'complete'`, `answer form after reload (${label})`);
+      await cdp.send("Fetch.enable", {
+        patterns: [{ urlPattern: "*actions/answer*", requestStage: "Request" }],
+      });
+      answerPosts.length = 0;
+      answerMode = mode;
+      await fillAndSubmit(answer);
+      await waitFor(`document.querySelector('.tack-answer-status').textContent.includes("Couldn't confirm")`, `unconfirmed after ${label}`);
+      const st = await answerState();
+      console.log(`tack browser ${label} answer: ${JSON.stringify(st)} posts=${answerPosts.length}`);
+      assert.equal(answerPosts.length, 1, "exactly one answer POST was attempted");
+      assert.notEqual(st.buttonText, "Retry answer", `${label}: absent definitive verdict never offers a blind retry`);
+      assert.equal(st.buttonType, "button", `${label}: lands on the check-status action`);
+    };
+    await runMissingVerdictMode("missingverdict", "Missing verdict fixture answer", "missing-verdict 502");
+    await runMissingVerdictMode("okfalse200", "Ok-false 200 fixture answer", "ok:false 200");
 
     // Definitive refusal: the server answered ok:false, so retry is
     // explicit — and it reuses the same idempotency key, which the
@@ -890,6 +957,25 @@ test("live board: action failures are structured JSON (definitive refusal retrie
     assert.ok(broken.body && typeof broken.body === "object", "ambiguous failure is parsable JSON with an explicit verdict");
     assert.equal(broken.body.ok, false);
     assert.equal(broken.body.definitive, false, "no JSON verdict: outcome stays unconfirmed, never a blind retry");
+
+    // Non-refusal JSON diagnostics must NOT be marked definitive:
+    // (a) exit 3 with diagnostic-shaped JSON after a possible
+    // commit, and (b) exit 1 with a JSON object that is not the
+    // documented {code,message,field} refusal verdict. Either
+    // would let a client replay a committed write if the server
+    // called it definitive.
+    for (const [fixture, label] of [
+      ["action-cmd-diagnostic.sh", "exit 3 with JSON diagnostic"],
+      ["action-cmd-badverdict.sh", "exit 1 with non-refusal JSON"],
+    ]) {
+      const diagUrl = await startWithAction(fixture);
+      const diag = await postAction(diagUrl, { answer: "fixture answer" });
+      console.log(`tack ${label} (real server): status=${diag.status} body=${diag.text.slice(0, 160)}`);
+      assert.equal(diag.status, 502, `${label}: structured 502`);
+      assert.ok(diag.body && typeof diag.body === "object", `${label}: parsable JSON`);
+      assert.equal(diag.body.ok, false, label);
+      assert.equal(diag.body.definitive, false, `${label}: outcome stays unconfirmed, never a blind retry`);
+    }
 
     // Header forwarding on the healthy --tack server too, and a
     // payload key is never overwritten by the header default.

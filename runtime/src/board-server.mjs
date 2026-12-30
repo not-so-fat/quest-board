@@ -446,15 +446,23 @@ export function createBoardServer({
         if (proc.code !== 0) {
           const detail = lastStderrLine(proc.stderr);
           const error = `action command exited ${proc.code}` + (detail ? `: ${detail}` : '');
-          // A JSON object on stdout at a non-zero exit is the real
-          // quest CLI's documented refusal verdict (exit 1: the
-          // service refused, nothing committed). Preserve it as
-          // `refusal` and mark definitive so clients may retry
-          // explicitly. No JSON verdict: outcome unknown.
+          // Only the documented refusal verdict is definitive:
+          // exit 1 with a JSON {code,message,...} object on stdout
+          // (the quest CLI's refusal shape — the service refused,
+          // nothing committed). Preserve it as `refusal` and mark
+          // definitive so clients may retry explicitly. Any other
+          // exit code, or JSON that is not that verdict shape (a
+          // diagnostic printed after a possible commit), leaves
+          // the outcome unknown: definitive:false.
           let refusal = null;
           try {
             const parsed = JSON.parse(proc.stdout);
-            if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) refusal = parsed;
+            if (proc.code === 1
+              && parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+              && typeof parsed.code === 'string' && parsed.code
+              && typeof parsed.message === 'string' && parsed.message) {
+              refusal = parsed;
+            }
           } catch { /* no JSON verdict */ }
           if (refusal) sendActionError(502, error, true, { refusal });
           else sendActionError(502, error, false);

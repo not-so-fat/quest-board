@@ -8,8 +8,9 @@
 // it); a definitive refusal (the server answered with a
 // structured {ok:false, definitive:true} that the write did not
 // happen) re-enables an explicit retry reusing the same key; an
-// ambiguous failure (no response, an unparsable body, or a
-// structured {ok:false, definitive:false} — the write may
+// ambiguous failure (no response, an unparsable body, a
+// structured {ok:false, definitive:false}, or any error body
+// without an explicit definitive:true verdict — the write may
 // already have committed) never replays the answer: the control
 // becomes a read-only "Check status" reload so the owner sees
 // the server's readback first.
@@ -82,9 +83,13 @@
             // a retry can never replay this write.
             if (status) status.textContent = 'Sent';
             if (button) button.textContent = 'Sent';
-          } else if (!data || typeof data !== 'object' || data.definitive === false) {
-            // The server explicitly says the outcome is unknown
-            // (definitive:false): the write may have committed.
+          } else if (!data || typeof data !== 'object' || data.definitive !== true) {
+            // Not an explicit definitive verdict: either the
+            // server says the outcome is unknown
+            // (definitive:false), or the error body carries no
+            // verdict at all (a 502 JSON error, a 200 {ok:false},
+            // ...). An absent verdict does not establish that no
+            // write occurred — the write may have committed.
             // Same no-replay handling as a lost response.
             unconfirmed();
           } else {
