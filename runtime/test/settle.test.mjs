@@ -1652,7 +1652,7 @@ test('20 NOT-1774 dealer UUID case variants are one pass; planned leftover id ca
     seedParent('mara/OX20D', 'run-x20d');
     h.repo.upsertObjective(objective('mara/OX20D-tracker', {
       title: 'Existing tracker', parent: 'mara/OX20D', status: 'active',
-      dealer_issue: UPPER0,
+      dealer_issue: QUEUE_UUIDS[1].toUpperCase(),
     }));
     h.storeResult({
       schema: 'agent-result/1', run: 'run-x20d', status: 'complete',
@@ -1660,15 +1660,15 @@ test('20 NOT-1774 dealer UUID case variants are one pass; planned leftover id ca
       ledger: 'mara/OX20D', outcome: 'done',
       leftovers: [{ title: 'Existing tracker', link: 'mara/OX20D-tracker' }],
       dealer_queue: {
-        queued: [QUEUE_UUIDS[0]],
-        assignments: [{ dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX20D-tracker' }],
+        queued: [QUEUE_UUIDS[1]],
+        assignments: [{ dealer_run: QUEUE_UUIDS[1], objective_id: 'mara/OX20D-tracker' }],
       },
     });
     const resD = await h.postObj('record', { source: 'run-x20d' }, { oid: 'mara/OX20D' });
     assert.equal(resD.status, 200, JSON.stringify(resD.body));
     assert.equal(resD.body.status, 'done', 'same UUID in another case is the same pass');
     const trackerD = h.repo.getObjective('mara/OX20D-tracker');
-    assert.equal(trackerD.dealer_issue.toLowerCase(), QUEUE_UUIDS[0], 'tracker carries the pass');
+    assert.equal(trackerD.dealer_issue.toLowerCase(), QUEUE_UUIDS[1], 'tracker carries the pass');
     assert.equal(trackerD.status, 'waiting', 'tracker is the open waiting tracker');
     // --- (b) planned leftover id colliding with an unrelated existing
     //     objective (same leader/title, different parent) refuses ---

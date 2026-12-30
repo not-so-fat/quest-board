@@ -126,6 +126,14 @@ export function extractRefs(text) {
   return [...String(text ?? '').matchAll(REF_RE)].map((m) => m[1]);
 }
 
+// Dealer run UUIDs (NOT-1774 queue assignments): hex in either
+// case. Defined here because dealerIssueId below must recognize a
+// full UUID before the generic ticket-ref extraction.
+export const DEALER_RUN_UUID_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const DEALER_RUN_UUID_RE_G =
+  /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
+
 export function hasNamedLink(text, dealerIssue = null) {
   if (dealerIssue) return true;
   const t = String(text ?? '');
@@ -136,6 +144,10 @@ export function hasNamedLink(text, dealerIssue = null) {
 export function dealerIssueId(obj) {
   const raw = (obj ?? {}).dealer_issue;
   if (raw == null || raw === '') return null;
+  // A full Dealer run UUID is its own ref, in either case: the
+  // generic ref extraction would otherwise truncate an uppercase
+  // UUID at its first hex-letter/digit segment.
+  if (typeof raw === 'string' && DEALER_RUN_UUID_RE.test(raw.trim())) return raw.trim();
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     if (Object.keys(raw).length === 0) return null;
     for (const key of ['issue', 'id', 'key', 'ticket', 'ref', 'url', 'dealer_issue']) {
@@ -287,16 +299,19 @@ export function validateResultEntries(result) {
 // carrying the link, or a persisted assignment target still open
 // with the link); a link on an unrelated or closed objective
 // resolves nothing.
-export const DEALER_RUN_UUID_RE =
-  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-const DEALER_RUN_UUID_RE_G =
-  /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
+// (DEALER_RUN_UUID_RE/_G are defined beside dealerIssueId above.)
 // Explicit queue-report language: a queue word (queued / queue /
 // pending) and a Dealer word in the same report clause, in
 // either order. Bare UUIDs, Linear keys, or the word "Dealer"
 // alone never match.
 const DEALER_QUEUE_REPORT_RE =
   /\b(?:queued|queue|pending)\b[^\n.!?]{0,60}\bdealer\b|\bdealer\b[^\n.!?]{0,60}\b(?:queued|queue|pending)\b/i;
+
+// Dealer run UUIDs are case-insensitive identities: the schema
+// accepts upper- and lowercase hex, so every duplicate, queue
+// membership and existing-link comparison normalizes case (the
+// first reported spelling is the one kept in stored output).
+const normDealerRun = (value) => (typeof value === 'string' ? value.toLowerCase() : value);
 
 // Dealer run UUIDs reported by a summary-only queue report: only
 // the UUIDs inside the sentence carrying the queue-report language
@@ -326,11 +341,24 @@ export function summaryDealerQueueOf(result) {
     if (s > start && s <= match.index) start = s;
   }
   const rest = summary.slice(match.index);
-  const endRel = rest.search(/[.!?](?:\s|$)/);
+  // The report window ends at the first sentence punctuation OR
+  // newline, whichever comes first: a UUID on the next line is in
+  // another sentence however that sentence later ends.
+  const punctRel = rest.search(/[.!?](?:\s|$)/);
+  const newlineRel = rest.indexOf('\n');
+  let endRel = punctRel;
+  if (newlineRel >= 0 && (endRel < 0 || newlineRel < endRel)) endRel = newlineRel;
   const end = endRel >= 0 ? match.index + endRel : summary.length;
   const window = summary.slice(start, end);
-  const fromWindow = [...window.matchAll(DEALER_RUN_UUID_RE_G)].map((m) => m[0]);
-  return [...new Set(fromWindow)];
+  const seenRuns = new Set();
+  const fromWindow = [];
+  for (const m of window.matchAll(DEALER_RUN_UUID_RE_G)) {
+    const key = normDealerRun(m[0]);
+    if (seenRuns.has(key)) continue;
+    seenRuns.add(key);
+    fromWindow.push(m[0]);
+  }
+  return fromWindow;
 }
 
 function isPlainRecord(value) {
@@ -361,12 +389,12 @@ export function validateDealerQueue(result) {
             `dealer_queue.queued entry ${i} must be a Dealer run UUID`]);
           return;
         }
-        if (seen.has(run)) {
+        if (seen.has(normDealerRun(run))) {
           errors.push([`/dealer_queue/queued/${i}`,
             `dealer_queue.queued entry ${i} duplicates Dealer run ${run}`]);
           return;
         }
-        seen.add(run);
+        seen.add(normDealerRun(run));
         queued.push(run);
       });
     }
@@ -377,7 +405,7 @@ export function validateDealerQueue(result) {
     } else {
       const seenRuns = new Set();
       const seenObjectives = new Set();
-      const queuedSet = new Set(queued);
+      const queuedSet = new Set(queued.map(normDealerRun));
       queue.assignments.forEach((entry, i) => {
         if (!isPlainRecord(entry)) {
           errors.push([`/dealer_queue/assignments/${i}`,
@@ -395,12 +423,12 @@ export function validateDealerQueue(result) {
           errors.push([`/dealer_queue/assignments/${i}/dealer_run`,
             `dealer_queue.assignments entry ${i} dealer_run must be a Dealer run UUID`]);
         } else {
-          if (seenRuns.has(run)) {
+          if (seenRuns.has(normDealerRun(run))) {
             errors.push([`/dealer_queue/assignments/${i}/dealer_run`,
               `dealer_queue.assignments entry ${i} duplicates Dealer run ${run}`]);
           }
-          seenRuns.add(run);
-          if (queue.queued != null && Array.isArray(queue.queued) && !queuedSet.has(run)) {
+          seenRuns.add(normDealerRun(run));
+          if (queue.queued != null && Array.isArray(queue.queued) && !queuedSet.has(normDealerRun(run))) {
             errors.push([`/dealer_queue/assignments/${i}/dealer_run`,
               `dealer_queue.assignments entry ${i} Dealer run ${run} is not in the reported queued list`]);
           }
@@ -433,15 +461,22 @@ export function dealerQueueOf(result) {
   if (!isPlainRecord(result)) return empty;
   const queue = isPlainRecord(result.dealer_queue) ? result.dealer_queue : {};
   const queued = Array.isArray(queue.queued) ? [...queue.queued] : [];
+  const queuedKeys = new Set(queued.map(normDealerRun));
   for (const run of summaryDealerQueueOf(result)) {
-    if (!queued.includes(run)) queued.push(run);
+    if (!queuedKeys.has(normDealerRun(run))) {
+      queued.push(run);
+      queuedKeys.add(normDealerRun(run));
+    }
   }
   const assignments = (Array.isArray(queue.assignments) ? queue.assignments : [])
     .filter((a) => isPlainRecord(a)
       && typeof a.dealer_run === 'string' && typeof a.objective_id === 'string')
     .map((a) => ({ dealer_run: a.dealer_run, objective_id: a.objective_id }));
   for (const a of assignments) {
-    if (!queued.includes(a.dealer_run)) queued.push(a.dealer_run);
+    if (!queuedKeys.has(normDealerRun(a.dealer_run))) {
+      queued.push(a.dealer_run);
+      queuedKeys.add(normDealerRun(a.dealer_run));
+    }
   }
   return { queued, assignments };
 }
@@ -592,6 +627,16 @@ function planChildren(repo, obj, result, scratchPaths, session) {
     if (existing != null && existing.title !== title) {
       throw err(409, 'key_conflict',
         `objective ${cid} already exists with a different title`, 'id');
+    }
+    // A planned leftover id must never silently adopt an existing
+    // objective that belongs to a different parent: settlement
+    // would treat it as an eligible planned target (e.g. for a
+    // dealer_queue assignment) though it is neither a child of the
+    // recorded parent nor a linked leftover. Only an existing
+    // child of this parent (a settlement replay) may be reused.
+    if (existing != null && existing.parent !== obj.id) {
+      throw err(409, 'key_conflict',
+        `objective ${cid} already exists but is not a child of ${obj.id}`, 'id');
     }
   }
   return plan;
@@ -1143,10 +1188,18 @@ export function createSettleHandlers(repo, clock) {
         : { queued: [], assignments: [] };
       const persistedDealerQueue = isPlainRecord(obj.extra?.dealer_queue)
         ? obj.extra.dealer_queue : null;
-      const dealerUuids = (values) => [...new Set(
-        (Array.isArray(values) ? values : [])
-          .filter((v) => typeof v === 'string' && DEALER_RUN_UUID_RE.test(v)),
-      )];
+      const dealerUuids = (values) => {
+        const seen = new Set();
+        const out = [];
+        for (const v of (Array.isArray(values) ? values : [])) {
+          if (typeof v !== 'string' || !DEALER_RUN_UUID_RE.test(v)) continue;
+          const key = normDealerRun(v);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(v);
+        }
+        return out;
+      };
       // Outstanding UUIDs persisted by an earlier settlement of
       // this parent, minus any now resolved to an open tracker for
       // THIS parent. A persisted UUID resolves only when an open
@@ -1200,7 +1253,7 @@ export function createSettleHandlers(repo, clock) {
         dealerQueue.assignments.forEach((assignment, i) => {
           const field = `/dealer_queue/assignments/${i}/objective_id`;
           const targetId = assignment.objective_id;
-          assignedRuns.add(assignment.dealer_run);
+          assignedRuns.add(normDealerRun(assignment.dealer_run));
           if (targetId === obj.id) {
             throw err(422, 'result_invalid',
               `dealer_queue.assignments entry ${i} must not name the recorded parent`, field);
@@ -1211,7 +1264,12 @@ export function createSettleHandlers(repo, clock) {
               `dealer_queue.assignments entry ${i} objective ${targetId} does not resolve `
               + 'to an existing objective or a planned leftover', field);
           }
-          const isPlannedLeftover = plannedIds.has(targetId);
+          // A planned id that already exists is eligible only when
+          // that objective is a child of the recorded parent (a
+          // planned leftover of THIS result or its replay) — never
+          // an unrelated objective that happens to share the id.
+          const isPlannedLeftover = plannedIds.has(targetId)
+            && (existing == null || existing.parent === obj.id);
           const isLinkedLeftover = linkedLeftoverIds.has(targetId);
           const isLinkedChild = existing != null && existing.parent === obj.id;
           if (!isPlannedLeftover && !isLinkedLeftover && !isLinkedChild) {
@@ -1230,24 +1288,31 @@ export function createSettleHandlers(repo, clock) {
                 + 'a queued Dealer run needs an open waiting objective', field);
             }
             const currentLink = dealerIssueId(existing);
-            if (currentLink && currentLink !== assignment.dealer_run) {
+            if (currentLink && normDealerRun(currentLink) !== normDealerRun(assignment.dealer_run)) {
               throw err(422, 'result_invalid',
                 `dealer_queue.assignments entry ${i} objective ${targetId} already carries `
                 + `dealer link ${currentLink}`, field);
             }
           }
           for (const other of repo.listObjectives()) {
-            if (other.id !== targetId && dealerIssueId(other) === assignment.dealer_run) {
+            if (other.id !== targetId
+              && normDealerRun(dealerIssueId(other)) === normDealerRun(assignment.dealer_run)) {
               throw err(422, 'result_invalid',
                 `Dealer run ${assignment.dealer_run} is already linked to objective ${other.id}`, field);
             }
           }
         });
-        dealerOutstanding = dealerQueue.queued.filter((run) => !assignedRuns.has(run));
+        dealerOutstanding = dealerQueue.queued.filter(
+          (run) => !assignedRuns.has(normDealerRun(run)),
+        );
         for (const run of persistedOutstanding) {
-          if (!assignedRuns.has(run) && !dealerOutstanding.includes(run)) {
+          const key = normDealerRun(run);
+          if (!assignedRuns.has(key)
+            && !dealerOutstanding.some((r) => normDealerRun(r) === key)) {
             dealerOutstanding.push(run);
-            if (!dealerQueue.queued.includes(run)) dealerQueue.queued.push(run);
+            if (!dealerQueue.queued.some((r) => normDealerRun(r) === key)) {
+              dealerQueue.queued.push(run);
+            }
           }
         }
       } else if (persistedOutstanding.length) {
@@ -1258,8 +1323,12 @@ export function createSettleHandlers(repo, clock) {
         // bindings were applied by the record that reported them.
         hasDealerQueue = true;
         const queued = dealerUuids(persistedDealerQueue.queued);
+        const queuedKeys = new Set(queued.map(normDealerRun));
         for (const run of persistedOutstanding) {
-          if (!queued.includes(run)) queued.push(run);
+          if (!queuedKeys.has(normDealerRun(run))) {
+            queued.push(run);
+            queuedKeys.add(normDealerRun(run));
+          }
         }
         dealerQueue = {
           queued,
@@ -1305,7 +1374,8 @@ export function createSettleHandlers(repo, clock) {
           rec.status = 'waiting';
           rec.waiting_on = 'other';
           if (!rec.check_by) rec.check_by = clock.todayIso();
-          if (target.dealer_issue !== rec.dealer_issue || target.status !== rec.status
+          if (normDealerRun(target.dealer_issue) !== normDealerRun(rec.dealer_issue)
+            || target.status !== rec.status
             || target.waiting_on !== rec.waiting_on || target.check_by !== rec.check_by) {
             repo.upsertObjective(rec);
           }
