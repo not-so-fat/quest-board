@@ -48,9 +48,11 @@
 # toolcache root setup-python hardcodes on macOS -- as an exact
 # path component is not a personal home path, so that exact token
 # is stripped before the structural grep. The strip requires a
-# path-component boundary after the username (a slash, end of
-# line, or a character that cannot continue a username), so a
-# different username merely sharing the runner prefix is not
+# real path/prose boundary after the username (a slash, end of
+# line, whitespace, or closing prose punctuation followed by
+# whitespace or end of line), so a different username merely
+# sharing the runner prefix -- by any continuation character,
+# alphanumeric or punctuation such as @, +, :, or . -- is not
 # stripped. Any other personal home path still matches, and the
 # self-test below proves both halves.
 set -uo pipefail
@@ -77,16 +79,33 @@ STRUCT_RE="$TAILNET_RE|$HUDDO_RE|$TSNET_RE|$HOME_RE"
 # Assembled by printf (like the self-test values below) so this file
 # carries no literal match for the token it strips.
 GENERIC_RUNNER_HOME="$(printf '/%s/%s' Users runner)"
+# The punctuation in the patterns below is the POSIX [[:punct:]]
+# class (an enumerated class containing "[:" would be parsed by
+# sed as a character-class opener). Punctuation is only a
+# terminator when followed by whitespace/end of line -- never
+# before a letter -- so a longer username continuing behind any
+# punctuation (@alice, .alice, :alice, +alice) is not stripped.
 strip_generic_runner_home() {
   # $1 = input file; stdout is the file with every occurrence of the
   # generic hosted-runner home token replaced by a neutral path.
-  # The token must end at a path-component boundary -- a following
-  # slash, the end of the line, or a character that cannot continue
-  # a username -- so a different username merely sharing the runner
-  # prefix keeps its personal-home shape and still matches below.
+  # The token is stripped only at a real path/prose boundary after
+  # the username: a following slash, end of line, whitespace, or
+  # one/two closing prose punctuation characters followed by
+  # whitespace or end of line (covering the colon in
+  # "mkdir: <token>: Permission denied", a sentence-final period,
+  # and quoted/parenthesised tokens). Any other following
+  # character -- alphanumeric, -, _, ., @, +, :, or anything else
+  # glued directly to the username -- means a longer, different
+  # username sharing the prefix, which keeps its personal-home
+  # shape and still matches below. An inverted allowlist (strip
+  # before any punctuation) masked exactly those cases.
   sed -e "s|$GENERIC_RUNNER_HOME/|/generic-runner-home/|g" \
       -e "s|$GENERIC_RUNNER_HOME\$|/generic-runner-home|g" \
-      -e "s|$GENERIC_RUNNER_HOME\([^-0-9A-Za-z_./]\)|/generic-runner-home\1|g" "$1"
+      -e "s|$GENERIC_RUNNER_HOME\([[:space:]]\)|/generic-runner-home\1|g" \
+      -e "s|$GENERIC_RUNNER_HOME\([[:punct:]]\{2\}[[:space:]]\)|/generic-runner-home\1|g" \
+      -e "s|$GENERIC_RUNNER_HOME\([[:punct:]][[:space:]]\)|/generic-runner-home\1|g" \
+      -e "s|$GENERIC_RUNNER_HOME\([[:punct:]]\{2\}\)\$|/generic-runner-home\1|g" \
+      -e "s|$GENERIC_RUNNER_HOME\([[:punct:]]\)\$|/generic-runner-home\1|g" "$1"
 }
 
 doc_field() {
@@ -428,6 +447,32 @@ tip_before_runner_prefix_home="$(git -C "$TIPREPO" rev-parse HEAD)"
 runner_prefix_home_msg="$(printf '/%s/%s%s/%s' Users runner Alice private)"
 git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_prefix_home_msg in prose"
 messages_dirty "$tip_before_runner_prefix_home..HEAD" "$TIPREPO"; tip_msg_runner_prefix_home_rc=$?
+# The boundary after the exact token must be a real prose/path
+# terminator (slash, end of line, whitespace, or closing prose
+# punctuation followed by whitespace/end of line -- the colon in
+# "mkdir: <token>: Permission denied" is such a terminator). A
+# username continuing past the prefix behind other punctuation
+# (@, +, :, .) is a different personal home and must be caught,
+# while the exact token closed by a colon-plus-space stays clean.
+tip_before_generic_colon_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $generic_home_msg: in prose"
+messages_dirty "$tip_before_generic_colon_home..HEAD" "$TIPREPO"; tip_msg_generic_colon_home_rc=$?
+tip_before_runner_at_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_at_home_msg="$(printf '/%s/%s%s/%s' Users runner @alice private)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_at_home_msg in prose"
+messages_dirty "$tip_before_runner_at_home..HEAD" "$TIPREPO"; tip_msg_runner_at_home_rc=$?
+tip_before_runner_dot_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_dot_home_msg="$(printf '/%s/%s.%s/%s' Users runner alice private)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_dot_home_msg in prose"
+messages_dirty "$tip_before_runner_dot_home..HEAD" "$TIPREPO"; tip_msg_runner_dot_home_rc=$?
+tip_before_runner_colon_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_colon_home_msg="$(printf '/%s/%s:%s/%s' Users runner alice private)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_colon_home_msg in prose"
+messages_dirty "$tip_before_runner_colon_home..HEAD" "$TIPREPO"; tip_msg_runner_colon_home_rc=$?
+tip_before_runner_plus_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_plus_home_msg="$(printf '/%s/%s+%s/%s' Users runner alice private)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_plus_home_msg in prose"
+messages_dirty "$tip_before_runner_plus_home..HEAD" "$TIPREPO"; tip_msg_runner_plus_home_rc=$?
 if [ "$tip_msg_clean_rc" -ne 1 ]; then
   fail "self-test: clean ancestor messages were flagged or unscannable (rc=$tip_msg_clean_rc)"
 elif [ "$tip_msg_head_rc" -ne 0 ]; then
@@ -454,8 +499,18 @@ elif [ "$tip_msg_personal_home_rc" -ne 0 ]; then
   fail "self-test: personal-home tip commit message was not caught (rc=$tip_msg_personal_home_rc)"
 elif [ "$tip_msg_runner_prefix_home_rc" -ne 0 ]; then
   fail "self-test: runner-prefix personal-home tip commit message was not caught (rc=$tip_msg_runner_prefix_home_rc)"
+elif [ "$tip_msg_generic_colon_home_rc" -ne 1 ]; then
+  fail "self-test: generic hosted-runner home closed by colon-plus-space was flagged or unscannable (rc=$tip_msg_generic_colon_home_rc)"
+elif [ "$tip_msg_runner_at_home_rc" -ne 0 ]; then
+  fail "self-test: runner-at personal-home tip commit message was not caught (rc=$tip_msg_runner_at_home_rc)"
+elif [ "$tip_msg_runner_dot_home_rc" -ne 0 ]; then
+  fail "self-test: runner-dot personal-home tip commit message was not caught (rc=$tip_msg_runner_dot_home_rc)"
+elif [ "$tip_msg_runner_colon_home_rc" -ne 0 ]; then
+  fail "self-test: runner-colon personal-home tip commit message was not caught (rc=$tip_msg_runner_colon_home_rc)"
+elif [ "$tip_msg_runner_plus_home_rc" -ne 0 ]; then
+  fail "self-test: runner-plus personal-home tip commit message was not caught (rc=$tip_msg_runner_plus_home_rc)"
 else
-  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, host co-author trailers are counted categorically, credential-shaped co-author trailers are caught, the generic hosted-runner home is exempt, and any other personal home (including a username sharing the runner prefix) still fails"
+  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, host co-author trailers are counted categorically, credential-shaped co-author trailers are caught, the generic hosted-runner home is exempt, and any other personal home (including a username sharing the runner prefix behind any continuation character) still fails"
 fi
 
 # Diff-content scan over the full history reachable from HEAD
