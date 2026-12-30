@@ -1,0 +1,100 @@
+# Objective status invariants (NOT-1768)
+
+Quest objective status — `waiting_on`, `ask`/`asked_at`, `check_by`,
+`depends_on`, `reported` — is stored once and never re-derived from
+evidence. Until NOT-1768 the work view, the asks view, the board and
+admission each applied their own status predicate, so one row could
+be an owner request on one surface and a repair on another.
+
+This document is the contract. The predicates live in exactly one
+place, `runtime/src/status-invariants.mjs`. Every reader calls it:
+the work view (`serveGetWork`), the asks view (`serveGetAsks`), the
+board snapshot (`serveGetBoard`, entries carry the review **codes**)
+and the board journal (`isAsk`), and admission evaluation
+(`attempt.mjs` dependency, due and owner-request checks). Reviews
+are computed on each read from the row plus the read snapshot
+(objectives, objective events, attempts, claims, stored results);
+nothing is stored, there is no timer, and reads never mutate a row.
+
+## Definitions
+
+- **Open**: status is neither `done` nor `canceled`.
+- **Concrete ask**: `ask` is a non-empty string.
+- **Owner request**: open, `waiting_on` is `owner`, a concrete ask,
+  and the ask is **not superseded**.
+- **Newer than the ask**: timestamps are compared when both sides
+  carry one; otherwise PT calendar dates are compared with a strict
+  later-than. The ask time is `asked_at`, falling back to
+  `extra.ask_updated`. Answers come from `answer` objective events
+  and stored answer lists; run results come from stored results
+  linked to the objective (by run, attempt, idempotency key, claim
+  run, or an explicit objective id on the result).
+- **Due**: `check_by` is today or earlier, Pacific Time.
+- **Broken dependency**: a reachable dependency (transitively) that
+  is canceled, missing (including a dependency on a stored row that
+  fails its schema and is reported under `diagnostics`), done
+  without evidence, or part of a cycle. A dependency that is simply
+  not done yet is **not** broken — dispatch still blocks on it, but
+  it produces no review.
+
+## Invariants
+
+| Code | Predicate (one objective + read snapshot) | Clears when | Shown on |
+|---|---|---|---|
+| `owner_wait_without_ask` | Open, `waiting_on` is `owner`, no concrete ask. Legacy stored rows land here; reads never rewrite them. | A concrete ask is recorded, or the row stops waiting on the owner. | Work view `status_reviews`; board entry codes. Never an owner request on asks/board. |
+| `ask_without_owner_wait` | Open, concrete ask, `waiting_on` is not `owner`. The stored ask is history, not a prompt. | `waiting_on` becomes `owner` (and the ask is not superseded), or the ask is cleared. | Work view `status_reviews`; board entry codes. Never an owner request. |
+| `ask_superseded` | Open owner ask, and something newer than the ask exists on the same objective: an answer, or a stored result of a linked run. | Asking again with a later `asked_at` (restores the owner request), or clearing the ask/wait. | Work view `status_reviews`; board entry codes. Absent from the asks view; journal does not mark it as an ask. |
+| `check_due` | `check_by` is today or earlier (PT) and `waiting_on` is `owner`, `other` or `run`; status is not `hold`, `done` or `canceled`. Independent of `reported`, blockers, in-flight runs and dispatch eligibility. | `check_by` moves to a future PT date (or the row stops waiting / is held, done or canceled). | Work view `status_reviews` only, scoped by the Quest-lead/main route rule below. |
+| `dependency_broken` | A reachable dependency is broken (see above). One review per broken dependency: `group` is the dependency id and `objective_ids` lists every dependent objective the caller can see; omitted when the caller can see none. | The dependency is repaired/replaced (done with evidence), or the `depends_on` edge is removed. | Work view `status_reviews`; board entry codes on each dependent. Dependents stay blocked and never become candidates. |
+
+## Surfaces
+
+- **Work view** (`GET /v1/leaders/{l}/work`): `status_reviews` is a
+  list of `{code, group, objective_ids, summary, fix}` in
+  deterministic order (invariant order above, then group, then
+  first objective id). `group` is the dependency id for
+  `dependency_broken` and the objective id otherwise. Reviews are
+  scoped with the existing route rule — the Quest lead if one is
+  live, else main (legacy session visibility otherwise). Existing
+  keys (`due_checks`, `blocked`, `candidates`, `groups`) keep their
+  current content; dispatch eligibility is unchanged.
+- **Asks view** (`GET /v1/leaders/{l}/asks`): an owner request is
+  exactly the definition above. Rows with
+  `owner_wait_without_ask` or `ask_superseded` never appear.
+- **Board** (`GET /v1/leaders/{l}/board`): objective entries gain an
+  optional `status_reviews` list of codes (absent when clean). The
+  journal page renders no new UI in this ticket, but its ask mark
+  already follows the shared owner-request predicate, including
+  snapshot-carried codes. Because the codes depend on today's PT
+  date, the board projection expires at the next PT midnight: the
+  cached projection is capped at that boundary and a revision ETag
+  issued on an earlier PT date revalidates in full instead of
+  answering 304, so a `check_by` becoming due at midnight appears
+  with no intervening write.
+- **Admission evaluation** (`attempt.mjs`): dependency reasons, the
+  due/tier shape and the owner-request verdict all come from the
+  same module; refusals and messages are unchanged.
+
+## Failure modes
+
+- An objective whose events cannot be read is named in
+  `diagnostics` as `objective_events_unreadable` on the work, asks
+  and board reads. Supersession for that row fails closed (it is
+  not presented as an owner request on any surface, and no
+  superseded review is guessed from a partial history); every
+  other row still returns. On the board the entry additionally
+  carries `ask_unverifiable: true` when the row would otherwise be
+  an owner request, and the journal treats both that flag and a
+  snapshot-level `objective_events_unreadable` diagnostic as
+  suppressing the ask.
+- An invalid stored row is omitted from the projections and named
+  under `diagnostics` (`invalid_stored_row`, NOT-1709); a
+  dependency on it reads as missing, i.e. `dependency_broken`.
+  Neither failure yields an empty clean result for the row.
+
+## Non-goals (follow-up tickets)
+
+No write-time refusals or stored-row changes, no stored review
+state, timer or daemon, no board page/layout change, no dispatch,
+auto-start or routing-rule change, and no evaluation of prose done
+checks or signals outside the quest store.

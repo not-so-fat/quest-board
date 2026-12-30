@@ -28,6 +28,15 @@ import {
 // (including 'lost') and its attempt-evidence check, so the work
 // view and claim agree that ended runs leave no in-flight blocker.
 import { TERMINAL_RUN_STATES, runEndedByAttemptEvidence } from './attempt.mjs';
+// NOT-1768: status predicates (owner request, due check, dependency
+// traversal, status reviews) live in one invariant table; this
+// module only scopes rows and renders them.
+import {
+  computeStatusReviews, depReasonsFromSnapshot, hasDueWait, isAskUnverifiable,
+  isCheckDue, isOwnerRequest, isPastCheckBy, normalizeStatusSnapshot,
+  hasNewerAnswer, reviewCodesByObjective, waitingOnOf,
+} from './status-invariants.mjs';
+import { nextPtMidnightMs } from './clock.mjs';
 
 export { TERMINAL_RUN_STATES };
 
@@ -118,37 +127,45 @@ export function captureReadSnapshot(repo, leader = null, boardOnly = false) {
     const revision = repo.revision;
     const goals = repo.listGoals();
     const quests = repo.listQuests();
-    const attempts = boardOnly ? [] : (repo.projectionRows?.('attempts') ?? repo.listAttempts());
-    const claims = boardOnly ? [] : (repo.projectionRows?.('claims') ?? repo.listClaims());
+    const attempts = repo.projectionRows?.('attempts') ?? repo.listAttempts();
+    const claims = repo.projectionRows?.('claims') ?? repo.listClaims();
     let results = null;
     try {
-      results = !boardOnly && typeof repo.listResults === 'function' ? (repo.projectionRows?.('results') ?? repo.listResults()) : null;
+      results = typeof repo.listResults === 'function' ? (repo.projectionRows?.('results') ?? repo.listResults()) : null;
     } catch {
       results = null;
     }
     const signals = (repo.projectionRows?.('signals') ?? repo.listSignals());
     const objectiveEvents = [];
-    const events = new Map();
-    for (const ev of repo.projectionRows?.('objective_events') ?? []) {
-      const list = events.get(ev.objective_id) ?? [];
-      list.push(ev);
-      events.set(ev.objective_id, list);
-    }
-    for (const o of objectives) {
-      if (repo.projectionRows) {
-        objectiveEvents.push(...(events.get(o.id) ?? []));
-        continue;
-      }
+    // NOT-1768 failure mode: events that cannot be read for one
+    // objective are captured by id and named in diagnostics by the
+    // readers, never silently treated as a clean empty history.
+    const eventErrors = [];
+    if (repo.projectionRows) {
       try {
-        objectiveEvents.push(...(repo.listObjectiveEvents(o.id) ?? []));
-      } catch { /* repos without objective events read as empty */ }
+        for (const ev of repo.projectionRows('objective_events') ?? []) {
+          objectiveEvents.push(ev);
+        }
+      } catch (e) {
+        for (const o of objectives) {
+          eventErrors.push({ objective_id: o.id, message: String(e?.message ?? e) });
+        }
+      }
+    } else {
+      for (const o of objectives) {
+        try {
+          objectiveEvents.push(...(repo.listObjectiveEvents(o.id) ?? []));
+        } catch (e) {
+          eventErrors.push({ objective_id: o.id, message: String(e?.message ?? e) });
+        }
+      }
     }
     const focusRec = leader ? repo.getFocus(leader) : null;
     const autoStartRec = leader ? repo.getSetting('auto_start', leader) : null;
     const focusHistoryRec = leader ? repo.getSetting('focus_history', leader) : null;
     return {
       revision, objectives, goals, quests, attempts, claims, results,
-      signals, objectiveEvents, focusRec, autoStartRec, focusHistoryRec,
+      signals, objectiveEvents, eventErrors, focusRec, autoStartRec, focusHistoryRec,
     };
   });
 }
@@ -203,6 +220,7 @@ class WorkCtx {
     this.runSignals = new Map((this.signalsByKind.get('run') ?? []).map((s) => [s.key, s]));
     this.sessionSignals = new Map((this.signalsByKind.get('session') ?? []).map((s) => [s.key, s]));
     this.objectiveEvents = snap.objectiveEvents;
+    this.eventErrors = snap.eventErrors ?? [];
     this.focusRec = snap.focusRec;
     this.autoStartSetting = snap.autoStartRec;
     this.cappedClients = this._cappedClients();
@@ -461,35 +479,32 @@ class WorkCtx {
   }
 
   depReasons(obj) {
-    // Recursive completion check (NOT-1664): every reachable
-    // descendant — not only direct depends_on edges — must exist,
-    // be done (never canceled) and carry evidence. A done parent
-    // whose own done child lacks evidence therefore still blocks,
-    // as do missing, unfinished, canceled and cyclic descendants.
-    const reasons = [];
-    const visiting = [];
-    const seen = new Set();
-    const visit = (nodeId) => {
-      if (visiting.includes(nodeId)) {
-        reasons.push(`depends_on cycle detected at ${nodeId}`);
-        return;
-      }
-      if (seen.has(nodeId)) return;
-      seen.add(nodeId);
-      visiting.push(nodeId);
-      const node = this.byId.get(nodeId);
-      if (!node) {
-        reasons.push(`depends_on ${nodeId} missing`);
-      } else {
-        if (node.status === 'canceled') reasons.push(`depends_on ${nodeId} invalid (canceled)`);
-        else if (node.status !== 'done') reasons.push(`depends_on ${nodeId} not done`);
-        else if (!this.evidenceIds.has(nodeId)) reasons.push(`depends_on ${nodeId} done without evidence`);
-        for (const dep of node.depends_on ?? []) visit(dep);
-      }
-      visiting.pop();
-    };
-    for (const dep of obj.depends_on ?? []) visit(dep);
-    return [...new Set(reasons)];
+    // Shared traversal (NOT-1768): every reachable descendant must
+    // exist, be done (never canceled) and carry evidence for a
+    // fresh start; the review side of the same traversal (broken
+    // dependencies) lives in status-invariants.mjs too.
+    return depReasonsFromSnapshot(this.statusSnapshot(), obj);
+  }
+
+  // The one read snapshot the status invariant table evaluates:
+  // valid objectives only (an invalid dependency reads as missing,
+  // exactly as the diagnostics note), captured events, attempts,
+  // claims and stored results, with unreadable-event objectives
+  // named so supersession never guesses from a partial history.
+  statusSnapshot() {
+    if (this._statusSnap) return this._statusSnap;
+    this._statusSnap = normalizeStatusSnapshot({
+      today: this.today,
+      objectives: this.objectives,
+      byId: this.byId,
+      evidenceIds: this.evidenceIds,
+      objectiveEvents: this.objectiveEvents,
+      attemptsByObj: this.attemptsByObj,
+      claims: this.claims,
+      results: [...this.resultsByRun.values()],
+      unreadableObjectiveIds: this.eventErrors.map((e) => e.objective_id),
+    });
+    return this._statusSnap;
   }
 
   otherOpenKeyHolders(obj) {
@@ -510,6 +525,18 @@ class WorkCtx {
       (e) => e.objective_id === objectiveId && (kind == null || e.kind === kind),
     );
   }
+}
+
+function eventErrorDiagnostics(eventErrors) {
+  return (eventErrors ?? []).map((e) => ({
+    id: e.objective_id,
+    objective_id: e.objective_id,
+    kind: 'objective',
+    code: 'objective_events_unreadable',
+    path: '/',
+    message: `objective events could not be read: ${e.message}`,
+    errors: [{ path: '/', message: e.message }],
+  }));
 }
 
 function callerOf(ectx, token, explicitLabel = undefined) {
@@ -583,12 +610,10 @@ function isUptime(obj) {
 
 function tierOf(ectx, obj, focus) {
   if (obj.status === 'review') return 0;
-  const checkBy = obj.check_by;
-  const waiting = obj.waiting_on != null ? String(obj.waiting_on).trim().toLowerCase() : null;
-  // NOT-1623: a merely overdue ordinary active item keeps its
-  // normal tier; only a due *waiting* item is a tier-0 handle row.
-  if (checkBy && String(checkBy).slice(0, 10) <= ectx.today
-    && waiting != null && waiting !== '' && waiting !== 'none') return 0;
+  // NOT-1623/NOT-1768: only a due *waiting* item is a tier-0 handle
+  // row (shared due-wait predicate); a merely overdue ordinary
+  // active item keeps its normal tier.
+  if (hasDueWait(obj, ectx.today)) return 0;
   if (isUptime(obj)) return 1;
   if (focus.includes(obj.quest)) return 2;
   return 3;
@@ -656,11 +681,12 @@ function evaluate(ectx, obj, focus) {
   }
 
   const tier = tierOf(ectx, obj, focus);
-  const due = Boolean(obj.check_by && String(obj.check_by).slice(0, 10) <= ectx.today);
   const isReview = status === 'review';
   const waitingOn = obj.waiting_on;
   const isWaiting = waitingOn != null && waitingOn !== 'none';
-  const dueHandle = Boolean(due && status === 'active' && isWaiting);
+  // NOT-1768: the due side of a handle row is the shared check_due
+  // predicate, scoped to active rows as before (dispatch unchanged).
+  const dueHandle = Boolean(status === 'active' && isCheckDue(obj, ectx.today));
   const handle = Boolean(isReview || dueHandle);
 
   if (!isReview) {
@@ -834,22 +860,11 @@ export function questCloseRowsFromSnapshot(quests, objectives, leader, today) {
 }
 
 export function answeredAfterAsk(ectx, obj) {
-  const asked = parseDateStr(obj.asked_at || (obj.extra ?? {}).ask_updated);
-  if (asked == null) return false;
-  const answerDates = [];
-  for (const ev of ectx.objectiveEventsFor(obj.id, 'answer')) {
-    const d = parseDateStr(ev.extra?.date || ev.at || ev.created_at);
-    if (d != null) answerDates.push(d);
-  }
-  for (const source of [(obj.extra ?? {}).answers, obj.answers]) {
-    for (const ans of source ?? []) {
-      if (ans && typeof ans === 'object') {
-        const d = parseDateStr(ans.date || ans.at);
-        if (d != null) answerDates.push(d);
-      }
-    }
-  }
-  return answerDates.some((d) => d > asked);
+  // Compatibility wrapper (NOT-1768): the answer side of
+  // ask_superseded, from the shared invariant module.
+  const snap = typeof ectx.statusSnapshot === 'function'
+    ? ectx.statusSnapshot() : ectx;
+  return hasNewerAnswer(obj, snap);
 }
 
 // ----- GET /work (serve) -----
@@ -921,7 +936,7 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
     (o) => o.status === 'review' && ectx.hasCurrentResult(o),
   )).map(cleanRecord);
   const dueChecks = byRank(openVisible.filter(
-    (o) => o.check_by && String(o.check_by).slice(0, 10) <= ectx.today,
+    (o) => isPastCheckBy(o, ectx.today),
   )).map(cleanRecord);
 
   const byIdSort = (list) => [...list].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -939,12 +954,12 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
   }));
 
   const needsMe = openVisible.filter((o) => o.status === 'review'
-    || o.waiting_on === 'owner'
+    || waitingOnOf(o) === 'owner'
     || o.ask
     || (o.handed_over && !(o.extra ?? {}).accepted_at));
   const inFlight = openVisible.filter((o) => {
     const ev = evals.get(o.id) ?? evaluate(ectx, o, focus);
-    return ev.unresolved.length > 0 || ev.inflightRuns.length > 0 || o.waiting_on === 'run';
+    return ev.unresolved.length > 0 || ev.inflightRuns.length > 0 || waitingOnOf(o) === 'run';
   });
   const groups = {
     'needs-me': group(needsMe),
@@ -985,7 +1000,13 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
     'attempt', ectx.attempts.filter((a) => a.leader === leader));
   const diagnostics = [
     ...ectx.diagnostics, ...claimParts.diagnostics, ...attemptParts.diagnostics,
+    ...eventErrorDiagnostics(ectx.eventErrors),
   ];
+  // NOT-1768: read-derived status reviews, scoped by the same
+  // route rule as every other listed row (Quest lead, else main) —
+  // the caller only sees reviews for objectives visible to them,
+  // and a grouped dependency review lists only those objectives.
+  const statusReviews = computeStatusReviews(ectx.statusSnapshot(), { objectives: visibleObjs });
 
   const body = {
     leader,
@@ -1000,6 +1021,7 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(cleanRecord),
     returned,
     due_checks: dueChecks,
+    status_reviews: statusReviews,
     candidates: candidateEntries,
     blocked,
     missing_action_class: missing,
@@ -1030,13 +1052,11 @@ export function serveGetAsks(repo, clock, leader, token, explicitLabel = undefin
   const asks = [];
   for (const o of ectx.objectives) {
     if (o.leader !== leader) continue;
-    if (['done', 'canceled'].includes(o.status)) continue;
-    // An open ask is an outstanding owner wait with a concrete,
-    // still-unanswered question; stored ask text on none/other
-    // waits (or under a newer answer) is history, not a prompt.
-    if (o.waiting_on !== 'owner') continue;
-    if (!(typeof o.ask === 'string' && o.ask.trim())) continue;
-    if (answeredAfterAsk(ectx, o)) continue;
+    // NOT-1768: an owner request is exactly the shared predicate —
+    // open, waiting_on owner, a concrete ask, not superseded by a
+    // newer answer or linked-run result. Stored ask text on
+    // none/other waits is history, not a prompt.
+    if (!isOwnerRequest(o, ectx.statusSnapshot())) continue;
     if (!visible(ectx, o, caller)) continue;
     const reported = Boolean(o.reported);
     asks.push({
@@ -1058,7 +1078,8 @@ export function serveGetAsks(repo, clock, leader, token, explicitLabel = undefin
     return a.objective_id < b.objective_id ? -1 : a.objective_id > b.objective_id ? 1 : 0;
   });
   const asksBody = { leader, revision: ectx.revision, asks };
-  if (ectx.diagnostics.length) asksBody.diagnostics = ectx.diagnostics;
+  const asksDiagnostics = [...ectx.diagnostics, ...eventErrorDiagnostics(ectx.eventErrors)];
+  if (asksDiagnostics.length) asksBody.diagnostics = asksDiagnostics;
   return [200, asksBody, {}];
 }
 
@@ -1139,8 +1160,6 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   const snap = captureReadSnapshot(repo, leader, true);
   const revision = snap.revision;
   const etag = `"${revision}"`;
-  if (ifNoneMatch === etag) return [304, {}, { ETag: etag }];
-
   const goals = snap.goals.filter((g) => g.leader === leader);
   // NOT-1709: invalid objective rows are omitted from the board
   // and named in diagnostics, never breaking the board list. Goal
@@ -1154,7 +1173,32 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   const objParts = partitionStoredRows(
     'objective', snap.objectives.filter((o) => o.leader === leader));
   const objectives = objParts.valid;
-  const diagnostics = objParts.diagnostics;
+  const diagnostics = [...objParts.diagnostics, ...eventErrorDiagnostics(snap.eventErrors)];
+  // NOT-1768: each board objective entry carries its status review
+  // codes (optional; absent when clean) from the shared invariant
+  // table, so the journal's owner-request mark and this snapshot
+  // can never disagree. Computed over the captured snapshot only.
+  const boardStatusSnap = normalizeStatusSnapshot({
+    today: clock.todayIso(),
+    objectives,
+    byId: new Map(objectives.map((o) => [o.id, o])),
+    objectiveEvents: snap.objectiveEvents,
+    attempts: snap.attempts ?? [],
+    claims: snap.claims ?? [],
+    results: snap.results ?? [],
+    unreadableObjectiveIds: (snap.eventErrors ?? []).map((e) => e.objective_id),
+  });
+  const reviewCodes = reviewCodesByObjective(
+    computeStatusReviews(boardStatusSnap, { objectives }));
+  // The public ETag is revision-only. Any client may still hold a
+  // pre-midnight image while a check is due, even after another
+  // client refreshed. Reuse the encoded image, but send its body.
+  timing.hasDueReview = Array.from(reviewCodes.values()).some(
+    (codes) => codes.includes('check_due'));
+  if (ifNoneMatch === etag && !timing.hasDueReview) {
+    return [304, {}, { ETag: etag }];
+  }
+
   const signals = snap.signals.filter((s) => s.leader === leader || s.leader == null);
   const focusSetting = snap.focusHistoryRec ?? {};
   const focusRec = snap.focusRec ?? {};
@@ -1170,6 +1214,13 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
     const end = start + RUN_SIGNAL_TTL_SECONDS * 1000 + 1;
     if (start > nowDt) timing.nextSignalChange = Math.min(timing.nextSignalChange, start);
     else if (end > nowDt) timing.nextSignalChange = Math.min(timing.nextSignalChange, end);
+  }
+  // The review codes depend on today's PT date, so the cached board
+  // projection (the dispatcher's image cache expires at
+  // nextSignalChange) must also expire at the next PT midnight.
+  if (nowDt) {
+    timing.nextSignalChange = Math.min(
+      timing.nextSignalChange, nextPtMidnightMs(nowDt.getTime()));
   }
   const signalFresh = (sig) => {
     if (!sig || !nowDt) return false;
@@ -1196,11 +1247,25 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
 
   const objectiveEntry = (obj) => {
     const state = objectiveSignal(obj);
+    const codes = reviewCodes.get(String(obj.id)) ?? [];
+    // Fail closed when the objective's events are unreadable: no
+    // ask_superseded code is guessed, but the entry carries the
+    // ask_unverifiable indication so snapshot-only readers (the
+    // journal) do not present the ask as an owner request.
+    const unverifiable = isAskUnverifiable(obj, boardStatusSnap);
     const cached = boardRows.get(obj);
-    if (cached && cached.signal_state === state) return cached;
+    const cachedCodes = cached?.status_reviews ?? [];
+    if (cached && cached.signal_state === state
+      && (cached.ask_unverifiable === true) === unverifiable
+      && cachedCodes.length === codes.length
+      && cachedCodes.every((c, i) => c === codes[i])) return cached;
     const oe = { ...cleanRecord(obj) };
     if (oe.detail == null) delete oe.detail;
     oe.signal_state = state;
+    delete oe.status_reviews;
+    delete oe.ask_unverifiable;
+    if (codes.length) oe.status_reviews = [...codes];
+    if (unverifiable) oe.ask_unverifiable = true;
     if (isImmutableRecord(obj)) boardRows.set(obj, freezeRecord(oe));
     return oe;
   };

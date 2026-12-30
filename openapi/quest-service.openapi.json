@@ -1295,10 +1295,42 @@
           "objectives": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Objective"
+              "$ref": "#/components/schemas/BoardObjective"
             }
           }
         }
+      },
+      "BoardObjective": {
+        "description": "An Objective as carried on the board snapshot (quest-board-snapshot/1), plus read-derived board-only fields. The Objective schema itself stays the stored-row schema: status_reviews is never stored.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Objective"
+          },
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "status_reviews": {
+                "type": "array",
+                "description": "Optional status review codes read-derived for this objective on this read (NOT-1768); absent when the objective is clean. The full reviews ride on the work view's status_reviews list.",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "owner_wait_without_ask",
+                    "ask_without_owner_wait",
+                    "ask_superseded",
+                    "check_due",
+                    "dependency_broken"
+                  ]
+                }
+              },
+              "ask_unverifiable": {
+                "type": "boolean",
+                "description": "Optional fail-closed indication (NOT-1768 repair): true when this objective's events could not be read on this read and it otherwise looks like an owner request, so supersession cannot be verified. Snapshot-only readers must not present the ask as an owner request while this is set; no ask_superseded review is guessed. Absent otherwise."
+              }
+            }
+          }
+        ]
       },
       "Board": {
         "type": "object",
@@ -1369,12 +1401,62 @@
               "$ref": "#/components/schemas/Attempt"
             }
           },
+          "status_reviews": {
+            "type": "array",
+            "description": "Read-derived objective status reviews (NOT-1768), computed from the shared invariant table on every read; nothing is stored. Scoped by the same Quest-lead/main route rule as the other listed rows.",
+            "items": {
+              "$ref": "#/components/schemas/StatusReview"
+            }
+          },
           "quest_close": {
             "type": "array",
             "items": {
               "type": "object",
               "additionalProperties": true
             }
+          }
+        }
+      },
+      "StatusReview": {
+        "type": "object",
+        "description": "One read-derived status review (NOT-1768). Computed on every read from the shared invariant table in runtime/src/status-invariants.mjs; never stored. group is the dependency id for dependency_broken and the objective id otherwise; objective_ids lists every dependent objective the caller can see (a single objective for the per-objective codes).",
+        "required": [
+          "code",
+          "group",
+          "objective_ids",
+          "summary",
+          "fix"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "owner_wait_without_ask",
+              "ask_without_owner_wait",
+              "ask_superseded",
+              "check_due",
+              "dependency_broken"
+            ]
+          },
+          "group": {
+            "type": "string",
+            "minLength": 1
+          },
+          "objective_ids": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "fix": {
+            "type": "string",
+            "minLength": 1
           }
         }
       },
