@@ -1,0 +1,71 @@
+/* Tack shell (contract tack.shell.v1): the shared design system for
+   the installed board's Tack view. Every rule is scoped under
+   .tack-shell so the standalone journal page (board.css) is untouched.
+   Lemon header with navy text, sky navigation, Manrope type where the
+   owner has it installed (system fallback otherwise; no vendored
+   font ships with the runtime). */
+.tack-shell{
+  --tack-lemon:#ffd90f; --tack-lemon-deep:#f2c200;
+  --tack-navy:#12294d; --tack-navy-soft:#33507e;
+  --tack-sky:#8ecdf5; --tack-sky-deep:#2f8fd0;
+  --tack-ink:#16283f; --tack-muted:#5a6b82;
+  --tack-card:#ffffff; --tack-page:#f4f7fb; --tack-line:#d3deeb;
+  font-family:Manrope,"Segoe UI",system-ui,-apple-system,sans-serif;
+  background:var(--tack-page); color:var(--tack-ink);
+  min-height:100vh; overflow-x:clip; margin:0;
+}
+.tack-shell *{box-sizing:border-box}
+.tack-shell :focus-visible{outline:3px solid var(--tack-navy);outline-offset:2px;border-radius:4px}
+.tack-header{background:var(--tack-lemon);color:var(--tack-navy);display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:12px 20px;border-bottom:4px solid var(--tack-navy)}
+.tack-brand{font-size:22px;font-weight:800;letter-spacing:.02em;margin:0;overflow-wrap:anywhere}
+.tack-header .tack-title{font-size:15px;font-weight:600;color:var(--tack-navy-soft);overflow-wrap:anywhere}
+.tack-leader{margin-left:auto;display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px}
+.tack-leader select{font:inherit;font-weight:700;color:var(--tack-navy);background:#fff;border:2px solid var(--tack-navy);border-radius:8px;padding:6px 10px;max-width:180px}
+.tack-menu{display:none;font:inherit;font-weight:800;background:var(--tack-navy);color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
+.tack-layout{display:grid;grid-template-columns:220px minmax(0,1fr) 320px;gap:0;align-items:start;max-width:1440px;margin:0 auto}
+.tack-nav{background:var(--tack-sky);color:var(--tack-navy);padding:16px 12px;min-height:calc(100vh - 73px);display:flex;flex-direction:column;gap:6px}
+.tack-nav a{color:var(--tack-navy);text-decoration:none;font-weight:700;padding:10px 12px;border-radius:8px;overflow-wrap:anywhere}
+.tack-nav a:hover{background:var(--tack-sky-deep);color:#fff}
+.tack-nav a[aria-current="page"]{background:var(--tack-navy);color:#fff}
+.tack-main{padding:24px;min-width:0}
+.tack-main h1{font-size:28px;line-height:1.15;margin:0 0 8px;overflow-wrap:anywhere}
+.tack-rail{padding:24px 20px 24px 0;min-width:0;display:flex;flex-direction:column;gap:16px}
+.tack-card{background:var(--tack-card);border:1px solid var(--tack-line);border-radius:12px;padding:16px;margin:0 0 16px;overflow-wrap:anywhere}
+.tack-card h2{font-size:18px;margin:0 0 10px}
+.tack-rail .tack-card{margin-bottom:0}
+.tack-notice{background:#fff4c2;border:1px solid var(--tack-lemon-deep);border-radius:10px;padding:10px 14px;font-size:14px;margin:0 0 16px}
+.tack-badge{display:inline-block;font-size:12px;font-weight:800;letter-spacing:.03em;border-radius:999px;padding:2px 10px;background:#e3ecf6;color:var(--tack-navy);white-space:nowrap}
+.tack-badge[data-state="needs-you"]{background:var(--tack-navy);color:var(--tack-lemon)}
+.tack-badge[data-state="active"]{background:var(--tack-sky);color:var(--tack-navy)}
+.tack-badge[data-state="done"]{background:#dce8dc;color:#33512f}
+.tack-table{width:100%;border-collapse:collapse;background:var(--tack-card);border:1px solid var(--tack-line);border-radius:12px;overflow:hidden}
+.tack-table caption{text-align:left;font-weight:800;font-size:16px;padding:0 0 10px}
+.tack-table th,.tack-table td{padding:10px 12px;text-align:left;border-top:1px solid var(--tack-line);overflow-wrap:anywhere;vertical-align:top}
+.tack-table thead th{background:var(--tack-navy);color:#fff;border-top:0;font-size:13px;letter-spacing:.04em;text-transform:uppercase}
+.tack-details summary{cursor:pointer;font-weight:800;font-size:16px;padding:4px 0}
+.tack-answer-form{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
+.tack-answer-form input{flex:1 1 160px;min-width:0;font:inherit;padding:8px 10px;border:1.5px solid var(--tack-navy-soft);border-radius:8px;color:var(--tack-ink)}
+.tack-answer-form button{font:inherit;font-weight:800;background:var(--tack-lemon);color:var(--tack-navy);border:2px solid var(--tack-navy);border-radius:8px;padding:7px 14px;cursor:pointer}
+.tack-answer-form button:disabled{opacity:.55;cursor:default}
+.tack-answer-status{font-size:14px;font-weight:700}
+.tack-goals{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:16px;margin-bottom:20px}
+.tack-goals .tack-card{margin:0}
+.tack-goals ul{margin:6px 0 0;padding-left:18px}
+@media (max-width:1100px){.tack-layout{grid-template-columns:200px minmax(0,1fr)}.tack-rail{grid-column:1/-1;padding:0 24px 24px}}
+@media (max-width:760px){
+  .tack-menu{display:inline-block}
+  .tack-layout{grid-template-columns:minmax(0,1fr)}
+  .tack-nav{display:none;min-height:0}
+  .tack-shell.nav-open .tack-nav{display:flex}
+  .tack-main{padding:16px}
+  .tack-rail{padding:0 16px 20px}
+  .tack-header{padding:10px 14px}
+  .tack-leader{margin-left:0}
+  /* Labelled stacked table: each cell carries its column label. */
+  .tack-table,.tack-table tbody,.tack-table tr,.tack-table td{display:block;width:100%}
+  .tack-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  .tack-table tr{border-top:2px solid var(--tack-navy);padding:6px 0}
+  .tack-table td{border-top:0;display:flex;justify-content:space-between;gap:14px;padding:6px 12px}
+  .tack-table td::before{content:attr(data-label);font-weight:800;color:var(--tack-navy-soft);flex:none}
+  .tack-table td[data-label="Objective"]{font-weight:700}
+}

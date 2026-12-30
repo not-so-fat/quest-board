@@ -9,8 +9,17 @@
 // and the next healthy load must recover. No Python runtime is
 // involved on either side.
 import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import path from "node:path";
+// Namespace import, deliberately tolerant of a missing export:
+// on a pre-fix tree the Tack renderer does not exist yet, and the
+// red-first run must fail on the behaviour assertions below (the
+// keyboard menu, the structured refusal), not on a module-link
+// error that proves nothing about the criterion.
+import * as boardServer from "../runtime/src/board-server.mjs";
+const { createBoardServer, renderTackPage } = boardServer;
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -182,13 +191,15 @@ function boardState(answer, record, group = "needs-you", extraObjectives = []) {
   };
 }
 
-let fakeUrl, pageUrl;
+let fakeUrl, pageUrl, tackUrl;
 
 before(async () => {
   const fakePort = await freePort();
   const pagePort = await freePort();
+  const tackPort = await freePort();
   fakeUrl = `http://127.0.0.1:${fakePort}`;
   pageUrl = `http://127.0.0.1:${pagePort}`;
+  tackUrl = `http://127.0.0.1:${tackPort}`;
   spawnNodeBin("bin/quest-service.mjs", ["fake", "--host", "127.0.0.1", "--port", String(fakePort)]);
   // The fake loads its packaged two-leaders fixture by default in
   // this harness; state is replaced wholesale below.
@@ -202,6 +213,27 @@ before(async () => {
     "--host", "127.0.0.1", "--port", String(pagePort),
   ]);
   await waitFor(`${pageUrl}/healthz`);
+  // Second board server on the same fake, this one publishing the
+  // Tack shell (--tack, contract tack.shell.v1).
+  spawnNodeBin("bin/quest-board", [
+    "serve",
+    "--quest-url", fakeUrl,
+    "--leader", LEADER,
+    "--quest-token", SECRET,
+    "--action-cmd", `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
+    "--host", "127.0.0.1", "--port", String(tackPort),
+    "--tack",
+  ]);
+  // Tolerant wait: on a pre-fix tree the child exits rejecting
+  // --tack and this port never answers. Recording that instead
+  // of throwing here lets the browser test run and fail on its
+  // own menu/keyboard assertion (see the red-first run), rather
+  // than the whole suite dying in setup on a startup error.
+  try {
+    await waitFor(`${tackUrl}/healthz`, 5000);
+  } catch (err) {
+    console.log(`tack server did not come up (pre-fix?): ${err.message}`);
+  }
 });
 
 after(() => {
@@ -327,4 +359,658 @@ test("live board: malformed board gives 502, then recovers; action envelope inta
   assert.equal(action.status, 200, action.text);
   assert.equal(action.body.ok, true);
   assert.equal(action.body.echo.payload.quest_id, "mara/G1/Q1");
+});
+
+// NOT-1781: the shared Tack design system (tack.shell.v1) on the
+// live Node board. The --tack server serves the shell at / and
+// /tack, the journal stays intact at /journal (and at / when
+// --tack is absent), and /tack is unavailable without the flag.
+function tackState() {
+  const askObj = objective(7, 1, 1);
+  askObj.title = "Pick the fixture colour";
+  askObj.status = "waiting";
+  askObj.waiting_on = "owner";
+  askObj.ask = "Which fixture colour should the demo use?";
+  askObj.asked_at = "2026-01-15T12:00:00-08:00";
+  askObj.done_check = null;
+  const state = boardState("Answer version tack", "Record version tack");
+  const board = state.boards[LEADER];
+  board.goals[0].objectives = [askObj];
+  board.diagnostics = [{ code: "objective_events_unreadable", objective_id: "mara/O9" }];
+  return state;
+}
+
+test("live board: --tack shell contract, journal intact, unavailable route hidden", { timeout: 30000 }, async () => {
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, tackState());
+  assert.equal(put.status, 200, put.text);
+
+  // The rail summary count and the rendered answer forms must
+  // agree: needsCount excludes done quests, so a done quest
+  // holding an ask renders no rail form for it. (Checked on the
+  // pure renderer: a done quest with a still-open ask objective
+  // is a model-level shape the served snapshot validator would
+  // reject upstream anyway.)
+  {
+    const doneAsk = objective(8, 1, 1);
+    doneAsk.title = "Colour picked in a done quest";
+    doneAsk.status = "waiting";
+    doneAsk.waiting_on = "owner";
+    doneAsk.ask = "Already decided, inside a done quest?";
+    doneAsk.asked_at = "2026-01-15T12:00:00-08:00";
+    doneAsk.done_check = null;
+    doneAsk.quest = `${LEADER}/G1/QDONE`;
+    const html = renderTackPage({
+      title: "Count agreement board", leader: LEADER, revision: 3,
+      goals: [{
+        id: `${LEADER}/G1`, title: "Fixture goal", state: "active",
+        objectives: [doneAsk],
+        quests: [{
+          id: `${LEADER}/G1/QDONE`, leader: LEADER, goal_id: `${LEADER}/G1`,
+          title: "Finished fixture quest", summary: "", state: "done",
+        }],
+      }],
+    });
+    assert.ok(html.includes("Needs you (0)"), "summary count excludes the done quest");
+    assert.ok(!html.includes("tack-answer-form"), "no answer form rendered for the done-quest ask");
+    console.log("tack rail: summary count agrees with rendered forms for a done-quest ask");
+  }
+
+  for (const url of [`${tackUrl}/`, `${tackUrl}/tack`]) {
+    const r = await getPage(url);
+    console.log(`tack shell ${url}: status=${r.status} contract=${r.headers.get("x-tack-contract")}`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1");
+    assert.ok(r.text.includes('<meta name="tack-contract" content="tack.shell.v1">'));
+    assert.ok(r.text.includes('class="tack-shell"'));
+    assert.ok(r.text.includes('class="tack-header"'), "lemon header present");
+    assert.ok(r.text.includes('id="tack-leader"'), "leader selector present");
+    assert.ok(r.text.includes(`<option selected>${LEADER}</option>`));
+    assert.ok(r.text.includes('id="tack-menu"'), "menu trigger present");
+    assert.ok(r.text.includes('aria-expanded="false"'));
+    assert.ok(r.text.includes('aria-controls="tack-nav"'));
+    assert.ok(r.text.includes('id="tack-nav"'));
+    assert.ok(r.text.includes('href="/tack"'), "available Board link");
+    assert.ok(r.text.includes('href="/journal"'), "available Journal link");
+    assert.ok(!r.text.includes('href="/sessions"'), "unavailable route links stay hidden");
+    assert.ok(!r.text.includes('href="/review"'), "unavailable route links stay hidden");
+    assert.ok(r.text.includes('data-route-slot="needs-you"'));
+    // Secondary choices closed until invoked; partial data explicit.
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "rail details start closed");
+    assert.ok(r.text.includes("Needs you (1)"));
+    assert.ok(r.text.includes("Partial data: 1 record could not be read"));
+    assert.ok(r.text.includes("Pick the fixture colour"));
+    assert.ok(!r.text.includes("Record version tack"), "evidence never on the Tack page either");
+    // Labelled stacked table.
+    assert.ok(r.text.includes('<th scope="col">Objective</th>'));
+    assert.ok(r.text.includes('data-label="Objective"'));
+    assert.ok(r.text.includes('data-label="State"'));
+    assert.ok(r.text.includes('data-state="needs-you"'), "badge for the ask");
+    assert.ok(r.text.includes('class="tack-answer-form"'));
+  }
+
+  // Journal still opens: at /journal on the --tack server, and at
+  // / on the server started without --tack (where /tack is hidden).
+  const journal = await getPage(`${tackUrl}/journal`);
+  assert.equal(journal.status, 200);
+  assert.ok(journal.text.includes('class="board journal"'));
+  assert.ok(!journal.text.includes("tack-shell"));
+  const plain = await getPage(`${pageUrl}/`);
+  assert.equal(plain.status, 200);
+  assert.ok(plain.text.includes('class="board journal"'));
+  const plainTack = await getPage(`${pageUrl}/tack`);
+  assert.equal(plainTack.status, 404, "without --tack the Tack route is unavailable");
+
+  // Scoped Manrope type, focus states, phone stacking, and the
+  // keyboard menu contract (Escape returns focus to the trigger;
+  // resize to desktop clears the phone-open state).
+  const css = await getPage(`${tackUrl}/assets/tack.css`);
+  assert.equal(css.status, 200);
+  assert.ok(css.text.includes(".tack-shell{"), "type scoped under .tack-shell");
+  assert.ok(css.text.includes("font-family:Manrope"), "Manrope type");
+  assert.ok(css.text.includes(":focus-visible"), "focus state");
+  assert.ok(css.text.includes("@media (max-width:760px)"), "phone layout");
+  assert.ok(css.text.includes("content:attr(data-label)"), "stacked table labels");
+  assert.ok(css.text.includes(".tack-shell.nav-open .tack-nav"), "open nav state");
+  assert.ok(css.text.includes("overflow-x:clip"), "no horizontal scroll");
+  const js = await getPage(`${tackUrl}/assets/tack.js`);
+  assert.equal(js.status, 200);
+  assert.ok(js.text.includes("aria-expanded"), "menu toggles aria-expanded");
+  assert.ok(js.text.includes("Escape"), "Escape closes the menu");
+  assert.ok(js.text.includes("menuBtn.focus"), "focus returns to the trigger");
+  assert.ok(js.text.includes("(min-width: 761px)"), "resize clears phone-open state");
+  assert.ok(js.text.includes("button.disabled = true"), "successful answer submits once");
+  console.log("tack shell: journal intact at /journal, /tack hidden without --tack, keyboard/resize menu contract in tack.js");
+});
+
+// NOT-1781 exit predicate, observed in a real browser (CDP):
+// resize and reopen the menu by keyboard, focus returns to the
+// trigger, neither width scrolls horizontally, and the journal
+// still opens. Also observed: an ambiguous answer failure (the
+// request dies with no response) never offers a blind retry that
+// could replay a committed write, while a definitive refusal
+// retries with the same idempotency key. Skips only when no
+// Chrome/Chromium binary exists; CI owns browser proof then.
+function findBrowserBinary() {
+  const candidates = [
+    process.env.QUEST_BOARD_TEST_BROWSER,
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/usr/bin/chromium", "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable",
+  ].filter(Boolean);
+  for (const c of candidates) if (existsSync(c)) return c;
+  return null;
+}
+
+class Cdp {
+  constructor(ws) {
+    this.ws = ws;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.handlers = new Map();
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(`${msg.error.message} (${JSON.stringify(msg.method || "")})`));
+        else resolve(msg.result);
+      } else if (msg.method && this.handlers.has(msg.method)) {
+        for (const fn of this.handlers.get(msg.method)) fn(msg.params);
+      }
+    });
+  }
+  on(method, fn) {
+    if (!this.handlers.has(method)) this.handlers.set(method, []);
+    this.handlers.get(method).push(fn);
+  }
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+}
+
+test("live board: --tack menu keyboard/focus/resize/overflow and answer no-replay (real browser)", { timeout: 90000 }, async (t) => {
+  const browser = findBrowserBinary();
+  if (!browser) {
+    t.skip("no Chrome/Chromium binary available; CI owns browser proof");
+    return;
+  }
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, tackState());
+  assert.equal(put.status, 200, put.text);
+
+  const debugPort = await freePort();
+  const profile = mkdtempSync(path.join(tmpdir(), "tack-browser-"));
+  const chrome = spawn(browser, [
+    "--headless=new", "--disable-gpu", "--no-sandbox",
+    `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
+    `--user-data-dir=${profile}`, "about:blank",
+  ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+  children.push(chrome);
+  let stderrTail = "";
+  chrome.stderr.on("data", (d) => { stderrTail = (stderrTail + d).slice(-2000); });
+
+  let cdp;
+  try {
+    // Wait for the DevTools HTTP endpoint, then attach to the page.
+    let target = null;
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline && !target) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+        if (res.ok) {
+          const list = await res.json();
+          target = list.find((x) => x.type === "page");
+        }
+      } catch { /* not up yet */ }
+      if (!target) await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.ok(target, `browser did not expose a page target; stderr: ${stderrTail}`);
+    const ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", reject, { once: true });
+    });
+    cdp = new Cdp(ws);
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+
+    const evaluate = async (expression) => {
+      const out = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      if (out.exceptionDetails) {
+        throw new Error(`evaluate failed: ${out.exceptionDetails.exception?.description || out.exceptionDetails.text}`);
+      }
+      return out.result.value;
+    };
+    const waitFor = async (expression, label, timeoutMs = 10000) => {
+      const end = Date.now() + timeoutMs;
+      let last;
+      while (Date.now() < end) {
+        last = await evaluate(expression);
+        if (last) return last;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      throw new Error(`timed out waiting for ${label}; last=${JSON.stringify(last)}`);
+    };
+    const key = async (k, code, vk) => {
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, windowsVirtualKeyCode: vk });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code, windowsVirtualKeyCode: vk });
+    };
+    const setViewport = async (width, height) => {
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width, height, deviceScaleFactor: 1, mobile: width < 500,
+      });
+      await new Promise((r) => setTimeout(r, 400));
+    };
+    const shellState = () => evaluate(`(() => {
+      const shell = document.querySelector('.tack-shell');
+      const menu = document.getElementById('tack-menu');
+      const nav = document.getElementById('tack-nav');
+      return {
+        href: location.href,
+        navOpen: !!shell && shell.classList.contains('nav-open'),
+        expanded: menu && menu.getAttribute('aria-expanded'),
+        activeId: document.activeElement && document.activeElement.id,
+        activeTag: document.activeElement && document.activeElement.tagName,
+        menuDisplay: menu && getComputedStyle(menu).display,
+        navDisplay: nav && getComputedStyle(nav).display,
+        innerWidth: innerWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        bodyScrollWidth: document.body.scrollWidth,
+      };
+    })()`);
+    const assertNoHScroll = (s, label) => {
+      assert.ok(
+        s.docScrollWidth <= s.innerWidth && s.bodyScrollWidth <= s.innerWidth,
+        `${label}: no horizontal scrolling (innerWidth=${s.innerWidth} doc=${s.docScrollWidth} body=${s.bodyScrollWidth})`,
+      );
+    };
+
+    // --- Mobile 390x844: keyboard open, Escape focus return, reopen.
+    // The first assertion is the criterion itself: a menu trigger
+    // exists in the tab order at phone width. On a tree without
+    // the Tack shell this wait times out (no #tack-menu to focus),
+    // which is the keyboard defect, recorded as such.
+    await setViewport(390, 844);
+    await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+    // Preflight with diagnostics: if the shell is absent the
+    // failure names the observed page (URL, title, body snippet)
+    // instead of a bare timeout, so a red run distinguishes
+    // "no shell served" from "menu present but keyboard/screen
+    // behaviour broken" — the assertions below (Space open,
+    // Escape focus return, resize, overflow) are only reached
+    // once this preflight passes, and a mutation of the keyboard
+    // handling in tack.js fails at those steps, not here.
+    try {
+      await waitFor(`!!document.getElementById('tack-menu')`, "tack menu trigger present and keyboard-focusable at mobile width");
+    } catch (err) {
+      let diag = null;
+      try {
+        diag = await evaluate(`(() => ({
+          href: location.href, title: document.title,
+          readyState: document.readyState,
+          body: (document.body && document.body.innerText || "").slice(0, 200),
+        }))()`);
+      } catch { /* page itself errored; diag stays null */ }
+      assert.fail(`tack shell absent at mobile width (preflight): ${err.message}; page=${JSON.stringify(diag)}`);
+    }
+    await waitFor(`!!document.querySelector('.tack-shell')`, "tack shell at mobile width");
+    let s = await shellState();
+    console.log(`tack browser mobile initial: ${JSON.stringify(s)}`);
+    assert.notEqual(s.menuDisplay, "none", "menu trigger visible on phone width");
+    assert.equal(s.expanded, "false");
+    assertNoHScroll(s, "mobile initial");
+
+    await evaluate(`document.getElementById('tack-menu').focus()`);
+    s = await shellState();
+    assert.equal(s.activeId, "tack-menu", "menu trigger is keyboard/focus reachable before Space is pressed");
+    await key(" ", "Space", 32);
+    s = await waitFor(`document.querySelector('.tack-shell').classList.contains('nav-open') && document.getElementById('tack-menu').getAttribute('aria-expanded') === 'true'`, "menu opened by Space key");
+    s = await shellState();
+    console.log(`tack browser mobile after Space: (keyboard) ${JSON.stringify(s)}`);
+    assert.equal(s.activeId, "tack-menu", "keyboard open starts from focus on the menu trigger");
+    assertNoHScroll(s, "mobile menu open");
+
+    await evaluate(`document.querySelector('#tack-nav a').focus()`);
+    await key("Escape", "Escape", 27);
+    await waitFor(`!document.querySelector('.tack-shell').classList.contains('nav-open') && document.activeElement.id === 'tack-menu'`, "Escape closes and returns focus to trigger");
+    s = await shellState();
+    console.log(`tack browser mobile after Escape: ${JSON.stringify(s)}`);
+    assert.equal(s.expanded, "false");
+
+    // Reopen by keyboard, then resize to desktop:
+    // the phone-open state clears and the nav shows in its column.
+    await key(" ", "Space", 32);
+    await waitFor(`document.querySelector('.tack-shell').classList.contains('nav-open')`, "menu reopened by Space key");
+    await setViewport(1440, 900);
+    s = await shellState();
+    console.log(`tack browser after resize to desktop: ${JSON.stringify(s)}`);
+    assert.equal(s.navOpen, false, "resize to desktop clears the phone-open state");
+    assert.equal(s.expanded, "false");
+    assert.notEqual(s.navDisplay, "none", "nav visible in desktop column");
+    assertNoHScroll(s, "desktop after resize");
+
+    // Back to mobile: resize alone does not reopen; keyboard does.
+    await setViewport(390, 844);
+    s = await shellState();
+    assert.equal(s.navOpen, false, "resize back to phone does not reopen the menu");
+    await evaluate(`document.getElementById('tack-menu').focus()`);
+    await key(" ", "Space", 32);
+    await waitFor(`document.querySelector('.tack-shell').classList.contains('nav-open')`, "menu reopened after resize round-trip");
+    s = await shellState();
+    assertNoHScroll(s, "mobile reopened after resize round-trip");
+    console.log(`tack browser mobile reopened: ${JSON.stringify(s)}`);
+
+    // --- Existing journal still opens from the same server.
+    await cdp.send("Page.navigate", { url: `${tackUrl}/journal` });
+    await waitFor(`!!document.querySelector('.board.journal')`, "journal page at /journal");
+    console.log("tack browser: journal opens at /journal in the real browser");
+
+    // --- Answer handling: ambiguous failure must not replay.
+    await setViewport(1440, 900);
+    await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+    await waitFor(`!!document.querySelector('.tack-answer-form') && document.readyState === 'complete'`, "answer form on tack page");
+    const answerPosts = [];
+    let answerMode = "continue";
+    await cdp.send("Fetch.enable", {
+      patterns: [{ urlPattern: "*actions/answer*", requestStage: "Request" }],
+    });
+    cdp.on("Fetch.requestPaused", async ({ requestId, request }) => {
+      console.log(`tack browser intercepted ${request.method} ${request.url} mode=${answerMode}`);
+      answerPosts.push(request.postData || "");
+      try {
+        if (answerMode === "fail") {
+          await cdp.send("Fetch.failRequest", { requestId, errorReason: "Failed" });
+        } else if (answerMode === "ambiguous") {
+          // The real server's shape for a failure with no JSON
+          // verdict from the action command (asserted in the
+          // structured-refusal test): parsable, but explicitly
+          // definitive:false — tack.js must treat it as unconfirmed.
+          const body = Buffer.from(JSON.stringify({ ok: false, definitive: false, error: "action command exited 3" })).toString("base64");
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId, responseCode: 502,
+            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+            body,
+          });
+        } else if (answerMode === "refuse") {
+          // Exactly the shape the real board server now sends for
+          // a definitive refusal (asserted against the real server
+          // in the structured-refusal test below): a parsable JSON
+          // {ok:false, definitive:true} body, not a bare {ok:false}
+          // invented for this browser test.
+          const body = Buffer.from(JSON.stringify({ ok: false, definitive: true, error: "refused by fixture" })).toString("base64");
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId, responseCode: 502,
+            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+            body,
+          });
+        } else if (answerMode === "missingverdict") {
+          // A parsable {ok:false} JSON error with NO definitive
+          // verdict at all (e.g. a proxy 502): an absent verdict
+          // does not establish that no write occurred, so tack.js
+          // must treat it as unconfirmed, never as a safe retry.
+          const body = Buffer.from(JSON.stringify({ ok: false, error: "bad gateway" })).toString("base64");
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId, responseCode: 502,
+            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+            body,
+          });
+        } else if (answerMode === "okfalse200") {
+          // Same absent verdict on an HTTP 200 {ok:false} body (an
+          // action command that answered 200 without confirming):
+          // still not proof the write did not happen.
+          const body = Buffer.from(JSON.stringify({ ok: false, error: "not confirmed" })).toString("base64");
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId, responseCode: 200,
+            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+            body,
+          });
+        } else {
+          await cdp.send("Fetch.continueRequest", { requestId });
+        }
+      } catch (err) {
+        console.log(`tack browser fetch interception error (${answerMode}): ${err.message}`);
+      }
+    });
+    const fillAndSubmit = async (answer) => {
+      await evaluate(`(() => {
+        const details = document.querySelector('.tack-details');
+        if (details && !details.open) document.querySelector('.tack-details summary').click();
+        const form = document.querySelector('.tack-answer-form');
+        const input = form.querySelector('input[name="answer"]');
+        input.value = ${JSON.stringify(answer)};
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        form.querySelector('button[type="submit"], button')?.click();
+      })()`);
+    };
+    const answerState = () => evaluate(`(() => {
+      const form = document.querySelector('.tack-answer-form');
+      const button = form && form.querySelector('button');
+      const status = form && form.querySelector('.tack-answer-status');
+      return {
+        status: status && status.textContent,
+        buttonText: button && button.textContent,
+        buttonDisabled: button && button.disabled,
+        buttonType: button && button.type,
+      };
+    })()`);
+
+    // Ambiguous: the POST dies with no response (it may have
+    // committed server-side). The form must not offer a retry that
+    // replays the same answer; recovery is a read-only reload.
+    answerMode = "fail";
+    await fillAndSubmit("Ambiguous fixture answer");
+    await waitFor(`document.querySelector('.tack-answer-status').textContent.includes("Couldn't confirm")`, "unconfirmed status after ambiguous failure");
+    let a = await answerState();
+    console.log(`tack browser ambiguous answer: ${JSON.stringify(a)} posts=${answerPosts.length}`);
+    assert.equal(answerPosts.length, 1, "exactly one answer POST was attempted");
+    assert.notEqual(a.buttonText, "Retry answer", "no blind retry offered after an ambiguous failure");
+    assert.equal(a.buttonType, "button", "submit control is replaced by a check-status action");
+    // Even a forced submit event now must not send a second POST.
+    answerMode = "continue";
+    await evaluate(`document.querySelector('.tack-answer-form').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }))`);
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(answerPosts.length, 1, "ambiguous failure never replays the answer");
+    console.log("tack browser: ambiguous answer held at one POST; recovery is reload/readback, not replay");
+
+    // Structured ambiguity: the real server's {ok:false,
+    // definitive:false} JSON (action died with no verdict) must
+    // land in the same no-replay path, not the retry path.
+    await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+    await waitFor(`!!document.querySelector('.tack-answer-form') && document.readyState === 'complete'`, "answer form after reload (ambiguous-json)");
+    await cdp.send("Fetch.enable", {
+      patterns: [{ urlPattern: "*actions/answer*", requestStage: "Request" }],
+    });
+    answerPosts.length = 0;
+    answerMode = "ambiguous";
+    await fillAndSubmit("Structured ambiguous fixture answer");
+    await waitFor(`document.querySelector('.tack-answer-status').textContent.includes("Couldn't confirm")`, "unconfirmed after structured ambiguous failure");
+    a = await answerState();
+    console.log(`tack browser structured-ambiguous answer: ${JSON.stringify(a)} posts=${answerPosts.length}`);
+    assert.equal(answerPosts.length, 1, "exactly one answer POST was attempted");
+    assert.notEqual(a.buttonText, "Retry answer", "definitive:false never offers a blind retry");
+    assert.equal(a.buttonType, "button", "structured ambiguity also lands on the check-status action");
+
+    // Missing verdict: a parsable {ok:false} error body with NO
+    // definitive field at all (502 proxy shape, and the HTTP 200
+    // {ok:false} shape) must also land in the no-replay path.
+    // Only an explicit definitive:true may offer a retry; an
+    // absent verdict does not prove the write did not happen.
+    const runMissingVerdictMode = async (mode, answer, label) => {
+      await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+      await waitFor(`!!document.querySelector('.tack-answer-form') && document.readyState === 'complete'`, `answer form after reload (${label})`);
+      await cdp.send("Fetch.enable", {
+        patterns: [{ urlPattern: "*actions/answer*", requestStage: "Request" }],
+      });
+      answerPosts.length = 0;
+      answerMode = mode;
+      await fillAndSubmit(answer);
+      await waitFor(`document.querySelector('.tack-answer-status').textContent.includes("Couldn't confirm")`, `unconfirmed after ${label}`);
+      const st = await answerState();
+      console.log(`tack browser ${label} answer: ${JSON.stringify(st)} posts=${answerPosts.length}`);
+      assert.equal(answerPosts.length, 1, "exactly one answer POST was attempted");
+      assert.notEqual(st.buttonText, "Retry answer", `${label}: absent definitive verdict never offers a blind retry`);
+      assert.equal(st.buttonType, "button", `${label}: lands on the check-status action`);
+    };
+    await runMissingVerdictMode("missingverdict", "Missing verdict fixture answer", "missing-verdict 502");
+    await runMissingVerdictMode("okfalse200", "Ok-false 200 fixture answer", "ok:false 200");
+
+    // Definitive refusal: the server answered ok:false, so retry is
+    // explicit — and it reuses the same idempotency key, which the
+    // server forwards to the action command in the envelope (the
+    // downstream service owns dedupe on that key; this test proves
+    // the forwarding, in the browser below and against the real
+    // server in the structured-refusal test after this one).
+    // Editing the answer is a new intent.
+    await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+    await waitFor(`!!document.querySelector('.tack-answer-form') && document.readyState === 'complete'`, "answer form after reload");
+    // Navigation can reset Fetch interception; re-enable it.
+    await cdp.send("Fetch.enable", {
+      patterns: [{ urlPattern: "*actions/answer*", requestStage: "Request" }],
+    });
+    answerPosts.length = 0;
+    answerMode = "refuse";
+    await fillAndSubmit("Refused fixture answer");
+    try {
+      await waitFor(`document.querySelector('.tack-answer-status').textContent.includes("Failed")`, "failed status after definitive refusal");
+    } catch (err) {
+      console.log(`tack browser refusal debug: state=${JSON.stringify(await answerState())} posts=${answerPosts.length}`);
+      throw err;
+    }
+    a = await answerState();
+    console.log(`tack browser refused answer: ${JSON.stringify(a)}`);
+    assert.equal(a.buttonDisabled, false, "definitive refusal re-enables an explicit retry");
+    const firstKey = JSON.parse(answerPosts[0]).idempotency_key;
+    assert.ok(firstKey, "answer POST carries an idempotency_key");
+    answerMode = "continue";
+    await fillAndSubmit("Refused fixture answer");
+    await waitFor(`document.querySelector('.tack-answer-status').textContent === 'Sent'`, "retry sent");
+    a = await answerState();
+    console.log(`tack browser retried answer: ${JSON.stringify(a)} posts=${answerPosts.length}`);
+    assert.equal(answerPosts.length, 2);
+    assert.equal(JSON.parse(answerPosts[1]).idempotency_key, firstKey, "retry with unchanged text reuses the same idempotency key");
+    assert.equal(a.buttonDisabled, true, "a sent answer stays disabled and cannot replay");
+    await cdp.send("Fetch.disable");
+  } finally {
+    try { if (cdp) cdp.ws.close(); } catch { /* already gone */ }
+    chrome.kill("SIGTERM");
+  }
+});
+
+test("live board: action failures are structured JSON (definitive refusal retries, ambiguous does not) and Idempotency-Key is forwarded", { timeout: 30000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const servers = [];
+  const startWithAction = async (fixture) => {
+    const port = await freePort();
+    const srv = createBoardServer({
+      snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-cmd.sh")}`,
+      actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", fixture)}`,
+      host: "127.0.0.1", port,
+    });
+    servers.push(srv);
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    return `http://127.0.0.1:${port}`;
+  };
+  const postAction = async (url, body, headers = {}) => {
+    const res = await fetch(`${url}/actions/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null: unparsable */ }
+    return { status: res.status, body: parsed, text };
+  };
+  try {
+    // Definitive refusal: exit 1 with the documented refusal JSON
+    // on stdout. The real server must answer parsable JSON
+    // {ok:false, definitive:true, refusal:{...}} — the shape the
+    // browser test's refuse mode reproduces — so tack.js can offer
+    // an explicit retry instead of falling into "unconfirmed".
+    const refuseUrl = await startWithAction("action-cmd-refuse.sh");
+    const refused = await postAction(refuseUrl, { answer: "fixture answer" }, { "Idempotency-Key": "hdr-key-1" });
+    console.log(`tack refusal (real server): status=${refused.status} body=${refused.text.slice(0, 160)}`);
+    assert.equal(refused.status, 502);
+    assert.ok(refused.body && typeof refused.body === "object", "refusal is parsable JSON, not text/plain");
+    assert.equal(refused.body.ok, false);
+    assert.equal(refused.body.definitive, true, "a documented refusal is definitive: explicit retry is safe");
+    assert.equal(refused.body.refusal?.code, "refused_by_fixture", "downstream refusal verdict is preserved");
+    // The Idempotency-Key header is not dropped: it reaches the
+    // action command inside the envelope payload.
+    assert.equal(
+      refused.body.refusal?.echo?.payload?.idempotency_key, "hdr-key-1",
+      "Idempotency-Key header forwarded into envelope payload.idempotency_key",
+    );
+
+    // Ambiguous failure: exit 3, no JSON verdict. The server must
+    // say so explicitly (definitive:false) so tack.js keeps the
+    // no-replay "Check status" path instead of offering a retry
+    // that could replay a committed write.
+    const brokenUrl = await startWithAction("action-cmd-broken.sh");
+    const broken = await postAction(brokenUrl, { answer: "fixture answer" });
+    console.log(`tack broken action (real server): status=${broken.status} body=${broken.text.slice(0, 160)}`);
+    assert.equal(broken.status, 502);
+    assert.ok(broken.body && typeof broken.body === "object", "ambiguous failure is parsable JSON with an explicit verdict");
+    assert.equal(broken.body.ok, false);
+    assert.equal(broken.body.definitive, false, "no JSON verdict: outcome stays unconfirmed, never a blind retry");
+
+    // Non-refusal JSON diagnostics must NOT be marked definitive:
+    // (a) exit 3 with diagnostic-shaped JSON after a possible
+    // commit, and (b) exit 1 with a JSON object that is not the
+    // documented {code,message,field} refusal verdict. Either
+    // would let a client replay a committed write if the server
+    // called it definitive.
+    for (const [fixture, label] of [
+      ["action-cmd-diagnostic.sh", "exit 3 with JSON diagnostic"],
+      ["action-cmd-badverdict.sh", "exit 1 with non-refusal JSON"],
+    ]) {
+      const diagUrl = await startWithAction(fixture);
+      const diag = await postAction(diagUrl, { answer: "fixture answer" });
+      console.log(`tack ${label} (real server): status=${diag.status} body=${diag.text.slice(0, 160)}`);
+      assert.equal(diag.status, 502, `${label}: structured 502`);
+      assert.ok(diag.body && typeof diag.body === "object", `${label}: parsable JSON`);
+      assert.equal(diag.body.ok, false, label);
+      assert.equal(diag.body.definitive, false, `${label}: outcome stays unconfirmed, never a blind retry`);
+    }
+
+    // Header forwarding on the healthy --tack server too, and a
+    // payload key is never overwritten by the header default.
+    const viaHeader = await fetch(`${tackUrl}/actions/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": "hdr-key-2" },
+      body: JSON.stringify({ answer: "fixture answer" }),
+    });
+    const viaHeaderBody = await viaHeader.json();
+    assert.equal(viaHeader.status, 200, JSON.stringify(viaHeaderBody));
+    assert.equal(viaHeaderBody.echo.payload.idempotency_key, "hdr-key-2", "header key forwarded when payload has none");
+    const viaPayload = await httpJson("POST", `${tackUrl}/actions/answer`, { answer: "fixture answer", idempotency_key: "payload-key-1" });
+    assert.equal(viaPayload.body.echo.payload.idempotency_key, "payload-key-1", "payload key preserved on the healthy path");
+    console.log("tack structured refusal: definitive JSON for refusals, definitive:false for unconfirmed failures, Idempotency-Key forwarded (header fallback, payload preserved)");
+  } finally {
+    for (const srv of servers) await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test("live board: --tack shell surfaces upstream failure as 502 and recovers", { timeout: 30000 }, async () => {
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, tackState());
+  assert.equal(put.status, 200, put.text);
+  let r = await getPage(`${tackUrl}/`);
+  assert.equal(r.status, 200);
+  const scripted = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+    method: "GET", path: `/v1/leaders/${LEADER}/board`,
+    respond: { status: 503, body: { code: "store_unavailable", message: "down", field: null } },
+  });
+  assert.equal(scripted.status, 200, scripted.text);
+  r = await getPage(`${tackUrl}/`);
+  console.log(`tack shell scripted-503 case: status=${r.status} body=${r.text.slice(0, 80)}`);
+  assert.ok([502, 503].includes(r.status));
+  assert.ok(r.text.includes("unavailable"));
+  assert.ok(!r.text.includes("Pick the fixture colour"), "no stale/fabricated shell on failure");
+  r = await getPage(`${tackUrl}/`);
+  assert.equal(r.status, 200, "retry after failure recovers");
+  assert.ok(r.text.includes("Pick the fixture colour"));
 });
