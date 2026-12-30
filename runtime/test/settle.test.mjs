@@ -1234,13 +1234,18 @@ test('16 NOT-1774 invalid/conflicting dealer assignments cannot partially settle
       assertUnchanged(oid, before, label);
     }
     // Submit-time validation: a Linear key as dealer_run stores nothing.
+    // The OpenAPI AgentResult component mirrors the canonical schema
+    // (UUID patterns included), so the request boundary refuses it
+    // with validation_failed before the handler runs; a bad queue
+    // already stored is refused at settlement with result_invalid
+    // (asserted above). Either way nothing is stored or settled.
     const badSubmit = await h.submit('run-x9', {
       schema: 'agent-result/1', run: 'run-x9', status: 'complete', summary: 'bad queue submit',
       ledger: 'mara/OX1', outcome: 'done',
       dealer_queue: { queued: ['NOT-1768'] },
     }, SIGNALS);
     assert.equal(badSubmit.status, 422, JSON.stringify(badSubmit.body));
-    assert.equal(badSubmit.body.code, 'result_invalid');
+    assert.equal(badSubmit.body.code, 'validation_failed');
     assert.match(badSubmit.body.field ?? '', /dealer_queue/);
     assert.equal(h.repo.getResult('run-x9'), null, 'invalid queue stores nothing at submit');
     // Normal no-queue path: prose UUID mentions bind nothing and close.
