@@ -81,6 +81,7 @@
 .tack-procedure-use{font:inherit;font-weight:800;background:var(--tack-sky);color:var(--tack-navy);border:2px solid var(--tack-navy);border-radius:8px;padding:5px 12px;cursor:pointer;margin-right:8px}
 .tack-routine-form{display:flex;flex-direction:column;gap:12px;margin-top:12px}
 .tack-routine-form label{display:flex;flex-direction:column;gap:4px;font-weight:700;font-size:14px}
+.tack-routine-form label[hidden]{display:none}
 .tack-routine-form input,.tack-routine-form select,.tack-routine-form textarea{font:inherit;font-weight:600;padding:8px 10px;border:1.5px solid var(--tack-navy-soft);border-radius:8px;color:var(--tack-ink);background:#fff;min-width:0;width:100%}
 .tack-routine-form textarea{resize:vertical}
 .tack-routine-triggers{border:1.5px solid var(--tack-navy-soft);border-radius:10px;padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px 18px;margin:0}
