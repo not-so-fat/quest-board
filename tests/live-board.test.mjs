@@ -1845,12 +1845,166 @@ test("live board: malformed routines response is unavailable, valid shapes still
     assert.ok(r.text.includes("Mara own routine"), "mara's own routine still renders on the Routines page");
     assert.ok(!r.text.includes("Jin leaked routine"), "jin routine returned by mara-scoped endpoint never renders on the mara Routines page");
     assert.ok(!r.text.includes("jin-secret-check"), "rejected routine id never renders on the Routines page");
+
+    // --- Phase 5 (envelope scope): the installed routines API
+    // returns {leader, items, revision}. If the mara-scoped
+    // endpoint answers with a jin envelope whose items omit any
+    // per-record leader/owner, the whole response is another
+    // leader's scope: neither reader may assign those items to
+    // mara (Board count/rail or Routines page). Both degrade to
+    // explicit unavailable, then recover on a valid envelope.
+    maraRoutinesBody = { leader: "jin", revision: 1, items: [
+      { id: "jin-r", title: "Jin envelope routine", schedule: "daily 07:00", enabled: true },
+    ] };
+    r = await getPage(`${boardBase}/tack?leader=mara`);
+    assert.equal(r.status, 200);
+    const envelopeSection = routinesSection(r.text);
+    console.log(`routines-envelope observed section: ${envelopeSection.slice(0, 240)}`);
+    assert.ok(envelopeSection.includes("Routines unavailable"), "jin envelope on mara-scoped read is explicit unavailable on the Board");
+    assert.ok(!envelopeSection.includes("Jin envelope routine"), "jin envelope routine never renders as mara's on the Board");
+    assert.ok(!envelopeSection.includes("jin-r"), "jin envelope routine id never renders on the Board");
+    assert.ok(envelopeSection.includes("Routines (0)"), "jin envelope routines do not inflate mara's count");
+    const envelopeHelper = await boardServer.fetchQuestRoutines(base, { leader: "mara", token: "stub-token" }, 5);
+    console.log(`routines-envelope helper observed: items=${JSON.stringify(envelopeHelper.items.map((i) => i.id))} error=${envelopeHelper.error}`);
+    assert.ok(envelopeHelper.error, "fetchQuestRoutines surfaces the envelope leader mismatch as an error");
+    assert.match(envelopeHelper.error, /leader/, "envelope mismatch error names the leader scope problem");
+    assert.deepEqual(envelopeHelper.items, [], "envelope mismatch accepts no items");
+    r = await getPage(`${boardBase}/routines?leader=mara`);
+    assert.equal(r.status, 200);
+    console.log(`routines-envelope-page observed: jinEnvelope=${r.text.includes("Jin envelope routine")} unavailable=${r.text.includes("Unavailable")}`);
+    assert.ok(!r.text.includes("Jin envelope routine"), "jin envelope routine never renders on the mara Routines page");
+    assert.ok(!r.text.includes("jin-r"), "jin envelope routine id never renders on the Routines page");
+    assert.ok(r.text.includes("Unavailable"), "Routines page shows the envelope mismatch as unavailable, not another scope's data");
+    // Recovery: a matching envelope reads cleanly again.
+    maraRoutinesBody = { leader: "mara", revision: 2, items: [
+      { id: "mara-check", title: "Mara own routine", schedule: "daily 06:00", enabled: true },
+    ] };
+    r = await getPage(`${boardBase}/tack?leader=mara`);
+    assert.ok(routinesSection(r.text).includes("Mara own routine"), "matching envelope recovers on the Board after refresh");
+    r = await getPage(`${boardBase}/routines?leader=mara`);
+    assert.ok(r.text.includes("Mara own routine"), "matching envelope recovers on the Routines page after refresh");
   } finally {
     if (srv) await new Promise((resolve) => srv.close(resolve));
     await new Promise((resolve) => stub.close(resolve));
   }
 });
 
+
+
+// Repair: new task on a live Board must create through the
+// installed owner API without an --action-cmd. The action command
+// is optional when the quest service is configured: a board
+// started with questUrl and NO actionCmd shows the goal-first
+// form and a goal/Misc create lands upstream (read back via the
+// owner's objectives list), a refused goal is definitive with
+// nothing persisted, an unauthorized leader is refused, and a
+// duplicate submission under one idempotency key creates once.
+test("live board: new task creates through the owner API without an action command", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara"] };
+  const state = { ...boardFirstState(), tokens: [MARA_RW, JIN_TOKEN] };
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    // Deliberately no actionCmd: optional on a live board.
+    host: "127.0.0.1", port,
+  });
+  const base2 = `http://127.0.0.1:${port}`;
+  const postCreate = async (body, headers = {}) => {
+    const res = await fetch(`${base2}/actions/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  const listUpstream = async () => {
+    const r = await httpJson("GET", `${fakeUrl}/v1/leaders/${LEADER}/objectives`, undefined, SECRET);
+    assert.equal(r.status, 200, r.text);
+    return r.body.items || [];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const page = await getPage(`${base2}/tack?leader=mara`);
+    assert.equal(page.status, 200);
+    assert.ok(page.text.includes("tack-new-task-form"), "live board without actionCmd shows the new-task form");
+    // Goal-first create through the owner API.
+    const created = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: "", place: "goal",
+      title: "Live created goal task", idempotency_key: "live-create-goal-1",
+    }, { "Idempotency-Key": "live-create-goal-1" });
+    console.log(`live-create goal observed: status=${created.status} ok=${created.body?.ok} objective=${created.body?.objective?.id} title=${created.body?.objective?.title}`);
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.body.ok, true, created.text);
+    assert.equal(created.body.objective.title, "Live created goal task");
+    assert.equal(created.body.objective.goal_id, `${LEADER}/G1`, "created objective carries the chosen goal");
+    assert.equal(created.body.objective.quest, "misc", "goal-first create without a quest lands under the goal (quest misc)");
+    // Duplicate submission under the same key replays, creates once.
+    const dupe = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: "", place: "goal",
+      title: "Live created goal task", idempotency_key: "live-create-goal-1",
+    }, { "Idempotency-Key": "live-create-goal-1" });
+    assert.equal(dupe.body.ok, true, dupe.text);
+    assert.equal(dupe.body.objective.id, created.body.objective.id, "duplicate create replays the same objective");
+    let upstream = await listUpstream();
+    assert.equal(upstream.filter((o) => o.title === "Live created goal task").length, 1, "exactly one created goal task upstream after duplicate submission");
+    // Explicit Misc create retains Misc placement.
+    const misc = await postCreate({
+      leader: LEADER, goal_id: "", quest: "misc", place: "misc",
+      title: "Live created misc task", idempotency_key: "live-create-misc-1",
+    }, { "Idempotency-Key": "live-create-misc-1" });
+    console.log(`live-create misc observed: status=${misc.status} ok=${misc.body?.ok} quest=${misc.body?.objective?.quest} goal=${misc.body?.objective?.goal_id}`);
+    assert.equal(misc.status, 201, misc.text);
+    assert.equal(misc.body.ok, true, misc.text);
+    assert.equal(misc.body.objective.quest, "misc", "explicit Misc placement retained upstream");
+    assert.ok(!misc.body.objective.goal_id, "Misc create carries no goal");
+    upstream = await listUpstream();
+    assert.equal(upstream.filter((o) => o.title === "Live created misc task").length, 1, "misc task read back upstream");
+    // Refused upstream: definitive refusal, nothing persisted,
+    // then a valid create still works (recovery without replaying
+    // writes). The fake's create handler is intentionally
+    // permissive, so script the owner's 422 refusal on this route
+    // (consumed once) — the board must map it definitive with the
+    // service's code/field, exactly like a serve-mode refusal.
+    const scripted = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+      method: "POST", path: `/v1/leaders/${LEADER}/objectives`,
+      respond: { status: 422, body: { code: "invalid_quest", message: "quest does not name a quest of this leader", field: "quest" } },
+    });
+    assert.equal(scripted.status, 200, scripted.text);
+    const refused = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q404`, place: "goal",
+      title: "Doomed live task", idempotency_key: "live-create-doomed-1",
+    }, { "Idempotency-Key": "live-create-doomed-1" });
+    console.log(`live-create refused observed: status=${refused.status} definitive=${refused.body?.definitive} code=${refused.body?.code} error=${refused.body?.error}`);
+    assert.equal(refused.body.ok, false, refused.text);
+    assert.equal(refused.body.definitive, true, "upstream refusal is definitive: explicit retry is safe");
+    assert.equal(refused.body.code, "invalid_quest", "upstream refusal code is preserved");
+    upstream = await listUpstream();
+    assert.ok(!upstream.some((o) => o.title === "Doomed live task"), "refused create persisted nothing");
+    const foreign = await postCreate({
+      leader: "nobody", goal_id: "", quest: "misc", place: "misc",
+      title: "Foreign live task", idempotency_key: "live-create-foreign-1",
+    }, { "Idempotency-Key": "live-create-foreign-1" });
+    assert.equal(foreign.body.ok, false, foreign.text);
+    assert.equal(foreign.body.definitive, true, "unauthorized leader is definitively refused");
+    upstream = await listUpstream();
+    assert.ok(!upstream.some((o) => o.title === "Foreign live task"), "foreign create stored nothing in mara scope");
+    console.log("live-create observed: goal+Misc created upstream without actionCmd, duplicate replays once, refusal definitive with no persistence");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
 
 
 // NOT-1787: tack.routine.v1 — preview and manage installed routines

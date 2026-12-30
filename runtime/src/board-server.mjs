@@ -493,6 +493,17 @@ export async function fetchQuestRoutines(questUrl, grant, questTimeout = 5) {
       return { items: [], error: `quest service routines request failed with HTTP ${resp.status}` };
     }
     const data = await resp.json();
+    // Envelope scope check: the installed routines API answers
+    // {leader, items, revision}. An envelope naming another
+    // leader is that leader's response, never this grant's — its
+    // items must not be assigned to the scoped leader (records
+    // may omit leader/owner entirely), so the whole read is
+    // unavailable rather than a filtered success.
+    if (data && !Array.isArray(data) && typeof data === 'object'
+      && data.leader !== undefined && data.leader !== null
+      && String(data.leader) !== String(grant.leader)) {
+      return { items: [], error: `quest service routines response was malformed (envelope leader ${String(data.leader)} does not match scoped leader ${String(grant.leader)})` };
+    }
     // A 200 without an array (or {items:[...]}) is a malformed
     // read, not a successful empty one: surface it as
     // unavailable with retry instead of "No upcoming routines".
@@ -1516,6 +1527,15 @@ export function createBoardServer({
       const detail = data && typeof data.message === 'string' ? `: ${data.message.slice(0, 200)}` : '';
       throw new SnapshotError(`quest service routines request failed with HTTP ${resp.status}${detail}`);
     }
+    // Envelope scope check, same rule as fetchQuestRoutines: a
+    // {leader, items, revision} envelope naming another leader
+    // is that leader's response — reject the whole read as
+    // unavailable instead of filtering its (possibly
+    // leader-less) items into this grant's scope.
+    if (data.leader !== undefined && data.leader !== null
+      && String(data.leader) !== String(grant.leader)) {
+      throw new SnapshotError(`quest service routines response was malformed (envelope leader ${String(data.leader)} does not match scoped leader ${String(grant.leader)})`);
+    }
     // Scope check, same rule as the Board rail's sanitizeRoutines:
     // a record naming another leader (in `leader`, or as
     // `owner: leader:<other>`) returned by this grant's scoped
@@ -1900,10 +1920,6 @@ export function createBoardServer({
         const sendActionError = (status, error, definitive, extra = {}) => {
           send(status, pyJsonDumps({ ok: false, definitive, error, ...extra }), 'application/json');
         };
-        if (!actionCmd) {
-          sendActionError(501, 'no action command configured', true);
-          return;
-        }
         // Mirror the Python Content-Length read: an unparsable or
         // absent length means no body bytes are consumed and the
         // payload defaults to {}.
@@ -1949,6 +1965,64 @@ export function createBoardServer({
         const headerKey = req.headers['idempotency-key'];
         if (typeof headerKey === 'string' && headerKey && payload.idempotency_key === undefined) {
           payload.idempotency_key = headerKey;
+        }
+        if (!actionCmd) {
+          // No action command: optional when the live quest
+          // service is configured. A goal-first new task
+          // (tack.board.v1) then creates through the installed
+          // owner API — POST /v1/leaders/{l}/objectives with that
+          // leader's own grant token and the client's
+          // Idempotency-Key forwarded — instead of dead-ending
+          // the form the live Board renders. Any other action
+          // keeps the definitive 501.
+          if (action === 'create' && questUrl) {
+            const leaderName = String(payload.leader || primaryLeader || '');
+            const grant = grants.find((g) => g.leader === leaderName);
+            if (!grant) {
+              sendActionError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
+              return;
+            }
+            const title = String(payload.title || '').trim();
+            if (!title) {
+              sendActionError(422, 'title is required', true, { code: 'title_required', field: 'title' });
+              return;
+            }
+            const isMisc = payload.place === 'misc' || payload.quest === 'misc';
+            let goalId = payload.goal_id ? String(payload.goal_id) : null;
+            if (isMisc) goalId = null;
+            else if (goalId && !goalId.includes('/')) goalId = `${leaderName}/${goalId}`;
+            let questValue = 'misc';
+            if (!isMisc && payload.quest && String(payload.quest) !== 'misc') {
+              questValue = String(payload.quest);
+              if (!questValue.includes('/')) questValue = `${leaderName}/${questValue}`;
+            }
+            const idempotencyKey = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
+            let upstream;
+            try {
+              upstream = await questRoutineWrite(grant, '/objectives', {
+                form: 'new', title, goal_id: goalId, quest: questValue,
+              }, { idempotencyKey });
+            } catch (exc) {
+              sendActionError(502, `quest service create request failed: ${exc?.message ?? exc}`, false);
+              return;
+            }
+            if ((upstream.status === 200 || upstream.status === 201)
+              && upstream.body && typeof upstream.body === 'object') {
+              send(upstream.status, pyJsonDumps({ ok: true, objective: upstream.body }), 'application/json');
+              return;
+            }
+            if (upstream.status >= 400 && upstream.status < 500
+              && upstream.body && typeof upstream.body.message === 'string') {
+              sendActionError(upstream.status, upstream.body.message, true, {
+                code: upstream.body.code || 'refused', field: upstream.body.field ?? null,
+              });
+              return;
+            }
+            sendActionError(502, `quest service create request failed with HTTP ${upstream.status}`, false);
+            return;
+          }
+          sendActionError(501, 'no action command configured', true);
+          return;
         }
         const envelope = { action, snapshot_schema: SNAPSHOT_SCHEMA, payload };
         const argv = [...shlexSplit(actionCmd), action];
