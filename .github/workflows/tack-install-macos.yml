@@ -1,0 +1,125 @@
+name: tack-install (macOS)
+
+# The macOS clean install of the packed public artifact (tests/tack-install.sh).
+# Kept out of ci.yml on purpose: the CI workflow's jobs and the
+# tag-triggered release workflow must not wait on this check, and a macOS
+# machine that never starts must not block either. So this runs on the
+# maintainers' own Mac (self-hosted runner, unprivileged job account)
+# instead of a hosted macOS leg. It runs on every main push and every
+# pull request from a branch of this repository, and reports its own check.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+
+concurrency:
+  group: tack-install-macos-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tack-install:
+    # This repository is public: code from a fork never runs on our Macs.
+    # This condition keeps fork pull requests off the runner; it assumes
+    # the repository setting "Require approval for all external
+    # contributors" is what stops a fork that edits this file.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 10
+    runs-on: [self-hosted, macOS, ARM64]
+    steps:
+      - uses: actions/checkout@v4
+      # No setup-python action on this leg: on macOS it unconditionally
+      # installs into the hosted-runner toolcache under the hosted
+      # runner account's home directory, a path this runner's
+      # unprivileged account cannot create (the natural PR run failed
+      # at mkdir there with Permission denied). Nor can the bare
+      # PATH python3 be trusted here: the runner's PATH has no Homebrew
+      # directory, so python3 resolves to Apple's CLT interpreter
+      # (3.9.6 on the runner Mac), below the >= 3.10 floor the shim and
+      # tests/tack-install.sh require. So probe explicit versioned and
+      # Homebrew locations (plus PATH last), shim the first interpreter
+      # that is >= 3.10 onto PATH for the later steps, and verify it.
+      # If the Mac has no such interpreter yet, install Homebrew's
+      # python@3.12 and probe again; failing that, fail with the list
+      # of what was tried instead of a bare version assertion.
+      - name: Select a Python >= 3.10 interpreter
+        shell: bash
+        run: |
+          set -uo pipefail
+          probe() {
+            local candidate_path
+            if [ -x "$1" ]; then
+              candidate_path="$1"
+            elif candidate_path="$(command -v "$1" 2>/dev/null)" && [ -n "$candidate_path" ]; then
+              :
+            else
+              return 1
+            fi
+            "$candidate_path" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null
+          }
+          selected=""
+          for candidate in \
+            python3.13 python3.12 python3.11 python3.10 \
+            /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 \
+            /opt/homebrew/bin/python3.11 /opt/homebrew/bin/python3.10 \
+            /opt/homebrew/bin/python3 \
+            /usr/local/bin/python3.13 /usr/local/bin/python3.12 \
+            /usr/local/bin/python3.11 /usr/local/bin/python3.10 \
+            /usr/local/bin/python3 \
+            python3 /usr/bin/python3; do
+            if probe "$candidate"; then
+              selected="$candidate"
+              break
+            fi
+          done
+          brew_bin=""
+          for brew_candidate in brew /opt/homebrew/bin/brew /usr/local/bin/brew; do
+            if [ -x "$brew_candidate" ] || command -v "$brew_candidate" >/dev/null 2>&1; then
+              brew_bin="$brew_candidate"
+              break
+            fi
+          done
+          if [ -z "$selected" ] && [ -n "$brew_bin" ]; then
+            echo "No Python >= 3.10 found; installing Homebrew python@3.12"
+            "$brew_bin" install python@3.12 || true
+            for candidate in \
+              /opt/homebrew/bin/python3.12 /opt/homebrew/opt/python@3.12/libexec/bin/python3 \
+              /usr/local/bin/python3.12 /usr/local/opt/python@3.12/libexec/bin/python3; do
+              if probe "$candidate"; then
+                selected="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -z "$selected" ]; then
+            echo "error: no Python >= 3.10 found on this Mac." >&2
+            echo "Probed: python3.13/3.12/3.11/3.10 on PATH, /opt/homebrew/bin/python3*, /usr/local/bin/python3*, python3, /usr/bin/python3, and Homebrew python@3.12." >&2
+            echo "PATH python3 is: $(command -v python3 || echo '<none>') ($(python3 --version 2>&1 || echo 'unrunnable'))" >&2
+            exit 1
+          fi
+          case "$selected" in
+            */*) selected_path="$selected" ;;
+            *) selected_path="$(command -v "$selected")" ;;
+          esac
+          shim_dir="$RUNNER_TEMP/quest-board-python-bin"
+          mkdir -p "$shim_dir"
+          ln -sf "$selected_path" "$shim_dir/python3"
+          echo "$shim_dir" >> "$GITHUB_PATH"
+          export PATH="$shim_dir:$PATH"
+          echo "Selected Python interpreter: $selected_path"
+          python3 --version
+          "$shim_dir/python3" -c 'import sys; assert sys.version_info >= (3, 10), sys.version'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run tack-install smoke
+        run: bash tests/tack-install.sh

@@ -42,6 +42,21 @@
 # The pattern literals below are regex fragments, not concrete
 # values, so this file does not itself match them. The one allowed
 # bearer-token family is the invented qs-fixture- test token family.
+# One narrow structural exception applies to prose scans (diff
+# content and commit messages): the generic hosted-runner account
+# home path -- GitHub's public CI username, which names the hosted
+# toolcache root setup-python hardcodes on macOS -- as an exact
+# path component is not a personal home path, so that exact token
+# is stripped before the structural grep. The strip requires a
+# real path/prose boundary after the username (a slash, end of
+# line, whitespace, or one/two defensible closing prose
+# punctuation characters followed by whitespace or end of line),
+# so a different username merely sharing the runner prefix -- by
+# any continuation character, alphanumeric or punctuation such as
+# @, +, :, or ., or a punctuation-only suffix beginning with a
+# non-closing character -- is not stripped. Any other personal
+# home path still matches, and the self-test below proves both
+# halves.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -62,6 +77,43 @@ TSNET_RE='[A-Za-z0-9][A-Za-z0-9-]*\.ts\.net'
 HOME_RE='/(Users|home)/[A-Za-z]'
 CRED_RE='AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]+|BEGIN [A-Z ]*PRIVATE KEY|sk-[A-Za-z0-9]{20,}|xox[bpas]-[A-Za-z0-9-]+'
 STRUCT_RE="$TAILNET_RE|$HUDDO_RE|$TSNET_RE|$HOME_RE"
+
+# Assembled by printf (like the self-test values below) so this file
+# carries no literal match for the token it strips.
+GENERIC_RUNNER_HOME="$(printf '/%s/%s' Users runner)"
+# Defensible closing prose punctuation: clause separators and
+# sentence terminators, closing brackets, and a closing double
+# quote. An enumerated bracket expression is used instead of the
+# generic punctuation class, which also contains continuation
+# characters (@, +, -, _) and would exempt a different username
+# carrying a punctuation-only suffix. Ordering matters: the
+# leading ] is the literal member, and the character after it is
+# ";" so the "[:" sequence that sed would parse as a named-class
+# opener never forms.
+CLOSE_PUNCT='[];,:.!?)}"]'
+strip_generic_runner_home() {
+  # $1 = input file; stdout is the file with every occurrence of the
+  # generic hosted-runner home token replaced by a neutral path.
+  # The token is stripped only at a real path/prose boundary after
+  # the username: a following slash, end of line, whitespace, or
+  # one/two defensible closing prose punctuation characters
+  # (CLOSE_PUNCT) followed by whitespace or end of line (covering
+  # the colon in "mkdir: <token>: Permission denied", a
+  # sentence-final period, and quoted/parenthesised tokens). Any
+  # other following character -- alphanumeric, -, _, ., @, +, :,
+  # a quote/apostrophe (which fails closed), or anything else
+  # glued directly to the username, including a punctuation-only
+  # suffix whose first character is not closing punctuation --
+  # means a longer, different username sharing the prefix, which
+  # keeps its personal-home shape and still matches below.
+  sed -e "s|$GENERIC_RUNNER_HOME/|/generic-runner-home/|g" \
+      -e "s|$GENERIC_RUNNER_HOME\$|/generic-runner-home|g" \
+      -e "s|$GENERIC_RUNNER_HOME\([[:space:]]\)|/generic-runner-home\1|g" \
+      -e "s|$GENERIC_RUNNER_HOME\($CLOSE_PUNCT\{2\}[[:space:]]\)|/generic-runner-home\1|g" \
+      -e "s|$GENERIC_RUNNER_HOME\($CLOSE_PUNCT[[:space:]]\)|/generic-runner-home\1|g" \
+      -e "s|$GENERIC_RUNNER_HOME\($CLOSE_PUNCT\{2\}\)\$|/generic-runner-home\1|g" \
+      -e "s|$GENERIC_RUNNER_HOME\($CLOSE_PUNCT\)\$|/generic-runner-home\1|g" "$1"
+}
 
 doc_field() {
   # $1 = field name, $2 = file; prints first value or nothing.
@@ -132,7 +184,8 @@ messages_dirty() {
   # line (subject and body) is scanned for both pattern families.
   filtered="$tmp.filtered"
   grep -v -i -E '^Co-authored-by:' "$tmp" > "$filtered" || true
-  grep -q -E "$STRUCT_RE|$CRED_RE" "$filtered"
+  strip_generic_runner_home "$filtered" > "$filtered.stripped"
+  grep -q -E "$STRUCT_RE|$CRED_RE" "$filtered.stripped"
   rc=$?
   if [ "$rc" -eq 1 ]; then
     trailers="$tmp.trailers"
@@ -141,7 +194,7 @@ messages_dirty() {
     rc=$?
     rm -f "$trailers"
   fi
-  rm -f "$tmp" "$filtered"
+  rm -f "$tmp" "$filtered" "$filtered.stripped"
   # grep exits 1 on no match (clean); anything else above 1 is an error.
   if [ "$rc" -gt 1 ]; then
     return 2
@@ -383,6 +436,70 @@ tip_before_cred_coauthor="$(git -C "$TIPREPO" rev-parse HEAD)"
 bad_cred_coauthor="$(printf 'ghp_%s' 'abcdefghij1234567890')"
 git -C "$TIPREPO" commit -q --allow-empty -m "clean message credential coauthor" -m "Co-authored-by: probe <$bad_cred_coauthor@example.com>"
 messages_dirty "$tip_before_cred_coauthor..HEAD" "$TIPREPO"; tip_msg_cred_coauthor_rc=$?
+# The generic hosted-runner home exception is exactly that one
+# public CI account token as a whole path component: a tip commit
+# mentioning only it (assembled by printf so this file's own diff
+# carries no literal match) must stay clean, while one mentioning
+# any other personal home path -- including a different username
+# that merely shares the runner prefix -- must still be caught.
+tip_before_generic_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+generic_home_msg="$(printf '/%s/%s/hostedtoolcache' Users runner)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $generic_home_msg in prose"
+messages_dirty "$tip_before_generic_home..HEAD" "$TIPREPO"; tip_msg_generic_home_rc=$?
+tip_before_personal_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+personal_home_msg="$(printf '/%s/%s' Users alice)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $personal_home_msg in prose"
+messages_dirty "$tip_before_personal_home..HEAD" "$TIPREPO"; tip_msg_personal_home_rc=$?
+tip_before_runner_prefix_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_prefix_home_msg="$(printf '/%s/%s%s/%s' Users runner Alice private)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_prefix_home_msg in prose"
+messages_dirty "$tip_before_runner_prefix_home..HEAD" "$TIPREPO"; tip_msg_runner_prefix_home_rc=$?
+# The boundary after the exact token must be a real prose/path
+# terminator (slash, end of line, whitespace, or closing prose
+# punctuation followed by whitespace/end of line -- the colon in
+# "mkdir: <token>: Permission denied" is such a terminator). A
+# username continuing past the prefix behind other punctuation
+# (@, +, :, .) is a different personal home and must be caught,
+# while the exact token closed by a colon-plus-space stays clean.
+tip_before_generic_colon_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $generic_home_msg: in prose"
+messages_dirty "$tip_before_generic_colon_home..HEAD" "$TIPREPO"; tip_msg_generic_colon_home_rc=$?
+tip_before_runner_at_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_at_home_msg="$(printf '/%s/%s%s/%s' Users runner @alice private)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_at_home_msg in prose"
+messages_dirty "$tip_before_runner_at_home..HEAD" "$TIPREPO"; tip_msg_runner_at_home_rc=$?
+tip_before_runner_dot_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_dot_home_msg="$(printf '/%s/%s.%s/%s' Users runner alice private)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_dot_home_msg in prose"
+messages_dirty "$tip_before_runner_dot_home..HEAD" "$TIPREPO"; tip_msg_runner_dot_home_rc=$?
+tip_before_runner_colon_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_colon_home_msg="$(printf '/%s/%s:%s/%s' Users runner alice private)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_colon_home_msg in prose"
+messages_dirty "$tip_before_runner_colon_home..HEAD" "$TIPREPO"; tip_msg_runner_colon_home_rc=$?
+tip_before_runner_plus_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_plus_home_msg="$(printf '/%s/%s+%s/%s' Users runner alice private)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_plus_home_msg in prose"
+messages_dirty "$tip_before_runner_plus_home..HEAD" "$TIPREPO"; tip_msg_runner_plus_home_rc=$?
+# A punctuation-only suffix is still a different username: the
+# first character after the shared prefix is a continuation
+# character (@), not closing prose punctuation, so the token must
+# be caught even though a terminator-like character follows it and
+# then whitespace ends the token.
+tip_before_runner_punct_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_punct_home_msg="$(printf '/%s/%s%s' Users runner '@!')"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_punct_home_msg in prose"
+messages_dirty "$tip_before_runner_punct_home..HEAD" "$TIPREPO"; tip_msg_runner_punct_home_rc=$?
+# Defensible closing syntax still exempts the exact token: a
+# sentence-final period at end of line, and a closing quote-plus-
+# parenthesis before whitespace.
+tip_before_generic_period_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+generic_period_home_msg="$(printf '/%s/%s.' Users runner)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $generic_period_home_msg"
+messages_dirty "$tip_before_generic_period_home..HEAD" "$TIPREPO"; tip_msg_generic_period_home_rc=$?
+tip_before_generic_quoted_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+generic_quoted_home_msg="$(printf '("%s/%s")' Users runner)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $generic_quoted_home_msg in prose"
+messages_dirty "$tip_before_generic_quoted_home..HEAD" "$TIPREPO"; tip_msg_generic_quoted_home_rc=$?
 if [ "$tip_msg_clean_rc" -ne 1 ]; then
   fail "self-test: clean ancestor messages were flagged or unscannable (rc=$tip_msg_clean_rc)"
 elif [ "$tip_msg_head_rc" -ne 0 ]; then
@@ -403,15 +520,38 @@ elif [ "$tip_msg_coauthor_rc" -ne 1 ]; then
   fail "self-test: co-author-trailer-only message was flagged or unscannable (rc=$tip_msg_coauthor_rc)"
 elif [ "$tip_msg_cred_coauthor_rc" -ne 0 ]; then
   fail "self-test: credential-shaped co-author trailer through HEAD was not caught (rc=$tip_msg_cred_coauthor_rc)"
+elif [ "$tip_msg_generic_home_rc" -ne 1 ]; then
+  fail "self-test: generic hosted-runner home message was flagged or unscannable (rc=$tip_msg_generic_home_rc)"
+elif [ "$tip_msg_personal_home_rc" -ne 0 ]; then
+  fail "self-test: personal-home tip commit message was not caught (rc=$tip_msg_personal_home_rc)"
+elif [ "$tip_msg_runner_prefix_home_rc" -ne 0 ]; then
+  fail "self-test: runner-prefix personal-home tip commit message was not caught (rc=$tip_msg_runner_prefix_home_rc)"
+elif [ "$tip_msg_generic_colon_home_rc" -ne 1 ]; then
+  fail "self-test: generic hosted-runner home closed by colon-plus-space was flagged or unscannable (rc=$tip_msg_generic_colon_home_rc)"
+elif [ "$tip_msg_runner_at_home_rc" -ne 0 ]; then
+  fail "self-test: runner-at personal-home tip commit message was not caught (rc=$tip_msg_runner_at_home_rc)"
+elif [ "$tip_msg_runner_dot_home_rc" -ne 0 ]; then
+  fail "self-test: runner-dot personal-home tip commit message was not caught (rc=$tip_msg_runner_dot_home_rc)"
+elif [ "$tip_msg_runner_colon_home_rc" -ne 0 ]; then
+  fail "self-test: runner-colon personal-home tip commit message was not caught (rc=$tip_msg_runner_colon_home_rc)"
+elif [ "$tip_msg_runner_plus_home_rc" -ne 0 ]; then
+  fail "self-test: runner-plus personal-home tip commit message was not caught (rc=$tip_msg_runner_plus_home_rc)"
+elif [ "$tip_msg_runner_punct_home_rc" -ne 0 ]; then
+  fail "self-test: punctuation-suffix personal-home tip commit message was not caught (rc=$tip_msg_runner_punct_home_rc)"
+elif [ "$tip_msg_generic_period_home_rc" -ne 1 ]; then
+  fail "self-test: generic hosted-runner home closed by a sentence-final period was flagged or unscannable (rc=$tip_msg_generic_period_home_rc)"
+elif [ "$tip_msg_generic_quoted_home_rc" -ne 1 ]; then
+  fail "self-test: generic hosted-runner home closed by quote-plus-parenthesis was flagged or unscannable (rc=$tip_msg_generic_quoted_home_rc)"
 else
-  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, host co-author trailers are counted categorically, and credential-shaped co-author trailers are caught"
+  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, host co-author trailers are counted categorically, credential-shaped co-author trailers are caught, the generic hosted-runner home is exempt, and any other personal home (including a username sharing the runner prefix behind any continuation character or a punctuation-only suffix) still fails"
 fi
 
 # Diff-content scan over the full history reachable from HEAD
 # (covers the reviewed SHA and any later docs/test-only commits).
 git log -p HEAD --no-color |
   grep -E '^(\+|-)' | grep -v -E '^(\+\+\+|---)' > "$WORK/diffcontent.txt" || true
-if grep -q -E "$STRUCT_RE" "$WORK/diffcontent.txt"; then
+strip_generic_runner_home "$WORK/diffcontent.txt" > "$WORK/diffcontent.stripped"
+if grep -q -E "$STRUCT_RE" "$WORK/diffcontent.stripped"; then
   fail "structural owner-data pattern found in history diff content"
 else
   ok "history diff content: no concrete tailnet address, room id, tailnet hostname, or personal home path"
