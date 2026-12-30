@@ -24,6 +24,12 @@ import { isStaleByUpdatedAt } from './settle.mjs';
 import {
   invalidRowDiagnostic, partitionStoredRows, renderedEntryErrors, storedRowErrors,
 } from './stored-validation.mjs';
+// NOT-1752: the work view shares admission's terminal run-state set
+// (including 'lost') and its attempt-evidence check, so the work
+// view and claim agree that ended runs leave no in-flight blocker.
+import { TERMINAL_RUN_STATES, runEndedByAttemptEvidence } from './attempt.mjs';
+
+export { TERMINAL_RUN_STATES };
 
 export const ATTEMPT_TTL_SECONDS = 3600;
 // A stored run or dealer-issue signal only authorizes treating its
@@ -36,10 +42,6 @@ export const ATTEMPT_TTL_SECONDS = 3600;
 export const RUN_SIGNAL_TTL_SECONDS = 3600;
 const FALLBACK_CLIENTS = ['codex', 'cursor', 'muse', 'claude'];
 const ANY_CLIENT_ORDER = ['codex', 'claude'];
-const TERMINAL_RUN_STATES = new Set([
-  'complete', 'completed', 'done', 'failed', 'failure',
-  'canceled', 'cancelled', 'ended', 'error',
-]);
 const LIVE_RUN_STATES = new Set([
   'running', 'live', 'pending', 'accepted', 'uncertain',
   'active', 'in-flight', 'inflight', 'queued', 'open',
@@ -322,6 +324,11 @@ class WorkCtx {
     if (objective) {
       const last = objective.extra?.last_run_end;
       if (last && typeof last === 'object' && last.run === run) return true;
+      // NOT-1752 shared attempt evidence: a resolved owning attempt,
+      // or a later resolved attempt on the same objective superseding
+      // this run, ends it even when the only run signal is an old
+      // 'running' (or absent) and last_run_end names a different run.
+      if (runEndedByAttemptEvidence(this, objective, run)) return true;
     }
     const sig = this.runSignals.get(run);
     if (sig) return this.runSignalFresh(sig) && TERMINAL_RUN_STATES.has(signalStateOf(sig));
