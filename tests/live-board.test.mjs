@@ -182,13 +182,15 @@ function boardState(answer, record, group = "needs-you", extraObjectives = []) {
   };
 }
 
-let fakeUrl, pageUrl;
+let fakeUrl, pageUrl, tackUrl;
 
 before(async () => {
   const fakePort = await freePort();
   const pagePort = await freePort();
+  const tackPort = await freePort();
   fakeUrl = `http://127.0.0.1:${fakePort}`;
   pageUrl = `http://127.0.0.1:${pagePort}`;
+  tackUrl = `http://127.0.0.1:${tackPort}`;
   spawnNodeBin("bin/quest-service.mjs", ["fake", "--host", "127.0.0.1", "--port", String(fakePort)]);
   // The fake loads its packaged two-leaders fixture by default in
   // this harness; state is replaced wholesale below.
@@ -202,6 +204,18 @@ before(async () => {
     "--host", "127.0.0.1", "--port", String(pagePort),
   ]);
   await waitFor(`${pageUrl}/healthz`);
+  // Second board server on the same fake, this one publishing the
+  // Tack shell (--tack, contract tack.shell.v1).
+  spawnNodeBin("bin/quest-board", [
+    "serve",
+    "--quest-url", fakeUrl,
+    "--leader", LEADER,
+    "--quest-token", SECRET,
+    "--action-cmd", `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
+    "--host", "127.0.0.1", "--port", String(tackPort),
+    "--tack",
+  ]);
+  await waitFor(`${tackUrl}/healthz`);
 });
 
 after(() => {
@@ -327,4 +341,114 @@ test("live board: malformed board gives 502, then recovers; action envelope inta
   assert.equal(action.status, 200, action.text);
   assert.equal(action.body.ok, true);
   assert.equal(action.body.echo.payload.quest_id, "mara/G1/Q1");
+});
+
+// NOT-1781: the shared Tack design system (tack.shell.v1) on the
+// live Node board. The --tack server serves the shell at / and
+// /tack, the journal stays intact at /journal (and at / when
+// --tack is absent), and /tack is unavailable without the flag.
+function tackState() {
+  const askObj = objective(7, 1, 1);
+  askObj.title = "Pick the fixture colour";
+  askObj.status = "waiting";
+  askObj.waiting_on = "owner";
+  askObj.ask = "Which fixture colour should the demo use?";
+  askObj.asked_at = "2026-01-15T12:00:00-08:00";
+  askObj.done_check = null;
+  const state = boardState("Answer version tack", "Record version tack");
+  const board = state.boards[LEADER];
+  board.goals[0].objectives = [askObj];
+  board.diagnostics = [{ code: "objective_events_unreadable", objective_id: "mara/O9" }];
+  return state;
+}
+
+test("live board: --tack shell contract, journal intact, unavailable route hidden", { timeout: 30000 }, async () => {
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, tackState());
+  assert.equal(put.status, 200, put.text);
+
+  for (const url of [`${tackUrl}/`, `${tackUrl}/tack`]) {
+    const r = await getPage(url);
+    console.log(`tack shell ${url}: status=${r.status} contract=${r.headers.get("x-tack-contract")}`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1");
+    assert.ok(r.text.includes('<meta name="tack-contract" content="tack.shell.v1">'));
+    assert.ok(r.text.includes('class="tack-shell"'));
+    assert.ok(r.text.includes('class="tack-header"'), "lemon header present");
+    assert.ok(r.text.includes('id="tack-leader"'), "leader selector present");
+    assert.ok(r.text.includes(`<option selected>${LEADER}</option>`));
+    assert.ok(r.text.includes('id="tack-menu"'), "menu trigger present");
+    assert.ok(r.text.includes('aria-expanded="false"'));
+    assert.ok(r.text.includes('aria-controls="tack-nav"'));
+    assert.ok(r.text.includes('id="tack-nav"'));
+    assert.ok(r.text.includes('href="/tack"'), "available Board link");
+    assert.ok(r.text.includes('href="/journal"'), "available Journal link");
+    assert.ok(!r.text.includes('href="/sessions"'), "unavailable route links stay hidden");
+    assert.ok(!r.text.includes('href="/review"'), "unavailable route links stay hidden");
+    assert.ok(r.text.includes('data-route-slot="needs-you"'));
+    // Secondary choices closed until invoked; partial data explicit.
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "rail details start closed");
+    assert.ok(r.text.includes("Needs you (1)"));
+    assert.ok(r.text.includes("Partial data: 1 record could not be read"));
+    assert.ok(r.text.includes("Pick the fixture colour"));
+    assert.ok(!r.text.includes("Record version tack"), "evidence never on the Tack page either");
+    // Labelled stacked table.
+    assert.ok(r.text.includes('<th scope="col">Objective</th>'));
+    assert.ok(r.text.includes('data-label="Objective"'));
+    assert.ok(r.text.includes('data-label="State"'));
+    assert.ok(r.text.includes('data-state="needs-you"'), "badge for the ask");
+    assert.ok(r.text.includes('class="tack-answer-form"'));
+  }
+
+  // Journal still opens: at /journal on the --tack server, and at
+  // / on the server started without --tack (where /tack is hidden).
+  const journal = await getPage(`${tackUrl}/journal`);
+  assert.equal(journal.status, 200);
+  assert.ok(journal.text.includes('class="board journal"'));
+  assert.ok(!journal.text.includes("tack-shell"));
+  const plain = await getPage(`${pageUrl}/`);
+  assert.equal(plain.status, 200);
+  assert.ok(plain.text.includes('class="board journal"'));
+  const plainTack = await getPage(`${pageUrl}/tack`);
+  assert.equal(plainTack.status, 404, "without --tack the Tack route is unavailable");
+
+  // Scoped Manrope type, focus states, phone stacking, and the
+  // keyboard menu contract (Escape returns focus to the trigger;
+  // resize to desktop clears the phone-open state).
+  const css = await getPage(`${tackUrl}/assets/tack.css`);
+  assert.equal(css.status, 200);
+  assert.ok(css.text.includes(".tack-shell{"), "type scoped under .tack-shell");
+  assert.ok(css.text.includes("font-family:Manrope"), "Manrope type");
+  assert.ok(css.text.includes(":focus-visible"), "focus state");
+  assert.ok(css.text.includes("@media (max-width:760px)"), "phone layout");
+  assert.ok(css.text.includes("content:attr(data-label)"), "stacked table labels");
+  assert.ok(css.text.includes(".tack-shell.nav-open .tack-nav"), "open nav state");
+  assert.ok(css.text.includes("overflow-x:clip"), "no horizontal scroll");
+  const js = await getPage(`${tackUrl}/assets/tack.js`);
+  assert.equal(js.status, 200);
+  assert.ok(js.text.includes("aria-expanded"), "menu toggles aria-expanded");
+  assert.ok(js.text.includes("Escape"), "Escape closes the menu");
+  assert.ok(js.text.includes("menuBtn.focus"), "focus returns to the trigger");
+  assert.ok(js.text.includes("(min-width: 761px)"), "resize clears phone-open state");
+  assert.ok(js.text.includes("button.disabled = true"), "successful answer submits once");
+  console.log("tack shell: journal intact at /journal, /tack hidden without --tack, keyboard/resize menu contract in tack.js");
+});
+
+test("live board: --tack shell surfaces upstream failure as 502 and recovers", { timeout: 30000 }, async () => {
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, tackState());
+  assert.equal(put.status, 200, put.text);
+  let r = await getPage(`${tackUrl}/`);
+  assert.equal(r.status, 200);
+  const scripted = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+    method: "GET", path: `/v1/leaders/${LEADER}/board`,
+    respond: { status: 503, body: { code: "store_unavailable", message: "down", field: null } },
+  });
+  assert.equal(scripted.status, 200, scripted.text);
+  r = await getPage(`${tackUrl}/`);
+  console.log(`tack shell scripted-503 case: status=${r.status} body=${r.text.slice(0, 80)}`);
+  assert.ok([502, 503].includes(r.status));
+  assert.ok(r.text.includes("unavailable"));
+  assert.ok(!r.text.includes("Pick the fixture colour"), "no stale/fabricated shell on failure");
+  r = await getPage(`${tackUrl}/`);
+  assert.equal(r.status, 200, "retry after failure recovers");
+  assert.ok(r.text.includes("Pick the fixture colour"));
 });

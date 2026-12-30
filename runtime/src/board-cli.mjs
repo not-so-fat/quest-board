@@ -12,13 +12,16 @@ import { SnapshotError, validateSnapshot } from './board-snapshot.mjs';
 export const VERSION = BOARD_VERSION;
 
 const USAGE = 'usage: quest-board [-h] [--version] {serve,validate} ...';
-const SERVE_USAGE = 'usage: quest-board serve [-h] [--snapshot-cmd SNAPSHOT_CMD] [--quest-url QUEST_URL] [--leader LEADER] [--quest-token QUEST_TOKEN] [--quest-token-file QUEST_TOKEN_FILE] [--quest-timeout QUEST_TIMEOUT] [--action-cmd ACTION_CMD] [--host HOST] [--port PORT]';
+const SERVE_USAGE = 'usage: quest-board serve [-h] [--snapshot-cmd SNAPSHOT_CMD] [--quest-url QUEST_URL] [--leader LEADER] [--quest-token QUEST_TOKEN] [--quest-token-file QUEST_TOKEN_FILE] [--quest-timeout QUEST_TIMEOUT] [--action-cmd ACTION_CMD] [--host HOST] [--port PORT] [--tack]';
 const VALIDATE_USAGE = 'usage: quest-board validate [-h] path';
 
 const SERVE_VALUE_FLAGS = new Set([
   'snapshot-cmd', 'quest-url', 'leader', 'quest-token', 'quest-token-file',
   'quest-timeout', 'action-cmd', 'host', 'port',
 ]);
+// Boolean serve flags: --tack publishes the Tack shell
+// (tack.shell.v1) at / and /tack; bare --tack (or --tack=true).
+const SERVE_BOOLEAN_FLAGS = new Set(['tack']);
 
 function flagKey(name) {
   return name.replace(/-([a-z])/g, (_m, c) => c.toUpperCase());
@@ -26,7 +29,7 @@ function flagKey(name) {
 
 // Parse `--flag value` / `--flag=value` pairs from args. Returns
 // {values, positionals} or {error} with an argparse-style message.
-function parseFlags(args, valueFlags) {
+function parseFlags(args, valueFlags, booleanFlags = new Set()) {
   const values = {};
   const positionals = [];
   for (let i = 0; i < args.length; i += 1) {
@@ -34,6 +37,13 @@ function parseFlags(args, valueFlags) {
     if (arg.startsWith('--') && arg.length > 2) {
       const eq = arg.indexOf('=');
       const name = eq === -1 ? arg.slice(2) : arg.slice(2, eq);
+      if (booleanFlags.has(name)) {
+        const raw = eq === -1 ? 'true' : arg.slice(eq + 1);
+        if (raw === 'true' || raw === '1') values[flagKey(name)] = true;
+        else if (raw === 'false' || raw === '0') values[flagKey(name)] = false;
+        else return { error: `argument --${name}: invalid boolean value: '${raw}'` };
+        continue;
+      }
       if (!valueFlags.has(name)) {
         return { error: `unrecognized arguments: --${name}` };
       }
@@ -99,7 +109,7 @@ export async function main(argv = [], { stdout = process.stdout, stderr = proces
 export const runBoard = main;
 
 async function serveCommand(rest, { stderr, env }) {
-  const parsed = parseFlags(rest, SERVE_VALUE_FLAGS);
+  const parsed = parseFlags(rest, SERVE_VALUE_FLAGS, SERVE_BOOLEAN_FLAGS);
   if (parsed.error) return usageError(parsed.error, SERVE_USAGE, stderr);
   const { values, positionals } = parsed;
   if (values.help) {
@@ -171,6 +181,7 @@ async function serveCommand(rest, { stderr, env }) {
     server = createBoardServer({
       snapshotCmd, actionCmd, host, port,
       questUrl, leader, questToken: token, questTimeout,
+      tack: values.tack === true,
     });
   } catch (exc) {
     stderr.write(`quest-board serve: ${exc?.message ?? exc}\n`);
