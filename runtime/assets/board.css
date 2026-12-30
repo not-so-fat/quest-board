@@ -64,6 +64,7 @@ header{height:auto;margin:0 1% 14px;display:grid;grid-template-columns:1fr auto 
 #needs b{font-size:25px}
 .goals{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 13px;border-top:1px solid #43484a;padding-top:9px;letter-spacing:.45px;font-size:15px;color:#c2c4c4}
 .goals span{gap:7px}
+.goals span.goal-focused{outline:2px solid #ffd90f;outline-offset:2px;border-radius:4px;color:#fff}
 .swatch{display:inline-block;width:8px;height:8px;background:var(--hue);flex:none}
 .row .swatch{position:absolute;right:20px;width:5px;height:15px}
 .row[aria-current=true] .swatch{box-shadow:0 0 7px color-mix(in srgb,var(--hue) 55%,transparent)}

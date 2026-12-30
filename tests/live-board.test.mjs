@@ -1383,3 +1383,279 @@ test("live board: CLI configured grants (--leader repeated + --leader-token) rea
   child.kill("SIGTERM");
 });
 
+// NOT-1783: tack.board.v1 — goals and running work first on Board.
+// Board order is Needs-you strip -> goal cards (quest progress and
+// state pips) -> Misc below the goals, with Running, Stuck and
+// upcoming Routines in the rail. Filtering two leaders to one makes
+// counts, rail, links and empty states follow the selection; a
+// running objective whose run signal goes away (waiting_on run, no
+// live signal) moves once, Running -> Stuck, after refresh. Quest
+// links open the quest in the Journal with its parent goal focused,
+// and new work starts with an explicit goal choice (Misc retained).
+function boardFirstObjective(leader, n, overrides = {}) {
+  return {
+    ...objective(n, 1, 1),
+    id: `${leader}/O${n}`, leader,
+    owner: `leader:${leader}`,
+    session: "claude:session-shared-1", raised_in: "claude:session-shared-1",
+    goal_id: `${leader}/G1`, quest: `${leader}/G1/Q1`,
+    ask: null, asked_at: null, done_check: null,
+    ...overrides,
+  };
+}
+
+function boardFirstQuest(leader, qn, title) {
+  return {
+    id: `${leader}/G1/Q${qn}`, leader, goal_id: `${leader}/G1`, title,
+    summary: `${title} summary`, state: "active",
+    done_when: null, by: null, done: null, version: 1,
+    status: "active", group: "in-flight",
+    waiting_on: "none", ask: null, latest_answer: null,
+    next: "Next fixture step", updated: "2026-01-14",
+    check_by: "2026-01-20", evidence: [],
+  };
+}
+
+function boardFirstState({ maraRunningSignal = "running" } = {}) {
+  const maraRunning = boardFirstObjective(LEADER, 1, {
+    title: "Running fixture objective", status: "active",
+    waiting_on: "run", signal_state: maraRunningSignal,
+  });
+  const maraAsk = boardFirstObjective(LEADER, 2, {
+    title: "Ask fixture objective", status: "waiting",
+    waiting_on: "owner", signal_state: "unknown",
+    ask: "Mara board ask?", asked_at: "2026-01-15T12:00:00-08:00",
+  });
+  const maraDone = boardFirstObjective(LEADER, 3, {
+    title: "Done fixture objective", status: "done",
+    waiting_on: "none", signal_state: "unknown", done_check: "fixture record",
+  });
+  const maraStuck = boardFirstObjective(LEADER, 4, {
+    title: "Stuck fixture objective", status: "active",
+    waiting_on: "run", signal_state: "unknown", quest: `${LEADER}/G1/Q2`,
+  });
+  const maraMisc = boardFirstObjective(LEADER, 9, {
+    title: "Misc fixture objective", status: "active",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: null, quest: "misc",
+  });
+  const jinPlanned = boardFirstObjective(JIN, 1, {
+    title: "Jin planned objective", status: "active",
+    waiting_on: "none", signal_state: "unknown",
+  });
+  const boardFor = (leader, goalTitle, quests, objectives) => ({
+    schema: "quest-board-snapshot/1",
+    generated_at: "2026-01-15T12:00:00Z",
+    title: `${leader} board-first board`,
+    leader,
+    goals: [{
+      id: `${leader}/G1`, title: goalTitle, state: "active",
+      why: "Board-first fixture", done_when: "Board-first fixture done",
+      objectives, quests, done: [],
+    }],
+  });
+  const maraBoard = boardFor(LEADER, "Mara board goal", [
+    boardFirstQuest(LEADER, 1, "Mara running quest"),
+    boardFirstQuest(LEADER, 2, "Mara stuck quest"),
+  ], [maraRunning, maraAsk, maraDone, maraStuck]);
+  maraBoard.goals.push({
+    id: "none", title: "No goal", unlinked: true,
+    quests: [], objectives: [maraMisc], done: [],
+  });
+  const jinBoard = boardFor(JIN, "Jin board goal", [
+    boardFirstQuest(JIN, 1, "Jin planned quest"),
+  ], [jinPlanned]);
+  return {
+    tokens: [TOKEN, JIN_TOKEN],
+    boards: { [LEADER]: maraBoard, [JIN]: jinBoard },
+    routines: [{
+      id: "morning-check", leader: LEADER, title: "Morning fixture check",
+      label: null, schedule: "daily 06:00", timezone: "America/Los_Angeles",
+      instructions: "Run the morning fixture check.",
+      enabled: true, hosted_scheduler: false,
+      goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q1`, no_goal_reason: null,
+      action_class: "internal", done_tier: "verified",
+      done_check: "the check run is verified by a stored result",
+      owner: `leader:${LEADER}`, created_at: "2026-01-15T05:00:00-08:00",
+      last_fired_at: null, last_objective_id: null, version: 1,
+      extra: { enabled_at: "2026-01-15T05:00:00-08:00" },
+    }],
+  };
+}
+
+test("live board: tack.board.v1 goals and running work first; filter counts/rail/empty state follow; running turns stuck once", { timeout: 90000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
+    host: "127.0.0.1", port,
+  });
+  const sectionOf = (html, slot) => {
+    const m = html.match(new RegExp(`<section[^>]*data-route-slot="${slot}"[^>]*>([\\s\\S]*?)</section>`));
+    assert.ok(m, `rail/section ${slot} present`);
+    return m[1];
+  };
+  const countOf = (haystack, needle) => haystack.split(needle).length - 1;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${port}`;
+
+    let put = await httpJson("PUT", `${fakeUrl}/__fake/state`, boardFirstState());
+    assert.equal(put.status, 200, put.text);
+
+    // --- All leaders: strip -> goals -> Misc; rail Running/Stuck/Routines.
+    let r = await getPage(`${base}/tack?leader=all`);
+    console.log(`board-first all: status=${r.status} boardHeader=${r.headers.get("x-tack-board")} runningSeen=${r.text.includes("Running fixture objective")}`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-board"), "tack.board.v1", "board contract header");
+    assert.ok(r.text.includes('<meta name="tack-board" content="tack.board.v1">'), "board contract meta");
+    assert.ok(r.text.includes('data-tack-board="tack.board.v1"'), "board contract on shell");
+    if (boardServer.TACK_BOARD_CONTRACT !== undefined) {
+      assert.equal(boardServer.TACK_BOARD_CONTRACT, "tack.board.v1");
+    }
+    // Order: Needs-you strip before goal cards, Misc below the goals.
+    const stripAt = r.text.indexOf("tack-needs-strip");
+    const goalsAt = r.text.indexOf("tack-goals");
+    const miscLen = r.text.indexOf('data-route-slot="misc"');
+    assert.ok(stripAt > -1 && goalsAt > -1 && miscLen > -1, "strip, goals and Misc sections present");
+    assert.ok(stripAt < goalsAt, "Needs-you strip sits above the goal cards");
+    assert.ok(goalsAt < miscLen, "Misc sits below the goal cards");
+    const strip = sectionOf(r.text, "needs-you-strip");
+    assert.ok(strip.includes("Needs you (1)"), "strip count follows the all-leaders selection");
+    assert.ok(strip.includes("Ask fixture objective"), "strip names the ask");
+    assert.ok(/goal=mara%2FG1/.test(strip) && /quest=mara%3A%3Amara%2FG1%2FQ1/.test(strip), "strip link opens the quest with its parent goal");
+    // Goal cards carry quest progress and state pips.
+    const maraCard = r.text.match(/<section class="tack-card tack-goal-card" data-leader="mara" data-goal="mara\/G1"[\s\S]*?<\/section>/);
+    assert.ok(maraCard, "mara goal card present");
+    assert.ok(maraCard[0].includes("1 of 3 done"), "Q1 progress counts done of total objectives");
+    assert.ok(maraCard[0].includes("tack-pip"), "quest state pips present");
+    assert.ok(maraCard[0].includes('data-state="running"'), "running pip for the live objective");
+    assert.ok(maraCard[0].includes('data-state="needs-you"'), "needs-you pip for the ask");
+    assert.ok(/href="\/journal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ1[^"]*goal=mara%2FG1/.test(maraCard[0])
+      || /href="\/journal\?[^"]*goal=mara%2FG1[^"]*quest=mara%3A%3Amara%2FG1%2FQ1/.test(maraCard[0]),
+    "goal-card quest link opens the Journal quest with parent goal focused");
+    const misc = sectionOf(r.text, "misc");
+    assert.ok(misc.includes("Misc fixture objective"), "Misc below goals lists the goal-less objective");
+    // Rail: Running, Stuck, upcoming Routines.
+    const runningRail = sectionOf(r.text, "running");
+    assert.ok(runningRail.includes("Running (1)"), "running count in rail follows selection");
+    assert.equal(countOf(runningRail, "Running fixture objective"), 1, "running objective listed once in Running");
+    const stuckRail = sectionOf(r.text, "stuck");
+    assert.ok(stuckRail.includes("Stuck (1)"), "stuck count in rail");
+    assert.equal(countOf(stuckRail, "Stuck fixture objective"), 1, "stuck objective listed once in Stuck");
+    assert.ok(!stuckRail.includes("Running fixture objective"), "live objective is not stuck yet");
+    const routinesRail = sectionOf(r.text, "routines");
+    assert.ok(routinesRail.includes("Morning fixture check"), "upcoming routine in rail");
+    assert.ok(routinesRail.includes("daily 06:00"), "routine schedule shown");
+    // New work is goal-first and keeps an explicit Misc choice.
+    assert.ok(r.text.includes("tack-new-task-form"), "new-task form present");
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "secondary choices (new task, needs-you) stay closed until invoked");
+    assert.ok(r.text.includes('value="mara::mara/G1"'), "goal choice offers the scoped goal");
+    assert.ok(r.text.includes('value="misc"'), "explicit Misc choice retained");
+    assert.ok(/<option[^>]*value="misc"[^>]*>Misc/.test(r.text), "Misc option is labelled Misc");
+    // The action proxy carries the goal-first choice to the owner API
+    // surface (the fixture action command echoes its envelope).
+    const createdGoal = await httpJson("POST", `${base}/actions/create`, {
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: "", place: "goal",
+      title: "New fixture task", idempotency_key: "board-first-new-1",
+    });
+    assert.equal(createdGoal.status, 200, createdGoal.text);
+    assert.equal(createdGoal.body.echo.payload.goal_id, `${LEADER}/G1`);
+    assert.equal(createdGoal.body.echo.payload.place, "goal");
+    const createdMisc = await httpJson("POST", `${base}/actions/create`, {
+      leader: LEADER, goal_id: "", quest: "misc", place: "misc",
+      title: "New misc fixture task", idempotency_key: "board-first-new-2",
+    });
+    assert.equal(createdMisc.status, 200, createdMisc.text);
+    assert.equal(createdMisc.body.echo.payload.place, "misc", "explicit Misc is retained in the write");
+    assert.equal(createdMisc.body.echo.payload.quest, "misc");
+    // Client contract: goal-first validation, goal-focused opens,
+    // and the Journal understands the goal focus param.
+    const js = await getPage(`${base}/assets/tack.js`);
+    assert.equal(js.status, 200);
+    assert.ok(js.text.includes("tack-new-task-form"), "tack.js handles the new-task form");
+    assert.ok(js.text.includes("/actions/create"), "new task posts through the action proxy");
+    assert.ok(js.text.includes("Choose a goal"), "new task requires a goal choice first");
+    assert.ok(js.text.includes("tack-goal-focused"), "opening a quest focuses its parent goal card");
+    const boardJs = await getPage(`${base}/assets/board.js`);
+    assert.ok(boardJs.text.includes("get('goal')") || boardJs.text.includes('get("goal")'), "journal reads the goal focus param");
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.ok(css.text.includes(".tack-needs-strip{"), "needs strip styled");
+    assert.ok(css.text.includes(".tack-pip"), "state pips styled");
+    assert.ok(css.text.includes(".tack-progress"), "quest progress styled");
+    assert.ok(css.text.includes(".tack-goal-focused"), "focused goal styled");
+    console.log("board-first all observed: strip(1) -> goals(progress+pips) -> Misc; rail Running(1) Stuck(1) Routines(1); goal-first create + explicit Misc echo");
+
+    // --- Filter two leaders to one (jin): counts, rail, links and
+    // empty states follow the selection; no mara data leaks.
+    r = await getPage(`${base}/tack?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Jin planned objective"), "jin objective present when filtered to jin");
+    assert.ok(!r.text.includes("Mara board goal") && !r.text.includes("Running fixture objective"), "filtered board never leaks mara data");
+    const jinStrip = sectionOf(r.text, "needs-you-strip");
+    assert.ok(jinStrip.includes("Needs you (0)"), "jin strip count follows selection");
+    assert.ok(jinStrip.includes("Nothing needs you"), "jin strip empty state follows selection");
+    assert.ok(sectionOf(r.text, "running").includes("Running (0)"), "jin running count follows selection");
+    assert.ok(sectionOf(r.text, "running").includes("Nothing running"), "jin running empty state");
+    assert.ok(sectionOf(r.text, "stuck").includes("Stuck (0)"), "jin stuck count follows selection");
+    assert.ok(sectionOf(r.text, "stuck").includes("Nothing is stuck"), "jin stuck empty state");
+    assert.ok(sectionOf(r.text, "routines").includes("No upcoming routines"), "jin routines empty state follows selection");
+    assert.ok(sectionOf(r.text, "misc").includes("No miscellaneous tasks"), "jin Misc empty state follows selection");
+    assert.ok(!sectionOf(r.text, "routines").includes("Morning fixture check"), "mara routine never appears in jin scope");
+    assert.ok(r.text.includes('href="/tack?leader=all"'), "return-to-All link follows selection");
+    console.log("board-first jin-only observed: strip(0) empty, Running(0)/Stuck(0)/Routines empty, no mara leak");
+
+    // --- Filter to mara: counts follow back up.
+    r = await getPage(`${base}/tack?leader=mara`);
+    assert.equal(r.status, 200);
+    assert.ok(sectionOf(r.text, "needs-you-strip").includes("Needs you (1)"), "mara strip count follows selection");
+    assert.ok(sectionOf(r.text, "running").includes("Running (1)"), "mara running count follows selection");
+    assert.ok(!r.text.includes("Jin planned objective"), "mara scope never leaks jin data");
+    console.log("board-first mara-only observed: strip(1), Running(1), no jin leak");
+
+    // --- A running objective turning stuck moves once after refresh:
+    // same objective, run signal gone (waiting_on run, signal
+    // unknown). It leaves Running and appears exactly once in Stuck.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, boardFirstState({ maraRunningSignal: "unknown" }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tack?leader=all`);
+    assert.equal(r.status, 200);
+    const runningAfter = sectionOf(r.text, "running");
+    const stuckAfter = sectionOf(r.text, "stuck");
+    console.log(`board-first after stuck turn: running=${runningAfter.match(/Running \(\d+\)/)?.[0]} stuck=${stuckAfter.match(/Stuck \(\d+\)/)?.[0]}`);
+    assert.ok(runningAfter.includes("Running (0)"), "turned-stuck objective leaves Running");
+    assert.ok(!runningAfter.includes("Running fixture objective"), "not listed in Running any more");
+    assert.ok(stuckAfter.includes("Stuck (2)"), "both stuck objectives counted in Stuck");
+    assert.equal(countOf(stuckAfter, "Running fixture objective"), 1, "moved objective appears exactly once in Stuck");
+    assert.equal(countOf(stuckAfter, "Stuck fixture objective"), 1, "original stuck objective still listed once");
+    console.log("board-first stuck move observed: Running(1)->(0), Stuck(1)->(2), moved objective listed once");
+
+    // --- Unavailable routines degrade explicitly (partial data),
+    // never as fabricated upcoming work, and recover on refresh.
+    const scripted = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+      method: "GET", path: `/v1/leaders/${LEADER}/routines`,
+      respond: { status: 503, body: { code: "store_unavailable", message: "down", field: null } },
+    });
+    assert.equal(scripted.status, 200, scripted.text);
+    r = await getPage(`${base}/tack?leader=mara`);
+    assert.equal(r.status, 200, "board still renders when routines read fails");
+    const routinesDown = sectionOf(r.text, "routines");
+    console.log(`board-first routines-down: section=${routinesDown.slice(0, 160)}`);
+    assert.ok(routinesDown.includes("Routines unavailable"), "routines failure is explicit, not an empty-state fabrication");
+    assert.ok(!routinesDown.includes("Morning fixture check"), "no stale routine shown while unavailable");
+    r = await getPage(`${base}/tack?leader=mara`);
+    assert.equal(r.status, 200);
+    assert.ok(sectionOf(r.text, "routines").includes("Morning fixture check"), "routines recover on refresh");
+    console.log("board-first routines-unavailable observed: explicit unavailable with board intact, recovery on next refresh");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+

@@ -107,6 +107,9 @@ function syncJournalBackLink(q){
   const leader=journalBackLink.dataset.tackLeader||url.searchParams.get('leader')||''
   const key=leader&&leader!=='all'?leader+'::'+q.id:String(q.id)
   url.hash='quest='+encodeURIComponent(key)
+  // tack.board.v1: the parent goal rides the back-link too, so
+  // returning to the Board restores the same goal-focused context.
+  if(q.goal)url.searchParams.set('goal',q.goal);else url.searchParams.delete('goal')
   journalBackLink.href=url.toString()
  }catch{}
 }
@@ -130,4 +133,9 @@ if(keptLeader&&keptLeader!=='all'&&journalLeader&&keptLeader!==journalLeader){
  try{const dest=new URL(location.href);dest.searchParams.set('leader',keptLeader);dest.searchParams.set('quest',kept);location.replace(dest.toString());return}catch{}
 }
 show(start||current);if(!start)document.body.classList.remove('open')
+// tack.board.v1: a quest opened from a goal card carries ?goal=
+// — focus that parent goal chip in the header.
+try{const goalFocus=new URLSearchParams(location.search).get('goal');if(goalFocus&&goals[goalFocus]){
+ const chip=[...document.querySelectorAll('.goals>span')].find(s=>s.title===(goals[goalFocus][2]||goals[goalFocus][0]))
+ if(chip)chip.classList.add('goal-focused')}}catch{}
 })();
