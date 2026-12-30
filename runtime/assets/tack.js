@@ -232,7 +232,6 @@
       }
     });
   });
-<<<<<<< HEAD
   // tack.board.v1 new work is goal-first: the form cannot send
   // until a goal is chosen (Misc is an explicit choice, retained
   // as place:"misc" with quest:"misc"), then posts through the
@@ -324,7 +323,7 @@
         }
       }
     });
-=======
+  });
   // tack.routine.v1: the Routines composer. Describe the work,
   // preview the interpreted trigger/steps/first firing (the
   // preview endpoint writes nothing), then save. Fields stay
@@ -614,6 +613,5 @@
       button.disabled = false;
       button.textContent = 'Check status';
     }
->>>>>>> origin/main
   });
 })();

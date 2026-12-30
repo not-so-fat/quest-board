@@ -64,14 +64,13 @@ export const TACK_CONTRACT = 'tack.shell.v1';
 // an explicit unavailable section for that leader only.
 export const TACK_SCOPE_CONTRACT = 'tack.scope.v1';
 
-<<<<<<< HEAD
 // Tack board contract (tack.board.v1): goals and running work
 // first on the Board — Needs-you strip, then goal cards with quest
 // progress and state pips, Misc below the goals; Running, Stuck
 // and upcoming Routines in the rail. Counts, rail, links and empty
 // states follow the leader selection (tack.scope.v1).
 export const TACK_BOARD_CONTRACT = 'tack.board.v1';
-=======
+
 // Tack routine contract (tack.routine.v1): preview and manage
 // installed routines through the live Node board. Reads are
 // scoped server-side per grant via the quest service's
@@ -315,7 +314,6 @@ export function buildRoutineCreateBody(preview) {
   }
   return body;
 }
->>>>>>> origin/main
 
 export function scopedKey(leader, id) {
   return `${leader}::${id}`;
@@ -450,6 +448,11 @@ export function sanitizeRoutines(items, leader = '') {
   for (const r of items || []) {
     if (!r || !r.id || r.enabled === false) continue;
     if (expected && r.leader && String(r.leader) !== expected) continue;
+    // A record that omits `leader` but names another leader as its
+    // owner (`leader:<other>`) is that leader's routine, not ours.
+    const ownerLeader = typeof r.owner === 'string' && r.owner.startsWith('leader:')
+      ? r.owner.slice('leader:'.length) : '';
+    if (expected && ownerLeader && ownerLeader !== expected) continue;
     const rid = String(r.id);
     const rleader = expected || String(r.leader || '');
     out.push({
@@ -1513,7 +1516,17 @@ export function createBoardServer({
       const detail = data && typeof data.message === 'string' ? `: ${data.message.slice(0, 200)}` : '';
       throw new SnapshotError(`quest service routines request failed with HTTP ${resp.status}${detail}`);
     }
-    return data.items.filter((r0) => r0 && typeof r0 === 'object');
+    // Scope check, same rule as the Board rail's sanitizeRoutines:
+    // a record naming another leader (in `leader`, or as
+    // `owner: leader:<other>`) returned by this grant's scoped
+    // endpoint must never render — or count — under this leader.
+    return data.items.filter((r0) => {
+      if (!r0 || typeof r0 !== 'object') return false;
+      if (r0.leader && String(r0.leader) !== String(grant.leader)) return false;
+      if (typeof r0.owner === 'string' && r0.owner.startsWith('leader:')
+        && r0.owner.slice('leader:'.length) !== String(grant.leader)) return false;
+      return true;
+    });
   }
 
   async function loadRoutinesScoped(scopeParam) {
@@ -2001,11 +2014,8 @@ export function createBoardServer({
     // Grant leader names only — tokens never leave the server.
     leaders: grants.map((g) => g.leader),
     scopeContract: TACK_SCOPE_CONTRACT,
-<<<<<<< HEAD
     boardContract: TACK_BOARD_CONTRACT,
-=======
     routineContract: TACK_ROUTINE_CONTRACT,
->>>>>>> origin/main
   };
   return server;
 }

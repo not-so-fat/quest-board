@@ -1384,7 +1384,7 @@ test("live board: CLI configured grants (--leader repeated + --leader-token) rea
   child.kill("SIGTERM");
 });
 
-<<<<<<< HEAD
+
 // NOT-1783: tack.board.v1 — goals and running work first on Board.
 // Board order is Needs-you strip -> goal cards (quest progress and
 // state pips) -> Misc below the goals, with Running, Stuck and
@@ -1498,24 +1498,6 @@ function boardFirstState({ maraRunningSignal = "running", jinRoutine = false } =
 
 test("live board: tack.board.v1 goals and running work first; filter counts/rail/empty state follow; running turns stuck once", { timeout: 90000 }, async () => {
   assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
-=======
-// NOT-1787: tack.routine.v1 — preview and manage installed routines
-// through the live Node board. Preview writes nothing (no routines
-// write reaches the quest service). One routine of each trigger
-// kind (schedule, event, by hand) saves through the board's
-// server-side scoped grant and reads back after reload with its
-// next firing; pause/resume toggle the scheduled one; a duplicate
-// manual fire under one idempotency key yields exactly one firing;
-// a failed save answers definitive and (in the browser segment)
-// retains the draft for editing instead of losing it.
-test("live board: tack.routine.v1 preview writes nothing, one of each trigger saves, pause and single manual firing", { timeout: 90000 }, async (t) => {
-  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
-  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara", "routine:mara"] };
-  const JIN_RW = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin", "routine:jin"] };
-  let put = await httpJson("PUT", `${fakeUrl}/__fake/state`, { tokens: [MARA_RW, JIN_RW] });
-  assert.equal(put.status, 200, put.text);
-
->>>>>>> origin/main
   const port = await freePort();
   const srv = createBoardServer({
     questUrl: fakeUrl,
@@ -1528,7 +1510,6 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
     actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
     host: "127.0.0.1", port,
   });
-<<<<<<< HEAD
   const sectionOf = (html, slot) => {
     const m = html.match(new RegExp(`<section[^>]*data-route-slot="${slot}"[^>]*>([\\s\\S]*?)</section>`));
     assert.ok(m, `rail/section ${slot} present`);
@@ -1725,7 +1706,181 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
     assert.ok(!partialRoutines.includes("No upcoming routines"), "partial failure is not dressed as a successful empty read");
     console.log("board-first routines-partial observed: jin routine visible + mara unavailable explicit, count Routines (1)");
 
-=======
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// Repair: a 200 routines response without an array or an items
+// array is a malformed read — unavailable with retry on the real
+// Board page, never a fabricated "No upcoming routines" success;
+// and a routine belonging to another leader returned by the
+// mara-scoped endpoint must never render (or count) on the
+// mara-only Board. The fake's script validator refuses to queue
+// such bodies (it validates against the wire schema), so this
+// drives the real board server over loopback against a stub quest
+// service that also serves valid board documents. The HTTP
+// assertions below run first and deliberately do not depend on
+// any helper export: against the pre-fix server they fail on the
+// rendered page (malformed read shown as a successful empty
+// "No upcoming routines", or the leaked jin routine visible with
+// Routines (2)), which is the behaviour this repair changes.
+test("live board: malformed routines response is unavailable, valid shapes still read", { timeout: 30000 }, async () => {
+  const stubBoard = (leader) => ({
+    schema: "quest-board-snapshot/1",
+    generated_at: "2026-01-15T12:00:00Z",
+    revision: 7,
+    title: `${leader} stub board`,
+    leader,
+    goals: [{
+      id: `${leader}/G1`, title: `${leader} stub goal`, state: "active",
+      why: "Stub fixture", done_when: "Stub fixture done",
+      objectives: [], quests: [], done: [],
+    }],
+  });
+  // Mutable per-leader routines bodies, swapped between phases.
+  let maraRoutinesBody = { unexpected: true };
+  const port = await freePort();
+  const stub = createHttpServer((req, res) => {
+    const parts = String(req.url || "").split(/[/?]/).filter(Boolean);
+    const leader = parts[2] || "";
+    const kind = parts[3] || "";
+    res.setHeader("Content-Type", "application/json");
+    if (kind === "board" && (leader === "mara" || leader === "jin")) {
+      res.end(JSON.stringify(stubBoard(leader)));
+    } else if (kind === "routines" && leader === "mara") {
+      res.end(JSON.stringify(maraRoutinesBody));
+    } else if (kind === "routines" && leader === "jin") {
+      res.end(JSON.stringify([{ id: "jin-r", leader: "jin", title: "Jin stub routine", schedule: "daily 07:00" }]));
+    } else if (kind === "routines" && leader === "xena") {
+      res.end(JSON.stringify({ leader: "xena", revision: 1, items: [{ id: "xena-r", title: "Xena stub routine", schedule: "daily 08:00" }] }));
+    } else { res.statusCode = 404; res.end(JSON.stringify({})); }
+  });
+  const boardPort = await freePort();
+  const srv = typeof createBoardServer === "function"
+    ? createBoardServer({
+      questUrl: `http://127.0.0.1:${port}`,
+      leader: "mara",
+      leaders: [
+        { leader: "mara", token: "stub-token" },
+        { leader: "jin", token: "stub-token-jin" },
+      ],
+      tack: true,
+      host: "127.0.0.1", port: boardPort,
+    })
+    : null;
+  try {
+    await new Promise((resolve) => stub.listen(port, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${port}`;
+    assert.ok(srv, "createBoardServer exported by board-server.mjs");
+    await new Promise((resolve) => srv.listen(boardPort, "127.0.0.1", resolve));
+    const boardBase = `http://127.0.0.1:${boardPort}`;
+    const routinesSection = (html) => {
+      const m = html.match(/<section[^>]*data-route-slot="routines"[^>]*>([\s\S]*?)<\/section>/);
+      assert.ok(m, `rail section routines present on Board page`);
+      return m[1];
+    };
+
+    // --- Phase 1 (behavioural): malformed 200 routines body on the
+    // real Board page. Pre-fix this rendered Routines (0) with
+    // "No upcoming routines" and no error — a fabricated success.
+    let r = await getPage(`${boardBase}/tack?leader=mara`);
+    console.log(`routines-malformed page: status=${r.status} hasUnavailable=${r.text.includes("Routines unavailable")} hasEmptyState=${r.text.includes("No upcoming routines")}`);
+    assert.equal(r.status, 200, "board still renders when routines response is malformed");
+    const malformedSection = routinesSection(r.text);
+    console.log(`routines-malformed observed section: ${malformedSection.slice(0, 200)}`);
+    assert.ok(
+      malformedSection.includes("Routines unavailable"),
+      "malformed routines response is explicit unavailable on the Board, not a successful empty read (section was: "
+        + malformedSection.slice(0, 200) + ")",
+    );
+    assert.match(malformedSection, /malformed/, "unavailable note names the malformed response");
+    assert.ok(!malformedSection.includes("No upcoming routines"), "malformed read is not dressed as a successful empty read");
+    assert.ok(malformedSection.includes("Routines (0)"), "malformed read contributes no routines");
+
+    // --- Phase 2 (behavioural): the mara-scoped endpoint returns a
+    // jin routine alongside a mara one. The jin routine must be
+    // rejected entirely — no title, no leader, no count.
+    maraRoutinesBody = [
+      { id: "jin-secret-check", leader: "jin", title: "Jin leaked routine", schedule: "daily 09:00" },
+      { id: "mara-check", leader: "mara", title: "Mara own routine", schedule: "daily 06:00" },
+    ];
+    r = await getPage(`${boardBase}/tack?leader=mara`);
+    assert.equal(r.status, 200);
+    const scopedSection = routinesSection(r.text);
+    console.log(`routines-cross-leader observed section: ${scopedSection.slice(0, 240)}`);
+    assert.ok(scopedSection.includes("Mara own routine"), "mara's own routine still renders");
+    assert.ok(!scopedSection.includes("Jin leaked routine"), "jin routine returned by mara-scoped endpoint never renders on mara-only Board");
+    assert.ok(!scopedSection.includes("jin-secret-check"), "rejected routine id never renders");
+    assert.ok(scopedSection.includes("Routines (1)"), "rejected cross-leader routine does not inflate the routines count");
+    assert.ok(!scopedSection.includes("Routines unavailable"), "clean scoped read is not marked unavailable");
+
+    // --- Phase 3: direct helper checks for the valid wire shapes,
+    // after the behavioural HTTP proof above.
+    const malformed = await boardServer.fetchQuestRoutines(base, { leader: "mara", token: "stub-token" }, 5);
+    console.log(`routines-malformed helper observed: items=${JSON.stringify(malformed.items.map((i) => i.id))} error=${malformed.error}`);
+    assert.equal(malformed.error, null, "now-valid mara routines body reads cleanly");
+    assert.deepEqual(malformed.items.map((i) => i.id), ["mara-check"], "cross-leader jin routine rejected by the scoped read");
+    const arrayShape = await boardServer.fetchQuestRoutines(base, { leader: "jin", token: "stub-token" }, 5);
+    assert.equal(arrayShape.error, null, "bare-array routines response still reads");
+    assert.equal(arrayShape.items.length, 1, "bare-array routine kept");
+    assert.equal(arrayShape.items[0].title, "Jin stub routine");
+    const itemsShape = await boardServer.fetchQuestRoutines(base, { leader: "xena", token: "stub-token" }, 5);
+    assert.equal(itemsShape.error, null, "{items:[...]} routines response still reads");
+    assert.equal(itemsShape.items.length, 1, "{items} routine kept");
+    assert.equal(itemsShape.items[0].title, "Xena stub routine");
+    console.log("routines-shapes observed: malformed -> unavailable on page; cross-leader rejected (Routines (1)); array and {items} -> clean reads");
+
+    // --- Phase 4 (behavioural): the Routines page reader applies
+    // the same scope rule as the Board rail — a jin record inside
+    // the mara-scoped {items:[...]} response never renders there
+    // either, while mara's own routine still does.
+    maraRoutinesBody = { items: [
+      { id: "jin-secret-check", leader: "jin", title: "Jin leaked routine", schedule: "daily 09:00", enabled: true },
+      { id: "mara-check", leader: "mara", title: "Mara own routine", schedule: "daily 06:00", enabled: true },
+    ] };
+    r = await getPage(`${boardBase}/routines?leader=mara`);
+    assert.equal(r.status, 200);
+    console.log(`routines-cross-leader-page observed: maraOwn=${r.text.includes("Mara own routine")} jinLeaked=${r.text.includes("Jin leaked routine")}`);
+    assert.ok(r.text.includes("Mara own routine"), "mara's own routine still renders on the Routines page");
+    assert.ok(!r.text.includes("Jin leaked routine"), "jin routine returned by mara-scoped endpoint never renders on the mara Routines page");
+    assert.ok(!r.text.includes("jin-secret-check"), "rejected routine id never renders on the Routines page");
+  } finally {
+    if (srv) await new Promise((resolve) => srv.close(resolve));
+    await new Promise((resolve) => stub.close(resolve));
+  }
+});
+
+
+
+// NOT-1787: tack.routine.v1 — preview and manage installed routines
+// through the live Node board. Preview writes nothing (no routines
+// write reaches the quest service). One routine of each trigger
+// kind (schedule, event, by hand) saves through the board's
+// server-side scoped grant and reads back after reload with its
+// next firing; pause/resume toggle the scheduled one; a duplicate
+// manual fire under one idempotency key yields exactly one firing;
+// a failed save answers definitive and (in the browser segment)
+// retains the draft for editing instead of losing it.
+test("live board: tack.routine.v1 preview writes nothing, one of each trigger saves, pause and single manual firing", { timeout: 90000 }, async (t) => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara", "routine:mara"] };
+  const JIN_RW = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin", "routine:jin"] };
+  let put = await httpJson("PUT", `${fakeUrl}/__fake/state`, { tokens: [MARA_RW, JIN_RW] });
+  assert.equal(put.status, 200, put.text);
+
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
+    host: "127.0.0.1", port,
+  });
   const postBoard = async (path2, body, headers = {}) => {
     const res = await fetch(`${base}${path2}`, {
       method: "POST",
@@ -2137,137 +2292,7 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
         chrome.kill("SIGTERM");
       }
     }
->>>>>>> origin/main
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }
 });
-
-<<<<<<< HEAD
-// Repair: a 200 routines response without an array or an items
-// array is a malformed read — unavailable with retry on the real
-// Board page, never a fabricated "No upcoming routines" success;
-// and a routine belonging to another leader returned by the
-// mara-scoped endpoint must never render (or count) on the
-// mara-only Board. The fake's script validator refuses to queue
-// such bodies (it validates against the wire schema), so this
-// drives the real board server over loopback against a stub quest
-// service that also serves valid board documents. The HTTP
-// assertions below run first and deliberately do not depend on
-// any helper export: against the pre-fix server they fail on the
-// rendered page (malformed read shown as a successful empty
-// "No upcoming routines", or the leaked jin routine visible with
-// Routines (2)), which is the behaviour this repair changes.
-test("live board: malformed routines response is unavailable, valid shapes still read", { timeout: 30000 }, async () => {
-  const stubBoard = (leader) => ({
-    schema: "quest-board-snapshot/1",
-    generated_at: "2026-01-15T12:00:00Z",
-    revision: 7,
-    title: `${leader} stub board`,
-    leader,
-    goals: [{
-      id: `${leader}/G1`, title: `${leader} stub goal`, state: "active",
-      why: "Stub fixture", done_when: "Stub fixture done",
-      objectives: [], quests: [], done: [],
-    }],
-  });
-  // Mutable per-leader routines bodies, swapped between phases.
-  let maraRoutinesBody = { unexpected: true };
-  const port = await freePort();
-  const stub = createHttpServer((req, res) => {
-    const parts = String(req.url || "").split(/[/?]/).filter(Boolean);
-    const leader = parts[2] || "";
-    const kind = parts[3] || "";
-    res.setHeader("Content-Type", "application/json");
-    if (kind === "board" && (leader === "mara" || leader === "jin")) {
-      res.end(JSON.stringify(stubBoard(leader)));
-    } else if (kind === "routines" && leader === "mara") {
-      res.end(JSON.stringify(maraRoutinesBody));
-    } else if (kind === "routines" && leader === "jin") {
-      res.end(JSON.stringify([{ id: "jin-r", leader: "jin", title: "Jin stub routine", schedule: "daily 07:00" }]));
-    } else if (kind === "routines" && leader === "xena") {
-      res.end(JSON.stringify({ leader: "xena", revision: 1, items: [{ id: "xena-r", title: "Xena stub routine", schedule: "daily 08:00" }] }));
-    } else { res.statusCode = 404; res.end(JSON.stringify({})); }
-  });
-  const boardPort = await freePort();
-  const srv = typeof createBoardServer === "function"
-    ? createBoardServer({
-      questUrl: `http://127.0.0.1:${port}`,
-      leader: "mara",
-      leaders: [
-        { leader: "mara", token: "stub-token" },
-        { leader: "jin", token: "stub-token-jin" },
-      ],
-      tack: true,
-      host: "127.0.0.1", port: boardPort,
-    })
-    : null;
-  try {
-    await new Promise((resolve) => stub.listen(port, "127.0.0.1", resolve));
-    const base = `http://127.0.0.1:${port}`;
-    assert.ok(srv, "createBoardServer exported by board-server.mjs");
-    await new Promise((resolve) => srv.listen(boardPort, "127.0.0.1", resolve));
-    const boardBase = `http://127.0.0.1:${boardPort}`;
-    const routinesSection = (html) => {
-      const m = html.match(/<section[^>]*data-route-slot="routines"[^>]*>([\s\S]*?)<\/section>/);
-      assert.ok(m, `rail section routines present on Board page`);
-      return m[1];
-    };
-
-    // --- Phase 1 (behavioural): malformed 200 routines body on the
-    // real Board page. Pre-fix this rendered Routines (0) with
-    // "No upcoming routines" and no error — a fabricated success.
-    let r = await getPage(`${boardBase}/tack?leader=mara`);
-    console.log(`routines-malformed page: status=${r.status} hasUnavailable=${r.text.includes("Routines unavailable")} hasEmptyState=${r.text.includes("No upcoming routines")}`);
-    assert.equal(r.status, 200, "board still renders when routines response is malformed");
-    const malformedSection = routinesSection(r.text);
-    console.log(`routines-malformed observed section: ${malformedSection.slice(0, 200)}`);
-    assert.ok(
-      malformedSection.includes("Routines unavailable"),
-      "malformed routines response is explicit unavailable on the Board, not a successful empty read (section was: "
-        + malformedSection.slice(0, 200) + ")",
-    );
-    assert.match(malformedSection, /malformed/, "unavailable note names the malformed response");
-    assert.ok(!malformedSection.includes("No upcoming routines"), "malformed read is not dressed as a successful empty read");
-    assert.ok(malformedSection.includes("Routines (0)"), "malformed read contributes no routines");
-
-    // --- Phase 2 (behavioural): the mara-scoped endpoint returns a
-    // jin routine alongside a mara one. The jin routine must be
-    // rejected entirely — no title, no leader, no count.
-    maraRoutinesBody = [
-      { id: "jin-secret-check", leader: "jin", title: "Jin leaked routine", schedule: "daily 09:00" },
-      { id: "mara-check", leader: "mara", title: "Mara own routine", schedule: "daily 06:00" },
-    ];
-    r = await getPage(`${boardBase}/tack?leader=mara`);
-    assert.equal(r.status, 200);
-    const scopedSection = routinesSection(r.text);
-    console.log(`routines-cross-leader observed section: ${scopedSection.slice(0, 240)}`);
-    assert.ok(scopedSection.includes("Mara own routine"), "mara's own routine still renders");
-    assert.ok(!scopedSection.includes("Jin leaked routine"), "jin routine returned by mara-scoped endpoint never renders on mara-only Board");
-    assert.ok(!scopedSection.includes("jin-secret-check"), "rejected routine id never renders");
-    assert.ok(scopedSection.includes("Routines (1)"), "rejected cross-leader routine does not inflate the routines count");
-    assert.ok(!scopedSection.includes("Routines unavailable"), "clean scoped read is not marked unavailable");
-
-    // --- Phase 3: direct helper checks for the valid wire shapes,
-    // after the behavioural HTTP proof above.
-    const malformed = await boardServer.fetchQuestRoutines(base, { leader: "mara", token: "stub-token" }, 5);
-    console.log(`routines-malformed helper observed: items=${JSON.stringify(malformed.items.map((i) => i.id))} error=${malformed.error}`);
-    assert.equal(malformed.error, null, "now-valid mara routines body reads cleanly");
-    assert.deepEqual(malformed.items.map((i) => i.id), ["mara-check"], "cross-leader jin routine rejected by the scoped read");
-    const arrayShape = await boardServer.fetchQuestRoutines(base, { leader: "jin", token: "stub-token" }, 5);
-    assert.equal(arrayShape.error, null, "bare-array routines response still reads");
-    assert.equal(arrayShape.items.length, 1, "bare-array routine kept");
-    assert.equal(arrayShape.items[0].title, "Jin stub routine");
-    const itemsShape = await boardServer.fetchQuestRoutines(base, { leader: "xena", token: "stub-token" }, 5);
-    assert.equal(itemsShape.error, null, "{items:[...]} routines response still reads");
-    assert.equal(itemsShape.items.length, 1, "{items} routine kept");
-    assert.equal(itemsShape.items[0].title, "Xena stub routine");
-    console.log("routines-shapes observed: malformed -> unavailable on page; cross-leader rejected (Routines (1)); array and {items} -> clean reads");
-  } finally {
-    if (srv) await new Promise((resolve) => srv.close(resolve));
-    await new Promise((resolve) => stub.close(resolve));
-  }
-});
-
-=======
->>>>>>> origin/main
