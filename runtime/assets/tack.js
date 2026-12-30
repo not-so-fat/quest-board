@@ -57,6 +57,34 @@
       location.assign(url.toString());
     });
   }
+  // tack.scope.v1: scope/nav links are server-rendered with every
+  // query filter preserved, but the #quest= selection is a
+  // fragment the server never sees. Re-apply the live hash (and
+  // any filter added to this URL since render) to every
+  // .tack-scope-link on load and on every hashchange, so leader
+  // links, the Board link, the Journal link and the retry link
+  // all carry the current selection back across navigation.
+  var scopeLinkBases = new Map();
+  document.querySelectorAll('a.tack-scope-link').forEach(function (a) {
+    scopeLinkBases.set(a, a.getAttribute('href') || '');
+  });
+  function syncScopeLinks() {
+    scopeLinkBases.forEach(function (base, a) {
+      try {
+        var url = new URL(base, location.href);
+        new URLSearchParams(location.search).forEach(function (v, k) {
+          if (k === 'leader' || k === 'scope') return;
+          if (!url.searchParams.has(k)) url.searchParams.set(k, v);
+        });
+        if (location.hash) url.hash = location.hash;
+        a.href = url.toString();
+      } catch (e) { /* keep the server-rendered href */ }
+    });
+  }
+  if (scopeLinkBases.size) {
+    syncScopeLinks();
+    window.addEventListener('hashchange', syncScopeLinks);
+  }
   function applyHashSelection() {
     var raw = location.hash.replace(/^#/, '');
     if (!raw) return;
@@ -72,6 +100,7 @@
       el.classList.add('tack-selected');
       el.setAttribute('aria-current', 'true');
     });
+    syncScopeLinks();
   }
   if (document.querySelector('[data-quest-key]')) {
     window.addEventListener('hashchange', applyHashSelection);

@@ -56,6 +56,7 @@ function show(q,focus){
  for(const a of all)a.button.setAttribute('aria-current',a===q&&(!mobile.matches||document.body.classList.contains('open'))?'true':'false')
  document.body.classList.add('open')
  history.replaceState(null,'','#'+encodeURIComponent(q.id))
+ syncJournalBackLink(q)
  page.innerHTML='<div class=goal>'+esc(goals[q.goal]?.[0]?.replace(' (placeholder)','')||'')+'</div><h1>'+knot+esc(q.title)+knot+'</h1><p>'+esc(q.summary)+'</p><h2>'+knot+'Objectives'+knot+'</h2>'
  for(const t of q.tasks){
   let row=document.createElement('div')
@@ -90,6 +91,29 @@ function move(n){let options=$('details').open?all:[...active,misc];show(options
 $('#prev').onclick=()=>move(-1);$('#next').onclick=()=>move(1)
 $('#back').onclick=()=>{document.body.classList.remove('open');current.button.setAttribute('aria-current','true');current.button.focus({preventScroll:true})}
 onkeydown=e=>{if(e.target.closest?.('input'))return;if(e.key==='Escape'&&mobile.matches)$('#back').click();if(e.key==='ArrowLeft')move(-1);if(e.key==='ArrowRight')move(1)}
-const kept=decodeURIComponent(location.hash.slice(1)),start=all.find(q=>q.id===kept)
+// Scoped Journal (tack.scope.v1): the server renders a Board
+// back-link with every query filter preserved. Keep its
+// #quest=<leader>::<questId> selection in step with the quest
+// shown here (show() uses replaceState, which fires no
+// hashchange), so returning to the board restores the same
+// project selection. Incoming selections may be the journal's
+// bare quest id or the board's #quest=<leader>::<questId>.
+const journalBackLink=document.querySelector('.tack-journal-back')
+const journalBackBase=journalBackLink?journalBackLink.getAttribute('href'):null
+function syncJournalBackLink(q){
+ if(!journalBackLink||!journalBackBase||!q)return
+ try{
+  const url=new URL(journalBackBase,location.href)
+  const leader=journalBackLink.dataset.tackLeader||url.searchParams.get('leader')||''
+  const key=leader&&leader!=='all'?leader+'::'+q.id:String(q.id)
+  url.hash='quest='+encodeURIComponent(key)
+  journalBackLink.href=url.toString()
+ }catch{}
+}
+const keptRaw=decodeURIComponent(location.hash.slice(1))
+let kept=keptRaw
+try{const scopedQuest=new URLSearchParams(keptRaw).get('quest');if(scopedQuest)kept=scopedQuest}catch{}
+const keptBare=kept.includes('::')?kept.slice(kept.indexOf('::')+2):kept
+const start=all.find(q=>q.id===kept||q.id===keptBare)
 show(start||current);if(!start)document.body.classList.remove('open')
 })();

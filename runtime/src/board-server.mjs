@@ -329,9 +329,39 @@ ${railAsks || '<p>Nothing needs you right now.</p>'}
 // refresh link — never another scope's data. Reads already
 // happened server-side per grant; only the scoped model reaches
 // the page. The needs-you rail stays a closed <details>.
-export function renderScopedTackPage(scoped, { grants = [] } = {}) {
+export function renderScopedTackPage(scoped, { grants = [], params = null, searchParams = null, query = null, hash = '' } = {}) {
   const scope = String(scoped.scope || 'all');
-  const scopeHref = (leader) => `/tack?leader=${encodeURIComponent(leader)}`;
+  // Preserve every other query filter (and the #quest selection
+  // when the caller knows it) on every scope/nav link, so
+  // returning to All, switching leader, or opening the Journal
+  // never drops the project context. The fragment is not sent to
+  // the server, so in the browser tack.js re-applies the live
+  // hash to these links on load/hashchange; a caller that does
+  // know the hash (tests, other renderers) can pass it here.
+  const baseParams = new URLSearchParams();
+  const rawParams = params ?? searchParams ?? query ?? null;
+  if (rawParams instanceof URLSearchParams) {
+    for (const [k, v] of rawParams) baseParams.append(k, v);
+  } else if (typeof rawParams === 'string') {
+    for (const [k, v] of new URLSearchParams(rawParams.replace(/^\?/, ''))) baseParams.append(k, v);
+  } else if (Array.isArray(rawParams)) {
+    for (const pair of rawParams) if (pair) baseParams.append(String(pair[0]), String(pair[1] ?? ''));
+  } else if (rawParams && typeof rawParams === 'object') {
+    for (const [k, v] of Object.entries(rawParams)) {
+      if (v === null || v === undefined) continue;
+      if (Array.isArray(v)) for (const item of v) baseParams.append(k, String(item));
+      else baseParams.append(k, String(v));
+    }
+  }
+  baseParams.delete('leader');
+  baseParams.delete('scope');
+  const hashPart = hash ? (String(hash).startsWith('#') ? String(hash) : `#${hash}`) : '';
+  const scopeHref = (leader, path = '/tack') => {
+    const p = new URLSearchParams();
+    p.set('leader', String(leader));
+    for (const [k, v] of baseParams) p.append(k, v);
+    return `${path}?${p.toString()}${hashPart}`;
+  };
   const configured = grants.map((g) => String(g.leader || g));
   const optionLeaders = [];
   for (const name of [...configured, ...scoped.leaders.map((l) => l.leader)]) {
@@ -353,7 +383,7 @@ export function renderScopedTackPage(scoped, { grants = [] } = {}) {
     if (!entry.available || !entry.model) {
       return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-unavailable="true">`
         + `<h2>${esc(leader)}</h2>`
-        + `<p class="tack-unavailable" role="status">Unavailable — this leader's grant could not be read (it may have expired or been refused): ${esc(entry.error || 'unavailable')}. No data from another leader is shown here. <a href="${esc(scopeHref(scope))}">Retry — refresh</a></p>`
+        + `<p class="tack-unavailable" role="status">Unavailable — this leader's grant could not be read (it may have expired or been refused): ${esc(entry.error || 'unavailable')}. No data from another leader is shown here. <a class="tack-scope-link" href="${esc(scopeHref(scope))}">Retry — refresh</a></p>`
         + `</section>`;
     }
     const model = entry.model;
@@ -410,7 +440,7 @@ export function renderScopedTackPage(scoped, { grants = [] } = {}) {
   )).join('');
   const leaderLinks = ['all', ...optionLeaders.filter((n) => n !== scoped.leaders.find((l) => !configured.includes(l.leader))?.leader || configured.includes(n))]
     .filter((v, i, a) => a.indexOf(v) === i)
-    .map((name) => `<a href="${esc(scopeHref(name))}"${scope === name ? ' aria-current="page"' : ''}>${name === 'all' ? 'All leaders' : esc(name)}</a>`)
+    .map((name) => `<a class="tack-scope-link" href="${esc(scopeHref(name))}"${scope === name ? ' aria-current="page"' : ''}>${name === 'all' ? 'All leaders' : esc(name)}</a>`)
     .join(' ');
   const revisions = scoped.leaders.filter((l) => l.available).map((l) => String(l.revision ?? '')).join(',');
   const sessionTotal = scoped.leaders.reduce((n, l) => n + (l.sessionCount || 0), 0);
@@ -428,8 +458,8 @@ export function renderScopedTackPage(scoped, { grants = [] } = {}) {
 </header>
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
-<a href="${esc(scopeHref(scope))}" aria-current="page">Board</a>
-<a href="/journal?leader=${esc(encodeURIComponent(scope))}">Journal</a>
+<a class="tack-scope-link" href="${esc(scopeHref(scope))}" aria-current="page">Board</a>
+<a class="tack-scope-link" href="${esc(scopeHref(scope, '/journal'))}">Journal</a>
 </nav>
 <main class="tack-main" data-route="board">
 <h1>${esc(heading)}</h1>
@@ -656,7 +686,11 @@ export function createBoardServer({
               if ((typeof jRevision === 'number' && Number.isInteger(jRevision)) || typeof jRevision === 'bigint') {
                 jHeaders.ETag = `"${jRevision}"`;
               }
-              send(200, pageFor(scopedSnapshot), 'text/html; charset=utf-8', jHeaders);
+              const backParams = new URLSearchParams(searchParams);
+              backParams.delete('scope');
+              backParams.set('leader', scopeParam || 'all');
+              const backHref = `/tack?${backParams.toString()}`;
+              send(200, renderPage(scopedSnapshot, { backHref, backLeader: targetLeader }), 'text/html; charset=utf-8', jHeaders);
               return;
             }
             const { scope, entries } = await loadScoped(scopeParam);
@@ -695,7 +729,7 @@ export function createBoardServer({
                 scopedHeaders.ETag = `"${revision}"`;
               }
             }
-            send(200, renderScopedTackPage(scopedModel(entries, scope), { grants }), 'text/html; charset=utf-8', scopedHeaders);
+            send(200, renderScopedTackPage(scopedModel(entries, scope), { grants, params: searchParams }), 'text/html; charset=utf-8', scopedHeaders);
             return;
           }
           let snapshot;

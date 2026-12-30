@@ -1085,13 +1085,20 @@ function twoLeaderState({ jinRevoked = false } = {}) {
 }
 
 test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavailable, restore recovers", { timeout: 60000 }, async () => {
-  // Tolerant of a missing export on a pre-fix tree: the contract
-  // assertion below is the behaviour failure, not a link error.
-  assert.equal(boardServer.TACK_SCOPE_CONTRACT, "tack.scope.v1");
+  // Red-first note: no assertion on (possibly missing) new
+  // exports comes first. The HTTP behaviour below — both leaders
+  // on one board under leader+object keys, an expired grant's
+  // unavailable section with no other scope's data, and recovery
+  // after restore — is the failure a pre-fix tree must show.
   assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
   const port = await freePort();
   const srv = createBoardServer({
     questUrl: fakeUrl,
+    // `leader` duplicates the first grants entry (deduped by
+    // normalizeGrants); naming it keeps this construction valid
+    // on a pre-fix tree too, so the red-first failure below is
+    // the missing all-leaders behaviour, not a constructor error.
+    leader: LEADER,
     leaders: [
       { leader: LEADER, token: SECRET },
       { leader: JIN, token: JIN_SECRET },
@@ -1111,6 +1118,14 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     //IDs stay distinct under leader+object keys.
     let r = await getPage(`${base}/tack?leader=all`);
     console.log(`scope all: status=${r.status} scopeHeader=${r.headers.get("x-tack-scope")}`);
+    // Behaviour first (the red-first failure on a pre-fix tree):
+    // both leaders' shared-ID goals/quests/objectives readable
+    // on this one board, under distinct leader+object keys.
+    assert.ok(r.text.includes("Mara shared objective") && r.text.includes("Jin shared objective"), "both leaders readable on one board");
+    assert.ok(r.text.includes("Mara shared goal") && r.text.includes("Jin shared goal"));
+    assert.ok(r.text.includes("Mara shared quest") && r.text.includes("Jin shared quest"));
+    assert.ok(r.text.includes('data-goal-key="mara::mara/G1"'), "mara G1 keyed by leader+goal");
+    assert.ok(r.text.includes('data-goal-key="jin::jin/G1"'), "jin G1 keyed by leader+goal, distinct from mara");
     assert.equal(r.status, 200);
     assert.equal(r.headers.get("x-tack-scope"), "tack.scope.v1");
     assert.ok(r.text.includes('<meta name="tack-contract" content="tack.shell.v1">'));
@@ -1167,6 +1182,32 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     assert.equal(journal.status, 200);
     assert.ok(journal.text.includes("Mara shared objective"), "journal serves the scoped leader");
     assert.ok(!journal.text.includes("Jin shared objective"));
+    // Scoped Journal has a path back to the same scoped board,
+    // with the leader filter preserved.
+    assert.ok(journal.text.includes("tack-journal-back"), "scoped journal renders a back-to-board link");
+    assert.ok(/href="\/tack\?[^"]*leader=mara/.test(journal.text), "journal back link returns to the scoped board");
+    assert.ok(journal.text.includes("Board"), "journal back link labelled Board");
+
+    // Filters survive navigation: every other query filter rides
+    // the leader links, the Board link and the Journal link —
+    // returning to All never drops the project context. (The
+    // #quest selection is a fragment the server never sees;
+    // tack.js re-applies the live hash to these links, asserted
+    // via the client contract below, and renderScopedTackPage
+    // itself honours a caller-supplied hash.)
+    r = await getPage(`${base}/tack?leader=mara&view=grid&sort=state`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("view=grid") && r.text.includes("sort=state"), "extra filters present on filtered board");
+    assert.ok(/href="\/tack\?[^"]*leader=mara[^"]*view=grid[^"]*sort=state/.test(r.text), "Board link preserves leader + filters");
+    assert.ok(/href="\/journal\?[^"]*leader=mara[^"]*view=grid[^"]*sort=state/.test(r.text), "Journal link preserves leader + filters");
+    assert.ok(/href="\/tack\?[^"]*leader=all[^"]*view=grid[^"]*sort=state/.test(r.text), "return-to-All link preserves filters");
+    assert.ok(/href="\/tack\?[^"]*leader=jin[^"]*view=grid[^"]*sort=state/.test(r.text), "leader link preserves filters");
+    const filteredJournal = await getPage(`${base}/journal?leader=mara&view=grid&sort=state`);
+    assert.equal(filteredJournal.status, 200);
+    assert.ok(/tack-journal-back"[^>]*href="\/tack\?[^"]*leader=mara[^"]*view=grid[^"]*sort=state/.test(filteredJournal.text)
+      || /href="\/tack\?[^"]*leader=mara[^"]*view=grid[^"]*sort=state"[^>]*>← Board/.test(filteredJournal.text),
+    "journal back link preserves leader + filters");
+    console.log("scope filters: leader/Board/Journal/back links preserve view+sort; journal has Board back-link");
 
     // Expired grant: jin's token is revoked upstream. All view
     // shows an unavailable jin section, mara data intact, and no
@@ -1215,7 +1256,62 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     assert.ok(js.text.includes("tack-leader"), "leader selector drives navigation");
     assert.ok(js.text.includes("data-quest-key") || js.text.includes("quest-key"), "selection keyed by leader+quest");
     assert.ok(/leader\s*:\s*form\.dataset\.leader/.test(js.text), "answer payload carries scoped leader");
+    // #quest selection rides scope links in the browser: the
+    // server cannot see the fragment, so tack.js re-applies the
+    // live hash to every .tack-scope-link, and the journal
+    // script keeps its Board back-link's #quest=<leader>::<id>
+    // in step (and understands an incoming #quest=...).
+    assert.ok(js.text.includes("tack-scope-link"), "tack.js hydrates scope links");
+    assert.ok(js.text.includes("syncScopeLinks"), "tack.js re-applies live filters/hash to scope links");
+    assert.ok(js.text.includes("location.hash"), "tack.js preserves the #quest selection across navigation");
+    const boardJs = await getPage(`${base}/assets/board.js`);
+    assert.equal(boardJs.status, 200);
+    assert.ok(boardJs.text.includes("tack-journal-back"), "journal script keeps the Board back-link");
+    assert.ok(boardJs.text.includes("syncJournalBackLink"), "journal script syncs back-link quest selection");
+    assert.ok(boardJs.text.includes("quest"), "journal script understands #quest=<leader>::<id> selections");
     console.log("scope client: tack.js preserves filters on leader change and keys selections by leader+object");
+
+    // Pure scoped-model proof for literally identical bare IDs:
+    // the fake's board schema requires leader-prefixed IDs on
+    // the wire, so the HTTP flow above shares the G1/Q1/O1
+    // numbers under each prefix. The scoped model itself must
+    // key by leader+object even when the bare IDs are
+    // byte-identical across leaders. (Folded into this test so
+    // the red-first failure is the HTTP behaviour above, not a
+    // missing export.)
+    assert.equal(boardServer.TACK_SCOPE_CONTRACT, "tack.scope.v1");
+    const snap = (leader) => ({
+      title: `${leader} bare board`, leader, revision: 1,
+      goals: [{
+        id: "G1", title: `${leader} bare goal`, state: "active",
+        objectives: [{ id: "O1", title: `${leader} bare objective`, status: "active", waiting_on: "none", goal_id: "G1", quest: "Q1" }],
+        quests: [{ id: "Q1", leader, goal_id: "G1", title: `${leader} bare quest`, state: "active" }],
+      }],
+    });
+    const pureScoped = boardServer.scopedModel([
+      { leader: "mara", snapshot: snap("mara"), error: null },
+      { leader: "jin", snapshot: snap("jin"), error: null },
+    ], "all");
+    assert.deepEqual(pureScoped.goals.map((g) => g.key).sort(), ["jin::G1", "mara::G1"]);
+    const pureHtml = boardServer.renderScopedTackPage(pureScoped, {
+      grants: [{ leader: "mara" }, { leader: "jin" }],
+      params: new URLSearchParams("leader=all&view=grid"),
+      hash: "#quest=mara%3A%3AQ1",
+    });
+    assert.ok(pureHtml.includes('data-goal-key="mara::G1"') && pureHtml.includes('data-goal-key="jin::G1"'));
+    assert.ok(pureHtml.includes('data-quest-key="mara::Q1"') && pureHtml.includes('data-quest-key="jin::Q1"'));
+    assert.ok(pureHtml.includes("mara bare objective") && pureHtml.includes("jin bare objective"));
+    assert.ok(/href="\/tack\?[^"]*leader=all[^"]*view=grid[^"]*#quest=mara%3A%3AQ1/.test(pureHtml), "renderer preserves filters + #quest hash on scope links");
+    assert.ok(/href="\/journal\?[^"]*leader=all[^"]*view=grid[^"]*#quest=mara%3A%3AQ1/.test(pureHtml), "renderer preserves filters + #quest hash on Journal link");
+    const degraded = boardServer.scopedModel([
+      { leader: "mara", snapshot: snap("mara"), error: null },
+      { leader: "jin", snapshot: null, error: "grant expired" },
+    ], "all");
+    const degradedHtml = boardServer.renderScopedTackPage(degraded, { grants: [{ leader: "mara" }, { leader: "jin" }] });
+    assert.ok(/data-leader="jin"[^>]*data-unavailable="true"/.test(degradedHtml));
+    assert.ok(degradedHtml.includes("mara bare objective"));
+    assert.ok(!degradedHtml.includes("jin bare objective"), "unavailable leader renders no data, its own or another scope's");
+    console.log("scope pure model: bare G1/Q1 stay distinct per leader; unavailable entry renders no objective data");
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }
@@ -1250,39 +1346,3 @@ test("live board: CLI configured grants (--leader repeated + --leader-token) rea
   child.kill("SIGTERM");
 });
 
-// Pure scoped-model proof for literally identical bare IDs: the
-// fake's board schema requires leader-prefixed IDs on the wire,
-// so the HTTP tests above share the G1/Q1/O1 numbers under each
-// prefix. The scoped model itself must key by leader+object even
-// when the bare IDs are byte-identical across leaders.
-test("live board: tack.scope.v1 pure model keeps bare shared goal IDs distinct", { timeout: 30000 }, async () => {
-  assert.equal(typeof boardServer.scopedModel, "function", "scopedModel exported by board-server.mjs");
-  assert.equal(typeof boardServer.renderScopedTackPage, "function", "renderScopedTackPage exported by board-server.mjs");
-  const snap = (leader) => ({
-    title: `${leader} bare board`, leader, revision: 1,
-    goals: [{
-      id: "G1", title: `${leader} bare goal`, state: "active",
-      objectives: [{ id: "O1", title: `${leader} bare objective`, status: "active", waiting_on: "none", goal_id: "G1", quest: "Q1" }],
-      quests: [{ id: "Q1", leader, goal_id: "G1", title: `${leader} bare quest`, state: "active" }],
-    }],
-  });
-  const scoped = boardServer.scopedModel([
-    { leader: "mara", snapshot: snap("mara"), error: null },
-    { leader: "jin", snapshot: snap("jin"), error: null },
-  ], "all");
-  assert.deepEqual(scoped.goals.map((g) => g.key).sort(), ["jin::G1", "mara::G1"]);
-  const html = boardServer.renderScopedTackPage(scoped, { grants: [{ leader: "mara" }, { leader: "jin" }] });
-  assert.ok(html.includes('data-goal-key="mara::G1"') && html.includes('data-goal-key="jin::G1"'));
-  assert.ok(html.includes('data-quest-key="mara::Q1"') && html.includes('data-quest-key="jin::Q1"'));
-  assert.ok(html.includes("mara bare objective") && html.includes("jin bare objective"));
-
-  const degraded = boardServer.scopedModel([
-    { leader: "mara", snapshot: snap("mara"), error: null },
-    { leader: "jin", snapshot: null, error: "grant expired" },
-  ], "all");
-  const degradedHtml = boardServer.renderScopedTackPage(degraded, { grants: [{ leader: "mara" }, { leader: "jin" }] });
-  assert.ok(/data-leader="jin"[^>]*data-unavailable="true"/.test(degradedHtml));
-  assert.ok(degradedHtml.includes("mara bare objective"));
-  assert.ok(!degradedHtml.includes("jin bare objective"), "unavailable leader renders no data, its own or another scope's");
-  console.log("scope pure model: bare G1/Q1 stay distinct per leader; unavailable entry renders no objective data");
-});
