@@ -277,10 +277,16 @@ export function validateResultEntries(result) {
 // its UUIDs stay outstanding on the parent until mapped. A
 // summary that merely mentions UUIDs without queue-report
 // language is an ordinary mention: it binds nothing and settles
-// normally. Outstanding IDs are also persisted on the parent
-// (`extra.dealer_queue`), and while any remain unmapped the
-// parent cannot settle to a terminal status (done or canceled)
-// — including on a later record that carries no stored result.
+// normally. UUIDs outside the queue-report sentence never count,
+// even when that sentence names no UUID. Outstanding IDs are also
+// persisted on the parent (`extra.dealer_queue`), and while any
+// remain unmapped the parent cannot settle to a terminal status
+// (done or canceled) — including on a later record that carries
+// no stored result. A persisted outstanding UUID resolves only
+// against an open tracker for this parent (an open linked child
+// carrying the link, or a persisted assignment target still open
+// with the link); a link on an unrelated or closed objective
+// resolves nothing.
 export const DEALER_RUN_UUID_RE =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const DEALER_RUN_UUID_RE_G =
@@ -292,11 +298,14 @@ const DEALER_RUN_UUID_RE_G =
 const DEALER_QUEUE_REPORT_RE =
   /\b(?:queued|queue|pending)\b[^\n.!?]{0,60}\bdealer\b|\bdealer\b[^\n.!?]{0,60}\b(?:queued|queue|pending)\b/i;
 
-// Dealer run UUIDs reported by a summary-only queue report: the
-// UUIDs inside the sentence carrying the queue-report language
-// (in reported order, deduped). No destination is inferred —
-// these UUIDs carry no assignments and stay outstanding. A
-// summary without queue-report language reports nothing.
+// Dealer run UUIDs reported by a summary-only queue report: only
+// the UUIDs inside the sentence carrying the queue-report language
+// (in reported order, deduped) count. UUIDs in other sentences —
+// however near — are ordinary mentions and never become
+// outstanding: a queue-report sentence that names no UUID reports
+// no queue at all. No destination is inferred — these UUIDs carry
+// no assignments and stay outstanding. A summary without
+// queue-report language reports nothing.
 export function summaryDealerQueueOf(result) {
   if (!isPlainRecord(result) || typeof result.summary !== 'string') return [];
   const summary = result.summary;
@@ -321,10 +330,7 @@ export function summaryDealerQueueOf(result) {
   const end = endRel >= 0 ? match.index + endRel : summary.length;
   const window = summary.slice(start, end);
   const fromWindow = [...window.matchAll(DEALER_RUN_UUID_RE_G)].map((m) => m[0]);
-  const uuids = fromWindow.length
-    ? fromWindow
-    : [...summary.matchAll(DEALER_RUN_UUID_RE_G)].map((m) => m[0]);
-  return [...new Set(uuids)];
+  return [...new Set(fromWindow)];
 }
 
 function isPlainRecord(value) {
@@ -1137,20 +1143,43 @@ export function createSettleHandlers(repo, clock) {
         : { queued: [], assignments: [] };
       const persistedDealerQueue = isPlainRecord(obj.extra?.dealer_queue)
         ? obj.extra.dealer_queue : null;
-      const linkedDealerRuns = new Set(
-        repo.listObjectives().map((o) => dealerIssueId(o)).filter(Boolean),
-      );
       const dealerUuids = (values) => [...new Set(
         (Array.isArray(values) ? values : [])
           .filter((v) => typeof v === 'string' && DEALER_RUN_UUID_RE.test(v)),
       )];
       // Outstanding UUIDs persisted by an earlier settlement of
-      // this parent, minus any now resolved through a structured
-      // dealer_issue link. They block terminal settlement until
-      // mapped — including on a later record whose source carries
-      // no stored result reporting the queue again.
+      // this parent, minus any now resolved to an open tracker for
+      // THIS parent. A persisted UUID resolves only when an open
+      // (non-terminal) objective carrying that dealer_issue link is
+      // (a) a linked child of this parent, or (b) the target of a
+      // persisted assignment for that run on this parent. A link on
+      // an unrelated objective, or on any closed objective, resolves
+      // nothing: those passes still have no corresponding open
+      // tracker for this parent. They block terminal settlement
+      // until mapped — including on a later record whose source
+      // carries no stored result reporting the queue again.
+      const persistedAssignments = (Array.isArray(persistedDealerQueue?.assignments)
+        ? persistedDealerQueue.assignments : [])
+        .filter((a) => isPlainRecord(a)
+          && typeof a.dealer_run === 'string' && DEALER_RUN_UUID_RE.test(a.dealer_run)
+          && typeof a.objective_id === 'string')
+        .map((a) => ({ dealer_run: a.dealer_run, objective_id: a.objective_id }));
+      const resolvedPersistedRuns = new Set();
+      for (const other of repo.listObjectives()) {
+        if (['done', 'canceled'].includes(other.status)) continue;
+        const linked = dealerIssueId(other);
+        if (!linked) continue;
+        const isLinkedChild = other.parent === obj.id;
+        const isPersistedAssignmentTarget = persistedAssignments.some(
+          (a) => a.objective_id === other.id
+            && a.dealer_run.toLowerCase() === String(linked).toLowerCase(),
+        );
+        if (isLinkedChild || isPersistedAssignmentTarget) {
+          resolvedPersistedRuns.add(String(linked).toLowerCase());
+        }
+      }
       const persistedOutstanding = dealerUuids(persistedDealerQueue?.outstanding)
-        .filter((run) => !linkedDealerRuns.has(run));
+        .filter((run) => !resolvedPersistedRuns.has(run.toLowerCase()));
       let dealerQueue = { queued: [], assignments: [] };
       let dealerAssignmentsToBind = [];
       let hasDealerQueue = false;
@@ -1234,12 +1263,7 @@ export function createSettleHandlers(repo, clock) {
         }
         dealerQueue = {
           queued,
-          assignments: (Array.isArray(persistedDealerQueue.assignments)
-            ? persistedDealerQueue.assignments : [])
-            .filter((a) => isPlainRecord(a)
-              && typeof a.dealer_run === 'string' && DEALER_RUN_UUID_RE.test(a.dealer_run)
-              && typeof a.objective_id === 'string')
-            .map((a) => ({ dealer_run: a.dealer_run, objective_id: a.objective_id })),
+          assignments: persistedAssignments,
         };
         dealerOutstanding = [...persistedOutstanding];
       }

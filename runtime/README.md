@@ -372,6 +372,14 @@ runtime/
   settles while outstanding IDs remain — including on a later
   record that carries no stored result reporting the queue,
   where the persisted outstanding IDs still block the close.
+  Only UUIDs inside the queue-report sentence itself count —
+  a queue-report sentence naming no UUID reports no queue, even
+  if an unrelated UUID appears in another sentence. A persisted
+  outstanding UUID resolves only against an open tracker for
+  that parent (an open linked child carrying the link, or a
+  persisted assignment target still open with the link); a
+  `dealer_issue` link on an unrelated or closed objective
+  resolves nothing.
   UUIDs merely mentioned in prose without queue-report language
   bind nothing and a result with no reported queue settles
   exactly as before — a destination is never inferred from
