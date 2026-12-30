@@ -307,7 +307,11 @@ test('7 merged-record revalidation and waiting rules via ask then update', async
       ask: 'Approve the plan?', asked_at: '2026-01-10T00:00:00-08:00', waiting_on: 'owner',
       check_by: '2026-01-20', extra: { answers: [{ date: '2026-01-12', text: 'Ship it anyway.' }] },
     });
-    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/A9/update', {}, { version: versionOf('mara/A9') }),
+    // NOT-1769: an empty update touches no status field, so a legacy
+    // row already violating a write rule accepts it; a status-touching
+    // write must leave the row valid, so moving check_by revalidates
+    // and refuses the stale ask.
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/A9/update', { check_by: '2026-01-21' }, { version: versionOf('mara/A9') }),
       422, 'stale_ask', 'ask');
 
     fresh('mara/W1');

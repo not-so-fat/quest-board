@@ -16,6 +16,7 @@ import { parseIfMatchHeader } from './quest-lead.mjs';
 import { normalizeAskedAt } from './asked-at.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
 import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
+import { STATUS_WRITE_FIELDS, dependencyEdgeProblem } from './status-invariants.mjs';
 
 export { parseJsonText, stringifyJson } from './wireJson.mjs';
 
@@ -425,7 +426,23 @@ function withAdvisories(record) {
   return out;
 }
 
-export function validateMergedObjective(repo, record) {
+// Whether a write touches any status field. Explicit touchedFields
+// (the patch keys a handler writes) win; otherwise the diff against
+// the previous row decides; a create (no previous row) always counts
+// as touching, so the full write rules apply.
+function statusFieldsTouched(record, previous, touchedFields) {
+  if (touchedFields != null) {
+    const set = touchedFields instanceof Set ? touchedFields : new Set(touchedFields);
+    return STATUS_WRITE_FIELDS.some((f) => set.has(f));
+  }
+  if (previous == null) return true;
+  return STATUS_WRITE_FIELDS.some(
+    (f) => JSON.stringify(previous[f] ?? null) !== JSON.stringify(record[f] ?? null),
+  );
+}
+
+export function validateMergedObjective(repo, record, { previous = null, touchedFields = null } = {}) {
+  const statusTouched = statusFieldsTouched(record, previous, touchedFields);
   if (record?.asked_at != null) {
     const iso = normalizeAskedAt(record.asked_at);
     if (iso == null) throw err(422, 'validation_failed', 'invalid asked_at', 'asked_at');
@@ -437,28 +454,46 @@ export function validateMergedObjective(repo, record) {
   if (record.status === 'hold' && record.waiting_on != null && record.waiting_on !== 'none') {
     throw err(422, 'validation_failed', 'status hold needs waiting_on none', 'waiting_on');
   }
-  if (readable(record.ask)) {
-    const asked = String(record.asked_at || record.extra?.ask_updated || '').slice(0, 10);
-    if (asked) {
-      const answerDates = [];
-      for (const ev of repo.listObjectiveEvents(record.id || '', 'answer')) {
-        const d = String(ev.extra?.date || ev.at || '').slice(0, 10);
-        if (d) answerDates.push(d);
-      }
-      for (const ans of record.extra?.answers ?? []) {
-        if (ans && typeof ans === 'object' && ans.date) answerDates.push(String(ans.date).slice(0, 10));
-      }
-      if (answerDates.some((d) => d > asked)) {
-        throw err(422, 'stale_ask',
-          'ask is still set but a newer answer exists; clear ask instead of asking again', 'ask');
+  // NOT-1769 write rules (docs/status-invariants.md). A legacy row
+  // that already violates one accepts a write touching no status
+  // field; a status-touching write must leave the row valid.
+  if (statusTouched) {
+    if (readable(record.ask)) {
+      const asked = String(record.asked_at || record.extra?.ask_updated || '').slice(0, 10);
+      if (asked) {
+        const answerDates = [];
+        for (const ev of repo.listObjectiveEvents(record.id || '', 'answer')) {
+          const d = String(ev.extra?.date || ev.at || '').slice(0, 10);
+          if (d) answerDates.push(d);
+        }
+        for (const ans of record.extra?.answers ?? []) {
+          if (ans && typeof ans === 'object' && ans.date) answerDates.push(String(ans.date).slice(0, 10));
+        }
+        if (answerDates.some((d) => d > asked)) {
+          throw err(422, 'stale_ask',
+            'ask is still set but a newer answer exists; clear ask instead of asking again', 'ask');
+        }
       }
     }
-  }
-  if (['owner', 'other'].includes(record.waiting_on) && !readable(record.check_by)) {
-    throw err(422, 'check_by_required', 'waiting_on owner/other needs check_by', 'check_by');
-  }
-  if (record.waiting_on === 'owner' && !readable(record.ask)) {
-    throw err(422, 'ask_required', 'waiting_on owner needs a concrete ask', 'ask');
+    // The ask/check_by rules guard open rows (the read-side
+    // invariants are open-only too): a done/canceled row is history,
+    // and its stored wait fields are inert — e.g. record-to-done
+    // with a final owner ask (parity R42) carries no check_by duty.
+    const open = !['done', 'canceled'].includes(record.status);
+    if (open && ['owner', 'other'].includes(record.waiting_on) && !readable(record.check_by)) {
+      throw err(422, 'check_by_required', 'waiting_on owner/other needs check_by', 'check_by');
+    }
+    if (open && record.waiting_on === 'owner' && !readable(record.ask)) {
+      throw err(422, 'ask_required', 'waiting_on owner needs a concrete ask', 'ask');
+    }
+    if (readable(record.ask) && record.waiting_on !== 'owner'
+      && !['done', 'canceled'].includes(record.status)) {
+      throw err(422, 'ask_needs_owner_wait', 'a concrete ask needs waiting_on owner', 'waiting_on');
+    }
+    const depProblem = dependencyEdgeProblem(record, (id) => repo.getObjective(id));
+    if (depProblem) {
+      throw err(422, 'dependency_invalid', depProblem.message, 'depends_on');
+    }
   }
   const props = record.proposal_ids;
   // Python `props or []` then `if props:` — an empty list skips.
@@ -482,6 +517,24 @@ export function validateMergedObjective(repo, record) {
     throw err(422, 'merged_check_unresolvable',
       'done_tier merged needs a done_check naming a ticket, PR or Dealer link', 'done_check');
   }
+}
+
+// The single commit function for objective writes (NOT-1769):
+// validate the merged row, then store it. Every objective write
+// path — lifecycle handlers, settle/record paths, fake-mode
+// create/update and routine creation — stores through here, so a
+// refusal (422 with the violated rule's code) happens before
+// anything is stored and no event is appended by the caller.
+// Imports are the one exemption: activation stages legacy rows as
+// they are. `previous` is the stored row being replaced (null on
+// create); `touchedFields` names the fields the write sets, and
+// status-write rules apply only when one of STATUS_WRITE_FIELDS is
+// touched (or inferred by diff when omitted). `extraValidate` runs
+// after the shared rules (the routine firing validator).
+export function commitObjectiveWrite(repo, record, previous = null, { touchedFields = null, extraValidate = null } = {}) {
+  validateMergedObjective(repo, record, { previous, touchedFields });
+  if (extraValidate) extraValidate(record);
+  return repo.upsertObjective(record);
 }
 
 // ---- base records ----
@@ -525,8 +578,7 @@ export function insertRoutineObjective(repo, clock, leader, body, session, { val
   // Number neighbours.
   const rec = baseObjective(leader, restoreIntLexemes(body, floatPaths), givenId, session);
   rec.extra = { ...(rec.extra ?? {}), create_hash: payloadHash };
-  if (validateMerged) validateMerged(rec);
-  const saved = repo.upsertObjective(rec);
+  const saved = commitObjectiveWrite(repo, rec, null, { extraValidate: validateMerged });
   repo.appendEvent({
     type: 'objective.created', leader, entity_id: givenId,
     at: clock.nowIso(), body: { form: body?.form || 'routine' },
@@ -660,8 +712,7 @@ export function createServeLifecycleHandlers(repo, clock) {
     rec.dealer_issue = dealerNamed ? body.dealer_issue : null;
     rec.session = label;
     rec.raised_in = label;
-    validateMergedObjective(repo, rec);
-    const saved = repo.upsertObjective(rec);
+    const saved = commitObjectiveWrite(repo, rec);
     appendEvent('objective.created', leader, oid, { form: 'child', parent: parent.id });
     return [201, withAdvisories(saved), {}];
   }
@@ -677,8 +728,7 @@ export function createServeLifecycleHandlers(repo, clock) {
     rec.parent = anchorRec.id;
     rec.session = label;
     rec.raised_in = label;
-    validateMergedObjective(repo, rec);
-    const saved = repo.upsertObjective(rec);
+    const saved = commitObjectiveWrite(repo, rec);
     appendEvent('objective.created', leader, oid, { form: 'leftover', parent: anchorRec.id });
     return [201, withAdvisories(saved), {}];
   }
@@ -716,8 +766,7 @@ export function createServeLifecycleHandlers(repo, clock) {
         rec.quest = quest;
         rec.session = label;
         rec.raised_in = label;
-        validateMergedObjective(repo, rec);
-        const saved = repo.upsertObjective(rec);
+        const saved = commitObjectiveWrite(repo, rec);
         appendEvent('objective.created', leader, oid, { form: 'new' });
         return [201, withAdvisories(saved), {}];
       });
@@ -762,8 +811,7 @@ export function createServeLifecycleHandlers(repo, clock) {
         if (merged.quest != null) {
           validateGoalQuest(repo, leader, merged.goal_id, merged.quest || 'misc', merged.no_goal_reason);
         }
-        validateMergedObjective(repo, merged);
-        const saved = repo.upsertObjective(merged);
+        const saved = commitObjectiveWrite(repo, merged, obj, { touchedFields: Object.keys(patch) });
         appendEvent('objective.updated', leader, saved.id, {
           fields: Object.keys(patch).sort(),
           ...('lead' in patch ? { lead_from: obj.lead ?? null, lead_to: saved.lead } : {}),
@@ -804,18 +852,24 @@ export function createServeLifecycleHandlers(repo, clock) {
       if (body.correction != null) extra.correction = body.correction;
       return repo.atomic(() => {
         const obj = objectiveInLeader(ctx);
+        // NOT-1769: validate the merged objective before appending
+        // the answer events — a refusal must store nothing at all.
+        let merged = null;
+        if (obj.ask != null) {
+          merged = mergeObjectiveFields(obj, { ask: null, waiting_on: 'none', proposal_ids: [] });
+          merged.session = obj.session ?? null;
+          merged.raised_in = obj.raised_in ?? null;
+          merged.extra = { ...(merged.extra ?? {}), ask_updated: clock.todayIso() };
+          validateMergedObjective(repo, merged, { previous: obj, touchedFields: ['ask', 'waiting_on'] });
+        }
         const ev = appendObjectiveEvent(obj, 'answer', text, extra);
         appendEvent('objective.answer', obj.leader ?? null, obj.id,
           { body: text, deferred, event_id: ev.id });
         ev.seq = repo.revision;
         ev.revision = repo.revision;
         repo.putObjectiveEvent(ev);
-        if (obj.ask != null) {
-          const merged = mergeObjectiveFields(obj, { ask: null, waiting_on: 'none', proposal_ids: [] });
-          merged.session = obj.session ?? null;
-          merged.raised_in = obj.raised_in ?? null;
-          merged.extra = { ...(merged.extra ?? {}), ask_updated: clock.todayIso() };
-          repo.upsertObjective(merged);
+        if (merged) {
+          commitObjectiveWrite(repo, merged, obj, { touchedFields: ['ask', 'waiting_on'] });
         }
         return [200, clean(ev), {}];
       });
@@ -828,11 +882,13 @@ export function createServeLifecycleHandlers(repo, clock) {
       }
       return repo.atomic(() => {
         const obj = objectiveInLeader(ctx);
-        const patch = { ask: body.ask, asked_at: clock.nowIso() };
+        // NOT-1769: the ask route sets waiting_on owner itself, so
+        // asking stays one call; check_by is required (stored or
+        // supplied, enforced by the commit write rules).
+        const patch = { ask: body.ask, asked_at: clock.nowIso(), waiting_on: 'owner' };
         if ('check_by' in body) patch.check_by = body.check_by;
         const merged = stampKept(mergeObjectiveFields(obj, patch), obj);
-        validateMergedObjective(repo, merged);
-        const saved = repo.upsertObjective(merged);
+        const saved = commitObjectiveWrite(repo, merged, obj, { touchedFields: Object.keys(patch) });
         appendEvent('objective.asked', ctx.params.l, saved.id, { ask: body.ask });
         return [200, clean(saved), {}];
       });
@@ -844,7 +900,7 @@ export function createServeLifecycleHandlers(repo, clock) {
         const obj = objectiveInLeader(ctx);
         const merged = stampKept(
           mergeObjectiveFields(obj, { reported: 'reported' in body ? body.reported : true }), obj);
-        const saved = repo.upsertObjective(merged);
+        const saved = commitObjectiveWrite(repo, merged, obj, { touchedFields: ['reported'] });
         appendEvent('objective.reported', ctx.params.l, saved.id, { reported: saved.reported ?? null });
         return [200, clean(saved), {}];
       });
@@ -859,7 +915,9 @@ export function createServeLifecycleHandlers(repo, clock) {
         const merged = stampKept(mergeObjectiveFields(obj, {
           status: 'hold', waiting_on: 'none', ask: null, proposal_ids: [],
         }), obj);
-        const saved = repo.upsertObjective(merged);
+        const saved = commitObjectiveWrite(repo, merged, obj, {
+          touchedFields: ['status', 'waiting_on', 'ask'],
+        });
         appendEvent('objective.held', ctx.params.l, saved.id);
         return [200, clean(saved), {}];
       });
@@ -876,7 +934,7 @@ export function createServeLifecycleHandlers(repo, clock) {
         merged = history(merged, {
           action: 'resume', owner_quote: ownerQuote, source, at: clock.nowIso(),
         });
-        const saved = repo.upsertObjective(merged);
+        const saved = commitObjectiveWrite(repo, merged, obj, { touchedFields: ['status'] });
         appendEvent('objective.resumed', ctx.params.l, saved.id, { owner_quote: ownerQuote, source });
         return [200, clean(saved), {}];
       });
@@ -898,7 +956,7 @@ export function createServeLifecycleHandlers(repo, clock) {
           merged.extra = { ...(merged.extra ?? {}), handed_to: to };
         }
         merged = history(merged, { action: 'handover', to, note, at: clock.nowIso() });
-        const saved = repo.upsertObjective(merged);
+        const saved = commitObjectiveWrite(repo, merged, obj, { touchedFields: Object.keys(patch) });
         appendEvent('objective.handed_over', ctx.params.l, saved.id, { to, note });
         return [200, clean(saved), {}];
       });
@@ -913,7 +971,7 @@ export function createServeLifecycleHandlers(repo, clock) {
         let merged = stampKept(mergeObjectiveFields(obj, { handed_over: false }), obj);
         merged.extra = { ...(merged.extra ?? {}), accepted_at: clock.nowIso() };
         merged = history(merged, { action: 'accept', at: clock.nowIso() });
-        const saved = repo.upsertObjective(merged);
+        const saved = commitObjectiveWrite(repo, merged, obj, { touchedFields: ['handed_over'] });
         appendEvent('objective.accepted', ctx.params.l, saved.id);
         return [200, clean(saved), {}];
       });

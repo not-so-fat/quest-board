@@ -398,6 +398,80 @@ export function depReasonsFromSnapshot(snapInput, obj) {
   return dependencyProblems(obj, snapInput).map((p) => p.message);
 }
 
+// NOT-1769: the write side of the same table. Every objective write
+// passes through one commit function (lifecycle.mjs
+// `commitObjectiveWrite`) that runs these rules against the merged
+// row and refuses before anything is stored:
+//   ask_required        waiting_on owner needs a concrete ask
+//   ask_needs_owner_wait a concrete ask needs waiting_on owner
+//   check_by_required   waiting_on owner/other needs check_by
+//   stale_ask           an ask older than an answer cannot be kept
+//   dependency_invalid  no new edge to a missing/canceled objective,
+//                       and no edge that closes a cycle
+// A legacy row that already violates a rule accepts a write that
+// touches none of the status fields below; a write that touches any
+// of them must leave the row valid (the ask/check_by rules guard
+// open rows, as the read-side invariants do). Canceling an
+// objective others depend on is not a write to the dependents:
+// their rows are left alone and the read side reports
+// `dependency_broken`.
+export const STATUS_WRITE_FIELDS = Object.freeze([
+  'ask', 'asked_at', 'waiting_on', 'check_by', 'status', 'depends_on',
+]);
+
+export const STATUS_WRITE_CODES = Object.freeze([
+  'ask_required',
+  'ask_needs_owner_wait',
+  'check_by_required',
+  'stale_ask',
+  'dependency_invalid',
+]);
+
+// The first invalid edge in `record.depends_on`, or null. `getById`
+// resolves one objective id to its stored row (or null). An edge is
+// invalid when its target is missing or canceled, or when the target
+// can already reach this objective (the edge would close a cycle,
+// including a self-edge).
+export function dependencyEdgeProblem(record, getById) {
+  for (const dep of record?.depends_on ?? []) {
+    if (dep === record?.id) {
+      return {
+        dependencyId: dep, kind: 'cycle',
+        message: `depends_on ${dep} closes a cycle`,
+      };
+    }
+    const node = getById(dep);
+    if (!node) {
+      return {
+        dependencyId: dep, kind: 'missing',
+        message: `depends_on ${dep} missing`,
+      };
+    }
+    if (node.status === 'canceled') {
+      return {
+        dependencyId: dep, kind: 'canceled',
+        message: `depends_on ${dep} invalid (canceled)`,
+      };
+    }
+    const seen = new Set();
+    const stack = [...(node.depends_on ?? [])];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (cur === record?.id) {
+        return {
+          dependencyId: dep, kind: 'cycle',
+          message: `depends_on ${dep} closes a cycle`,
+        };
+      }
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      const next = getById(cur);
+      if (next) stack.push(...(next.depends_on ?? []));
+    }
+  }
+  return null;
+}
+
 // ---------- the invariant table ----------
 
 export const STATUS_REVIEW_CODES = Object.freeze([

@@ -1104,6 +1104,17 @@ test('15 NOT-1774 dealer queue: unmapped queue keeps parent open; explicit mappi
         ],
         dealer_queue: { queued: [...QUEUE_UUIDS], assignments },
       });
+      // Binding the last child would leave a concrete ask on an other
+      // wait. Refuse the whole record, including earlier planned children.
+      const linked = repo.getObjective('mara/OQ2-1770-child');
+      repo.upsertObjective({ ...linked, waiting_on: 'owner', ask: 'Approve?',
+        check_by: '2026-12-31', asked_at: '2026-12-29T12:00:00Z' });
+      const beforeBinding = repo.listObjectives();
+      const invalidBinding = await h.postObj('record', { source: 'run-q2' }, { oid: 'mara/OQ2' });
+      assert.equal(invalidBinding.status, 422, JSON.stringify(invalidBinding.body));
+      assert.equal(invalidBinding.body.code, 'ask_needs_owner_wait');
+      assert.deepEqual(repo.listObjectives(), beforeBinding);
+      repo.upsertObjective(linked);
       const rec2 = await h.postObj('record', { source: 'run-q2' }, { oid: 'mara/OQ2' });
       assert.equal(rec2.status, 200, JSON.stringify(rec2.body));
       assert.equal(rec2.body.status, 'done', 'complete mapping lets the parent close');

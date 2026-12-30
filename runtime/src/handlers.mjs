@@ -46,7 +46,7 @@ import {
 } from './settle.mjs';
 import { notImplementedHandler } from './registry.mjs';
 import { mergeObjectiveFields } from './repository.mjs';
-import { SERVE_LIFECYCLE_OPERATIONS, createServeLifecycleHandlers, readable, restoreIntLexemes } from './lifecycle.mjs';
+import { SERVE_LIFECYCLE_OPERATIONS, commitObjectiveWrite, createServeLifecycleHandlers, readable, restoreIntLexemes } from './lifecycle.mjs';
 import {
   actionClassesFromDoc, importObjective, pythonJsonDumpsSorted, setOwn, stageImport,
 } from './import-staging.mjs';
@@ -443,7 +443,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       // service stamps identity fields from the resolved label, never the body
       merged.session = label;
       merged.raised_in = label;
-      const saved = repo.upsertObjective(merged);
+      const saved = commitObjectiveWrite(repo, merged);
       appendEvent('objective.created', leader, oid, { form: body.form ?? null });
       return [201, clean(saved), {}];
     },
@@ -461,7 +461,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         : obj.session ?? null;
       merged.raised_in = obj.raised_in ?? null;
       validateMergedCheck(merged);
-      const saved = repo.upsertObjective(merged);
+      const saved = commitObjectiveWrite(repo, merged, obj, { touchedFields: Object.keys(body) });
       appendEvent('objective.updated', ctx.params.l, saved.id);
       return [200, clean(saved), {}];
     },
