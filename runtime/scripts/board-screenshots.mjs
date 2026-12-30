@@ -1,16 +1,24 @@
 // Board screenshots (NOT-1783 operator evidence): real Chromium
-// against the real Node quest service (fake) seeded with the
-// board-first two-leader fixture (running / ask / done / stuck /
-// planned / misc objectives and an upcoming routine), rendering the
-// installed Tack Board at /tack?leader=all at desktop 1440x900 and
-// mobile 390x844. CI uploads the PNGs as a workflow artifact so an
-// operator can compare layout at the exact head without a local
-// browser. Dependency-free CDP (Node 22 global WebSocket + fetch),
-// same pattern as browser-perf.mjs.
+// against the REAL installed quest service (`quest-service serve`
+// over a temp --db + --token-file, the same way browser-perf's
+// serve target boots it), seeded through the owner API (goals,
+// quests, objectives, an ask, routines, a live run signal), plus
+// the approved public mock at tack-mock@45d8a3ab captured live in
+// the same run. The installed Tack Board renders at
+// /tack?leader=all and the mock at /app/#/board, both at desktop
+// 1440x900 and mobile 390x844. CI uploads every PNG into the one
+// tack-board-screenshots artifact (real: tack-board-<size>.png,
+// mock: mock-board-<size>.png) so an operator can pair them at the
+// exact head. Because the counterpart is real, the run also logs
+// one successful owner-API board readback, one refused read with a
+// bad token, and the recovery read with the correct token — no
+// fabricated success. Dependency-free CDP (Node 22 global
+// WebSocket + fetch), same pattern as browser-perf.mjs. Mock files
+// are never vendored into the repo: they are fetched live here.
 //
 // Usage:
 //   node runtime/scripts/board-screenshots.mjs [--out-dir DIR]
-//     [--chrome PATH]
+//     [--chrome PATH] [--mock-url URL]
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -29,15 +37,20 @@ const opt = (name, dflt) => {
 };
 const outDir = resolve(opt('--out-dir', 'board-screenshots'));
 const chromeOpt = opt('--chrome', process.env.CHROME_BIN ?? null);
+const MOCK_URL = opt(
+  '--mock-url',
+  process.env.TACK_MOCK_URL ?? 'https://tack-mock-notsofats-projects.vercel.app/app/#/board',
+);
 const VIEWPORTS = [
-  { width: 1440, height: 900, name: 'tack-board-1440x900.png' },
-  { width: 390, height: 844, name: 'tack-board-390x844.png' },
+  { width: 1440, height: 900, name: 'tack-board-1440x900.png', mockName: 'mock-board-1440x900.png' },
+  { width: 390, height: 844, name: 'tack-board-390x844.png', mockName: 'mock-board-390x844.png' },
 ];
 
 const MARA = 'mara';
 const JIN = 'jin';
-const MARA_SECRET = 'qs-fixture-mara-read';
-const JIN_SECRET = 'qs-fixture-jin-read';
+const ADMIN_SECRET = 'qs-shots-admin';
+const MARA_SECRET = 'qs-shots-mara-rw';
+const JIN_SECRET = 'qs-shots-jin-rw';
 
 function freePort() {
   return new Promise((resolvePromise, reject) => {
@@ -50,12 +63,12 @@ function freePort() {
   });
 }
 
-async function waitFor(url, { timeoutMs = 30000 } = {}) {
+async function waitFor(url, { token = null, timeoutMs = 30000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, token ? { headers: { Authorization: `Bearer ${token}` } } : {});
       if (res.ok) return res;
     } catch (e) { lastError = e; }
     await new Promise((r) => setTimeout(r, 200));
@@ -77,109 +90,99 @@ function findChrome(explicit) {
   throw new Error('no Chromium/Chrome binary found (set --chrome or CHROME_BIN)');
 }
 
-// The board-first fixture (two leaders): a running objective, an
-// owner ask, a done objective and a stuck one under mara's goal, a
-// planned objective under jin's goal, a goal-less misc objective,
-// and one upcoming routine per leader shape the Board aggregates.
-function objective(leader, n, overrides = {}) {
-  return {
-    id: `${leader}/O${n}`, leader,
-    title: `Fixture objective ${n}`, label: null,
-    owner: `leader:${leader}`,
-    session: 'claude:session-shared-1', raised_in: 'claude:session-shared-1',
-    status: 'active', waiting_on: 'none', check_by: '2026-01-20',
-    goal_id: `${leader}/G1`, quest: `${leader}/G1/Q1`, no_goal_reason: null,
-    parent: null, depends_on: [], keys: [], skip: false,
-    action_class: 'internal', done_tier: 'file', done_check: null,
-    client: null, wake: false, handed_over: false, reported: false,
-    ask: null, asked_at: null, proposal_ids: [], recommendations: null,
-    dealer_issue: null, routine_id: null, routine_firing_id: null, version: 1,
-    ...overrides,
-  };
+// Owner-API call against the real serve-mode service. Any non-2xx
+// is a hard failure with the service's own body — seeding must
+// never silently degrade into a thinner fixture.
+let apiSeq = 0;
+async function api(serviceUrl, method, path, token, body = undefined, { ifMatch = null } = {}) {
+  const headers = { Authorization: `Bearer ${token}` };
+  if (ifMatch != null) headers['If-Match'] = String(ifMatch);
+  const init = { method, headers };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    headers['Idempotency-Key'] = `board-shots-${++apiSeq}`;
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetch(`${serviceUrl}${path}`, init);
+  const text = await res.text();
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch { /* keep null */ }
+  if (!res.ok) {
+    throw new Error(`owner API ${method} ${path} failed: HTTP ${res.status} ${text.slice(0, 300)}`);
+  }
+  return parsed;
 }
 
-function quest(leader, qn, title) {
-  return {
-    id: `${leader}/G1/Q${qn}`, leader, goal_id: `${leader}/G1`, title,
-    summary: `${title} summary`, state: 'active',
-    done_when: `${title} is done and verified`, by: null, done: null,
-    version: 1, status: 'active', group: 'in-flight', waiting_on: 'none',
-    ask: null, latest_answer: null, next: 'Next fixture step',
-    updated: '2026-01-14', check_by: '2026-01-20', evidence: [],
-  };
-}
-
-function boardFor(leader, goalTitle, quests, objectives) {
-  return {
-    schema: 'quest-board-snapshot/1',
-    generated_at: '2026-01-15T12:00:00Z',
-    title: `${leader} board-first board`,
-    leader,
-    goals: [{
-      id: `${leader}/G1`, title: goalTitle, state: 'active',
-      why: 'Board-first fixture', done_when: 'Board-first fixture done',
-      objectives, quests, done: [],
-    }],
-  };
-}
-
-function fixtureState() {
-  const maraBoard = boardFor(MARA, 'Mara board goal', [
-    quest(MARA, 1, 'Mara running quest'),
-    quest(MARA, 2, 'Mara stuck quest'),
-  ], [
-    objective(MARA, 1, { title: 'Running fixture objective', waiting_on: 'run', signal_state: 'running' }),
-    objective(MARA, 2, {
-      title: 'Ask fixture objective', status: 'waiting', waiting_on: 'owner',
-      signal_state: 'unknown', ask: 'Mara board ask?', asked_at: '2026-01-15T12:00:00-08:00',
-    }),
-    objective(MARA, 3, {
-      title: 'Done fixture objective', status: 'done', signal_state: 'unknown',
-      done_check: 'fixture record',
-    }),
-    objective(MARA, 4, {
-      title: 'Stuck fixture objective', waiting_on: 'run', signal_state: 'unknown',
-      quest: `${MARA}/G1/Q2`,
-    }),
-  ]);
-  maraBoard.goals.push({
-    id: 'none', title: 'No goal', unlinked: true, quests: [],
-    objectives: [objective(MARA, 9, {
-      title: 'Misc fixture objective', goal_id: null, quest: 'misc',
-      signal_state: 'unknown',
-    })],
-    done: [],
+// Seed the two-leader board-first fixture through the owner API
+// only: one goal + quests per leader, a running objective (live
+// run signal), an owner ask, a stuck objective, a planned jin
+// objective, a goal-less misc objective and one routine per
+// leader. Returns the created records' ids/titles for readback.
+async function seedViaOwnerApi(serviceUrl) {
+  const created = {};
+  for (const [leader, secret, goalTitle] of [
+    [MARA, MARA_SECRET, 'Mara board goal'],
+    [JIN, JIN_SECRET, 'Jin board goal'],
+  ]) {
+    const goal = await api(serviceUrl, 'POST', `/v1/leaders/${leader}/goals`, secret, {
+      title: goalTitle, why: 'Board-first screenshot fixture',
+      owner_quote: 'Board screenshot fixture goal', source: 'board-screenshots',
+    });
+    const quest1 = await api(serviceUrl, 'POST', `/v1/leaders/${leader}/quests`, secret, {
+      title: `${leader === MARA ? 'Mara' : 'Jin'} running quest`,
+      goal_id: goal.id, summary: 'Screenshot fixture quest',
+      done_when: 'Fixture quest is done',
+    });
+    created[leader] = { goal: goal.id, quests: [quest1.id], objectives: [] };
+    const objective = async (body) => {
+      const rec = await api(serviceUrl, 'POST', `/v1/leaders/${leader}/objectives`, secret, { form: 'new', ...body });
+      created[leader].objectives.push(rec.title);
+      return rec;
+    };
+    if (leader === MARA) {
+      const quest2 = await api(serviceUrl, 'POST', `/v1/leaders/${leader}/quests`, secret, {
+        title: 'Mara stuck quest', goal_id: goal.id,
+        summary: 'Screenshot fixture stuck quest', done_when: 'Fixture quest unstuck',
+      });
+      created[leader].quests.push(quest2.id);
+      await objective({
+        title: 'Running fixture objective', goal_id: goal.id, quest: quest1.id,
+        waiting_on: 'run', run: 'run-fixture-running',
+      });
+      const askObj = await objective({
+        title: 'Ask fixture objective', goal_id: goal.id, quest: quest1.id,
+      });
+      await api(serviceUrl, 'POST', `/v1/leaders/${leader}/objectives/${encodeURIComponent(askObj.id)}/ask`, secret, {
+        ask: 'Mara board ask?', check_by: '2999-01-20',
+      }, { ifMatch: askObj.version ?? 1 });
+      await objective({
+        title: 'Stuck fixture objective', goal_id: goal.id, quest: quest2.id,
+        waiting_on: 'run', check_by: '2999-01-20',
+      });
+      await objective({ title: 'Misc fixture objective', quest: 'misc' });
+      await api(serviceUrl, 'POST', `/v1/leaders/${leader}/routines`, secret, {
+        id: 'morning-check', title: 'Morning fixture check', schedule: 'daily 06:00',
+        timezone: 'America/Los_Angeles', instructions: 'Run the fixture check.',
+        enabled: true, goal_id: goal.id, quest: quest1.id,
+      });
+    } else {
+      await objective({
+        title: 'Jin planned objective', goal_id: goal.id, quest: quest1.id,
+        waiting_on: 'none',
+      });
+      await api(serviceUrl, 'POST', `/v1/leaders/${leader}/routines`, secret, {
+        id: 'jin-check', title: 'Jin fixture check', schedule: 'daily 07:00',
+        timezone: 'America/Los_Angeles', instructions: 'Run the jin fixture check.',
+        enabled: true, goal_id: goal.id, quest: quest1.id,
+      });
+    }
+  }
+  // The live run signal lands last so it is fresh at capture time.
+  await api(serviceUrl, 'PUT', '/v1/signals/run/run-fixture-running', ADMIN_SECRET, {
+    body: { state: 'running' },
   });
-  const jinBoard = boardFor(JIN, 'Jin board goal', [
-    quest(JIN, 1, 'Jin planned quest'),
-  ], [
-    objective(JIN, 1, { title: 'Jin planned objective', signal_state: 'unknown' }),
-  ]);
-  const token = (id, secret, leader) => ({
-    id, secret, leader, label: `${leader} fixture reader`, scopes: [`read:${leader}`],
-    session: null, run: null, revoked: false, version: 1,
-  });
-  const routine = (leader, id, title, schedule) => ({
-    id, leader, title, label: null, schedule, timezone: 'America/Los_Angeles',
-    instructions: 'Run the fixture check.', enabled: true, hosted_scheduler: false,
-    goal_id: `${leader}/G1`, quest: `${leader}/G1/Q1`, no_goal_reason: null,
-    action_class: 'internal', done_tier: 'verified',
-    done_check: 'the check run is verified by a stored result',
-    owner: `leader:${leader}`, created_at: '2026-01-15T05:00:00-08:00',
-    last_fired_at: null, last_objective_id: null, version: 1,
-    extra: { enabled_at: '2026-01-15T05:00:00-08:00' },
-  });
-  return {
-    tokens: [
-      token('tok-mara-read', MARA_SECRET, MARA),
-      token('tok-jin-read', JIN_SECRET, JIN),
-    ],
-    boards: { [MARA]: maraBoard, [JIN]: jinBoard },
-    routines: [
-      routine(MARA, 'morning-check', 'Morning fixture check', 'daily 06:00'),
-      routine(JIN, 'jin-check', 'Jin fixture check', 'daily 07:00'),
-    ],
-  };
+  console.log(`seeded via owner API: ${JSON.stringify(created)}`);
+  return created;
 }
 
 // Minimal CDP client over the Node 22 global WebSocket (flatten
@@ -254,31 +257,96 @@ async function evalJs(session, expression) {
   return res.result?.value;
 }
 
+// Navigate, wait for `populatedExpr` on the NEW document (per-
+// navigation nonce like browser-perf), settle fonts, capture.
+async function capture(session, url, vp, fileName, populatedExpr) {
+  await session('Emulation.setDeviceMetricsOverride', {
+    width: vp.width, height: vp.height, deviceScaleFactor: 1,
+    mobile: vp.width < 500,
+  });
+  await evalJs(session, `try { window.__shotsNonce = undefined; } catch {}`).catch(() => {});
+  const nav = await session('Page.navigate', { url });
+  if (nav?.errorText) throw new Error(`navigation to ${url} failed: ${nav.errorText}`);
+  const deadline = Date.now() + 30000;
+  let populated = false;
+  while (Date.now() < deadline && !populated) {
+    try {
+      populated = await evalJs(session,
+        `document.readyState === 'complete' && window.__shotsNonce === undefined && (${populatedExpr})`);
+    } catch { populated = false; }
+    if (!populated) await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!populated) throw new Error(`page never populated at ${vp.width}x${vp.height}: ${url}`);
+  await evalJs(session, `document.fonts.ready.then(() => true)`).catch(() => {});
+  await new Promise((r) => setTimeout(r, 350));
+  const shot = await session('Page.captureScreenshot', { format: 'png' });
+  const path = join(outDir, fileName);
+  writeFileSync(path, Buffer.from(shot.data, 'base64'));
+  console.log(`screenshot ${vp.width}x${vp.height}: ${path}`);
+  return path;
+}
+
 async function main() {
   mkdirSync(outDir, { recursive: true });
-  const fakePort = await freePort();
-  const fakeUrl = `http://127.0.0.1:${fakePort}`;
-  const fake = spawn(process.execPath, [
-    join(RUNTIME_ROOT, 'bin', 'quest-service.mjs'), 'fake',
-    '--host', '127.0.0.1', '--port', String(fakePort),
-  ], { cwd: RUNTIME_ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
-  fake.stderr.on('data', (d) => process.stderr.write(`fake: ${d}`));
+  const scratch = mkdtempSync(join(tmpdir(), 'quest-board-shots-svc-'));
+  const servicePort = await freePort();
+  const serviceUrl = `http://127.0.0.1:${servicePort}`;
+  const tokenFile = join(scratch, 'tokens.json');
+  const token = (id, secret, leader, scopes) => ({
+    id, secret, leader, label: `${id}`, scopes, session: null, run: null,
+    revoked: false, version: 1,
+  });
+  writeFileSync(tokenFile, JSON.stringify([
+    token('tok-admin', ADMIN_SECRET, null, ['admin']),
+    token('tok-mara-rw', MARA_SECRET, MARA, [`read:${MARA}`, `write:${MARA}`]),
+    token('tok-jin-rw', JIN_SECRET, JIN, [`read:${JIN}`, `write:${JIN}`]),
+  ]));
+  const service = spawn(process.execPath, [
+    join(RUNTIME_ROOT, 'bin', 'quest-service.mjs'), 'serve',
+    '--host', '127.0.0.1', '--port', String(servicePort),
+    '--db', join(scratch, 'board.db'), '--token-file', tokenFile,
+  ], { cwd: scratch, stdio: ['ignore', 'pipe', 'pipe'] });
+  service.stderr.on('data', (d) => process.stderr.write(`serve: ${d}`));
   let board = null;
   let chromeChild = null;
   let ws = null;
   let cleanup = () => {};
   try {
-    await waitFor(`${fakeUrl}/__fake/requests`);
-    const put = await fetch(`${fakeUrl}/__fake/state`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(fixtureState()),
-    });
-    if (!put.ok) throw new Error(`seeding board-first fixture failed: ${put.status} ${await put.text()}`);
+    await waitFor(`${serviceUrl}/v1/leaders/${MARA}/board`, { token: MARA_SECRET });
+    const seeded = await seedViaOwnerApi(serviceUrl);
+
+    // Real-counterpart proof, logged for the job output: a
+    // successful owner-API board readback, a refused read with a
+    // bad token, then recovery with the correct token.
+    const boardRead = async (secret) => {
+      const res = await fetch(`${serviceUrl}/v1/leaders/${MARA}/board`, {
+        headers: { Authorization: `Bearer ${secret}` },
+      });
+      const text = await res.text();
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch { /* keep null */ }
+      return { status: res.status, body: parsed };
+    };
+    const okRead = await boardRead(MARA_SECRET);
+    const okTitles = (okRead.body?.goals || []).flatMap((g) => (g.objectives || []).map((o) => o.title));
+    console.log(`real-counterpart readback: GET /v1/leaders/${MARA}/board status=${okRead.status} goal=${seeded[MARA].goal} objectives=${JSON.stringify(okTitles)}`);
+    if (okRead.status !== 200 || !okTitles.includes('Running fixture objective')) {
+      throw new Error(`real board readback missing seeded objective: status=${okRead.status} titles=${JSON.stringify(okTitles)}`);
+    }
+    const refused = await boardRead('qs-shots-bogus-token');
+    console.log(`real-counterpart refused: GET /v1/leaders/${MARA}/board (bad token) status=${refused.status}`);
+    if (refused.status < 400) {
+      throw new Error(`bad-token board read unexpectedly succeeded: status=${refused.status}`);
+    }
+    const recovered = await boardRead(MARA_SECRET);
+    console.log(`real-counterpart recovery: GET /v1/leaders/${MARA}/board status=${recovered.status}`);
+    if (recovered.status !== 200) {
+      throw new Error(`board read did not recover with the correct token: status=${recovered.status}`);
+    }
 
     const boardPort = await freePort();
     board = createBoardServer({
-      questUrl: fakeUrl,
+      questUrl: serviceUrl,
       leader: MARA,
       leaders: [
         { leader: MARA, token: MARA_SECRET },
@@ -301,37 +369,26 @@ async function main() {
     await session('Runtime.enable');
     const written = [];
     for (const vp of VIEWPORTS) {
-      await session('Emulation.setDeviceMetricsOverride', {
-        width: vp.width, height: vp.height, deviceScaleFactor: 1,
-        mobile: vp.width < 500,
-      });
-      await session('Page.navigate', { url: pageUrl });
-      const deadline = Date.now() + 20000;
-      let populated = false;
-      while (Date.now() < deadline && !populated) {
-        try {
-          populated = await evalJs(session,
-            `document.readyState === 'complete' && !!document.querySelector('.tack-goal-card')`);
-        } catch { populated = false; }
-        if (!populated) await new Promise((r) => setTimeout(r, 200));
-      }
-      if (!populated) throw new Error(`board never populated at ${vp.width}x${vp.height}`);
-      // Let the served Manrope font land before capturing.
-      await evalJs(session, `document.fonts.ready.then(() => true)`);
-      await new Promise((r) => setTimeout(r, 350));
-      const shot = await session('Page.captureScreenshot', { format: 'png' });
-      const path = join(outDir, vp.name);
-      writeFileSync(path, Buffer.from(shot.data, 'base64'));
-      written.push(path);
-      console.log(`screenshot ${vp.width}x${vp.height}: ${path}`);
+      written.push(await capture(session, pageUrl, vp, vp.name,
+        `!!document.querySelector('.tack-goal-card')`));
     }
-    console.log(JSON.stringify({ pass: true, url: pageUrl, screenshots: written }, null, 2));
+    // Paired mock captures, fetched live (never vendored): the
+    // public tack-mock app at the same two viewports.
+    for (const vp of VIEWPORTS) {
+      written.push(await capture(session, MOCK_URL, vp, vp.mockName,
+        `(document.body?.innerText ?? '').trim().length > 200`));
+    }
+    console.log(JSON.stringify({
+      pass: true, service: 'quest-service serve (real counterpart)',
+      url: pageUrl, mockUrl: MOCK_URL, screenshots: written,
+    }, null, 2));
   } finally {
     try { ws?.close(); } catch { /* gone */ }
     try { chromeChild?.kill('SIGKILL'); } catch { /* gone */ }
     if (board) await new Promise((resolvePromise) => board.close(resolvePromise));
-    fake.kill('SIGTERM');
+    service.kill('SIGTERM');
     try { cleanup(); } catch { /* best-effort */ }
+    try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* best-effort */ }
   }
 }
 
