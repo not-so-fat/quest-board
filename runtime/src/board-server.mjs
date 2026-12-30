@@ -409,7 +409,11 @@ export function boardStateOf(task) {
 export function annotateBoardModel(model, snapshot) {
   const rawById = new Map();
   const progress = {};
+  const doneWhenByQuest = new Map();
   for (const goal of (snapshot && snapshot.goals) || []) {
+    for (const q of goal.quests || []) {
+      if (q && q.id && q.done_when) doneWhenByQuest.set(String(q.id), String(q.done_when));
+    }
     for (const o of goal.objectives || []) {
       if (!o || !o.id) continue;
       rawById.set(String(o.id), o);
@@ -421,6 +425,7 @@ export function annotateBoardModel(model, snapshot) {
     }
   }
   for (const q of [...(model.quests || []), model.misc].filter(Boolean)) {
+    if (q.id && doneWhenByQuest.has(String(q.id))) q.doneWhen = doneWhenByQuest.get(String(q.id));
     for (const t of q.tasks || []) {
       const c = classifyBoardTask(t, rawById.get(String(t.id)) || null);
       t.board_state = c.state;
@@ -596,10 +601,14 @@ export const ASSETS = {
   'tack.js': 'text/javascript; charset=utf-8',
   'favicon.svg': 'image/svg+xml; charset=utf-8',
   'barlow-condensed-medium.ttf': 'font/ttf',
+  'manrope-variable.ttf': 'font/ttf',
 };
-// The font never changes between releases; styles and script
+// The fonts never change between releases; styles and script
 // revalidate so a deploy shows at once.
-const ASSET_CACHE = { 'barlow-condensed-medium.ttf': 'public, max-age=86400' };
+const ASSET_CACHE = {
+  'barlow-condensed-medium.ttf': 'public, max-age=86400',
+  'manrope-variable.ttf': 'public, max-age=86400',
+};
 
 const here = dirname(fileURLToPath(import.meta.url));
 // Journal assets ship with the Node runtime (runtime/assets/).
@@ -690,55 +699,122 @@ function tackBadge(task) {
   return `<span class="tack-badge" data-state="${esc(state)}">${BOARD_STATE_LABELS[state] || 'Open'}</span>`;
 }
 
-function pipsHtml(tasks) {
+function countBadge(n) {
+  return `<span class="tack-count-badge">${esc(n)}</span>`;
+}
+
+function pipsHtml(tasks, progress = null) {
   const open = (tasks || []).filter((t) => !t.done);
-  if (!open.length) return '<span class="tack-pip-summary">No open work</span>';
-  const counts = {};
-  for (const t of open) counts[boardStateOf(t)] = (counts[boardStateOf(t)] || 0) + 1;
-  const summary = Object.entries(counts)
-    .map(([s, n]) => `${n} ${BOARD_STATE_LABELS[s] || s}`)
-    .join(' · ');
+  const done = progress ? (progress.done || 0) : (tasks || []).filter((t) => t.done).length;
+  const total = progress ? (progress.total || 0) : (tasks || []).length;
+  const summary = total ? `${done} of ${total} done` : 'No objectives yet';
+  if (!open.length) return `<span class="tack-pip-summary">${esc(summary)}</span>`;
   const pips = open.map((t) => (
     `<span class="tack-pip" data-state="${esc(boardStateOf(t))}" title="${esc(`${BOARD_STATE_LABELS[boardStateOf(t)] || ''}: ${t.label}`)}"></span>`
   )).join('');
   return `<span class="tack-pips" role="img" aria-label="${esc(summary)}">${pips}</span> <span class="tack-pip-summary">${esc(summary)}</span>`;
 }
 
-function progressHtml(progress) {
-  const done = progress?.done || 0;
-  const total = progress?.total || 0;
-  if (!total) return '<span class="tack-progress-text">No objectives yet</span>';
-  const pct = Math.round((done / total) * 100);
-  return `<span class="tack-progress" role="progressbar" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}" aria-label="${done} of ${total} done"><span class="tack-progress-bar" style="width:${pct}%"></span></span> <span class="tack-progress-text">${done} of ${total} done</span>`;
+const BOARD_PILL_LABELS = {
+  'needs-you': 'waiting on you',
+  running: 'running',
+  stuck: 'stuck',
+  planned: 'planned',
+  open: 'open',
+};
+
+function statePillsHtml(tasks) {
+  const counts = {};
+  for (const t of tasks || []) {
+    if (t.done) continue;
+    const state = boardStateOf(t);
+    counts[state] = (counts[state] || 0) + 1;
+  }
+  return ['needs-you', 'running', 'stuck', 'planned', 'open']
+    .filter((state) => counts[state])
+    .map((state) => `<span class="tack-state-pill" data-state="${esc(state)}">${counts[state]} ${BOARD_PILL_LABELS[state]}</span>`)
+    .join(' ');
 }
 
-// Goal cards (tack.board.v1): each quest links to its Journal view
-// with the parent goal focused (?goal=), carries progress measured
-// from the raw objectives and one state pip per open task.
+function questStateOf(quest) {
+  if (quest.done) return 'done';
+  const states = new Set((quest.tasks || []).filter((t) => !t.done).map((t) => boardStateOf(t)));
+  for (const state of ['needs-you', 'stuck', 'running', 'planned']) {
+    if (states.has(state)) return state;
+  }
+  return 'open';
+}
+
+function goalProgressBarHtml(done, total) {
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  return `<div class="tack-progress tack-progress-wide" role="progressbar" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}" aria-label="${done} of ${total} done"><span class="tack-progress-bar" style="width:${pct}%"></span></div>`;
+}
+
+// Goal cards (tack.board.v1), mock shape: one flat list across the
+// selected leaders (no per-leader group headings, no revision
+// badges). Each card header carries the goal title, a leader chip,
+// "N of M objectives done", a full-width progress bar and state
+// pills; each quest row shows its title, done-when line, progress
+// pips with "x of y done" and a right-aligned state badge.
 function goalCardsHtml(model, { leader, progress = {}, journalQuestHref }) {
   return Object.entries(model.goals).map(([id, g]) => {
     const mine = model.quests.filter((q) => q.goal === id);
-    const items = mine.map((q) => (
-      `<li><a href="${esc(journalQuestHref(leader, q, id))}" data-quest-key="${esc(scopedKey(leader, q.id))}">${esc(q.title)}</a> `
-      + progressHtml(progress[q.id]) + ' ' + pipsHtml(q.tasks)
-      + (q.done ? ' <span class="tack-badge" data-state="done">Done</span>' : '')
-      + `</li>`
-    )).join('');
+    let done = 0;
+    let total = 0;
+    const allTasks = [];
+    for (const q of mine) {
+      const p = progress[q.id];
+      if (p) { done += p.done || 0; total += p.total || 0; }
+      else {
+        done += (q.tasks || []).filter((t) => t.done).length;
+        total += (q.tasks || []).length;
+      }
+      allTasks.push(...(q.tasks || []));
+    }
+    const items = mine.map((q) => {
+      const p = progress[q.id] || {
+        done: (q.tasks || []).filter((t) => t.done).length,
+        total: (q.tasks || []).length,
+      };
+      const state = questStateOf(q);
+      const doneWhen = q.doneWhen
+        ? `<span class="tack-quest-donewhen">Done when ${esc(q.doneWhen)}</span>`
+        : (q.summary ? `<span class="tack-quest-donewhen">${esc(q.summary)}</span>` : '');
+      return `<li class="tack-quest-row">`
+        + `<a class="tack-quest-title" href="${esc(journalQuestHref(leader, q, id))}" data-quest-key="${esc(scopedKey(leader, q.id))}">${esc(q.title)}</a>`
+        + `<span class="tack-badge tack-quest-state" data-state="${esc(state)}">${BOARD_STATE_LABELS[state] || 'Open'}</span>`
+        + doneWhen
+        + `<span class="tack-quest-progress">${pipsHtml(q.tasks, p)}</span>`
+        + `</li>`;
+    }).join('');
+    const pills = statePillsHtml(allTasks);
     return `<section class="tack-card tack-goal-card" data-leader="${esc(leader)}" data-goal="${esc(id)}" data-goal-key="${esc(scopedKey(leader, id))}">`
+      + `<div class="tack-goal-head"><div class="tack-goal-headline">`
       + `<h3><span class="tack-swatch" style="--hue:${esc(g[1])}" aria-hidden="true"></span>${esc(g[0])}</h3>`
-      + `<ul>${items || '<li>No open quests</li>'}</ul></section>`;
+      + `<p class="tack-goal-meta"><span class="tack-leader-chip" data-leader-chip="${esc(leader)}">${esc(leader)}</span></p>`
+      + `</div><p class="tack-goal-count">${done} of ${total} objectives done</p></div>`
+      + goalProgressBarHtml(done, total)
+      + (pills ? `<p class="tack-goal-pills">${pills}</p>` : '')
+      + `<ul class="tack-quest-list">${items || '<li>No open quests</li>'}</ul></section>`;
   }).join('');
 }
 
 // Misc below the goals: goal-less open work, explicitly titled.
-function miscHtml(model, { leader, journalMiscHref }) {
-  const tasks = (model.misc && model.misc.tasks) || [];
-  const items = tasks.map((t) => (
-    `<li><a href="${esc(journalMiscHref(leader))}">${esc(t.label)}</a> ${tackBadge(t)} <span class="tack-worker">${esc(t.worker)}</span></li>`
+// One flattened card across the selected leaders; each row carries
+// its leader chip.
+function miscHtml(items) {
+  const rows = (items || []).map(({ leader, task, href }) => (
+    `<li><span class="tack-leader-chip" data-leader-chip="${esc(leader)}">${esc(leader)}</span> <a href="${esc(href)}">${esc(task.label)}</a> ${tackBadge(task)} <span class="tack-worker">${esc(task.worker)}</span></li>`
   )).join('');
   return `<section class="tack-card tack-misc" data-route-slot="misc"><h2>Miscellaneous</h2>`
-    + (items ? `<ul>${items}</ul>` : '<p>No miscellaneous tasks.</p>')
+    + (rows ? `<ul>${rows}</ul>` : '<p>No miscellaneous tasks.</p>')
     + '</section>';
+}
+
+function miscItemsFor(model, leader, journalMiscHref) {
+  return ((model.misc && model.misc.tasks) || []).map((task) => ({
+    leader, task, href: journalMiscHref(leader),
+  }));
 }
 
 // Open tasks of one annotated model grouped for the rail/strip,
@@ -757,25 +833,42 @@ function boardItems(model, leader, journalQuestHref) {
   return items;
 }
 
+// Needs-you strip (mock shape): a pale strip with a count badge and
+// one chip per ask — leader badge, ask text and an arrow. Each chip
+// is a closed <details> whose panel holds the same one-shot answer
+// form the rail used to carry (secondary choices stay closed until
+// invoked) plus a link onward to the quest in the Journal.
 function needsStripHtml(items, total) {
   const list = items.map(({ leader, quest, task, href }) => (
-    `<li><a href="${esc(href)}" data-quest-key="${esc(scopedKey(leader, quest.id))}">${esc(task.label)}</a> — ${esc(quest.title)}</li>`
+    `<li><details class="tack-need tack-details" data-quest-key="${esc(scopedKey(leader, quest.id))}">`
+    + `<summary class="tack-need-chip"><span class="tack-leader-badge">${esc(leader)}</span> <span class="tack-need-text">${esc(task.ask || task.label)}</span> <span class="tack-need-arrow" aria-hidden="true">→</span></summary>`
+    + `<div class="tack-need-panel"><p class="tack-need-ask"><strong>${esc(task.label)}</strong>${task.ask ? ` — ${esc(task.ask)}` : ''}</p>`
+    + `<form class="tack-answer-form"${leader ? ` data-leader="${esc(leader)}"` : ''} data-goal="${esc(quest.goal || '')}" data-goal-key="${esc(scopedKey(leader, quest.goal || ''))}" data-quest="${esc(quest.id)}" data-quest-key="${esc(scopedKey(leader, quest.id))}" data-objective="${esc(task.id)}">`
+    + '<input name="answer" aria-label="Your answer" placeholder="Your answer" autocomplete="off" required>'
+    + '<button type="submit">Answer</button><span class="tack-answer-status" role="status"></span></form>'
+    + `<p class="tack-need-open"><a href="${esc(href)}">Open quest in Journal →</a></p></div>`
+    + '</details></li>'
   )).join('');
   return `<section class="tack-needs-strip" data-route-slot="needs-you-strip" aria-label="Needs you">`
-    + `<h2>Needs you (${total})</h2>`
-    + (list ? `<ul>${list}</ul>` : '<p>Nothing needs you right now.</p>')
+    + `<h2>Needs you ${countBadge(total)}</h2>`
+    + (list ? `<ul class="tack-needs-chips">${list}</ul>` : '<p>Nothing needs you right now.</p>')
     + '</section>';
 }
 
+function railRowHtml({ quest, task, href, leader }) {
+  const meta = [quest.title, leader, task.worker, task.stuck_reason].filter(Boolean).join(' · ');
+  return `<li><a class="tack-rail-row" href="${esc(href)}" data-quest-key="${esc(scopedKey(leader, quest.id))}">`
+    + `<span class="tack-rail-title">${esc(task.label)}</span>`
+    + (meta ? `<span class="tack-rail-meta">${esc(meta)}</span>` : '')
+    + '</a></li>';
+}
+
 function railBoardHtml({ running = [], stuck = [], routines = [], routinesError = null, routinesRetryHref = '' }) {
-  const runningList = running.map(({ quest, task, href, leader }) => (
-    `<li><a href="${esc(href)}">${esc(task.label)}</a> — ${esc(quest.title)}${leader ? ` (${esc(leader)})` : ''}</li>`
-  )).join('');
-  const stuckList = stuck.map(({ quest, task, href, leader }) => (
-    `<li><a href="${esc(href)}">${esc(task.label)}</a> — ${esc(quest.title)}${leader ? ` (${esc(leader)})` : ''}${task.stuck_reason ? ` · ${esc(task.stuck_reason)}` : ''}</li>`
-  )).join('');
+  const runningList = running.map(railRowHtml).join('');
+  const stuckList = stuck.map(railRowHtml).join('');
   const routineList = routines.map((r) => (
-    `<li><strong>${esc(r.title)}</strong> — ${esc(r.schedule || 'schedule unknown')}${r.timezone ? ` (${esc(r.timezone)})` : ''}${r.leader ? ` · ${esc(r.leader)}` : ''}</li>`
+    `<li><span class="tack-rail-row"><span class="tack-rail-title">${esc(r.title)}</span>`
+    + `<span class="tack-rail-meta">${esc(r.schedule || 'schedule unknown')}${r.timezone ? ` (${esc(r.timezone)})` : ''}${r.leader ? ` · ${esc(r.leader)}` : ''}</span></span></li>`
   )).join('');
   // Partial data stays explicit without hiding healthy reads: a
   // failed leader's routines are unavailable (with retry), but
@@ -785,15 +878,15 @@ function railBoardHtml({ running = [], stuck = [], routines = [], routinesError 
     ? `<p class="tack-unavailable" role="status">Routines unavailable — upcoming routines could not be read: ${esc(routinesError)}. <a href="${esc(routinesRetryHref)}">Retry — refresh</a></p>`
     : '';
   const routinesBody = (routineList || routinesErrorHtml)
-    ? (routineList ? `<ul>${routineList}</ul>` : '') + routinesErrorHtml
+    ? (routineList ? `<ul class="tack-rail-list">${routineList}</ul>` : '') + routinesErrorHtml
     : '<p>No upcoming routines.</p>';
-  return `<section class="tack-card" data-route-slot="running"><h2>Running (${running.length})</h2>`
-    + (runningList ? `<ul>${runningList}</ul>` : '<p>Nothing running right now.</p>')
+  return `<section class="tack-card" data-route-slot="running"><h2>Running now ${countBadge(running.length)}</h2>`
+    + (runningList ? `<ul class="tack-rail-list">${runningList}</ul>` : '<p>Nothing running right now.</p>')
     + '</section>'
-    + `<section class="tack-card" data-route-slot="stuck"><h2>Stuck (${stuck.length})</h2>`
-    + (stuckList ? `<ul>${stuckList}</ul>` : '<p>Nothing is stuck right now.</p>')
+    + `<section class="tack-card" data-route-slot="stuck"><h2>Stuck ${countBadge(stuck.length)}</h2>`
+    + (stuckList ? `<ul class="tack-rail-list">${stuckList}</ul>` : '<p>Nothing is stuck right now.</p>')
     + '</section>'
-    + `<section class="tack-card" data-route-slot="routines"><h2>Routines (${routines.length})</h2>`
+    + `<section class="tack-card" data-route-slot="routines"><h2>Routines ${countBadge(routines.length)}</h2>`
     + routinesBody
     + '</section>';
 }
@@ -820,12 +913,12 @@ function newTaskHtml(leaderEntries) {
   const leaderSelect = available.length > 1
     ? `<label>Leader (for Misc) <select name="leader" aria-label="Leader">${available.map((e) => `<option value="${esc(e.leader)}">${esc(e.leader)}</option>`).join('')}</select></label>`
     : `<input type="hidden" name="leader" value="${esc(available[0].leader)}">`;
-  return `<details class="tack-card tack-details" data-route-slot="new-task"><summary>New task</summary>`
-    + '<form class="tack-new-task-form">'
+  return `<details class="tack-new-task-details" data-route-slot="new-task"><summary class="tack-new-task-btn">New task</summary>`
+    + '<div class="tack-new-task-panel"><form class="tack-new-task-form">'
     + `<label>Goal <select name="goal" aria-label="Goal" required><option value="" selected>Choose a goal…</option>${goalOptions.join('')}<option value="misc">Misc (no goal)</option></select></label>`
     + leaderSelect
     + '<label>Title <input name="title" aria-label="Task title" placeholder="Task title" autocomplete="off" required></label>'
-    + '<button type="submit">New task</button><span class="tack-new-task-status" role="status"></span></form></details>';
+    + '<button type="submit">New task</button><span class="tack-new-task-status" role="status"></span></form></div></details>';
 }
 
 // The Tack shell page for this load's scoped board. Data is the
@@ -849,18 +942,6 @@ export function renderTackPage(snapshot, { routines = [], routinesError = null }
     return `/journal?${p.toString()}#${encodeURIComponent(q.id)}`;
   };
   const journalMiscHref = () => `/journal${leader ? `?leader=${encodeURIComponent(leader)}` : ''}#misc`;
-  const needs = [];
-  const rows = [];
-  const allQuests = [...model.quests, model.misc];
-  for (const q of allQuests) {
-    for (const t of q.tasks) {
-      rows.push({ quest: q.title, task: t });
-      // The rail only carries asks the summary count claims:
-      // needsCount() excludes done quests, so a done quest's ask
-      // renders no answer form here either.
-      if (t.ask && !q.done) needs.push({ quest: q, task: t });
-    }
-  }
   const diagnostics = Array.isArray(snapshot.diagnostics) ? snapshot.diagnostics : [];
   const notice = diagnostics.length
     ? `<p class="tack-notice" role="status">Partial data: ${diagnostics.length} record${diagnostics.length === 1 ? '' : 's'} could not be read in full and ${diagnostics.length === 1 ? 'is' : 'are'} shown as unknown below. Reload to retry.</p>`
@@ -870,19 +951,9 @@ export function renderTackPage(snapshot, { routines = [], routinesError = null }
     ? '' : '<p class="tack-empty">No goals yet for this leader.</p>';
   const items = boardItems(model, leader, journalQuestHref);
   const strip = needsStripHtml(items.needs, needsCount(model));
-  const misc = miscHtml(model, { leader, journalMiscHref });
-  const tableRows = rows.map(({ quest, task }) => (
-    `<tr><td data-label="Objective">${esc(task.label)}</td>`
-    + `<td data-label="Quest">${esc(quest)}</td>`
-    + `<td data-label="Worker">${esc(task.worker)}</td>`
-    + `<td data-label="State">${tackBadge(task)}</td></tr>`
-  )).join('') || '<tr><td data-label="Objective" colspan="4">No objectives</td></tr>';
-  const railAsks = needs.map(({ quest, task }) => (
-    `<div class="tack-ask"><p><strong>${esc(task.label)}</strong> — ${esc(task.ask)}</p>`
-    + `<form class="tack-answer-form" data-goal="${esc(quest.goal)}" data-quest="${esc(quest.id)}" data-objective="${esc(task.id)}">`
-    + '<input name="answer" aria-label="Your answer" placeholder="Your answer" autocomplete="off" required>'
-    + '<button type="submit">Answer</button><span class="tack-answer-status" role="status"></span></form></div>'
-  )).join('');
+  const misc = miscHtml(miscItemsFor(model, leader, journalMiscHref));
+  const goalCount = Object.keys(model.goals).length;
+  const boardSummary = `${goalCount} goal${goalCount === 1 ? '' : 's'} · ${items.running.length} running`;
   const sessionLabels = new Set();
   for (const sig of snapshot.signals || []) {
     if (sig && sig.kind === 'session' && sig.key) sessionLabels.add(String(sig.key));
@@ -896,7 +967,8 @@ export function renderTackPage(snapshot, { routines = [], routinesError = null }
 </head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-board="${TACK_BOARD_CONTRACT}" data-revision="${esc(snapshot.revision ?? '')}">
 <header class="tack-header">
 <button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
-<p class="tack-brand">Tack</p><span class="tack-title">${esc(title)}</span>
+<p class="tack-brand">Tack</p><span class="tack-head-title"><span class="tack-title">${esc(title)}</span><span class="tack-board-summary">${esc(boardSummary)}</span></span>
+${newTaskHtml([{ leader, model }])}
 <label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader"><option selected>${esc(leader)}</option></select></label>
 </header>
 <div class="tack-layout">
@@ -911,18 +983,11 @@ ${notice}
 ${strip}
 ${goalsEmpty}<div class="tack-goals">${goalCards}</div>
 ${misc}
-<table class="tack-table"><caption>Objectives</caption><thead><tr>
-<th scope="col">Objective</th><th scope="col">Quest</th><th scope="col">Worker</th><th scope="col">State</th>
-</tr></thead><tbody>${tableRows}</tbody></table>
+<details class="tack-card tack-details" data-route-slot="leader"><summary>Leader</summary><p>${esc(leader)}</p><p>Revision ${esc(snapshot.revision ?? 'unknown')}</p></details>
+<details class="tack-card tack-details" data-route-slot="sessions"><summary>Sessions</summary><p>${sessionLabels.size} session${sessionLabels.size === 1 ? '' : 's'} attached to this board.</p></details>
 </main>
 <aside class="tack-rail" aria-label="Contextual">
-<details class="tack-card tack-details" data-route-slot="needs-you"><summary>Needs you (${needsCount(model)})</summary>
-${railAsks || '<p>Nothing needs you right now.</p>'}
-</details>
 ${railBoardHtml({ running: items.running, stuck: items.stuck, routines: sanitizeRoutines(routines, leader), routinesError, routinesRetryHref: '/tack' })}
-${newTaskHtml([{ leader, model }])}
-<section class="tack-card" data-route-slot="leader"><h2>Leader</h2><p>${esc(leader)}</p><p><span class="tack-badge" data-state="active">Revision ${esc(snapshot.revision ?? 'unknown')}</span></p></section>
-<section class="tack-card" data-route-slot="sessions"><h2>Sessions</h2><p>${sessionLabels.size} session${sessionLabels.size === 1 ? '' : 's'} attached to this board.</p></section>
 </aside>
 </div>
 <script id="data" type="application/json">${scriptJson(model)}</script>
@@ -938,7 +1003,8 @@ ${newTaskHtml([{ leader, model }])}
 // and an unavailable leader renders an explicit section with a
 // refresh link — never another scope's data. Reads already
 // happened server-side per grant; only the scoped model reaches
-// the page. The needs-you rail stays a closed <details>.
+// the page. The needs-you answer forms live in closed chip panels
+// in the strip; the rail carries Running now, Stuck and Routines.
 export function renderScopedTackPage(scoped, { grants = [], params = null, searchParams = null, query = null, hash = '' } = {}) {
   const scope = String(scoped.scope || 'all');
   // Preserve every other query filter (and the #quest selection
@@ -1013,62 +1079,40 @@ export function renderScopedTackPage(scoped, { grants = [], params = null, searc
     ? `<p class="tack-notice" role="status">Partial data: ${unavailable.length} of ${scoped.leaders.length} leader${scoped.leaders.length === 1 ? '' : 's'} unavailable — unavailable sections are shown explicitly below with no data from another scope. Reload to retry.</p>`
     : '';
 
-  const sections = scoped.leaders.map((entry) => {
+  // Mock hierarchy (tack.board.v1): one flat list of goal cards
+  // across the selected leaders — no per-leader group headings and
+  // no revision badges. Each card carries its leader chip instead.
+  // Unavailable leaders keep an explicit section (never another
+  // scope's data), rendered below Misc so the goals stay first.
+  const unavailableSections = [];
+  const diagNotices = [];
+  let goalCardsAll = '';
+  const miscItemsAll = [];
+  let goalTotal = 0;
+  for (const entry of scoped.leaders) {
     const leader = entry.leader;
     if (!entry.available || !entry.model) {
-      return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-unavailable="true">`
+      unavailableSections.push(
+        `<section class="tack-scope-section" data-leader="${esc(leader)}" data-unavailable="true">`
         + `<h2>${esc(leader)}</h2>`
         + `<p class="tack-unavailable" role="status">Unavailable — this leader's grant could not be read (it may have expired or been refused): ${esc(entry.error || 'unavailable')}. No data from another leader is shown here. <a class="tack-scope-link" href="${esc(scopeHref(scope))}">Retry — refresh</a></p>`
-        + `</section>`;
+        + `</section>`,
+      );
+      continue;
     }
-    const model = entry.model;
-    const diag = entry.diagnostics
-      ? `<p class="tack-notice" role="status">Partial data: ${entry.diagnostics} record${entry.diagnostics === 1 ? '' : 's'} could not be read in full and ${entry.diagnostics === 1 ? 'is' : 'are'} shown as unknown below. Reload to retry.</p>`
-      : '';
-    const goalCards = goalCardsHtml(model, { leader, progress: entry.progress || {}, journalQuestHref });
-    const goalsEmpty = Object.keys(model.goals).length
-      ? '' : '<p class="tack-empty">No goals yet for this leader.</p>';
-    const misc = miscHtml(model, { leader, journalMiscHref });
-    const rows = [];
-    for (const q of [...model.quests, model.misc]) {
-      for (const t of q.tasks) {
-        rows.push(
-          `<tr data-leader="${esc(leader)}" data-goal-key="${esc(scopedKey(leader, q.goal || ''))}" data-quest-key="${esc(scopedKey(leader, q.id))}" data-objective-key="${esc(`${leader}::${q.id}::${t.id}`)}">`
-          + `<td data-label="Objective">${esc(t.label)}</td>`
-          + `<td data-label="Quest">${esc(q.title)}</td>`
-          + `<td data-label="Worker">${esc(t.worker)}</td>`
-          + `<td data-label="State">${tackBadge(t)}</td></tr>`,
-        );
-      }
+    if (entry.diagnostics) {
+      diagNotices.push(`<p class="tack-notice" role="status">Partial data: ${entry.diagnostics} record${entry.diagnostics === 1 ? '' : 's'} could not be read in full and ${entry.diagnostics === 1 ? 'is' : 'are'} shown as unknown below. Reload to retry.</p>`);
     }
-    return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-available="true">`
-      + `<h2>${esc(leader)} <span class="tack-badge" data-state="active">Revision ${esc(entry.revision ?? 'unknown')}</span></h2>`
-      + diag
-      + goalsEmpty
-      + `<div class="tack-goals">${goalCards}</div>`
-      + misc
-      + `<table class="tack-table"><caption>Objectives</caption><thead><tr>`
-      + `<th scope="col">Objective</th><th scope="col">Quest</th><th scope="col">Worker</th><th scope="col">State</th>`
-      + `</tr></thead><tbody>${rows.join('') || '<tr><td data-label="Objective" colspan="4">No objectives</td></tr>'}</tbody></table>`
-      + `</section>`;
-  }).join('');
-
-  const railAsks = [];
-  for (const entry of scoped.leaders) {
-    if (!entry.available || !entry.model) continue;
-    for (const q of [...entry.model.quests, entry.model.misc]) {
-      for (const t of q.tasks) {
-        if (t.ask && !q.done) {
-          railAsks.push(
-            `<div class="tack-ask"><p><strong>${esc(t.label)}</strong> — ${esc(t.ask)}</p>`
-            + `<form class="tack-answer-form" data-leader="${esc(entry.leader)}" data-goal="${esc(q.goal)}" data-goal-key="${esc(scopedKey(entry.leader, q.goal || ''))}" data-quest="${esc(q.id)}" data-quest-key="${esc(scopedKey(entry.leader, q.id))}" data-objective="${esc(t.id)}">`
-            + '<input name="answer" aria-label="Your answer" placeholder="Your answer" autocomplete="off" required>'
-            + '<button type="submit">Answer</button><span class="tack-answer-status" role="status"></span></form></div>',
-          );
-        }
-      }
-    }
+    goalTotal += Object.keys(entry.model.goals).length;
+    goalCardsAll += goalCardsHtml(entry.model, { leader, progress: entry.progress || {}, journalQuestHref });
+    miscItemsAll.push(...miscItemsFor(entry.model, leader, journalMiscHref));
   }
+  const goalsEmpty = goalCardsAll ? '' : '<p class="tack-empty">No goals yet for this leader.</p>';
+  const sections = diagNotices.join('')
+    + goalsEmpty + `<div class="tack-goals">${goalCardsAll}</div>`
+    + miscHtml(miscItemsAll)
+    + unavailableSections.join('');
+
   // tack.board.v1 aggregates follow the selection: scoped.leaders
   // holds only in-scope grants (loadScoped fetches nothing else),
   // so strip/rail counts and lists are exactly this scope's.
@@ -1092,15 +1136,12 @@ export function renderScopedTackPage(scoped, { grants = [], params = null, searc
     routinesError,
     routinesRetryHref: scopeHref(scope),
   });
+  const boardSummary = `${goalTotal} goal${goalTotal === 1 ? '' : 's'} · ${agg.running.length} running`;
   const railLeaders = scoped.leaders.map((l) => (
     l.available
       ? `<li>${esc(l.leader)} — available (revision ${esc(l.revision ?? 'unknown')})</li>`
       : `<li>${esc(l.leader)} — unavailable</li>`
   )).join('');
-  const leaderLinks = ['all', ...optionLeaders.filter((n) => n !== scoped.leaders.find((l) => !configured.includes(l.leader))?.leader || configured.includes(n))]
-    .filter((v, i, a) => a.indexOf(v) === i)
-    .map((name) => `<a class="tack-scope-link" href="${esc(scopeHref(name))}"${scope === name ? ' aria-current="page"' : ''}>${name === 'all' ? 'All leaders' : esc(name)}</a>`)
-    .join(' ');
   const revisions = scoped.leaders.filter((l) => l.available).map((l) => String(l.revision ?? '')).join(',');
   const sessionTotal = scoped.leaders.reduce((n, l) => n + (l.sessionCount || 0), 0);
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1113,7 +1154,8 @@ export function renderScopedTackPage(scoped, { grants = [], params = null, searc
 </head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-scope="${TACK_SCOPE_CONTRACT}" data-tack-board="${TACK_BOARD_CONTRACT}" data-scope="${esc(scope)}" data-revision="${esc(revisions)}">
 <header class="tack-header">
 <button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
-<p class="tack-brand">Tack</p><span class="tack-title">${esc(title)}</span>
+<p class="tack-brand">Tack</p><span class="tack-head-title"><span class="tack-title">${esc(title)}</span><span class="tack-board-summary">${esc(boardSummary)}</span></span>
+${newTaskHtml(scoped.leaders)}
 <label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader">${options}</select></label>
 </header>
 <div class="tack-layout">
@@ -1124,19 +1166,14 @@ export function renderScopedTackPage(scoped, { grants = [], params = null, searc
 </nav>
 <main class="tack-main" data-route="board">
 <h1>${esc(heading)}</h1>
-<p class="tack-leader-links">${leaderLinks}</p>
 ${notice}
 ${strip}
 ${sections}
+<details class="tack-card tack-details" data-route-slot="leader"><summary>Leader</summary><ul>${railLeaders}</ul></details>
+<details class="tack-card tack-details" data-route-slot="sessions"><summary>Sessions</summary><p>${sessionTotal} session${sessionTotal === 1 ? '' : 's'} attached to this board.</p></details>
 </main>
 <aside class="tack-rail" aria-label="Contextual">
-<details class="tack-card tack-details" data-route-slot="needs-you"><summary>Needs you (${scoped.needs})</summary>
-${railAsks.join('') || '<p>Nothing needs you right now.</p>'}
-</details>
 ${railBoard}
-${newTaskHtml(scoped.leaders)}
-<section class="tack-card" data-route-slot="leader"><h2>Leader</h2><ul>${railLeaders}</ul></section>
-<section class="tack-card" data-route-slot="sessions"><h2>Sessions</h2><p>${sessionTotal} session${sessionTotal === 1 ? '' : 's'} attached to this board.</p></section>
 </aside>
 </div>
 <script id="data" type="application/json">${scriptJson(scoped)}</script>

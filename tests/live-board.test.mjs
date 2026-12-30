@@ -411,7 +411,7 @@ test("live board: --tack shell contract, journal intact, unavailable route hidde
         }],
       }],
     });
-    assert.ok(html.includes("Needs you (0)"), "summary count excludes the done quest");
+    assert.ok(html.includes('Needs you <span class="tack-count-badge">0</span>'), "summary count badge excludes the done quest");
     assert.ok(!html.includes("tack-answer-form"), "no answer form rendered for the done-quest ask");
     console.log("tack rail: summary count agrees with rendered forms for a done-quest ask");
   }
@@ -434,19 +434,18 @@ test("live board: --tack shell contract, journal intact, unavailable route hidde
     assert.ok(r.text.includes('href="/journal"'), "available Journal link");
     assert.ok(!r.text.includes('href="/sessions"'), "unavailable route links stay hidden");
     assert.ok(!r.text.includes('href="/review"'), "unavailable route links stay hidden");
-    assert.ok(r.text.includes('data-route-slot="needs-you"'));
+    assert.ok(r.text.includes('data-route-slot="needs-you-strip"'), "needs-you strip present");
+    assert.ok(!r.text.includes('data-route-slot="needs-you"'), "duplicate collapsed rail needs-you panel removed");
     // Secondary choices closed until invoked; partial data explicit.
     assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "rail details start closed");
-    assert.ok(r.text.includes("Needs you (1)"));
+    assert.ok(r.text.includes('Needs you <span class="tack-count-badge">1</span>'), "strip count badge");
     assert.ok(r.text.includes("Partial data: 1 record could not be read"));
     assert.ok(r.text.includes("Pick the fixture colour"));
     assert.ok(!r.text.includes("Record version tack"), "evidence never on the Tack page either");
-    // Labelled stacked table.
-    assert.ok(r.text.includes('<th scope="col">Objective</th>'));
-    assert.ok(r.text.includes('data-label="Objective"'));
-    assert.ok(r.text.includes('data-label="State"'));
+    // No full Objectives table under the goals (mock slice).
+    assert.ok(!r.text.includes('<caption>Objectives</caption>'), "no Objectives table on the board");
     assert.ok(r.text.includes('data-state="needs-you"'), "badge for the ask");
-    assert.ok(r.text.includes('class="tack-answer-form"'));
+    assert.ok(r.text.includes('class="tack-answer-form"'), "answer form lives in the strip chip panel");
   }
 
   // Journal still opens: at /journal on the --tack server, and at
@@ -468,6 +467,10 @@ test("live board: --tack shell contract, journal intact, unavailable route hidde
   assert.equal(css.status, 200);
   assert.ok(css.text.includes(".tack-shell{"), "type scoped under .tack-shell");
   assert.ok(css.text.includes("font-family:Manrope"), "Manrope type");
+  assert.ok(css.text.includes("@font-face{font-family:Manrope") && css.text.includes("manrope-variable.ttf"), "Manrope @font-face serves the shipped font file");
+  const manrope = await getPage(`${tackUrl}/assets/manrope-variable.ttf`);
+  assert.equal(manrope.status, 200, "Manrope font file is served (no fallback typeface)");
+  assert.ok((manrope.headers.get("content-type") || "").includes("font/ttf"), "Manrope served as font/ttf");
   assert.ok(css.text.includes(":focus-visible"), "focus state");
   assert.ok(css.text.includes("@media (max-width:760px)"), "phone layout");
   assert.ok(css.text.includes("content:attr(data-label)"), "stacked table labels");
@@ -1178,7 +1181,8 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     assert.ok(r.text.includes("Mara shared objective"));
     assert.ok(!r.text.includes("Jin shared objective"), "single-leader view never leaks another scope");
     assert.ok(r.text.includes('href="/journal?leader=mara"'), "journal link preserves the leader filter");
-    assert.ok(r.text.includes('href="/tack?leader=all"'), "return to All leaders link present");
+    assert.ok(r.text.includes('<option value="all">All leaders</option>'), "All leaders picker offers return to All");
+    assert.ok(!r.text.includes("tack-leader-links"), "no leader chip row under the title");
     const journal = await getPage(`${base}/journal?leader=mara`);
     assert.equal(journal.status, 200);
     assert.ok(journal.text.includes("Mara shared objective"), "journal serves the scoped leader");
@@ -1201,8 +1205,7 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     assert.ok(r.text.includes("view=grid") && r.text.includes("sort=state"), "extra filters present on filtered board");
     assert.ok(/href="\/tack\?[^"]*leader=mara[^"]*view=grid[^"]*sort=state/.test(r.text), "Board link preserves leader + filters");
     assert.ok(/href="\/journal\?[^"]*leader=mara[^"]*view=grid[^"]*sort=state/.test(r.text), "Journal link preserves leader + filters");
-    assert.ok(/href="\/tack\?[^"]*leader=all[^"]*view=grid[^"]*sort=state/.test(r.text), "return-to-All link preserves filters");
-    assert.ok(/href="\/tack\?[^"]*leader=jin[^"]*view=grid[^"]*sort=state/.test(r.text), "leader link preserves filters");
+    assert.ok(r.text.includes('<option value="all">All leaders</option>') && r.text.includes(`<option value="${JIN}">${JIN}</option>`), "leader picker offers every scope; tack.js carries view+sort filters on selection");
     const filteredJournal = await getPage(`${base}/journal?leader=mara&view=grid&sort=state`);
     assert.equal(filteredJournal.status, 200);
     assert.ok(/tack-journal-back"[^>]*href="\/tack\?[^"]*leader=mara[^"]*view=grid[^"]*sort=state/.test(filteredJournal.text)
@@ -1410,7 +1413,7 @@ function boardFirstQuest(leader, qn, title) {
   return {
     id: `${leader}/G1/Q${qn}`, leader, goal_id: `${leader}/G1`, title,
     summary: `${title} summary`, state: "active",
-    done_when: null, by: null, done: null, version: 1,
+    done_when: `${title} is done and verified`, by: null, done: null, version: 1,
     status: "active", group: "in-flight",
     waiting_on: "none", ask: null, latest_answer: null,
     next: "Next fixture step", updated: "2026-01-14",
@@ -1541,13 +1544,21 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.ok(stripAt < goalsAt, "Needs-you strip sits above the goal cards");
     assert.ok(goalsAt < miscLen, "Misc sits below the goal cards");
     const strip = sectionOf(r.text, "needs-you-strip");
-    assert.ok(strip.includes("Needs you (1)"), "strip count follows the all-leaders selection");
-    assert.ok(strip.includes("Ask fixture objective"), "strip names the ask");
+    assert.ok(strip.includes('Needs you <span class="tack-count-badge">1</span>'), "strip count badge follows the all-leaders selection");
+    assert.ok(strip.includes("Ask fixture objective") && strip.includes("Mara board ask?"), "strip chip names the ask");
+    assert.ok(strip.includes("tack-leader-badge") && strip.includes(">mara<"), "strip chip carries a leader badge");
+    assert.ok(strip.includes("tack-need-chip"), "strip renders chips, not bullet links");
     assert.ok(/goal=mara%2FG1/.test(strip) && /quest=mara%3A%3Amara%2FG1%2FQ1/.test(strip), "strip link opens the quest with its parent goal");
     // Goal cards carry quest progress and state pips.
     const maraCard = r.text.match(/<section class="tack-card tack-goal-card" data-leader="mara" data-goal="mara\/G1"[\s\S]*?<\/section>/);
     assert.ok(maraCard, "mara goal card present");
     assert.ok(maraCard[0].includes("1 of 3 done"), "Q1 progress counts done of total objectives");
+    assert.ok(maraCard[0].includes("1 of 4 objectives done"), "goal header counts objectives done across its quests");
+    assert.ok(maraCard[0].includes("1 waiting on you") && maraCard[0].includes("1 running") && maraCard[0].includes("1 stuck"), "goal header state pills");
+    assert.ok(maraCard[0].includes('data-leader-chip="mara"'), "goal card carries a leader chip");
+    assert.ok(!maraCard[0].includes("Revision"), "goal card carries no revision badge");
+    assert.ok(maraCard[0].includes("Done when Mara running quest is done and verified"), "quest row shows its done-when line");
+    assert.ok(maraCard[0].includes("tack-quest-state"), "quest row carries a right-aligned state badge");
     assert.ok(maraCard[0].includes("tack-pip"), "quest state pips present");
     assert.ok(maraCard[0].includes('data-state="running"'), "running pip for the live objective");
     assert.ok(maraCard[0].includes('data-state="needs-you"'), "needs-you pip for the ask");
@@ -1558,15 +1569,20 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.ok(misc.includes("Misc fixture objective"), "Misc below goals lists the goal-less objective");
     // Rail: Running, Stuck, upcoming Routines.
     const runningRail = sectionOf(r.text, "running");
-    assert.ok(runningRail.includes("Running (1)"), "running count in rail follows selection");
+    assert.ok(runningRail.includes('Running now <span class="tack-count-badge">1</span>'), "running-now count badge in rail follows selection");
     assert.equal(countOf(runningRail, "Running fixture objective"), 1, "running objective listed once in Running");
     const stuckRail = sectionOf(r.text, "stuck");
-    assert.ok(stuckRail.includes("Stuck (1)"), "stuck count in rail");
+    assert.ok(stuckRail.includes('Stuck <span class="tack-count-badge">1</span>'), "stuck count badge in rail");
     assert.equal(countOf(stuckRail, "Stuck fixture objective"), 1, "stuck objective listed once in Stuck");
     assert.ok(!stuckRail.includes("Running fixture objective"), "live objective is not stuck yet");
     const routinesRail = sectionOf(r.text, "routines");
     assert.ok(routinesRail.includes("Morning fixture check"), "upcoming routine in rail");
     assert.ok(routinesRail.includes("daily 06:00"), "routine schedule shown");
+    assert.ok(!r.text.includes("<caption>Objectives</caption>"), "no Objectives table under the goals");
+    assert.ok(!r.text.includes('data-route-slot="needs-you"'), "no duplicate rail needs-you panel");
+    const headerEnd = r.text.indexOf("</header>");
+    assert.ok(r.text.indexOf("tack-new-task-btn") > -1 && r.text.indexOf("tack-new-task-btn") < headerEnd, "New task is a header button next to the title");
+    assert.ok(r.text.includes("2 goals · 1 running"), "header summary under the title follows the all-leaders selection");
     // New work is goal-first and keeps an explicit Misc choice.
     assert.ok(r.text.includes("tack-new-task-form"), "new-task form present");
     assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "secondary choices (new task, needs-you) stay closed until invoked");
@@ -1619,6 +1635,11 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.ok(css.text.includes(".tack-pip"), "state pips styled");
     assert.ok(css.text.includes(".tack-progress"), "quest progress styled");
     assert.ok(css.text.includes(".tack-goal-focused"), "focused goal styled");
+    assert.ok(css.text.includes(".tack-count-badge"), "count badges styled");
+    assert.ok(css.text.includes(".tack-state-pill"), "goal state pills styled");
+    assert.ok(css.text.includes(".tack-leader-chip"), "leader chips styled");
+    assert.ok(css.text.includes(".tack-quest-row"), "quest rows styled");
+    assert.ok(css.text.includes("@font-face{font-family:Manrope"), "shipped Manrope @font-face styled in");
     console.log("board-first all observed: strip(1) -> goals(progress+pips) -> Misc; rail Running(1) Stuck(1) Routines(1); goal-first create + explicit Misc echo");
 
     // --- Filter two leaders to one (jin): counts, rail, links and
@@ -1628,23 +1649,24 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.ok(r.text.includes("Jin planned objective"), "jin objective present when filtered to jin");
     assert.ok(!r.text.includes("Mara board goal") && !r.text.includes("Running fixture objective"), "filtered board never leaks mara data");
     const jinStrip = sectionOf(r.text, "needs-you-strip");
-    assert.ok(jinStrip.includes("Needs you (0)"), "jin strip count follows selection");
+    assert.ok(jinStrip.includes('Needs you <span class="tack-count-badge">0</span>'), "jin strip count badge follows selection");
     assert.ok(jinStrip.includes("Nothing needs you"), "jin strip empty state follows selection");
-    assert.ok(sectionOf(r.text, "running").includes("Running (0)"), "jin running count follows selection");
+    assert.ok(sectionOf(r.text, "running").includes('Running now <span class="tack-count-badge">0</span>'), "jin running count badge follows selection");
     assert.ok(sectionOf(r.text, "running").includes("Nothing running"), "jin running empty state");
-    assert.ok(sectionOf(r.text, "stuck").includes("Stuck (0)"), "jin stuck count follows selection");
+    assert.ok(sectionOf(r.text, "stuck").includes('Stuck <span class="tack-count-badge">0</span>'), "jin stuck count badge follows selection");
     assert.ok(sectionOf(r.text, "stuck").includes("Nothing is stuck"), "jin stuck empty state");
     assert.ok(sectionOf(r.text, "routines").includes("No upcoming routines"), "jin routines empty state follows selection");
     assert.ok(sectionOf(r.text, "misc").includes("No miscellaneous tasks"), "jin Misc empty state follows selection");
     assert.ok(!sectionOf(r.text, "routines").includes("Morning fixture check"), "mara routine never appears in jin scope");
-    assert.ok(r.text.includes('href="/tack?leader=all"'), "return-to-All link follows selection");
+    assert.ok(r.text.includes('<option value="all">All leaders</option>'), "return to All via the leader picker");
+    assert.ok(r.text.includes("1 goal · 0 running"), "header summary follows the jin selection");
     console.log("board-first jin-only observed: strip(0) empty, Running(0)/Stuck(0)/Routines empty, no mara leak");
 
     // --- Filter to mara: counts follow back up.
     r = await getPage(`${base}/tack?leader=mara`);
     assert.equal(r.status, 200);
-    assert.ok(sectionOf(r.text, "needs-you-strip").includes("Needs you (1)"), "mara strip count follows selection");
-    assert.ok(sectionOf(r.text, "running").includes("Running (1)"), "mara running count follows selection");
+    assert.ok(sectionOf(r.text, "needs-you-strip").includes('Needs you <span class="tack-count-badge">1</span>'), "mara strip count badge follows selection");
+    assert.ok(sectionOf(r.text, "running").includes('Running now <span class="tack-count-badge">1</span>'), "mara running count badge follows selection");
     assert.ok(!r.text.includes("Jin planned objective"), "mara scope never leaks jin data");
     console.log("board-first mara-only observed: strip(1), Running(1), no jin leak");
 
@@ -1657,10 +1679,10 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.equal(r.status, 200);
     const runningAfter = sectionOf(r.text, "running");
     const stuckAfter = sectionOf(r.text, "stuck");
-    console.log(`board-first after stuck turn: running=${runningAfter.match(/Running \(\d+\)/)?.[0]} stuck=${stuckAfter.match(/Stuck \(\d+\)/)?.[0]}`);
-    assert.ok(runningAfter.includes("Running (0)"), "turned-stuck objective leaves Running");
+    console.log(`board-first after stuck turn: runningNow=${runningAfter.includes("Running now")} stuckBadge=${stuckAfter.includes('tack-count-badge">2')}`);
+    assert.ok(runningAfter.includes('Running now <span class="tack-count-badge">0</span>'), "turned-stuck objective leaves Running now");
     assert.ok(!runningAfter.includes("Running fixture objective"), "not listed in Running any more");
-    assert.ok(stuckAfter.includes("Stuck (2)"), "both stuck objectives counted in Stuck");
+    assert.ok(stuckAfter.includes('Stuck <span class="tack-count-badge">2</span>'), "both stuck objectives counted in Stuck");
     assert.equal(countOf(stuckAfter, "Running fixture objective"), 1, "moved objective appears exactly once in Stuck");
     assert.equal(countOf(stuckAfter, "Stuck fixture objective"), 1, "original stuck objective still listed once");
     console.log("board-first stuck move observed: Running(1)->(0), Stuck(1)->(2), moved objective listed once");
@@ -1700,7 +1722,7 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     const partialRoutines = sectionOf(r.text, "routines");
     console.log(`board-first routines-partial: section=${partialRoutines.slice(0, 220)}`);
     assert.ok(partialRoutines.includes("Jin fixture check"), "healthy leader's routines stay visible when another leader fails");
-    assert.ok(partialRoutines.includes("Routines (1)"), "routines heading count matches the visible successful routines");
+    assert.ok(partialRoutines.includes('Routines <span class="tack-count-badge">1</span>'), "routines heading count badge matches the visible successful routines");
     assert.ok(partialRoutines.includes("Routines unavailable"), "the failing leader's routines are explicit partial data, with retry");
     assert.ok(!partialRoutines.includes("Morning fixture check"), "failing leader's routines are not fabricated");
     assert.ok(!partialRoutines.includes("No upcoming routines"), "partial failure is not dressed as a successful empty read");
@@ -1796,7 +1818,7 @@ test("live board: malformed routines response is unavailable, valid shapes still
     );
     assert.match(malformedSection, /malformed/, "unavailable note names the malformed response");
     assert.ok(!malformedSection.includes("No upcoming routines"), "malformed read is not dressed as a successful empty read");
-    assert.ok(malformedSection.includes("Routines (0)"), "malformed read contributes no routines");
+    assert.ok(malformedSection.includes('Routines <span class="tack-count-badge">0</span>'), "malformed read contributes no routines");
 
     // --- Phase 2 (behavioural): the mara-scoped endpoint returns a
     // jin routine alongside a mara one. The jin routine must be
@@ -1812,7 +1834,7 @@ test("live board: malformed routines response is unavailable, valid shapes still
     assert.ok(scopedSection.includes("Mara own routine"), "mara's own routine still renders");
     assert.ok(!scopedSection.includes("Jin leaked routine"), "jin routine returned by mara-scoped endpoint never renders on mara-only Board");
     assert.ok(!scopedSection.includes("jin-secret-check"), "rejected routine id never renders");
-    assert.ok(scopedSection.includes("Routines (1)"), "rejected cross-leader routine does not inflate the routines count");
+    assert.ok(scopedSection.includes('Routines <span class="tack-count-badge">1</span>'), "rejected cross-leader routine does not inflate the routines count");
     assert.ok(!scopedSection.includes("Routines unavailable"), "clean scoped read is not marked unavailable");
 
     // --- Phase 3: direct helper checks for the valid wire shapes,
@@ -1863,7 +1885,7 @@ test("live board: malformed routines response is unavailable, valid shapes still
     assert.ok(envelopeSection.includes("Routines unavailable"), "jin envelope on mara-scoped read is explicit unavailable on the Board");
     assert.ok(!envelopeSection.includes("Jin envelope routine"), "jin envelope routine never renders as mara's on the Board");
     assert.ok(!envelopeSection.includes("jin-r"), "jin envelope routine id never renders on the Board");
-    assert.ok(envelopeSection.includes("Routines (0)"), "jin envelope routines do not inflate mara's count");
+    assert.ok(envelopeSection.includes('Routines <span class="tack-count-badge">0</span>'), "jin envelope routines do not inflate mara's count");
     const envelopeHelper = await boardServer.fetchQuestRoutines(base, { leader: "mara", token: "stub-token" }, 5);
     console.log(`routines-envelope helper observed: items=${JSON.stringify(envelopeHelper.items.map((i) => i.id))} error=${envelopeHelper.error}`);
     assert.ok(envelopeHelper.error, "fetchQuestRoutines surfaces the envelope leader mismatch as an error");

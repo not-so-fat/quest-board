@@ -1,9 +1,10 @@
 /* Tack shell (contract tack.shell.v1): the shared design system for
    the installed board's Tack view. Every rule is scoped under
    .tack-shell so the standalone journal page (board.css) is untouched.
-   Lemon header with navy text, sky navigation, Manrope type where the
-   owner has it installed (system fallback otherwise; no vendored
-   font ships with the runtime). */
+   Lemon header with navy text, sky navigation, and Manrope type
+   served from the runtime assets (same pattern board.css uses for
+   Barlow), with a system fallback stack. */
+@font-face{font-family:Manrope;src:url(/assets/manrope-variable.ttf) format("truetype");font-weight:200 800;font-display:swap}
 .tack-shell{
   --tack-lemon:#ffd90f; --tack-lemon-deep:#f2c200;
   --tack-navy:#12294d; --tack-navy-soft:#33507e;
@@ -16,10 +17,17 @@
 }
 .tack-shell *{box-sizing:border-box}
 .tack-shell :focus-visible{outline:3px solid var(--tack-navy);outline-offset:2px;border-radius:4px}
-.tack-header{background:var(--tack-lemon);color:var(--tack-navy);display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:12px 20px;border-bottom:4px solid var(--tack-navy)}
+.tack-header{position:relative;background:var(--tack-lemon);color:var(--tack-navy);display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:12px 20px;border-bottom:4px solid var(--tack-navy)}
 .tack-brand{font-size:22px;font-weight:800;letter-spacing:.02em;margin:0;overflow-wrap:anywhere}
 .tack-header .tack-title{font-size:15px;font-weight:600;color:var(--tack-navy-soft);overflow-wrap:anywhere}
+.tack-head-title{display:flex;flex-direction:column;gap:1px;min-width:0}
+.tack-board-summary{font-size:13px;font-weight:700;color:var(--tack-navy-soft);margin:0;overflow-wrap:anywhere}
 .tack-leader{margin-left:auto;display:flex;align-items:center;gap:8px;font-weight:700;font-size:14px}
+.tack-header:has(.tack-new-task-details) .tack-leader{margin-left:0}
+.tack-new-task-details{margin-left:auto;position:relative}
+.tack-new-task-btn{font:inherit;font-weight:800;background:var(--tack-navy);color:var(--tack-lemon);border:2px solid var(--tack-navy);border-radius:8px;padding:7px 14px;cursor:pointer;list-style:none}
+.tack-new-task-btn::-webkit-details-marker{display:none}
+.tack-new-task-panel{position:absolute;right:0;top:calc(100% + 10px);z-index:40;width:min(640px,92vw);background:var(--tack-card);border:2px solid var(--tack-navy);border-radius:12px;padding:14px 16px;box-shadow:0 14px 34px rgba(18,41,77,.28)}
 .tack-leader select{font:inherit;font-weight:700;color:var(--tack-navy);background:#fff;border:2px solid var(--tack-navy);border-radius:8px;padding:6px 10px;max-width:180px}
 .tack-menu{display:none;font:inherit;font-weight:800;background:var(--tack-navy);color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
 .tack-layout{display:grid;grid-template-columns:220px minmax(0,1fr) 320px;gap:0;align-items:start;max-width:1440px;margin:0 auto}
@@ -38,6 +46,8 @@
 .tack-badge[data-state="needs-you"]{background:var(--tack-navy);color:var(--tack-lemon)}
 .tack-badge[data-state="active"]{background:var(--tack-sky);color:var(--tack-navy)}
 .tack-badge[data-state="done"]{background:#dce8dc;color:#33512f}
+.tack-count-badge{display:inline-block;font-size:13px;font-weight:800;background:var(--tack-navy);color:var(--tack-lemon);border-radius:999px;padding:1px 10px;margin-left:6px;vertical-align:2px}
+.tack-leader-chip{display:inline-block;font-size:12px;font-weight:800;letter-spacing:.03em;background:var(--tack-sky);color:var(--tack-navy);border-radius:999px;padding:2px 10px;white-space:nowrap}
 .tack-table{width:100%;border-collapse:collapse;background:var(--tack-card);border:1px solid var(--tack-line);border-radius:12px;overflow:hidden}
 .tack-table caption{text-align:left;font-weight:800;font-size:16px;padding:0 0 10px}
 .tack-table th,.tack-table td{padding:10px 12px;text-align:left;border-top:1px solid var(--tack-line);overflow-wrap:anywhere;vertical-align:top}
@@ -48,7 +58,7 @@
 .tack-answer-form button{font:inherit;font-weight:800;background:var(--tack-lemon);color:var(--tack-navy);border:2px solid var(--tack-navy);border-radius:8px;padding:7px 14px;cursor:pointer}
 .tack-answer-form button:disabled{opacity:.55;cursor:default}
 .tack-answer-status{font-size:14px;font-weight:700}
-.tack-goals{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:16px;margin-bottom:20px}
+.tack-goals{display:flex;flex-direction:column;gap:16px;margin-bottom:20px}
 .tack-goals .tack-card{margin:0}
 .tack-goals ul{margin:6px 0 0;padding-left:18px}
 /* tack.board.v1: goals and running work first. Needs-you strip
@@ -56,15 +66,40 @@
    Misc below, and Running/Stuck/Routines stacked in the rail
    (the rail is a flex column on every width, full-width below
    the main column on phones). */
-.tack-needs-strip{background:var(--tack-navy);color:#fff;border-radius:12px;padding:14px 16px;margin:0 0 20px;overflow-wrap:anywhere}
-.tack-needs-strip h2{font-size:17px;margin:0 0 8px;color:var(--tack-lemon)}
+.tack-needs-strip{background:#fdf6d8;color:var(--tack-navy);border:1px solid var(--tack-lemon-deep);border-radius:12px;padding:14px 16px;margin:0 0 20px;overflow-wrap:anywhere}
+.tack-needs-strip h2{font-size:17px;margin:0 0 10px;color:var(--tack-navy)}
 .tack-needs-strip p{margin:0}
-.tack-needs-strip ul{margin:0;padding-left:18px}
-.tack-needs-strip a{color:#fff;font-weight:700}
+.tack-needs-chips{display:flex;flex-wrap:wrap;gap:8px;margin:0;padding:0;list-style:none}
+.tack-needs-chips li{margin:0}
+.tack-need-chip{display:inline-flex;align-items:center;gap:8px;background:#fff;color:var(--tack-navy);border:1.5px solid var(--tack-navy);border-radius:999px;padding:6px 8px 6px 14px;font-weight:700;cursor:pointer;list-style:none;max-width:100%}
+.tack-need-chip::-webkit-details-marker{display:none}
+.tack-leader-badge{display:inline-block;font-size:12px;font-weight:800;background:var(--tack-sky);color:var(--tack-navy);border-radius:999px;padding:2px 9px;white-space:nowrap}
+.tack-need-text{overflow-wrap:anywhere}
+.tack-need-arrow{font-weight:800}
+.tack-need-panel{background:#fff;border:1.5px solid var(--tack-navy);border-radius:10px;padding:12px 14px;margin-top:8px;max-width:560px}
+.tack-need-ask{margin:0 0 8px}
+.tack-need-open{margin:10px 0 0}
+.tack-need-open a{font-weight:800;color:var(--tack-navy)}
 .tack-swatch{display:inline-block;width:12px;height:12px;border-radius:3px;background:var(--hue,#94b7d2);border:1px solid var(--tack-navy-soft);margin-right:8px;vertical-align:-1px}
 .tack-goal-card.tack-goal-focused{outline:3px solid var(--tack-lemon-deep);outline-offset:-1px;background:#fffbe8}
-.tack-goal-card li{margin-bottom:8px}
 .tack-goal-card a{font-weight:700;color:var(--tack-navy)}
+.tack-goal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.tack-goal-headline{min-width:0}
+.tack-goal-meta{margin:6px 0 0}
+.tack-goal-count{font-size:14px;font-weight:800;color:var(--tack-navy-soft);margin:2px 0 0;white-space:nowrap}
+.tack-progress.tack-progress-wide{display:block;width:100%;height:10px;margin:12px 0 0}
+.tack-goal-pills{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 0}
+.tack-state-pill{display:inline-block;font-size:12px;font-weight:800;border-radius:999px;padding:2px 10px;background:#e3ecf6;color:var(--tack-navy);white-space:nowrap}
+.tack-state-pill[data-state="needs-you"]{background:var(--tack-navy);color:var(--tack-lemon)}
+.tack-state-pill[data-state="running"]{background:var(--tack-sky-deep);color:#fff}
+.tack-state-pill[data-state="stuck"]{background:#d9534f;color:#fff}
+.tack-quest-list{margin:14px 0 0;padding:0;list-style:none}
+.tack-quest-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;padding:10px 0;border-top:1px solid var(--tack-line)}
+.tack-quest-row:first-child{border-top:0;padding-top:2px}
+.tack-quest-title{font-size:16px}
+.tack-quest-state{margin-left:auto}
+.tack-quest-donewhen{display:block;width:100%;color:var(--tack-muted);font-size:14px}
+.tack-quest-progress{display:block;width:100%}
 .tack-progress{display:inline-block;width:110px;max-width:40vw;height:9px;border-radius:999px;background:#e3ecf6;border:1px solid var(--tack-line);overflow:hidden;vertical-align:middle}
 .tack-progress-bar{display:block;height:100%;background:var(--tack-sky-deep)}
 .tack-progress-text{font-size:13px;font-weight:700;color:var(--tack-navy-soft);white-space:nowrap}
@@ -102,6 +137,12 @@
 .tack-leader-links a[aria-current="page"]{background:var(--tack-navy);color:#fff}
 .tack-selected{outline:3px solid var(--tack-lemon-deep);outline-offset:-1px;background:#fffbe8}
 .tack-rail ul{margin:6px 0 0;padding-left:18px}
+.tack-rail-list{list-style:none;margin:0;padding:0}
+.tack-rail-list li{margin:0;border-top:1px solid var(--tack-line);padding:8px 0}
+.tack-rail-list li:first-child{border-top:0;padding-top:2px}
+.tack-rail-row{display:block;text-decoration:none;color:var(--tack-ink)}
+.tack-rail-title{display:block;font-weight:700;color:var(--tack-navy)}
+.tack-rail-meta{display:block;font-size:13px;color:var(--tack-muted);margin-top:2px}
 /* tack.routine.v1: Routines surface — trigger filters, grouped
    routine tables, the describe/preview composer, and opt-in
    procedures. Scoped under .tack-shell like every Tack rule. */
@@ -162,4 +203,10 @@
   .tack-rail>*{width:100%}
   .tack-new-task-form{flex-direction:column;align-items:stretch}
   .tack-progress{width:90px}
+  .tack-progress.tack-progress-wide{width:100%}
+  .tack-needs-chips{flex-direction:column}
+  .tack-need-chip{width:100%}
+  .tack-new-task-details{position:static}
+  .tack-new-task-panel{left:16px;right:16px;width:auto}
+  .tack-goal-count{white-space:normal}
 }
