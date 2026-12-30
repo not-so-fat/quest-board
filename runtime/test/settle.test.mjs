@@ -1541,5 +1541,157 @@ test('19 NOT-1774 persisted outstanding cleared only by open parent tracker; sum
     assert.equal(recD.status, 200, JSON.stringify(recD.body));
     assert.equal(recD.body.status, 'waiting', 'UUIDs in the queue-report sentence stay outstanding');
     assert.deepEqual(recD.body.dealer_outstanding, QUEUE_UUIDS.slice(0, 2));
+    // --- (b3) newline variant: the queue-report window also ends at a
+    //     newline, so a UUID on the next line (in a sentence ending
+    //     later) is an ordinary mention, not a reported queue ---
+    h.repo.upsertObjective(objective('mara/OQE19', {
+      lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+    }));
+    h.repo.upsertAttempt(mkAttempt('mara/OQE19/A1', 'run-qe19'));
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-qe19', status: 'complete',
+      summary: `Work done. Queued Dealer passes: see notes\nBackground run ${UNRELATED_RUN} was mentioned earlier.`,
+      ledger: 'mara/OQE19', outcome: 'done',
+      leftovers: [{ title: 'Plain leftover', id: 'mara/OQE19-one' }],
+    });
+    const recE = await h.postObj('record', { source: 'run-qe19' }, { oid: 'mara/OQE19' });
+    assert.equal(recE.status, 200, JSON.stringify(recE.body));
+    assert.equal(recE.body.status, 'done', 'UUID after a newline spill reports no queue');
+    assert.equal('dealer_queue' in h.repo.getObjective('mara/OQE19').extra, false, 'no queue persisted from the next-line UUID');
+    assert.equal(h.repo.getObjective('mara/OQE19-one').dealer_issue, null, 'next-line UUID binds nothing');
+  } finally { await h.svc.close(); }
+});
+
+// NOT-1774 repair round 4:
+// (a) Case variants of one Dealer UUID are the same pass everywhere:
+//     duplicate detection (queued list and assignments) and
+//     existing-link conflict checks compare UUIDs case-insensitively,
+//     so one pass can never bind two objectives — and a target already
+//     carrying the same UUID in another case is the same link, not a
+//     conflicting one.
+// (b) A planned leftover id that collides with an existing objective
+//     belonging to a different parent is refused wholesale, even when
+//     the titles match: the unrelated objective can never become an
+//     eligible assignment target through the plan.
+test('20 NOT-1774 dealer UUID case variants are one pass; planned leftover id cannot bind an unrelated objective', async () => {
+  const h = await setup();
+  try {
+    const UPPER0 = QUEUE_UUIDS[0].toUpperCase();
+    const seedParent = (oid, run, over = {}) => {
+      h.repo.upsertObjective(objective(oid, {
+        lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS, ...over,
+      }));
+      h.repo.upsertAttempt(mkAttempt(`${oid}/A1`, run));
+    };
+    const snapshot = (oid, extraIds = []) => ({
+      revision: h.repo.revision,
+      parent: h.repo.getObjective(oid),
+      extras: extraIds.map((id) => h.repo.getObjective(id) ?? null),
+      evidence: h.evidence(oid),
+    });
+    const assertUnchanged = (oid, before, extraIds, label) => {
+      assert.equal(h.repo.revision, before.revision, `${label}: revision unchanged`);
+      const parent = h.repo.getObjective(oid);
+      assert.equal(parent.status, before.parent.status, `${label}: parent status unchanged`);
+      assert.equal(parent.version, before.parent.version, `${label}: parent version unchanged`);
+      extraIds.forEach((id, i) => {
+        assert.deepEqual(h.repo.getObjective(id) ?? null, before.extras[i], `${label}: ${id} unchanged`);
+      });
+      assert.deepEqual(h.evidence(oid), before.evidence, `${label}: no evidence leaked`);
+    };
+    // --- (a1) lowercase + uppercase spellings of one UUID in the
+    //     queue and assignments refuse as a duplicate, atomically ---
+    seedParent('mara/OX20A', 'run-x20a');
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-x20a', status: 'complete',
+      summary: 'Done with a case-variant duplicated queue',
+      ledger: 'mara/OX20A', outcome: 'done',
+      leftovers: [
+        { title: 'Valid leftover one', id: 'mara/OX20A-one' },
+        { title: 'Valid leftover two', id: 'mara/OX20A-two' },
+      ],
+      dealer_queue: {
+        queued: [QUEUE_UUIDS[0], UPPER0],
+        assignments: [
+          { dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX20A-one' },
+          { dealer_run: UPPER0, objective_id: 'mara/OX20A-two' },
+        ],
+      },
+    });
+    const beforeA = snapshot('mara/OX20A', ['mara/OX20A-one', 'mara/OX20A-two']);
+    const resA = await h.postObj('record', { source: 'run-x20a' }, { oid: 'mara/OX20A' });
+    assert.equal(resA.status, 422, JSON.stringify(resA.body));
+    assert.equal(resA.body.code, 'result_invalid');
+    assert.match(resA.body.field ?? '', /dealer_queue/);
+    assertUnchanged('mara/OX20A', beforeA, ['mara/OX20A-one', 'mara/OX20A-two'], 'case-variant duplicate');
+    // --- (a2) an existing objective already carrying the uppercase
+    //     spelling blocks binding the lowercase spelling elsewhere ---
+    seedParent('mara/OX20B', 'run-x20b');
+    h.repo.upsertObjective(objective('mara/OX20B-tracker', {
+      title: 'Existing tracker', parent: 'mara/OX20B', status: 'active',
+      dealer_issue: UPPER0,
+    }));
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-x20b', status: 'complete',
+      summary: 'Done with a queue already linked elsewhere',
+      ledger: 'mara/OX20B', outcome: 'done',
+      leftovers: [{ title: 'Valid leftover one', id: 'mara/OX20B-one' }],
+      dealer_queue: {
+        queued: [QUEUE_UUIDS[0]],
+        assignments: [{ dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX20B-one' }],
+      },
+    });
+    const beforeB = snapshot('mara/OX20B', ['mara/OX20B-tracker', 'mara/OX20B-one']);
+    const resB = await h.postObj('record', { source: 'run-x20b' }, { oid: 'mara/OX20B' });
+    assert.equal(resB.status, 422, JSON.stringify(resB.body));
+    assert.equal(resB.body.code, 'result_invalid');
+    assert.match(resB.body.field ?? '', /dealer_queue/);
+    assertUnchanged('mara/OX20B', beforeB, ['mara/OX20B-tracker', 'mara/OX20B-one'], 'case-variant existing link');
+    // --- (a3) positive control: a target already carrying the same
+    //     UUID in another case is the same link and binds normally ---
+    seedParent('mara/OX20D', 'run-x20d');
+    h.repo.upsertObjective(objective('mara/OX20D-tracker', {
+      title: 'Existing tracker', parent: 'mara/OX20D', status: 'active',
+      dealer_issue: UPPER0,
+    }));
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-x20d', status: 'complete',
+      summary: 'Done with the pass mapped to its existing tracker',
+      ledger: 'mara/OX20D', outcome: 'done',
+      leftovers: [{ title: 'Existing tracker', link: 'mara/OX20D-tracker' }],
+      dealer_queue: {
+        queued: [QUEUE_UUIDS[0]],
+        assignments: [{ dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX20D-tracker' }],
+      },
+    });
+    const resD = await h.postObj('record', { source: 'run-x20d' }, { oid: 'mara/OX20D' });
+    assert.equal(resD.status, 200, JSON.stringify(resD.body));
+    assert.equal(resD.body.status, 'done', 'same UUID in another case is the same pass');
+    const trackerD = h.repo.getObjective('mara/OX20D-tracker');
+    assert.equal(trackerD.dealer_issue.toLowerCase(), QUEUE_UUIDS[0], 'tracker carries the pass');
+    assert.equal(trackerD.status, 'waiting', 'tracker is the open waiting tracker');
+    // --- (b) planned leftover id colliding with an unrelated existing
+    //     objective (same leader/title, different parent) refuses ---
+    seedParent('mara/OX20C', 'run-x20c');
+    h.repo.upsertObjective(objective('mara/UNREL20', {
+      title: 'Colliding leftover', parent: 'mara/OTHER20', status: 'active',
+      lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+    }));
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-x20c', status: 'complete',
+      summary: 'Done with a queue mapped at a colliding leftover id',
+      ledger: 'mara/OX20C', outcome: 'done',
+      leftovers: [{ title: 'Colliding leftover', id: 'mara/UNREL20' }],
+      dealer_queue: {
+        queued: [QUEUE_UUIDS[0]],
+        assignments: [{ dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/UNREL20' }],
+      },
+    });
+    const beforeC = snapshot('mara/OX20C', ['mara/UNREL20']);
+    const resC = await h.postObj('record', { source: 'run-x20c' }, { oid: 'mara/OX20C' });
+    assert.ok([409, 422].includes(resC.status), JSON.stringify(resC.body));
+    assert.match(resC.body.code ?? '', /key_conflict|result_invalid/);
+    assertUnchanged('mara/OX20C', beforeC, ['mara/UNREL20'], 'planned-id collision');
+    assert.equal(h.repo.getObjective('mara/UNREL20').dealer_issue, null, 'unrelated objective not dealer-bound');
   } finally { await h.svc.close(); }
 });
