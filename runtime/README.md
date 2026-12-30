@@ -56,6 +56,7 @@ runtime/
     board-server.mjs    board HTTP server: live fetch, legacy modes, actions
     board-cli.mjs       quest-board CLI: --version, serve, validate
     work.mjs            serve-mode read projections (work.py + getBoard)
+    status-invariants.mjs NOT-1768 shared objective status invariant table (status_reviews)
     quest-lead.mjs      NOT-1689 Quest lead routing hint + takeover history
   openapi/               vendored quest-service.openapi.json (byte-identical to repo root)
   schema/                vendored agent-result-1.schema.json (byte-identical)
@@ -259,7 +260,12 @@ runtime/
   `signal_state`, mapped goal state, quest
   `status`/`group`/`signal_state`/`evidence`, objective
   `signal_state`, `done` summaries and the unlinked bucket for
-  goal-less objectives. Board signal states are freshness-aware
+  goal-less objectives. Objective status reviews (NOT-1768) are
+  derived on every read from the one invariant table in
+  `status-invariants.mjs` (contract: `docs/status-invariants.md`):
+  the work view carries `status_reviews`, the asks view and board
+  owner-request marks use the shared owner-request predicate, and
+  board objective entries carry optional `status_reviews` codes. Board signal states are freshness-aware
   like the work reads: a missing, stale or unobserved signal
   reports `unknown` instead of its stored state. Each serve read runs over one atomic
   snapshot (`captureReadSnapshot` inside `repo.atomic`): the
