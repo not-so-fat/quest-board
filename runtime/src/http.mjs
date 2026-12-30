@@ -420,7 +420,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
     const cached = cacheable && images.get(route.opid);
     const now = cacheable && clock.nowIso();
     if (cached && cached.key === key && Date.parse(now) >= cached.from && Date.parse(now) < cached.until) {
-      if (cached.headers.ETag && headers['if-none-match'] === cached.headers.ETag) {
+      if (!cached.hasDueReview && cached.headers.ETag && headers['if-none-match'] === cached.headers.ETag) {
         return [304, null, cached.headers];
       }
       return [200, null, cached.headers, cached.encode(now)];
@@ -522,6 +522,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
         entry.encode = (iso) => [Buffer.from(prefix + JSON.stringify(iso)), suffix];
         entry.from = Date.parse(now);
         entry.until = ctx.nextSignalChange;
+        entry.hasDueReview = ctx.hasDueReview;
       }
       images.set(route.opid, entry);
       return [status, respBody, entry.headers, raw];

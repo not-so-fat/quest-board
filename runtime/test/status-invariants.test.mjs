@@ -389,6 +389,10 @@ test('board conditional read across PT midnight revalidates: check_due appears w
   assert.equal(s2, 200, 'conditional board read across PT midnight revalidates');
   assert.equal(h2.ETag, etag, 'etag value is still the revision');
   assert.deepEqual(entryOf(b2).status_reviews, ['check_due']);
+  // A second client still has yesterday’s representation after the first refresh.
+  const [s3, b3] = serveGetBoard(repo, clk, LEADER, etag);
+  assert.equal(s3, 200, "another client must also receive the due review");
+  assert.deepEqual(entryOf(b3).status_reviews, ["check_due"]);
 });
 
 test('unreadable events fail closed on the board: a concrete owner ask is not an owner request', () => {

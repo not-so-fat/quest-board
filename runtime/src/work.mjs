@@ -63,23 +63,6 @@ const DATE_RE = /(\d{4}-\d{2}-\d{2})/;
 
 const publicRows = new WeakMap();
 const boardRows = new WeakMap();
-// NOT-1768 repair: board review codes depend on the PT calendar date
-// (check_due), but the board ETag is the store revision alone. A
-// revision ETag issued (as a 200) on one PT date must not validate a
-// conditional read on a later date: a check_by becoming due at PT
-// midnight changes the projection with no write. Record the PT date
-// each (leader, revision) 200 was issued on; a matching conditional
-// request from another date (or an unknown one, e.g. after a restart)
-// revalidates in full instead of answering 304. The ETag value keeps
-// its revision-only form.
-const boardEtagIssuedOn = new Map();
-function boardEtagKey(leader, revision) {
-  return `${leader}\0${revision}`;
-}
-function noteBoardEtagIssued(leader, revision, today) {
-  if (boardEtagIssuedOn.size > 1000) boardEtagIssuedOn.clear();
-  boardEtagIssuedOn.set(boardEtagKey(leader, revision), today);
-}
 
 export function cleanRecord(record) {
   if (publicRows.has(record)) return publicRows.get(record);
@@ -1177,12 +1160,6 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   const snap = captureReadSnapshot(repo, leader, true);
   const revision = snap.revision;
   const etag = `"${revision}"`;
-  const today = clock.todayIso();
-  if (ifNoneMatch === etag
-    && boardEtagIssuedOn.get(boardEtagKey(leader, revision)) === today) {
-    return [304, {}, { ETag: etag }];
-  }
-
   const goals = snap.goals.filter((g) => g.leader === leader);
   // NOT-1709: invalid objective rows are omitted from the board
   // and named in diagnostics, never breaking the board list. Goal
@@ -1213,6 +1190,15 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   });
   const reviewCodes = reviewCodesByObjective(
     computeStatusReviews(boardStatusSnap, { objectives }));
+  // The public ETag is revision-only. Any client may still hold a
+  // pre-midnight image while a check is due, even after another
+  // client refreshed. Reuse the encoded image, but send its body.
+  timing.hasDueReview = Array.from(reviewCodes.values()).some(
+    (codes) => codes.includes('check_due'));
+  if (ifNoneMatch === etag && !timing.hasDueReview) {
+    return [304, {}, { ETag: etag }];
+  }
+
   const signals = snap.signals.filter((s) => s.leader === leader || s.leader == null);
   const focusSetting = snap.focusHistoryRec ?? {};
   const focusRec = snap.focusRec ?? {};
@@ -1436,6 +1422,5 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
     }
     body.signals.push(entry);
   }
-  noteBoardEtagIssued(leader, revision, today);
   return [200, body, { ETag: etag }];
 }
