@@ -346,23 +346,36 @@ runtime/
   structured `dealer_issue` link. Settlement sets the target's
   `dealer_issue` to the UUID and its status to `waiting`
   (`waiting_on: other`; a pre-existing target keeps its own
-  lead/session/raised_in). Assignments are resolved before any
+  lead/session/raised_in). An assignment target must be a
+  leftover of the recorded result — a planned settlement child
+  or a leftover named by `link` — or a linked child of the
+  recorded parent; an unrelated objective cannot be bound.
+  Assignments are resolved before any
   write: a non-UUID `dealer_run` (a Linear key is not a UUID),
   a duplicate run or objective, a run absent from `queued`, an
-  unresolvable, closed or cross-leader target, a target already
+  unresolvable, closed or cross-leader target, a target that is
+  not such a leftover or linked child, a target already
   carrying a different link, or a UUID already linked elsewhere
   refuses the whole record with `422 result_invalid` and no
   partial settlement — the same validation runs when the result
   is stored. When the reported queue has no complete mapping
   (including the summary-only case: `queued` without
-  `assignments`), the parent stays open (`waiting`/`other`)
+  `assignments`, or a summary that explicitly reports the queued
+  Dealer passes — queue-report language such as "Queued Dealer
+  passes:" with the UUIDs in that report — with no structured
+  `dealer_queue` at all), the parent stays open (`waiting`/`other`)
   with `extra.dealer_queue` recording the queued IDs, the
   outstanding (unmapped) IDs and a `dealer_queue_unmapped`
   reconciliation reason, plus one reconciliation evidence line;
-  it may close only once every queued UUID is mapped. UUIDs
-  mentioned in prose bind nothing — a destination is never
-  inferred from text order — and a result with no `dealer_queue`
-  settles exactly as before. Record replay is idempotent: no
+  it may close only once every queued UUID is mapped, and no
+  terminal status (`done` or `canceled`, requested or derived)
+  settles while outstanding IDs remain — including on a later
+  record that carries no stored result reporting the queue,
+  where the persisted outstanding IDs still block the close.
+  UUIDs merely mentioned in prose without queue-report language
+  bind nothing and a result with no reported queue settles
+  exactly as before — a destination is never inferred from
+  text order. Record replay is idempotent: no
   duplicate children, links or evidence.
 
 ## Security constraints carried to Node
