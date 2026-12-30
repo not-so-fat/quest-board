@@ -34,7 +34,7 @@ import { TERMINAL_RUN_STATES, runEndedByAttemptEvidence } from './attempt.mjs';
 import {
   computeStatusReviews, depReasonsFromSnapshot, hasDueWait, isCheckDue,
   isOwnerRequest, isPastCheckBy, normalizeStatusSnapshot, hasNewerAnswer,
-  reviewCodesByObjective,
+  reviewCodesByObjective, waitingOnOf,
 } from './status-invariants.mjs';
 
 export { TERMINAL_RUN_STATES };
@@ -953,12 +953,12 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
   }));
 
   const needsMe = openVisible.filter((o) => o.status === 'review'
-    || o.waiting_on === 'owner'
+    || waitingOnOf(o) === 'owner'
     || o.ask
     || (o.handed_over && !(o.extra ?? {}).accepted_at));
   const inFlight = openVisible.filter((o) => {
     const ev = evals.get(o.id) ?? evaluate(ectx, o, focus);
-    return ev.unresolved.length > 0 || ev.inflightRuns.length > 0 || o.waiting_on === 'run';
+    return ev.unresolved.length > 0 || ev.inflightRuns.length > 0 || waitingOnOf(o) === 'run';
   });
   const groups = {
     'needs-me': group(needsMe),

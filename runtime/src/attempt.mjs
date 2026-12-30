@@ -22,7 +22,7 @@ import { ApiError } from './errors.mjs';
 // predicates come from the shared status invariant table; admission
 // evaluation only adds its session/claim/run blockers on top.
 import {
-  depReasonsFromSnapshot, hasDueWait, isCheckDue, isOwnerRequest,
+  depReasonsFromSnapshot, hasDueWait, isCheckDue, isOwnerRequest, waitingOnOf,
 } from './status-invariants.mjs';
 import { workLeadOf, maybeLogQuestTakeover, routeForLead } from './quest-lead.mjs';
 import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
@@ -448,8 +448,7 @@ export function depReasons(ctx, obj) {
 export function waitingOnImplicit(obj) {
   // Stored 'none' plus the implicit marker is imported, not
   // authored (NOT-1664): it never establishes a fresh-start wait.
-  return obj.waiting_on != null
-    && String(obj.waiting_on).trim().toLowerCase() === 'none'
+  return waitingOnOf(obj) === 'none'
     && (obj.extra ?? {}).waiting_on_implicit === true;
 }
 
