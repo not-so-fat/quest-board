@@ -840,3 +840,422 @@ test('13 settlement children take the recording chat as lead (NOT-1734): leftove
     assert.equal(parent.lead, MAIN, 'parent lead stays main');
   } finally { await h.svc.close(); }
 });
+
+// NOT-1774: the 2026-12-29 status-invariants incident. The dated
+// parent was recorded with four leftovers; the children carried the
+// recorder's session but a null lead, so the owning chat showed
+// "Safe to close" with zero open items until the lead was corrected
+// by hand. Pre-fix this test is red on every recorder variant: the
+// closed parent has zero open trackers for its owning chat, and a
+// different recorder (or no recorder) loses parent ownership.
+// Post-fix: newly created leftovers inherit the live parent's lead
+// and session for same/different/absent recorders, raised_in keeps
+// recording-chat provenance, and scratch/pre-existing linked
+// children are preserved.
+test('14 NOT-1774 live parent lead owns new leftovers for same/different/absent recorders; no-live-parent caller fallback', async () => {
+  const h = await setup();
+  try {
+    const PARENT = 'personal/2026-12-29-status-invariants-design';
+    const CHAT = 'orca:86b557d6-ae52-4832-8519-7cb4965b5a74';
+    const SOURCE = 'rrun-bd1a730c505db4c09dbd6d60060d9b58';
+    const DIFF = 'claude:recorder-other';
+    const ENDED = 'orca:ended-parent';
+    const PTOK = 'qs-not1774-personal';
+    h.repo.putToken({
+      id: 'tok-personal-1774', leader: 'personal', label: 'tok-personal-1774',
+      scopes: ['write:personal', 'read:personal'], session: null, run: null,
+      revoked: false, _secret: PTOK, created_at: NOW, version: 1,
+    });
+    h.repo.upsertGoal({
+      id: 'personal/G1', leader: 'personal', title: 'Goal', state: 'active', version: 1, extra: {},
+    });
+    for (const [key, body] of [[CHAT, { state: 'live' }], [DIFF, { state: 'live' }], [ENDED, { state: 'ended' }]]) {
+      h.repo.putSignal({
+        kind: 'session', key, leader: 'personal', body, observed_at: NOW, version: 1, extra: {},
+      });
+    }
+    const summary = 'Status invariants recorded. Queued Dealer passes: '
+      + '[NOT-1768](https://linear.app/not-so-fat/issue/NOT-1768/quest-board-derive-objective-status-reviews-from-one-invariant-table) (Dealer 208b4f6e-0d24-439c-a25e-c26af7005db5), '
+      + '[NOT-1769](https://linear.app/not-so-fat/issue/NOT-1769/quest-board-refuse-objective-writes-that-break-a-status-invariant-on) (d058378e-751f-4ccb-83ae-f7eaafe7adf8), '
+      + '[NOT-1770](https://linear.app/not-so-fat/issue/NOT-1770/agent-box-print-quest-status-reviews-in-the-leader-check-and-drop-the) (d61d9716-0636-4b7d-86b4-47205053b330)';
+    const TITLES = [
+      'Release the status invariants',
+      'Review the status invariants',
+      'Clean up branches',
+      'Repoint old tickets',
+    ];
+    const seedParent = (oid, run, over = {}) => {
+      h.repo.upsertObjective(objective(oid, {
+        title: 'Status invariants design', session: CHAT, raised_in: CHAT, lead: CHAT,
+        goal_id: 'personal/G1', quest: 'misc', no_goal_reason: 'dated misc parent',
+        waiting_on: 'run', ...over,
+      }));
+      h.repo.upsertAttempt(mkAttempt(`${oid}/A1`, run));
+    };
+    const resultFor = (oid, run, leftovers = TITLES.map((title) => ({ title }))) => ({
+      schema: 'agent-result/1', run, status: 'complete', summary,
+      ledger: oid, outcome: 'done', leftovers,
+    });
+    const recordAs = (oid, run, body) => h.svc.request(
+      'POST', `/v1/leaders/personal/objectives/${oid}/record`, {
+        body: { source: run, ...body },
+        token: PTOK,
+        headers: { 'Idempotency-Key': h.key('n1774'), 'If-Match': String(h.repo.getObjective(oid).version) },
+      },
+    );
+    const workAs = async (session) => {
+      const res = await h.svc.request(
+        'GET', `/v1/leaders/personal/work?session=${encodeURIComponent(session)}`, { token: PTOK },
+      );
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      return res.body;
+    };
+    // Consumer lead-first rule (agent-box Sessions): a live Objective
+    // lead decides attribution before any session/Quest fallback.
+    const openForChat = (work, chat, ids) => work.objectives.filter(
+      (o) => ids.includes(o.id) && !['done', 'canceled', 'hold'].includes(o.status)
+        && o.lead === chat,
+    );
+    const variants = [
+      { name: 'same recorder', oid: PARENT, run: SOURCE, session: CHAT, raised: CHAT, viaSubmit: true },
+      { name: 'different recorder', oid: `${PARENT}-diff-recorder`, run: `${SOURCE}-diff`, session: DIFF, raised: DIFF },
+      { name: 'absent recorder', oid: `${PARENT}-absent-recorder`, run: `${SOURCE}-absent`, session: undefined, raised: null },
+    ];
+    for (const variant of variants) {
+      const leftovers = TITLES.map((title) => ({ title }));
+      // Pre-existing linked child: preserved verbatim, never restamped.
+      const linkedId = `${variant.oid}-linked-tracker`;
+      if (variant.viaSubmit) {
+        leftovers.push({ title: 'Reviews follow-up (linked)', link: linkedId });
+      }
+      seedParent(variant.oid, variant.run);
+      h.repo.upsertObjective(objective(linkedId, {
+        title: 'Pre-existing linked tracker', parent: variant.oid, session: DIFF,
+        raised_in: DIFF, lead: DIFF, goal_id: 'personal/G1', quest: 'misc',
+        no_goal_reason: 'dated misc parent', status: 'active',
+      }));
+      if (variant.viaSubmit) {
+        const submitted = await h.submit(variant.run, resultFor(variant.oid, variant.run, leftovers), SIGNALS);
+        assert.equal(submitted.status, 201, `${variant.name}: ${JSON.stringify(submitted.body)}`);
+      } else {
+        h.storeResult(resultFor(variant.oid, variant.run, leftovers));
+      }
+      const body = {};
+      if (variant.session !== undefined) body.session = variant.session;
+      if (variant.name === 'different recorder') body.scratch_flagged = ['tmp/not1774-scratch.txt'];
+      const rec = await recordAs(variant.oid, variant.run, body);
+      assert.equal(rec.status, 200, `${variant.name}: ${JSON.stringify(rec.body)}`);
+      assert.equal(rec.body.status, 'done', `${variant.name}: summary-only mentions close the parent (no structured queue)`);
+      const kids = h.children(variant.oid).filter((k) => TITLES.includes(k.title));
+      assert.equal(kids.length, 4, `${variant.name}: four leftovers created`);
+      for (const kid of kids) {
+        assert.equal(kid.lead, CHAT, `${variant.name}: ${kid.id} inherits live parent lead`);
+        assert.equal(kid.session, CHAT, `${variant.name}: ${kid.id} inherits live parent session`);
+        assert.equal(kid.raised_in, variant.raised, `${variant.name}: ${kid.id} raised_in keeps recorder provenance`);
+        assert.equal(kid.status, 'active', `${variant.name}: ${kid.id} active`);
+      }
+      // Scratch children are newly created settlement children too:
+      // preserved as children, owned by the live parent lead.
+      if (variant.name === 'different recorder') {
+        const scratch = h.children(variant.oid).find((k) => k.id.includes('cleanup'));
+        assert.ok(scratch, 'scratch cleanup child created');
+        assert.equal(scratch.lead, CHAT, 'scratch child inherits parent lead');
+        assert.equal(scratch.session, CHAT, 'scratch child inherits parent session');
+        assert.equal(scratch.raised_in, DIFF, 'scratch raised_in keeps recorder provenance');
+      }
+      // Pre-existing linked child untouched.
+      const linked = h.repo.getObjective(linkedId);
+      assert.equal(linked.session, DIFF, `${variant.name}: linked child session unchanged`);
+      assert.equal(linked.lead, DIFF, `${variant.name}: linked child lead unchanged`);
+      assert.equal(linked.raised_in, DIFF, `${variant.name}: linked child raised_in unchanged`);
+      assert.equal(linked.status, 'active', `${variant.name}: linked child status unchanged`);
+      // Close one leftover; the owning chat then counts exactly 3
+      // open items through /work (Sessions: Waiting on 3 open items,
+      // not 0 / Safe to close).
+      const release = kids.find((k) => k.title === TITLES[0]);
+      h.repo.upsertObjective({ ...release, status: 'done' });
+      const ids = kids.map((k) => k.id);
+      const openItems = openForChat(await workAs(CHAT), CHAT, ids).length;
+      assert.equal(openItems, 3, `${variant.name}: owning chat counts 3 open items`);
+      assert.equal(`Waiting on ${openItems} open items`, 'Waiting on 3 open items', variant.name);
+      assert.equal(
+        openForChat(await workAs(DIFF), DIFF, ids).length, 0,
+        `${variant.name}: lead-first rule attributes nothing to the other chat`,
+      );
+    }
+    // No live parent lead (absent or confirmed-ended): the existing
+    // recording-chat fallback is kept unchanged.
+    for (const [name, oid, over] of [
+      ['absent parent lead', `${PARENT}-no-live-lead`, { lead: null }],
+      ['ended parent lead', `${PARENT}-ended-lead`, { lead: ENDED, session: ENDED, raised_in: ENDED }],
+    ]) {
+      const run = `${SOURCE}-${name.split(' ')[0]}`;
+      seedParent(oid, run, over);
+      h.storeResult(resultFor(oid, run));
+      const rec = await recordAs(oid, run, { session: DIFF });
+      assert.equal(rec.status, 200, `${name}: ${JSON.stringify(rec.body)}`);
+      const kids = h.children(oid).filter((k) => TITLES.includes(k.title));
+      assert.equal(kids.length, 4, `${name}: four leftovers created`);
+      for (const kid of kids) {
+        assert.equal(kid.lead, DIFF, `${name}: caller fallback lead`);
+        assert.equal(kid.session, DIFF, `${name}: caller fallback session`);
+        assert.equal(kid.raised_in, DIFF, `${name}: caller raised_in`);
+      }
+    }
+  } finally { await h.svc.close(); }
+});
+
+const QUEUE_UUIDS = [
+  '208b4f6e-0d24-439c-a25e-c26af7005db5',
+  'd058378e-751f-4ccb-83ae-f7eaafe7adf8',
+  'd61d9716-0636-4b7d-86b4-47205053b330',
+];
+
+// NOT-1774 dealer queue: a reported queue (structured queued UUIDs)
+// without assignments keeps the parent open with every outstanding
+// ID and a reconciliation reason — never inferred from summary text
+// order. With explicit assignments the parent may close and each
+// UUID resolves through the child's structured dealer_issue link to
+// an open waiting child, exactly once across replay, on memory and
+// SQLite alike.
+test('15 NOT-1774 dealer queue: unmapped queue keeps parent open; explicit mappings bind waiting children (memory + sqlite)', async () => {
+  for (const makeRepo of [() => new MemoryRepository(), () => new SqliteRepository(':memory:')]) {
+    const repo = makeRepo();
+    const h = await setup(repo);
+    try {
+      // --- summary-only reported queue: no assignments ---
+      h.repo.upsertObjective(objective('mara/OQ1', {
+        lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+      }));
+      h.repo.upsertAttempt(mkAttempt('mara/OQ1/A1', 'run-q1'));
+      h.storeResult({
+        schema: 'agent-result/1', run: 'run-q1', status: 'complete',
+        summary: 'Done; queued Dealer passes NOT-1768 NOT-1769 NOT-1770 stay queued',
+        ledger: 'mara/OQ1', outcome: 'done',
+        leftovers: [
+          { title: 'NOT-1768 status reviews', id: 'mara/OQ1-1768-child' },
+          { title: 'NOT-1769 write validation', id: 'mara/OQ1-1769-child' },
+          { title: 'NOT-1770 display reviews', id: 'mara/OQ1-1770-child' },
+        ],
+        dealer_queue: { queued: [...QUEUE_UUIDS] },
+      });
+      for (let i = 0; i < 2; i += 1) {
+        const rec = await h.postObj('record', { source: 'run-q1' }, { oid: 'mara/OQ1' });
+        assert.equal(rec.status, 200, JSON.stringify(rec.body));
+        assert.equal(rec.body.status, 'waiting', 'unmapped queue keeps the parent open');
+        assert.equal(rec.body.waiting_on, 'other');
+        assert.deepEqual(rec.body.dealer_outstanding, QUEUE_UUIDS);
+      }
+      const parentQ1 = repo.getObjective('mara/OQ1');
+      assert.equal(parentQ1.status, 'waiting');
+      assert.deepEqual(parentQ1.extra.dealer_queue.queued, QUEUE_UUIDS);
+      assert.deepEqual(parentQ1.extra.dealer_queue.outstanding, QUEUE_UUIDS, 'all three IDs outstanding');
+      assert.deepEqual(parentQ1.extra.dealer_queue.assignments, []);
+      assert.match(parentQ1.extra.dealer_queue.reason, /dealer_queue_unmapped/);
+      assert.equal(h.children('mara/OQ1').length, 3, 'no duplicate children after replay');
+      for (const kid of h.children('mara/OQ1')) {
+        assert.equal(kid.status, 'active', 'unmapped leftovers stay plain leftovers');
+        assert.equal(kid.dealer_issue, null, 'never inferred from summary/text order');
+      }
+      assert.equal(parentQ1.dealer_issue, null, 'parent itself is not dealer-bound');
+      const reconLines = h.evidence('mara/OQ1').filter((l) => l.includes('dealer queue reconciliation'));
+      assert.equal(reconLines.length, 1, 'one reconciliation evidence line across replay');
+      assert.ok(reconLines[0].includes(QUEUE_UUIDS[0]) && reconLines[0].includes(QUEUE_UUIDS[2]));
+
+      // --- explicit mappings to three waiting children ---
+      h.repo.upsertObjective(objective('mara/OQ2', {
+        lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+      }));
+      h.repo.upsertAttempt(mkAttempt('mara/OQ2/A1', 'run-q2'));
+      // One target is a pre-existing linked child with its own chat:
+      // the assignment binds the Dealer link and waiting status but
+      // preserves its ownership fields.
+      h.repo.upsertObjective(objective('mara/OQ2-1770-child', {
+        title: 'NOT-1770 display reviews', parent: 'mara/OQ2',
+        session: JIN_SESS, raised_in: JIN_SESS, lead: JIN_SESS, status: 'active',
+      }));
+      const assignments = [
+        { dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OQ2-1768-child' },
+        { dealer_run: QUEUE_UUIDS[1], objective_id: 'mara/OQ2-1769-child' },
+        { dealer_run: QUEUE_UUIDS[2], objective_id: 'mara/OQ2-1770-child' },
+      ];
+      h.storeResult({
+        schema: 'agent-result/1', run: 'run-q2', status: 'complete',
+        summary: 'Done with the Dealer queue mapped',
+        ledger: 'mara/OQ2', outcome: 'done',
+        leftovers: [
+          { title: 'NOT-1768 status reviews', id: 'mara/OQ2-1768-child' },
+          { title: 'NOT-1769 write validation', id: 'mara/OQ2-1769-child' },
+          { title: 'NOT-1770 display reviews (linked)', link: 'mara/OQ2-1770-child' },
+        ],
+        dealer_queue: { queued: [...QUEUE_UUIDS], assignments },
+      });
+      const rec2 = await h.postObj('record', { source: 'run-q2' }, { oid: 'mara/OQ2' });
+      assert.equal(rec2.status, 200, JSON.stringify(rec2.body));
+      assert.equal(rec2.body.status, 'done', 'complete mapping lets the parent close');
+      assert.deepEqual(rec2.body.dealer_outstanding, []);
+      const parentQ2 = repo.getObjective('mara/OQ2');
+      assert.deepEqual(parentQ2.extra.dealer_queue.outstanding, []);
+      assert.deepEqual(parentQ2.extra.dealer_queue.assignments, assignments);
+      const byUuid = (uuid) => repo.listObjectives().find((o) => o.dealer_issue === uuid);
+      for (const { dealer_run: uuid, objective_id: oid } of assignments) {
+        const target = byUuid(uuid);
+        assert.ok(target, `${uuid} resolves to an objective`);
+        assert.equal(target.id, oid);
+        assert.equal(target.status, 'waiting', `${oid} is an open waiting child`);
+        assert.equal(target.waiting_on, 'other');
+      }
+      // Newly created leftovers inherit the live parent lead; the
+      // pre-existing linked child keeps its own ownership provenance.
+      assert.equal(repo.getObjective('mara/OQ2-1768-child').lead, MARA_SESS);
+      assert.equal(repo.getObjective('mara/OQ2-1768-child').session, MARA_SESS);
+      const linked1770 = repo.getObjective('mara/OQ2-1770-child');
+      assert.equal(linked1770.lead, JIN_SESS, 'linked child lead preserved');
+      assert.equal(linked1770.session, JIN_SESS, 'linked child session preserved');
+      assert.equal(linked1770.raised_in, JIN_SESS, 'linked child raised_in preserved');
+      // Duplicate source replay: no duplicate children or links.
+      const idsBefore = repo.listObjectives().map((o) => o.id).sort();
+      const replay2 = await h.postObj('record', { source: 'run-q2' }, { oid: 'mara/OQ2' });
+      assert.equal(replay2.status, 200, JSON.stringify(replay2.body));
+      assert.deepEqual(repo.listObjectives().map((o) => o.id).sort(), idsBefore, 'replay creates nothing');
+      for (const { dealer_run: uuid, objective_id: oid } of assignments) {
+        assert.equal(byUuid(uuid).id, oid, `${uuid} still resolves to ${oid} after replay`);
+      }
+      // Closing one mapped child leaves the other two tracked.
+      const first = repo.getObjective('mara/OQ2-1768-child');
+      repo.upsertObjective({ ...first, status: 'done' });
+      assert.equal(repo.getObjective('mara/OQ2-1768-child').status, 'done');
+      for (const uuid of QUEUE_UUIDS.slice(1)) {
+        const target = byUuid(uuid);
+        assert.ok(target && target.status === 'waiting', `${uuid} remains tracked and open`);
+      }
+    } finally {
+      await h.svc.close();
+      repo.close?.();
+    }
+  }
+});
+
+// NOT-1774 atomicity: invalid or conflicting dealer_queue assignments
+// refuse the whole settlement (no partial children, links, evidence
+// or parent move), at both submit and record. A normal done result
+// that merely mentions UUIDs in prose carries no structured queue
+// and still closes.
+test('16 NOT-1774 invalid/conflicting dealer assignments cannot partially settle; prose UUID mentions still close', async () => {
+  const h = await setup();
+  try {
+    const snapshot = (oid) => ({
+      revision: h.repo.revision,
+      parent: h.repo.getObjective(oid),
+      children: h.children(oid).map((o) => ({ id: o.id, dealer_issue: o.dealer_issue, status: o.status })),
+      evidence: h.evidence(oid),
+    });
+    const assertUnchanged = (oid, before, label) => {
+      const after = snapshot(oid);
+      assert.equal(after.revision, before.revision, `${label}: revision unchanged`);
+      assert.equal(after.parent.status, before.parent.status, `${label}: parent status unchanged`);
+      assert.equal(after.parent.version, before.parent.version, `${label}: parent version unchanged`);
+      assert.deepEqual(after.children, before.children, `${label}: no partial children/links`);
+      assert.deepEqual(after.evidence, before.evidence, `${label}: no evidence leaked`);
+    };
+    const seedCase = (oid, run, dealerQueue, over = {}) => {
+      h.repo.upsertObjective(objective(oid, {
+        lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS, ...over,
+      }));
+      h.repo.upsertAttempt(mkAttempt(`${oid}/A1`, run));
+      h.storeResult({
+        schema: 'agent-result/1', run, status: 'complete', summary: 'done with a bad queue',
+        ledger: oid, outcome: 'done',
+        leftovers: [{ title: 'Valid leftover one', id: `${oid}-one` }],
+        dealer_queue: dealerQueue,
+      });
+    };
+    const cases = [
+      ['linear key is not a dealer UUID', {
+        queued: ['NOT-1768'],
+        assignments: [{ dealer_run: 'NOT-1768', objective_id: 'mara/OX1-one' }],
+      }, 'mara/OX1', {}],
+      ['duplicate dealer_run assignment', {
+        queued: [QUEUE_UUIDS[0]],
+        assignments: [
+          { dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX2-one' },
+          { dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX2-two' },
+        ],
+      }, 'mara/OX2', {}],
+      ['assignment target does not resolve', {
+        queued: [QUEUE_UUIDS[0]],
+        assignments: [{ dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX3-missing' }],
+      }, 'mara/OX3', {}],
+      ['assignment run not in reported queue', {
+        queued: [QUEUE_UUIDS[1]],
+        assignments: [{ dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX4-one' }],
+      }, 'mara/OX4', {}],
+      ['target already carries a different dealer link', {
+        queued: [QUEUE_UUIDS[0]],
+        assignments: [{ dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX5-one' }],
+      }, 'mara/OX5', {}],
+      ['target is already done', {
+        queued: [QUEUE_UUIDS[0]],
+        assignments: [{ dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX6-one' }],
+      }, 'mara/OX6', {}],
+      ['same objective assigned to two passes', {
+        queued: [QUEUE_UUIDS[0], QUEUE_UUIDS[1]],
+        assignments: [
+          { dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/OX7-one' },
+          { dealer_run: QUEUE_UUIDS[1], objective_id: 'mara/OX7-one' },
+        ],
+      }, 'mara/OX7', {}],
+    ];
+    let i = 0;
+    for (const [label, dealerQueue, oid, over] of cases) {
+      i += 1;
+      const run = `run-x${i}`;
+      seedCase(oid, run, dealerQueue, over);
+      if (label.startsWith('target already')) {
+        const target = h.repo.getObjective(`${oid}-one`)
+          ?? objective(`${oid}-one`, {
+            title: 'Valid leftover one', parent: oid, dealer_issue: 'NOT-9999', status: 'active',
+          });
+        h.repo.upsertObjective({ ...target, dealer_issue: 'NOT-9999' });
+      }
+      if (label.startsWith('target is already done')) {
+        h.repo.upsertObjective(objective(`${oid}-one`, {
+          title: 'Valid leftover one', parent: oid, status: 'done',
+        }));
+      }
+      const before = snapshot(oid);
+      const res = await h.postObj('record', { source: run }, { oid });
+      assert.equal(res.status, 422, `${label}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.code, 'result_invalid', label);
+      assert.match(res.body.field ?? '', /dealer_queue/, label);
+      assertUnchanged(oid, before, label);
+    }
+    // Submit-time validation: a Linear key as dealer_run stores nothing.
+    const badSubmit = await h.submit('run-x9', {
+      schema: 'agent-result/1', run: 'run-x9', status: 'complete', summary: 'bad queue submit',
+      ledger: 'mara/OX1', outcome: 'done',
+      dealer_queue: { queued: ['NOT-1768'] },
+    }, SIGNALS);
+    assert.equal(badSubmit.status, 422, JSON.stringify(badSubmit.body));
+    assert.equal(badSubmit.body.code, 'result_invalid');
+    assert.match(badSubmit.body.field ?? '', /dealer_queue/);
+    assert.equal(h.repo.getResult('run-x9'), null, 'invalid queue stores nothing at submit');
+    // Normal no-queue path: prose UUID mentions bind nothing and close.
+    h.repo.upsertObjective(objective('mara/OOK', {
+      lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+    }));
+    h.repo.upsertAttempt(mkAttempt('mara/OOK/A1', 'run-ok'));
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-ok', status: 'complete',
+      summary: `Mentions ${QUEUE_UUIDS.join(' ')} and NOT-1768 in prose only`,
+      ledger: 'mara/OOK', outcome: 'done',
+      leftovers: [{ title: 'Plain leftover', id: 'mara/OOK-one' }],
+    });
+    const ok = await h.postObj('record', { source: 'run-ok' }, { oid: 'mara/OOK' });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.status, 'done', 'unrelated UUID mentions still close');
+    const okParent = h.repo.getObjective('mara/OOK');
+    assert.equal('dealer_queue' in (okParent.extra ?? {}), false, 'no queue recorded from prose');
+    assert.equal(h.repo.getObjective('mara/OOK-one').dealer_issue, null, 'prose UUIDs bind nothing');
+  } finally { await h.svc.close(); }
+});
