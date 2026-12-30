@@ -356,10 +356,18 @@ export function renderScopedTackPage(scoped, { grants = [], params = null, searc
   baseParams.delete('leader');
   baseParams.delete('scope');
   const hashPart = hash ? (String(hash).startsWith('#') ? String(hash) : `#${hash}`) : '';
+  const hashQuest = hashPart ? new URLSearchParams(hashPart.slice(1)).get('quest') : null;
   const scopeHref = (leader, path = '/tack') => {
     const p = new URLSearchParams();
     p.set('leader', String(leader));
     for (const [k, v] of baseParams) p.append(k, v);
+    // The Journal serves one leader, so a known scoped
+    // selection also rides its link as ?quest=<leader>::<id>:
+    // from All leaders this is how the server knows which
+    // leader's journal to open (the fragment alone never
+    // reaches it; in the browser tack.js applies the same
+    // transfer from the live hash).
+    if (path === '/journal' && hashQuest && hashQuest.includes('::')) p.set('quest', hashQuest);
     return `${path}?${p.toString()}${hashPart}`;
   };
   const configured = grants.map((g) => String(g.leader || g));
@@ -667,7 +675,23 @@ export function createBoardServer({
           // unavailable section instead of another scope's data.
           if (questUrl && (grants.length > 1 || scopeParam)) {
             if (path === '/journal' || (path === '/' && !isTackPage)) {
-              const targetLeader = (scopeParam && scopeParam !== 'all') ? scopeParam : primaryLeader;
+              // The Journal serves ONE leader. From All leaders
+              // the selected project is only in the #quest=
+              // fragment (which never reaches the server), so
+              // tack.js also carries it as ?quest=<leader>::<id>;
+              // route that leader here instead of always falling
+              // back to the primary leader — otherwise Jin's
+              // selection would open Mara's journal and the
+              // back-link would be rewritten to Mara's quest.
+              // An explicit single-leader scope still wins; an
+              // unconfigured selected leader fails closed below.
+              const questParam = searchParams.get('quest') || '';
+              const questLeader = questParam.includes('::')
+                ? questParam.slice(0, questParam.indexOf('::'))
+                : '';
+              const targetLeader = (scopeParam && scopeParam !== 'all')
+                ? scopeParam
+                : (questLeader || primaryLeader);
               const grant = grants.find((g) => g.leader === targetLeader);
               if (!grant) {
                 send(502, `quest board unavailable: leader is not authorized on this board`);
@@ -688,6 +712,11 @@ export function createBoardServer({
               }
               const backParams = new URLSearchParams(searchParams);
               backParams.delete('scope');
+              // The selection rides back as the #quest= fragment
+              // (board.js syncs it from the shown quest); the
+              // routing-only quest query param is not part of
+              // the board URL.
+              backParams.delete('quest');
               backParams.set('leader', scopeParam || 'all');
               const backHref = `/tack?${backParams.toString()}`;
               send(200, renderPage(scopedSnapshot, { backHref, backLeader: targetLeader }), 'text/html; charset=utf-8', jHeaders);

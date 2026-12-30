@@ -115,5 +115,19 @@ let kept=keptRaw
 try{const scopedQuest=new URLSearchParams(keptRaw).get('quest');if(scopedQuest)kept=scopedQuest}catch{}
 const keptBare=kept.includes('::')?kept.slice(kept.indexOf('::')+2):kept
 const start=all.find(q=>q.id===kept||q.id===keptBare)
+// A scoped selection names its leader (jin::jin/G1/Q1). If that
+// leader is not this journal's leader — e.g. a direct
+// /journal?leader=all#quest=jin::... link the fragment-only
+// transfer never saw — re-route to the selected leader's
+// journal (preserving filters and the #quest hash) instead of
+// showing the wrong leader's first quest and rewriting the
+// Board back-link to it. The scoped key decides even when a
+// bare quest ID also exists in this leader's snapshot: shared
+// IDs stay distinct by leader+object key.
+const keptLeader=kept.includes('::')?kept.slice(0,kept.indexOf('::')):''
+const journalLeader=journalBackLink?journalBackLink.dataset.tackLeader:''
+if(keptLeader&&keptLeader!=='all'&&journalLeader&&keptLeader!==journalLeader){
+ try{const dest=new URL(location.href);dest.searchParams.set('leader',keptLeader);dest.searchParams.set('quest',kept);location.replace(dest.toString());return}catch{}
+}
 show(start||current);if(!start)document.body.classList.remove('open')
 })();

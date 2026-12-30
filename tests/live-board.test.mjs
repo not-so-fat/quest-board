@@ -1209,6 +1209,29 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     "journal back link preserves leader + filters");
     console.log("scope filters: leader/Board/Journal/back links preserve view+sort; journal has Board back-link");
 
+    // Round trip from All leaders: selecting Jin's project on
+    // the All board carries #quest=jin::<id>; tack.js transfers
+    // that leader-scoped selection to the Journal link as
+    // ?quest=... (fragments never reach the server), and the
+    // Journal route must serve Jin — never the primary leader
+    // (mara) — while its Board back-link returns to All keyed
+    // by jin so board.js restores the same project selection.
+    const jinKey = "jin::jin/G1/Q1";
+    const journalFromAll = await getPage(`${base}/journal?leader=all&view=grid&sort=state&quest=${encodeURIComponent(jinKey)}`);
+    assert.equal(journalFromAll.status, 200);
+    assert.ok(journalFromAll.text.includes("Jin shared objective"), "journal from All serves the selected leader (jin), not the primary leader");
+    assert.ok(journalFromAll.text.includes("Jin shared quest"), "journal from All shows the selected leader's quest");
+    assert.ok(!journalFromAll.text.includes("Mara shared objective"), "selected-leader journal never falls back to primary leader data");
+    assert.ok(/data-tack-leader="jin"/.test(journalFromAll.text), "journal back-link leader is the selected leader");
+    assert.ok(/href="\/tack\?[^"]*leader=all[^"]*view=grid[^"]*sort=state/.test(journalFromAll.text), "journal back-link returns to All leaders with filters preserved");
+    console.log("scope round-trip: All + quest=jin::jin/G1/Q1 -> journal serves jin; back-link returns to All");
+    // An unconfigured leader in the selection fails closed:
+    // explicit 502, never the primary leader's board as a
+    // substitute (shared bare IDs must not make it plausible).
+    const bogusJournal = await getPage(`${base}/journal?leader=all&quest=${encodeURIComponent("nobody::nobody/G1/Q1")}`);
+    assert.equal(bogusJournal.status, 502, "unconfigured selected leader is an explicit 502, not a primary-leader fallback");
+    assert.ok(!bogusJournal.text.includes("Mara shared objective") && !bogusJournal.text.includes("Jin shared objective"), "refused journal shows no other scope's data");
+
     // Expired grant: jin's token is revoked upstream. All view
     // shows an unavailable jin section, mara data intact, and no
     // jin data anywhere (never another scope's data in its place).
@@ -1264,11 +1287,24 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     assert.ok(js.text.includes("tack-scope-link"), "tack.js hydrates scope links");
     assert.ok(js.text.includes("syncScopeLinks"), "tack.js re-applies live filters/hash to scope links");
     assert.ok(js.text.includes("location.hash"), "tack.js preserves the #quest selection across navigation");
+    // The fragment never reaches the server, so for the Journal
+    // link tack.js must also transfer the selected leader into
+    // the query (?quest=<leader>::<id>); otherwise a Journal
+    // opened from All leaders can only ever serve the primary.
+    assert.ok(js.text.includes("'/journal'"), "tack.js special-cases the Journal link");
+    assert.ok(js.text.includes("searchParams.set('quest'"), "tack.js transfers the #quest selection to the Journal link as a quest query param");
     const boardJs = await getPage(`${base}/assets/board.js`);
     assert.equal(boardJs.status, 200);
     assert.ok(boardJs.text.includes("tack-journal-back"), "journal script keeps the Board back-link");
     assert.ok(boardJs.text.includes("syncJournalBackLink"), "journal script syncs back-link quest selection");
     assert.ok(boardJs.text.includes("quest"), "journal script understands #quest=<leader>::<id> selections");
+    // Defence for direct/fragment-only Journal URLs (e.g.
+    // /journal?leader=all#quest=jin::...): if the scoped
+    // selection's leader is not this journal's leader, the
+    // journal script re-routes to that leader's journal instead
+    // of silently rewriting the back-link to the wrong project.
+    assert.ok(boardJs.text.includes("keptLeader"), "journal script parses the leader out of a scoped #quest selection");
+    assert.ok(boardJs.text.includes("location.replace"), "journal script re-routes a mismatched scoped selection to its own leader");
     console.log("scope client: tack.js preserves filters on leader change and keys selections by leader+object");
 
     // Pure scoped-model proof for literally identical bare IDs:
@@ -1303,6 +1339,7 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     assert.ok(pureHtml.includes("mara bare objective") && pureHtml.includes("jin bare objective"));
     assert.ok(/href="\/tack\?[^"]*leader=all[^"]*view=grid[^"]*#quest=mara%3A%3AQ1/.test(pureHtml), "renderer preserves filters + #quest hash on scope links");
     assert.ok(/href="\/journal\?[^"]*leader=all[^"]*view=grid[^"]*#quest=mara%3A%3AQ1/.test(pureHtml), "renderer preserves filters + #quest hash on Journal link");
+    assert.ok(/href="\/journal\?[^"#]*quest=mara%3A%3AQ1[^"]*#quest=mara%3A%3AQ1/.test(pureHtml), "renderer with a known #quest hash also carries quest= on the Journal link so the server can route the selected leader");
     const degraded = boardServer.scopedModel([
       { leader: "mara", snapshot: snap("mara"), error: null },
       { leader: "jin", snapshot: null, error: "grant expired" },

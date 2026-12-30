@@ -76,6 +76,19 @@
           if (k === 'leader' || k === 'scope') return;
           if (!url.searchParams.has(k)) url.searchParams.set(k, v);
         });
+        // The Journal serves ONE leader, but from All leaders its
+        // link carries leader=all and the selected project only
+        // in the #quest=<leader>::<id> fragment, which never
+        // reaches the server. Transfer a scoped selection into
+        // the Journal link's query (?quest=...) so the server
+        // routes the selected leader's journal instead of the
+        // primary leader's.
+        if (url.pathname === '/journal' && location.hash) {
+          try {
+            var questKey = new URLSearchParams(decodeURIComponent(location.hash.replace(/^#/, ''))).get('quest');
+            if (questKey && questKey.includes('::')) url.searchParams.set('quest', questKey);
+          } catch (e) { /* keep the server-rendered href */ }
+        }
         if (location.hash) url.hash = location.hash;
         a.href = url.toString();
       } catch (e) { /* keep the server-rendered href */ }
