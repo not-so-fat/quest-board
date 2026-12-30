@@ -92,9 +92,36 @@ nothing is stored, there is no timer, and reads never mutate a row.
   dependency on it reads as missing, i.e. `dependency_broken`.
   Neither failure yields an empty clean result for the row.
 
+## Write rules (NOT-1769)
+
+Every objective write passes through one commit function
+(`commitObjectiveWrite` in `runtime/src/lifecycle.mjs`), which runs
+these rules against the merged row and refuses with HTTP 422 and
+the rule's code before anything is stored — no version move, no
+objective event, no journal event. Imports are the one exemption:
+activation stages legacy rows as they are, and those rows surface
+through the read-side reviews above.
+
+| Code | Write rule |
+|---|---|
+| `ask_required` | `waiting_on` owner needs a concrete ask. |
+| `ask_needs_owner_wait` | A concrete ask needs `waiting_on` owner. The ask route sets `waiting_on` owner itself, so asking stays one call (and requires `check_by`). |
+| `check_by_required` | `waiting_on` owner or other needs `check_by`. |
+| `stale_ask` | An ask older than an answer cannot be kept. |
+| `dependency_invalid` | A write may not add a `depends_on` edge to a missing or canceled objective or one that closes a cycle. |
+
+A legacy row that already violates a rule accepts a write that
+touches none of the status fields (`ask`, `asked_at`, `waiting_on`,
+`check_by`, `status`, `depends_on`); a write that touches any of
+them must leave the row valid. The ask/check_by rules guard open
+rows, as the read-side invariants do: a done/canceled row is
+history and its stored wait fields are inert. Canceling or closing
+an objective that others depend on succeeds and writes nothing to
+the dependents; the read side reports `dependency_broken`.
+
 ## Non-goals (follow-up tickets)
 
-No write-time refusals or stored-row changes, no stored review
-state, timer or daemon, no board page/layout change, no dispatch,
-auto-start or routing-rule change, and no evaluation of prose done
-checks or signals outside the quest store.
+No automatic repair, backfill or rewrite of stored rows, no stored
+review state, timer or daemon, no board page/layout change, no
+dispatch, auto-start or routing-rule change, and no evaluation of
+prose done checks or signals outside the quest store.

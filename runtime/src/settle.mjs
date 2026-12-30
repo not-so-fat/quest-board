@@ -19,6 +19,7 @@ import {
   maybeLogQuestTakeover, workLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
 } from './quest-lead.mjs';
 import { isValidSessionLabel, ledgerMatchesObjective, sessionLabelOf } from './session-label.mjs';
+import { commitObjectiveWrite, validateMergedObjective } from './lifecycle.mjs';
 import { SchemaValidator, pyRepr } from './validation.mjs';
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
 import { stringifyPreservingPythonFloats } from './python-json.mjs';
@@ -898,13 +899,27 @@ export function createSettleHandlers(repo, clock) {
       if (['done', 'canceled'].includes(obj.status)) {
         return [200, clean(obj), {}];
       }
-      for (const att of attempts) {
-        const rec = structuredClone(att);
-        rec.state = ATTEMPT_STATES.has(state) ? state : 'complete';
-        rec.updated_at = clock.nowIso();
-        repo.upsertAttempt(rec);
-      }
       const flagged = asArray(body.scratch_flagged);
+      const extra = structuredClone(obj.extra ?? {});
+      const pending = [...(extra.pending_scratch ?? [])];
+      pending.push({ run, paths: [...flagged] });
+      extra.pending_scratch = pending;
+      extra.last_run_end = {
+        run, state, scratch_flagged: [...flagged], at: clock.nowIso(),
+      };
+      const rec = structuredClone(obj);
+      rec.status = 'review';
+      rec.waiting_on = 'none';
+      rec.extra = extra;
+      // NOT-1769: validate before the attempt/signal writes below —
+      // a refusal must store nothing at all.
+      validateMergedObjective(repo, rec, { previous: obj, touchedFields: ['status', 'waiting_on'] });
+      for (const att of attempts) {
+        const attRec = structuredClone(att);
+        attRec.state = ATTEMPT_STATES.has(state) ? state : 'complete';
+        attRec.updated_at = clock.nowIso();
+        repo.upsertAttempt(attRec);
+      }
       const existingSig = run ? repo.getSignal('run', run) : null;
       const sigBody = { ...structuredClone(existingSig?.body ?? {}) };
       sigBody.state = state;
@@ -919,18 +934,7 @@ export function createSettleHandlers(repo, clock) {
           body: sigBody, observed_at: clock.nowIso(), version: 1, extra: {},
         });
       }
-      const extra = structuredClone(obj.extra ?? {});
-      const pending = [...(extra.pending_scratch ?? [])];
-      pending.push({ run, paths: [...flagged] });
-      extra.pending_scratch = pending;
-      extra.last_run_end = {
-        run, state, scratch_flagged: [...flagged], at: clock.nowIso(),
-      };
-      const rec = structuredClone(obj);
-      rec.status = 'review';
-      rec.waiting_on = 'none';
-      rec.extra = extra;
-      const saved = repo.upsertObjective(rec);
+      const saved = commitObjectiveWrite(repo, rec, obj, { touchedFields: ['status', 'waiting_on'] });
       const node = body.node || body.host || body.worker;
       let line = `${ptStamp()} run-end ${pyFmt(run)}: ${state}`;
       if (state === 'lost') line += node ? ` (lost on ${node})` : ' (lost)';
@@ -1029,7 +1033,7 @@ export function createSettleHandlers(repo, clock) {
       rec.status = outcome;
       rec.waiting_on = 'none';
       rec.extra = newExtra;
-      repo.upsertObjective(rec);
+      commitObjectiveWrite(repo, rec, obj, { touchedFields: ['status', 'waiting_on'] });
       const already = evidenceLines(repo, obj.id, 'evidence')
         .some((l) => l.includes('interrupted done check ') && l.includes(`attempt ${aid}`));
       if (!already) appendEvidence(repo, clock, obj, line);
@@ -1353,34 +1357,9 @@ export function createSettleHandlers(repo, clock) {
         grade = gradeDoneCheck(repo, obj, effectiveResult, ctx.typedBody?.probes ?? probes, source);
       }
 
-      const createdIds = [];
-      for (const [cid, title, form] of plan) {
-        if (repo.getObjective(cid) == null) {
-          repo.upsertObjective(childRecord(obj, cid, title, childLabel, form, childOwnership));
-          createdIds.push(cid);
-        }
-      }
-      // NOT-1774: bind each assigned queued Dealer run to its
-      // target through the structured dealer_issue link and make
-      // the target the open waiting tracker for that pass. Only
-      // the link/status move on a pre-existing target — its
-      // ownership (lead/session/raised_in) is preserved. An
-      // identical replay binding is left untouched.
-      if (dealerAssignmentsToBind.length) {
-        for (const assignment of dealerAssignmentsToBind) {
-          const target = repo.getObjective(assignment.objective_id);
-          const rec = structuredClone(target);
-          rec.dealer_issue = assignment.dealer_run;
-          rec.status = 'waiting';
-          rec.waiting_on = 'other';
-          if (!rec.check_by) rec.check_by = clock.todayIso();
-          if (normDealerRun(target.dealer_issue) !== normDealerRun(rec.dealer_issue)
-            || target.status !== rec.status
-            || target.waiting_on !== rec.waiting_on || target.check_by !== rec.check_by) {
-            repo.upsertObjective(rec);
-          }
-        }
-      }
+      // Build and validate the recorded row before creating any
+      // children (NOT-1769): a refusal must store nothing at all.
+      // The commit below revalidates at the original write point.
       const current = repo.getObjective(obj.id) ?? obj;
       const extra = structuredClone(current.extra ?? {});
       const recorded = [...(extra.recorded_sources ?? [])];
@@ -1420,18 +1399,63 @@ export function createSettleHandlers(repo, clock) {
       const rec = structuredClone(current);
       rec.status = finalStatus;
       rec.waiting_on = finalWaiting;
+      const touchedFields = ['status', 'waiting_on'];
       if (hasDealerQueue && dealerOutstanding.length && finalWaiting === 'other' && !rec.check_by) {
         rec.check_by = clock.todayIso();
+        touchedFields.push('check_by');
       }
       if (askReq) {
         rec.ask = askReq;
         rec.asked_at = clock.nowIso();
         rec.reported = true;
+        touchedFields.push('ask', 'asked_at');
       } else if ('ask' in body && askReq == null && waitingReq !== 'owner') {
         rec.ask = null;
+        touchedFields.push('ask');
       }
       rec.extra = extra;
-      const saved = repo.upsertObjective(rec);
+      validateMergedObjective(repo, rec, { previous: current, touchedFields });
+
+      // The memory repository cannot roll back an earlier child on
+      // refusal. Validate the complete batch before the first write.
+      const children = new Map();
+      const bindings = [];
+      const bindingFields = ['status', 'waiting_on', 'check_by'];
+      for (const [cid, title, form] of plan) {
+        if (!children.has(cid) && repo.getObjective(cid) == null) {
+          const child = childRecord(obj, cid, title, childLabel, form, childOwnership);
+          validateMergedObjective(repo, child);
+          children.set(cid, child);
+        }
+      }
+      // NOT-1774: bind each assigned queued Dealer run to its
+      // target through the structured dealer_issue link and make
+      // the target the open waiting tracker for that pass. Only
+      // the link/status move on a pre-existing target — its
+      // ownership (lead/session/raised_in) is preserved. An
+      // identical replay binding is left untouched.
+      if (dealerAssignmentsToBind.length) {
+        for (const assignment of dealerAssignmentsToBind) {
+          const target = children.get(assignment.objective_id) ?? repo.getObjective(assignment.objective_id);
+          const rec = structuredClone(target);
+          rec.dealer_issue = assignment.dealer_run;
+          rec.status = 'waiting';
+          rec.waiting_on = 'other';
+          if (!rec.check_by) rec.check_by = clock.todayIso();
+          if (normDealerRun(target.dealer_issue) !== normDealerRun(rec.dealer_issue)
+            || target.status !== rec.status
+            || target.waiting_on !== rec.waiting_on || target.check_by !== rec.check_by) {
+            validateMergedObjective(repo, rec, { previous: target, touchedFields: bindingFields });
+            bindings.push({ rec, target });
+          }
+        }
+      }
+      const createdIds = [...children.keys()];
+      for (const child of children.values()) commitObjectiveWrite(repo, child);
+      for (const binding of bindings) {
+        commitObjectiveWrite(repo, binding.rec, binding.target, { touchedFields: bindingFields });
+      }
+      const saved = commitObjectiveWrite(repo, rec, current, { touchedFields });
 
       const core = `automated ${pyFmt(source)}: ${summary}`;
       if (!evidenceLines(repo, obj.id, 'evidence').some((l) => l.includes(core))) {
