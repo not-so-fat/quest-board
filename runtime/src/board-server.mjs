@@ -159,7 +159,10 @@ export function renderTackPage(snapshot) {
   for (const q of allQuests) {
     for (const t of q.tasks) {
       rows.push({ quest: q.title, task: t });
-      if (t.ask) needs.push({ quest: q, task: t });
+      // The rail only carries asks the summary count claims:
+      // needsCount() excludes done quests, so a done quest's ask
+      // renders no answer form here either.
+      if (t.ask && !q.done) needs.push({ quest: q, task: t });
     }
   }
   const diagnostics = Array.isArray(snapshot.diagnostics) ? snapshot.diagnostics : [];

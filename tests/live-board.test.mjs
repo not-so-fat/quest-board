@@ -9,8 +9,11 @@
 // and the next healthy load must recover. No Python runtime is
 // involved on either side.
 import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import path from "node:path";
+import { renderTackPage } from "../runtime/src/board-server.mjs";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -366,6 +369,37 @@ test("live board: --tack shell contract, journal intact, unavailable route hidde
   const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, tackState());
   assert.equal(put.status, 200, put.text);
 
+  // The rail summary count and the rendered answer forms must
+  // agree: needsCount excludes done quests, so a done quest
+  // holding an ask renders no rail form for it. (Checked on the
+  // pure renderer: a done quest with a still-open ask objective
+  // is a model-level shape the served snapshot validator would
+  // reject upstream anyway.)
+  {
+    const doneAsk = objective(8, 1, 1);
+    doneAsk.title = "Colour picked in a done quest";
+    doneAsk.status = "waiting";
+    doneAsk.waiting_on = "owner";
+    doneAsk.ask = "Already decided, inside a done quest?";
+    doneAsk.asked_at = "2026-01-15T12:00:00-08:00";
+    doneAsk.done_check = null;
+    doneAsk.quest = `${LEADER}/G1/QDONE`;
+    const html = renderTackPage({
+      title: "Count agreement board", leader: LEADER, revision: 3,
+      goals: [{
+        id: `${LEADER}/G1`, title: "Fixture goal", state: "active",
+        objectives: [doneAsk],
+        quests: [{
+          id: `${LEADER}/G1/QDONE`, leader: LEADER, goal_id: `${LEADER}/G1`,
+          title: "Finished fixture quest", summary: "", state: "done",
+        }],
+      }],
+    });
+    assert.ok(html.includes("Needs you (0)"), "summary count excludes the done quest");
+    assert.ok(!html.includes("tack-answer-form"), "no answer form rendered for the done-quest ask");
+    console.log("tack rail: summary count agrees with rendered forms for a done-quest ask");
+  }
+
   for (const url of [`${tackUrl}/`, `${tackUrl}/tack`]) {
     const r = await getPage(url);
     console.log(`tack shell ${url}: status=${r.status} contract=${r.headers.get("x-tack-contract")}`);
@@ -431,6 +465,313 @@ test("live board: --tack shell contract, journal intact, unavailable route hidde
   assert.ok(js.text.includes("(min-width: 761px)"), "resize clears phone-open state");
   assert.ok(js.text.includes("button.disabled = true"), "successful answer submits once");
   console.log("tack shell: journal intact at /journal, /tack hidden without --tack, keyboard/resize menu contract in tack.js");
+});
+
+// NOT-1781 exit predicate, observed in a real browser (CDP):
+// resize and reopen the menu by keyboard, focus returns to the
+// trigger, neither width scrolls horizontally, and the journal
+// still opens. Also observed: an ambiguous answer failure (the
+// request dies with no response) never offers a blind retry that
+// could replay a committed write, while a definitive refusal
+// retries with the same idempotency key. Skips only when no
+// Chrome/Chromium binary exists; CI owns browser proof then.
+function findBrowserBinary() {
+  const candidates = [
+    process.env.QUEST_BOARD_TEST_BROWSER,
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/usr/bin/chromium", "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable",
+  ].filter(Boolean);
+  for (const c of candidates) if (existsSync(c)) return c;
+  return null;
+}
+
+class Cdp {
+  constructor(ws) {
+    this.ws = ws;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.handlers = new Map();
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(`${msg.error.message} (${JSON.stringify(msg.method || "")})`));
+        else resolve(msg.result);
+      } else if (msg.method && this.handlers.has(msg.method)) {
+        for (const fn of this.handlers.get(msg.method)) fn(msg.params);
+      }
+    });
+  }
+  on(method, fn) {
+    if (!this.handlers.has(method)) this.handlers.set(method, []);
+    this.handlers.get(method).push(fn);
+  }
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+}
+
+test("live board: --tack menu keyboard/focus/resize/overflow and answer no-replay (real browser)", { timeout: 90000 }, async (t) => {
+  const browser = findBrowserBinary();
+  if (!browser) {
+    t.skip("no Chrome/Chromium binary available; CI owns browser proof");
+    return;
+  }
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, tackState());
+  assert.equal(put.status, 200, put.text);
+
+  const debugPort = await freePort();
+  const profile = mkdtempSync(path.join(tmpdir(), "tack-browser-"));
+  const chrome = spawn(browser, [
+    "--headless=new", "--disable-gpu", "--no-sandbox",
+    `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
+    `--user-data-dir=${profile}`, "about:blank",
+  ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+  children.push(chrome);
+  let stderrTail = "";
+  chrome.stderr.on("data", (d) => { stderrTail = (stderrTail + d).slice(-2000); });
+
+  let cdp;
+  try {
+    // Wait for the DevTools HTTP endpoint, then attach to the page.
+    let target = null;
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline && !target) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+        if (res.ok) {
+          const list = await res.json();
+          target = list.find((x) => x.type === "page");
+        }
+      } catch { /* not up yet */ }
+      if (!target) await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.ok(target, `browser did not expose a page target; stderr: ${stderrTail}`);
+    const ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", reject, { once: true });
+    });
+    cdp = new Cdp(ws);
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+
+    const evaluate = async (expression) => {
+      const out = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      if (out.exceptionDetails) {
+        throw new Error(`evaluate failed: ${out.exceptionDetails.exception?.description || out.exceptionDetails.text}`);
+      }
+      return out.result.value;
+    };
+    const waitFor = async (expression, label, timeoutMs = 10000) => {
+      const end = Date.now() + timeoutMs;
+      let last;
+      while (Date.now() < end) {
+        last = await evaluate(expression);
+        if (last) return last;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      throw new Error(`timed out waiting for ${label}; last=${JSON.stringify(last)}`);
+    };
+    const key = async (k, code, vk) => {
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code, windowsVirtualKeyCode: vk });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code, windowsVirtualKeyCode: vk });
+    };
+    const setViewport = async (width, height) => {
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width, height, deviceScaleFactor: 1, mobile: width < 500,
+      });
+      await new Promise((r) => setTimeout(r, 400));
+    };
+    const shellState = () => evaluate(`(() => {
+      const shell = document.querySelector('.tack-shell');
+      const menu = document.getElementById('tack-menu');
+      const nav = document.getElementById('tack-nav');
+      return {
+        href: location.href,
+        navOpen: !!shell && shell.classList.contains('nav-open'),
+        expanded: menu && menu.getAttribute('aria-expanded'),
+        activeId: document.activeElement && document.activeElement.id,
+        activeTag: document.activeElement && document.activeElement.tagName,
+        menuDisplay: menu && getComputedStyle(menu).display,
+        navDisplay: nav && getComputedStyle(nav).display,
+        innerWidth: innerWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        bodyScrollWidth: document.body.scrollWidth,
+      };
+    })()`);
+    const assertNoHScroll = (s, label) => {
+      assert.ok(
+        s.docScrollWidth <= s.innerWidth && s.bodyScrollWidth <= s.innerWidth,
+        `${label}: no horizontal scrolling (innerWidth=${s.innerWidth} doc=${s.docScrollWidth} body=${s.bodyScrollWidth})`,
+      );
+    };
+
+    // --- Mobile 390x844: keyboard open, Escape focus return, reopen.
+    await setViewport(390, 844);
+    await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+    await waitFor(`!!document.querySelector('.tack-shell')`, "tack shell at mobile width");
+    let s = await shellState();
+    console.log(`tack browser mobile initial: ${JSON.stringify(s)}`);
+    assert.notEqual(s.menuDisplay, "none", "menu trigger visible on phone width");
+    assert.equal(s.expanded, "false");
+    assertNoHScroll(s, "mobile initial");
+
+    await evaluate(`document.getElementById('tack-menu').focus()`);
+    await key(" ", "Space", 32);
+    s = await waitFor(`document.querySelector('.tack-shell').classList.contains('nav-open') && document.getElementById('tack-menu').getAttribute('aria-expanded') === 'true'`, "menu opened by Space key");
+    s = await shellState();
+    console.log(`tack browser mobile after Space: (keyboard) ${JSON.stringify(s)}`);
+    assertNoHScroll(s, "mobile menu open");
+
+    await evaluate(`document.querySelector('#tack-nav a').focus()`);
+    await key("Escape", "Escape", 27);
+    await waitFor(`!document.querySelector('.tack-shell').classList.contains('nav-open') && document.activeElement.id === 'tack-menu'`, "Escape closes and returns focus to trigger");
+    s = await shellState();
+    console.log(`tack browser mobile after Escape: ${JSON.stringify(s)}`);
+    assert.equal(s.expanded, "false");
+
+    // Reopen by keyboard, then resize to desktop:
+    // the phone-open state clears and the nav shows in its column.
+    await key(" ", "Space", 32);
+    await waitFor(`document.querySelector('.tack-shell').classList.contains('nav-open')`, "menu reopened by Space key");
+    await setViewport(1440, 900);
+    s = await shellState();
+    console.log(`tack browser after resize to desktop: ${JSON.stringify(s)}`);
+    assert.equal(s.navOpen, false, "resize to desktop clears the phone-open state");
+    assert.equal(s.expanded, "false");
+    assert.notEqual(s.navDisplay, "none", "nav visible in desktop column");
+    assertNoHScroll(s, "desktop after resize");
+
+    // Back to mobile: resize alone does not reopen; keyboard does.
+    await setViewport(390, 844);
+    s = await shellState();
+    assert.equal(s.navOpen, false, "resize back to phone does not reopen the menu");
+    await evaluate(`document.getElementById('tack-menu').focus()`);
+    await key(" ", "Space", 32);
+    await waitFor(`document.querySelector('.tack-shell').classList.contains('nav-open')`, "menu reopened after resize round-trip");
+    s = await shellState();
+    assertNoHScroll(s, "mobile reopened after resize round-trip");
+    console.log(`tack browser mobile reopened: ${JSON.stringify(s)}`);
+
+    // --- Existing journal still opens from the same server.
+    await cdp.send("Page.navigate", { url: `${tackUrl}/journal` });
+    await waitFor(`!!document.querySelector('.board.journal')`, "journal page at /journal");
+    console.log("tack browser: journal opens at /journal in the real browser");
+
+    // --- Answer handling: ambiguous failure must not replay.
+    await setViewport(1440, 900);
+    await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+    await waitFor(`!!document.querySelector('.tack-answer-form') && document.readyState === 'complete'`, "answer form on tack page");
+    const answerPosts = [];
+    let answerMode = "continue";
+    await cdp.send("Fetch.enable", {
+      patterns: [{ urlPattern: "*actions/answer*", requestStage: "Request" }],
+    });
+    cdp.on("Fetch.requestPaused", async ({ requestId, request }) => {
+      console.log(`tack browser intercepted ${request.method} ${request.url} mode=${answerMode}`);
+      answerPosts.push(request.postData || "");
+      try {
+        if (answerMode === "fail") {
+          await cdp.send("Fetch.failRequest", { requestId, errorReason: "Failed" });
+        } else if (answerMode === "refuse") {
+          const body = Buffer.from(JSON.stringify({ ok: false, error: "refused by fixture" })).toString("base64");
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId, responseCode: 502,
+            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+            body,
+          });
+        } else {
+          await cdp.send("Fetch.continueRequest", { requestId });
+        }
+      } catch (err) {
+        console.log(`tack browser fetch interception error (${answerMode}): ${err.message}`);
+      }
+    });
+    const fillAndSubmit = async (answer) => {
+      await evaluate(`(() => {
+        const details = document.querySelector('.tack-details');
+        if (details && !details.open) document.querySelector('.tack-details summary').click();
+        const form = document.querySelector('.tack-answer-form');
+        const input = form.querySelector('input[name="answer"]');
+        input.value = ${JSON.stringify(answer)};
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        form.querySelector('button[type="submit"], button')?.click();
+      })()`);
+    };
+    const answerState = () => evaluate(`(() => {
+      const form = document.querySelector('.tack-answer-form');
+      const button = form && form.querySelector('button');
+      const status = form && form.querySelector('.tack-answer-status');
+      return {
+        status: status && status.textContent,
+        buttonText: button && button.textContent,
+        buttonDisabled: button && button.disabled,
+        buttonType: button && button.type,
+      };
+    })()`);
+
+    // Ambiguous: the POST dies with no response (it may have
+    // committed server-side). The form must not offer a retry that
+    // replays the same answer; recovery is a read-only reload.
+    answerMode = "fail";
+    await fillAndSubmit("Ambiguous fixture answer");
+    await waitFor(`document.querySelector('.tack-answer-status').textContent.includes("Couldn't confirm")`, "unconfirmed status after ambiguous failure");
+    let a = await answerState();
+    console.log(`tack browser ambiguous answer: ${JSON.stringify(a)} posts=${answerPosts.length}`);
+    assert.equal(answerPosts.length, 1, "exactly one answer POST was attempted");
+    assert.notEqual(a.buttonText, "Retry answer", "no blind retry offered after an ambiguous failure");
+    assert.equal(a.buttonType, "button", "submit control is replaced by a check-status action");
+    // Even a forced submit event now must not send a second POST.
+    answerMode = "continue";
+    await evaluate(`document.querySelector('.tack-answer-form').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }))`);
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(answerPosts.length, 1, "ambiguous failure never replays the answer");
+    console.log("tack browser: ambiguous answer held at one POST; recovery is reload/readback, not replay");
+
+    // Definitive refusal: the server answered ok:false, so retry is
+    // explicit — and it reuses the same idempotency key, so even a
+    // downstream replay is deduped. Editing the answer is a new intent.
+    await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+    await waitFor(`!!document.querySelector('.tack-answer-form') && document.readyState === 'complete'`, "answer form after reload");
+    // Navigation can reset Fetch interception; re-enable it.
+    await cdp.send("Fetch.enable", {
+      patterns: [{ urlPattern: "*actions/answer*", requestStage: "Request" }],
+    });
+    answerPosts.length = 0;
+    answerMode = "refuse";
+    await fillAndSubmit("Refused fixture answer");
+    try {
+      await waitFor(`document.querySelector('.tack-answer-status').textContent.includes("Failed")`, "failed status after definitive refusal");
+    } catch (err) {
+      console.log(`tack browser refusal debug: state=${JSON.stringify(await answerState())} posts=${answerPosts.length}`);
+      throw err;
+    }
+    a = await answerState();
+    console.log(`tack browser refused answer: ${JSON.stringify(a)}`);
+    assert.equal(a.buttonDisabled, false, "definitive refusal re-enables an explicit retry");
+    const firstKey = JSON.parse(answerPosts[0]).idempotency_key;
+    assert.ok(firstKey, "answer POST carries an idempotency_key");
+    answerMode = "continue";
+    await fillAndSubmit("Refused fixture answer");
+    await waitFor(`document.querySelector('.tack-answer-status').textContent === 'Sent'`, "retry sent");
+    a = await answerState();
+    console.log(`tack browser retried answer: ${JSON.stringify(a)} posts=${answerPosts.length}`);
+    assert.equal(answerPosts.length, 2);
+    assert.equal(JSON.parse(answerPosts[1]).idempotency_key, firstKey, "retry with unchanged text reuses the same idempotency key");
+    assert.equal(a.buttonDisabled, true, "a sent answer stays disabled and cannot replay");
+    await cdp.send("Fetch.disable");
+  } finally {
+    try { if (cdp) cdp.ws.close(); } catch { /* already gone */ }
+    chrome.kill("SIGTERM");
+  }
 });
 
 test("live board: --tack shell surfaces upstream failure as 502 and recovers", { timeout: 30000 }, async () => {
