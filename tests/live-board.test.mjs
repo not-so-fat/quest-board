@@ -11,6 +11,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import path from "node:path";
 // Namespace import, deliberately tolerant of a missing export:
@@ -410,7 +411,7 @@ test("live board: --tack shell contract, journal intact, unavailable route hidde
         }],
       }],
     });
-    assert.ok(html.includes("Needs you (0)"), "summary count excludes the done quest");
+    assert.ok(html.includes('Needs you <span class="tack-count-badge">0</span>'), "summary count badge excludes the done quest");
     assert.ok(!html.includes("tack-answer-form"), "no answer form rendered for the done-quest ask");
     console.log("tack rail: summary count agrees with rendered forms for a done-quest ask");
   }
@@ -433,19 +434,18 @@ test("live board: --tack shell contract, journal intact, unavailable route hidde
     assert.ok(r.text.includes('href="/journal"'), "available Journal link");
     assert.ok(!r.text.includes('href="/sessions"'), "unavailable route links stay hidden");
     assert.ok(!r.text.includes('href="/review"'), "unavailable route links stay hidden");
-    assert.ok(r.text.includes('data-route-slot="needs-you"'));
+    assert.ok(r.text.includes('data-route-slot="needs-you-strip"'), "needs-you strip present");
+    assert.ok(!r.text.includes('data-route-slot="needs-you"'), "duplicate collapsed rail needs-you panel removed");
     // Secondary choices closed until invoked; partial data explicit.
     assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "rail details start closed");
-    assert.ok(r.text.includes("Needs you (1)"));
+    assert.ok(r.text.includes('Needs you <span class="tack-count-badge">1</span>'), "strip count badge");
     assert.ok(r.text.includes("Partial data: 1 record could not be read"));
     assert.ok(r.text.includes("Pick the fixture colour"));
     assert.ok(!r.text.includes("Record version tack"), "evidence never on the Tack page either");
-    // Labelled stacked table.
-    assert.ok(r.text.includes('<th scope="col">Objective</th>'));
-    assert.ok(r.text.includes('data-label="Objective"'));
-    assert.ok(r.text.includes('data-label="State"'));
+    // No full Objectives table under the goals (mock slice).
+    assert.ok(!r.text.includes('<caption>Objectives</caption>'), "no Objectives table on the board");
     assert.ok(r.text.includes('data-state="needs-you"'), "badge for the ask");
-    assert.ok(r.text.includes('class="tack-answer-form"'));
+    assert.ok(r.text.includes('class="tack-answer-form"'), "answer form lives in the strip chip panel");
   }
 
   // Journal still opens: at /journal on the --tack server, and at
@@ -467,6 +467,10 @@ test("live board: --tack shell contract, journal intact, unavailable route hidde
   assert.equal(css.status, 200);
   assert.ok(css.text.includes(".tack-shell{"), "type scoped under .tack-shell");
   assert.ok(css.text.includes("font-family:Manrope"), "Manrope type");
+  assert.ok(css.text.includes("@font-face{font-family:Manrope") && css.text.includes("manrope-variable.ttf"), "Manrope @font-face serves the shipped font file");
+  const manrope = await getPage(`${tackUrl}/assets/manrope-variable.ttf`);
+  assert.equal(manrope.status, 200, "Manrope font file is served (no fallback typeface)");
+  assert.ok((manrope.headers.get("content-type") || "").includes("font/ttf"), "Manrope served as font/ttf");
   assert.ok(css.text.includes(":focus-visible"), "focus state");
   assert.ok(css.text.includes("@media (max-width:760px)"), "phone layout");
   assert.ok(css.text.includes("content:attr(data-label)"), "stacked table labels");
@@ -1177,7 +1181,8 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     assert.ok(r.text.includes("Mara shared objective"));
     assert.ok(!r.text.includes("Jin shared objective"), "single-leader view never leaks another scope");
     assert.ok(r.text.includes('href="/journal?leader=mara"'), "journal link preserves the leader filter");
-    assert.ok(r.text.includes('href="/tack?leader=all"'), "return to All leaders link present");
+    assert.ok(r.text.includes('<option value="all">All leaders</option>'), "All leaders picker offers return to All");
+    assert.ok(!r.text.includes("tack-leader-links"), "no leader chip row under the title");
     const journal = await getPage(`${base}/journal?leader=mara`);
     assert.equal(journal.status, 200);
     assert.ok(journal.text.includes("Mara shared objective"), "journal serves the scoped leader");
@@ -1200,8 +1205,7 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     assert.ok(r.text.includes("view=grid") && r.text.includes("sort=state"), "extra filters present on filtered board");
     assert.ok(/href="\/tack\?[^"]*leader=mara[^"]*view=grid[^"]*sort=state/.test(r.text), "Board link preserves leader + filters");
     assert.ok(/href="\/journal\?[^"]*leader=mara[^"]*view=grid[^"]*sort=state/.test(r.text), "Journal link preserves leader + filters");
-    assert.ok(/href="\/tack\?[^"]*leader=all[^"]*view=grid[^"]*sort=state/.test(r.text), "return-to-All link preserves filters");
-    assert.ok(/href="\/tack\?[^"]*leader=jin[^"]*view=grid[^"]*sort=state/.test(r.text), "leader link preserves filters");
+    assert.ok(r.text.includes('<option value="all">All leaders</option>') && r.text.includes(`<option value="${JIN}">${JIN}</option>`), "leader picker offers every scope; tack.js carries view+sort filters on selection");
     const filteredJournal = await getPage(`${base}/journal?leader=mara&view=grid&sort=state`);
     assert.equal(filteredJournal.status, 200);
     assert.ok(/tack-journal-back"[^>]*href="\/tack\?[^"]*leader=mara[^"]*view=grid[^"]*sort=state/.test(filteredJournal.text)
@@ -1254,12 +1258,18 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     assert.equal(r.status, 200);
     assert.ok(/data-leader="jin"[^>]*data-unavailable="true"/.test(r.text));
     assert.ok(!r.text.includes("Mara shared objective"), "unavailable scope never falls back to another leader's data");
+    // The unread leader's goals are unknown, not empty: the
+    // unavailable notice stands alone, never beside a fabricated
+    // "No goals yet" for a scope that could not be read.
+    console.log(`scope unavailable-jin-only observed: unavailable=${/data-unavailable="true"/.test(r.text)} noGoalsYet=${r.text.includes("No goals yet")}`);
+    assert.ok(!r.text.includes("No goals yet"), "unavailable leader is never also reported as having no goals");
 
     // An unconfigured leader name is likewise an unavailable
     // section, fetched with no other grant's token.
     r = await getPage(`${base}/tack?leader=nobody`);
     assert.equal(r.status, 200);
     assert.ok(/data-leader="nobody"[^>]*data-unavailable="true"/.test(r.text), "unconfigured leader is unavailable, not leaked");
+    assert.ok(!r.text.includes("No goals yet"), "unconfigured/unavailable leader is never also reported as having no goals");
     assert.ok(!r.text.includes("Mara shared objective") && !r.text.includes("Jin shared objective"));
 
     // Restore the grant and refresh: jin reads again.
@@ -1382,6 +1392,671 @@ test("live board: CLI configured grants (--leader repeated + --leader-token) rea
   assert.ok(r.text.includes("Mara shared objective") && r.text.includes("Jin shared objective"));
   child.kill("SIGTERM");
 });
+
+
+// NOT-1783: tack.board.v1 — goals and running work first on Board.
+// Board order is Needs-you strip -> goal cards (quest progress and
+// state pips) -> Misc below the goals, with Running, Stuck and
+// upcoming Routines in the rail. Filtering two leaders to one makes
+// counts, rail, links and empty states follow the selection; a
+// running objective whose run signal goes away (waiting_on run, no
+// live signal) moves once, Running -> Stuck, after refresh. Quest
+// links open the quest in the Journal with its parent goal focused,
+// and new work starts with an explicit goal choice (Misc retained).
+function boardFirstObjective(leader, n, overrides = {}) {
+  return {
+    ...objective(n, 1, 1),
+    id: `${leader}/O${n}`, leader,
+    owner: `leader:${leader}`,
+    session: "claude:session-shared-1", raised_in: "claude:session-shared-1",
+    goal_id: `${leader}/G1`, quest: `${leader}/G1/Q1`,
+    ask: null, asked_at: null, done_check: null,
+    ...overrides,
+  };
+}
+
+function boardFirstQuest(leader, qn, title) {
+  return {
+    id: `${leader}/G1/Q${qn}`, leader, goal_id: `${leader}/G1`, title,
+    summary: `${title} summary`, state: "active",
+    done_when: `${title} is done and verified`, by: null, done: null, version: 1,
+    status: "active", group: "in-flight",
+    waiting_on: "none", ask: null, latest_answer: null,
+    next: "Next fixture step", updated: "2026-01-14",
+    check_by: "2026-01-20", evidence: [],
+  };
+}
+
+function boardFirstState({ maraRunningSignal = "running", jinRoutine = false } = {}) {
+  const maraRunning = boardFirstObjective(LEADER, 1, {
+    title: "Running fixture objective", status: "active",
+    waiting_on: "run", signal_state: maraRunningSignal,
+  });
+  const maraAsk = boardFirstObjective(LEADER, 2, {
+    title: "Ask fixture objective", status: "waiting",
+    waiting_on: "owner", signal_state: "unknown",
+    ask: "Mara board ask?", asked_at: "2026-01-15T12:00:00-08:00",
+  });
+  const maraDone = boardFirstObjective(LEADER, 3, {
+    title: "Done fixture objective", status: "done",
+    waiting_on: "none", signal_state: "unknown", done_check: "fixture record",
+  });
+  const maraStuck = boardFirstObjective(LEADER, 4, {
+    title: "Stuck fixture objective", status: "active",
+    waiting_on: "run", signal_state: "unknown", quest: `${LEADER}/G1/Q2`,
+  });
+  const maraMisc = boardFirstObjective(LEADER, 9, {
+    title: "Misc fixture objective", status: "active",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: null, quest: "misc",
+  });
+  const jinPlanned = boardFirstObjective(JIN, 1, {
+    title: "Jin planned objective", status: "active",
+    waiting_on: "none", signal_state: "unknown",
+  });
+  const boardFor = (leader, goalTitle, quests, objectives) => ({
+    schema: "quest-board-snapshot/1",
+    generated_at: "2026-01-15T12:00:00Z",
+    title: `${leader} board-first board`,
+    leader,
+    goals: [{
+      id: `${leader}/G1`, title: goalTitle, state: "active",
+      why: "Board-first fixture", done_when: "Board-first fixture done",
+      objectives, quests, done: [],
+    }],
+  });
+  const maraBoard = boardFor(LEADER, "Mara board goal", [
+    boardFirstQuest(LEADER, 1, "Mara running quest"),
+    boardFirstQuest(LEADER, 2, "Mara stuck quest"),
+  ], [maraRunning, maraAsk, maraDone, maraStuck]);
+  maraBoard.goals.push({
+    id: "none", title: "No goal", unlinked: true,
+    quests: [], objectives: [maraMisc], done: [],
+  });
+  const jinBoard = boardFor(JIN, "Jin board goal", [
+    boardFirstQuest(JIN, 1, "Jin planned quest"),
+  ], [jinPlanned]);
+  return {
+    tokens: [TOKEN, JIN_TOKEN],
+    boards: { [LEADER]: maraBoard, [JIN]: jinBoard },
+    routines: [{
+      id: "morning-check", leader: LEADER, title: "Morning fixture check",
+      label: null, schedule: "daily 06:00", timezone: "America/Los_Angeles",
+      instructions: "Run the morning fixture check.",
+      enabled: true, hosted_scheduler: false,
+      goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q1`, no_goal_reason: null,
+      action_class: "internal", done_tier: "verified",
+      done_check: "the check run is verified by a stored result",
+      owner: `leader:${LEADER}`, created_at: "2026-01-15T05:00:00-08:00",
+      last_fired_at: null, last_objective_id: null, version: 1,
+      extra: { enabled_at: "2026-01-15T05:00:00-08:00" },
+    }, ...(jinRoutine ? [{
+      id: "jin-check", leader: JIN, title: "Jin fixture check",
+      label: null, schedule: "daily 07:00", timezone: "America/Los_Angeles",
+      instructions: "Run the jin fixture check.",
+      enabled: true, hosted_scheduler: false,
+      goal_id: `${JIN}/G1`, quest: `${JIN}/G1/Q1`, no_goal_reason: null,
+      action_class: "internal", done_tier: "verified",
+      done_check: "the check run is verified by a stored result",
+      owner: `leader:${JIN}`, created_at: "2026-01-15T05:00:00-08:00",
+      last_fired_at: null, last_objective_id: null, version: 1,
+      extra: { enabled_at: "2026-01-15T05:00:00-08:00" },
+    }] : [])],
+  };
+}
+
+test("live board: tack.board.v1 goals and running work first; filter counts/rail/empty state follow; running turns stuck once", { timeout: 90000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
+    host: "127.0.0.1", port,
+  });
+  const sectionOf = (html, slot) => {
+    const m = html.match(new RegExp(`<section[^>]*data-route-slot="${slot}"[^>]*>([\\s\\S]*?)</section>`));
+    assert.ok(m, `rail/section ${slot} present`);
+    return m[1];
+  };
+  const countOf = (haystack, needle) => haystack.split(needle).length - 1;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${port}`;
+
+    let put = await httpJson("PUT", `${fakeUrl}/__fake/state`, boardFirstState());
+    assert.equal(put.status, 200, put.text);
+
+    // --- All leaders: strip -> goals -> Misc; rail Running/Stuck/Routines.
+    let r = await getPage(`${base}/tack?leader=all`);
+    console.log(`board-first all: status=${r.status} boardHeader=${r.headers.get("x-tack-board")} runningSeen=${r.text.includes("Running fixture objective")}`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-board"), "tack.board.v1", "board contract header");
+    assert.ok(r.text.includes('<meta name="tack-board" content="tack.board.v1">'), "board contract meta");
+    assert.ok(r.text.includes('data-tack-board="tack.board.v1"'), "board contract on shell");
+    if (boardServer.TACK_BOARD_CONTRACT !== undefined) {
+      assert.equal(boardServer.TACK_BOARD_CONTRACT, "tack.board.v1");
+    }
+    // Order: Needs-you strip before goal cards, Misc below the goals.
+    const stripAt = r.text.indexOf("tack-needs-strip");
+    const goalsAt = r.text.indexOf("tack-goals");
+    const miscLen = r.text.indexOf('data-route-slot="misc"');
+    assert.ok(stripAt > -1 && goalsAt > -1 && miscLen > -1, "strip, goals and Misc sections present");
+    assert.ok(stripAt < goalsAt, "Needs-you strip sits above the goal cards");
+    assert.ok(goalsAt < miscLen, "Misc sits below the goal cards");
+    const strip = sectionOf(r.text, "needs-you-strip");
+    assert.ok(strip.includes('Needs you <span class="tack-count-badge">1</span>'), "strip count badge follows the all-leaders selection");
+    assert.ok(strip.includes("Ask fixture objective") && strip.includes("Mara board ask?"), "strip chip names the ask");
+    assert.ok(strip.includes("tack-leader-badge") && strip.includes(">mara<"), "strip chip carries a leader badge");
+    assert.ok(strip.includes("tack-need-chip"), "strip renders chips, not bullet links");
+    assert.ok(/goal=mara%2FG1/.test(strip) && /quest=mara%3A%3Amara%2FG1%2FQ1/.test(strip), "strip link opens the quest with its parent goal");
+    // Goal cards carry quest progress and state pips.
+    const maraCard = r.text.match(/<section class="tack-card tack-goal-card" data-leader="mara" data-goal="mara\/G1"[\s\S]*?<\/section>/);
+    assert.ok(maraCard, "mara goal card present");
+    assert.ok(maraCard[0].includes("1 of 3 done"), "Q1 progress counts done of total objectives");
+    assert.ok(maraCard[0].includes("1 of 4 objectives done"), "goal header counts objectives done across its quests");
+    assert.ok(maraCard[0].includes("1 waiting on you") && maraCard[0].includes("1 running") && maraCard[0].includes("1 stuck"), "goal header state pills");
+    assert.ok(maraCard[0].includes('data-leader-chip="mara"'), "goal card carries a leader chip");
+    assert.ok(!maraCard[0].includes("Revision"), "goal card carries no revision badge");
+    assert.ok(maraCard[0].includes("Done when Mara running quest is done and verified"), "quest row shows its done-when line");
+    assert.ok(maraCard[0].includes("tack-quest-state"), "quest row carries a right-aligned state badge");
+    assert.ok(maraCard[0].includes("tack-pip"), "quest state pips present");
+    assert.ok(maraCard[0].includes('data-state="running"'), "running pip for the live objective");
+    assert.ok(maraCard[0].includes('data-state="needs-you"'), "needs-you pip for the ask");
+    assert.ok(/href="\/journal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ1[^"]*goal=mara%2FG1/.test(maraCard[0])
+      || /href="\/journal\?[^"]*goal=mara%2FG1[^"]*quest=mara%3A%3Amara%2FG1%2FQ1/.test(maraCard[0]),
+    "goal-card quest link opens the Journal quest with parent goal focused");
+    const misc = sectionOf(r.text, "misc");
+    assert.ok(misc.includes("Misc fixture objective"), "Misc below goals lists the goal-less objective");
+    // Rail: Running, Stuck, upcoming Routines.
+    const runningRail = sectionOf(r.text, "running");
+    assert.ok(runningRail.includes('Running now <span class="tack-count-badge">1</span>'), "running-now count badge in rail follows selection");
+    assert.equal(countOf(runningRail, "Running fixture objective"), 1, "running objective listed once in Running");
+    const stuckRail = sectionOf(r.text, "stuck");
+    assert.ok(stuckRail.includes('Stuck <span class="tack-count-badge">1</span>'), "stuck count badge in rail");
+    assert.equal(countOf(stuckRail, "Stuck fixture objective"), 1, "stuck objective listed once in Stuck");
+    assert.ok(!stuckRail.includes("Running fixture objective"), "live objective is not stuck yet");
+    const routinesRail = sectionOf(r.text, "routines");
+    assert.ok(routinesRail.includes("Morning fixture check"), "upcoming routine in rail");
+    assert.ok(routinesRail.includes("daily 06:00"), "routine schedule shown");
+    assert.ok(!r.text.includes("<caption>Objectives</caption>"), "no Objectives table under the goals");
+    assert.ok(!r.text.includes('data-route-slot="needs-you"'), "no duplicate rail needs-you panel");
+    const headerEnd = r.text.indexOf("</header>");
+    assert.ok(r.text.indexOf("tack-new-task-btn") > -1 && r.text.indexOf("tack-new-task-btn") < headerEnd, "New task is a header button next to the title");
+    assert.ok(r.text.includes("2 goals · 1 running"), "header summary under the title follows the all-leaders selection");
+    // New work is goal-first and keeps an explicit Misc choice.
+    assert.ok(r.text.includes("tack-new-task-form"), "new-task form present");
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "secondary choices (new task, needs-you) stay closed until invoked");
+    assert.ok(r.text.includes('value="mara::mara/G1"'), "goal choice offers the scoped goal");
+    assert.ok(r.text.includes('value="misc"'), "explicit Misc choice retained");
+    assert.ok(/<option[^>]*value="misc"[^>]*>Misc/.test(r.text), "Misc option is labelled Misc");
+    // Goal-first on All leaders: the Goal choice renders before any
+    // Leader selector (the scoped goal value already identifies
+    // its leader, so a leading/disagreeing selector is wrong).
+    const formAt = r.text.indexOf("tack-new-task-form");
+    const formHtml = r.text.slice(formAt, r.text.indexOf("</form>", formAt));
+    assert.ok(formAt > -1 && formHtml.includes('name="goal"'), "new-task form has a goal choice");
+    const leaderAfterGoal = formHtml.indexOf('name="leader"') === -1
+      || formHtml.indexOf('name="goal"') < formHtml.indexOf('name="leader"');
+    assert.ok(leaderAfterGoal, "new-task form starts with the goal choice, not the leader selector");
+    console.log("board-first new-task observed: Goal renders before Leader; scoped goal carries its leader");
+    // The action proxy carries the goal-first choice to the owner API
+    // surface (the fixture action command echoes its envelope).
+    const createdGoal = await httpJson("POST", `${base}/actions/create`, {
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: "", place: "goal",
+      title: "New fixture task", idempotency_key: "board-first-new-1",
+    });
+    assert.equal(createdGoal.status, 200, createdGoal.text);
+    assert.equal(createdGoal.body.echo.payload.goal_id, `${LEADER}/G1`);
+    assert.equal(createdGoal.body.echo.payload.place, "goal");
+    const createdMisc = await httpJson("POST", `${base}/actions/create`, {
+      leader: LEADER, goal_id: "", quest: "misc", place: "misc",
+      title: "New misc fixture task", idempotency_key: "board-first-new-2",
+    });
+    assert.equal(createdMisc.status, 200, createdMisc.text);
+    assert.equal(createdMisc.body.echo.payload.place, "misc", "explicit Misc is retained in the write");
+    assert.equal(createdMisc.body.echo.payload.quest, "misc");
+    // Client contract: goal-first validation, goal-focused opens,
+    // and the Journal understands the goal focus param.
+    const js = await getPage(`${base}/assets/tack.js`);
+    assert.equal(js.status, 200);
+    assert.ok(js.text.includes("tack-new-task-form"), "tack.js handles the new-task form");
+    assert.ok(js.text.includes("/actions/create"), "new task posts through the action proxy");
+    assert.ok(js.text.includes("Choose a goal"), "new task requires a goal choice first");
+    assert.ok(js.text.includes("tack-goal-focused"), "opening a quest focuses its parent goal card");
+    const boardJs = await getPage(`${base}/assets/board.js`);
+    assert.ok(boardJs.text.includes("get('goal')") || boardJs.text.includes('get("goal")'), "journal reads the goal focus param");
+    // Repair: the Journal back-link must preserve the leader in
+    // ?goal= (scoped leader::goal), or two leaders sharing a bare
+    // goal ID focus the first leader's goal card on return.
+    assert.ok(boardJs.text.includes("leader+'::'+q.goal"), "journal back-link scopes ?goal= by leader");
+    console.log("board-first journal observed: back-link writes scoped ?goal=<leader>::<goal>");
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.ok(css.text.includes(".tack-needs-strip{"), "needs strip styled");
+    assert.ok(css.text.includes(".tack-pip"), "state pips styled");
+    assert.ok(css.text.includes(".tack-progress"), "quest progress styled");
+    assert.ok(css.text.includes(".tack-goal-focused"), "focused goal styled");
+    assert.ok(css.text.includes(".tack-count-badge"), "count badges styled");
+    assert.ok(css.text.includes(".tack-state-pill"), "goal state pills styled");
+    assert.ok(css.text.includes(".tack-leader-chip"), "leader chips styled");
+    assert.ok(css.text.includes(".tack-quest-row"), "quest rows styled");
+    assert.ok(css.text.includes("@font-face{font-family:Manrope"), "shipped Manrope @font-face styled in");
+    console.log("board-first all observed: strip(1) -> goals(progress+pips) -> Misc; rail Running(1) Stuck(1) Routines(1); goal-first create + explicit Misc echo");
+
+    // --- Filter two leaders to one (jin): counts, rail, links and
+    // empty states follow the selection; no mara data leaks.
+    r = await getPage(`${base}/tack?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Jin planned objective"), "jin objective present when filtered to jin");
+    assert.ok(!r.text.includes("Mara board goal") && !r.text.includes("Running fixture objective"), "filtered board never leaks mara data");
+    const jinStrip = sectionOf(r.text, "needs-you-strip");
+    assert.ok(jinStrip.includes('Needs you <span class="tack-count-badge">0</span>'), "jin strip count badge follows selection");
+    assert.ok(jinStrip.includes("Nothing needs you"), "jin strip empty state follows selection");
+    assert.ok(sectionOf(r.text, "running").includes('Running now <span class="tack-count-badge">0</span>'), "jin running count badge follows selection");
+    assert.ok(sectionOf(r.text, "running").includes("Nothing running"), "jin running empty state");
+    assert.ok(sectionOf(r.text, "stuck").includes('Stuck <span class="tack-count-badge">0</span>'), "jin stuck count badge follows selection");
+    assert.ok(sectionOf(r.text, "stuck").includes("Nothing is stuck"), "jin stuck empty state");
+    assert.ok(sectionOf(r.text, "routines").includes("No upcoming routines"), "jin routines empty state follows selection");
+    assert.ok(sectionOf(r.text, "misc").includes("No miscellaneous tasks"), "jin Misc empty state follows selection");
+    assert.ok(!sectionOf(r.text, "routines").includes("Morning fixture check"), "mara routine never appears in jin scope");
+    assert.ok(r.text.includes('<option value="all">All leaders</option>'), "return to All via the leader picker");
+    assert.ok(r.text.includes("1 goal · 0 running"), "header summary follows the jin selection");
+    console.log("board-first jin-only observed: strip(0) empty, Running(0)/Stuck(0)/Routines empty, no mara leak");
+
+    // --- Filter to mara: counts follow back up.
+    r = await getPage(`${base}/tack?leader=mara`);
+    assert.equal(r.status, 200);
+    assert.ok(sectionOf(r.text, "needs-you-strip").includes('Needs you <span class="tack-count-badge">1</span>'), "mara strip count badge follows selection");
+    assert.ok(sectionOf(r.text, "running").includes('Running now <span class="tack-count-badge">1</span>'), "mara running count badge follows selection");
+    assert.ok(!r.text.includes("Jin planned objective"), "mara scope never leaks jin data");
+    console.log("board-first mara-only observed: strip(1), Running(1), no jin leak");
+
+    // --- A running objective turning stuck moves once after refresh:
+    // same objective, run signal gone (waiting_on run, signal
+    // unknown). It leaves Running and appears exactly once in Stuck.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, boardFirstState({ maraRunningSignal: "unknown" }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tack?leader=all`);
+    assert.equal(r.status, 200);
+    const runningAfter = sectionOf(r.text, "running");
+    const stuckAfter = sectionOf(r.text, "stuck");
+    console.log(`board-first after stuck turn: runningNow=${runningAfter.includes("Running now")} stuckBadge=${stuckAfter.includes('tack-count-badge">2')}`);
+    assert.ok(runningAfter.includes('Running now <span class="tack-count-badge">0</span>'), "turned-stuck objective leaves Running now");
+    assert.ok(!runningAfter.includes("Running fixture objective"), "not listed in Running any more");
+    assert.ok(stuckAfter.includes('Stuck <span class="tack-count-badge">2</span>'), "both stuck objectives counted in Stuck");
+    assert.equal(countOf(stuckAfter, "Running fixture objective"), 1, "moved objective appears exactly once in Stuck");
+    assert.equal(countOf(stuckAfter, "Stuck fixture objective"), 1, "original stuck objective still listed once");
+    console.log("board-first stuck move observed: Running(1)->(0), Stuck(1)->(2), moved objective listed once");
+
+    // --- Unavailable routines degrade explicitly (partial data),
+    // never as fabricated upcoming work, and recover on refresh.
+    const scripted = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+      method: "GET", path: `/v1/leaders/${LEADER}/routines`,
+      respond: { status: 503, body: { code: "store_unavailable", message: "down", field: null } },
+    });
+    assert.equal(scripted.status, 200, scripted.text);
+    r = await getPage(`${base}/tack?leader=mara`);
+    assert.equal(r.status, 200, "board still renders when routines read fails");
+    const routinesDown = sectionOf(r.text, "routines");
+    console.log(`board-first routines-down: section=${routinesDown.slice(0, 160)}`);
+    assert.ok(routinesDown.includes("Routines unavailable"), "routines failure is explicit, not an empty-state fabrication");
+    assert.ok(!routinesDown.includes("Morning fixture check"), "no stale routine shown while unavailable");
+    r = await getPage(`${base}/tack?leader=mara`);
+    assert.equal(r.status, 200);
+    assert.ok(sectionOf(r.text, "routines").includes("Morning fixture check"), "routines recover on refresh");
+    console.log("board-first routines-unavailable observed: explicit unavailable with board intact, recovery on next refresh");
+
+    // --- Partial routines: one leader failing must not hide the
+    // other leader's successfully read routines. (The fake's
+    // script matching is by route template, so the failing
+    // leader is mara — fetched first in an All-leaders load —
+    // and the healthy reader is jin, with its own routine.)
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, boardFirstState({ maraRunningSignal: "unknown", jinRoutine: true }));
+    assert.equal(put.status, 200, put.text);
+    const maraDown = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+      method: "GET", path: `/v1/leaders/${LEADER}/routines`,
+      respond: { status: 503, body: { code: "store_unavailable", message: "down", field: null } },
+    });
+    assert.equal(maraDown.status, 200, maraDown.text);
+    r = await getPage(`${base}/tack?leader=all`);
+    assert.equal(r.status, 200, "board still renders when one leader's routines fail");
+    const partialRoutines = sectionOf(r.text, "routines");
+    console.log(`board-first routines-partial: section=${partialRoutines.slice(0, 220)}`);
+    assert.ok(partialRoutines.includes("Jin fixture check"), "healthy leader's routines stay visible when another leader fails");
+    assert.ok(partialRoutines.includes('Routines <span class="tack-count-badge">1</span>'), "routines heading count badge matches the visible successful routines");
+    assert.ok(partialRoutines.includes("Routines unavailable"), "the failing leader's routines are explicit partial data, with retry");
+    assert.ok(!partialRoutines.includes("Morning fixture check"), "failing leader's routines are not fabricated");
+    assert.ok(!partialRoutines.includes("No upcoming routines"), "partial failure is not dressed as a successful empty read");
+    console.log("board-first routines-partial observed: jin routine visible + mara unavailable explicit, count Routines (1)");
+
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// Repair: a 200 routines response without an array or an items
+// array is a malformed read — unavailable with retry on the real
+// Board page, never a fabricated "No upcoming routines" success;
+// and a routine belonging to another leader returned by the
+// mara-scoped endpoint must never render (or count) on the
+// mara-only Board. The fake's script validator refuses to queue
+// such bodies (it validates against the wire schema), so this
+// drives the real board server over loopback against a stub quest
+// service that also serves valid board documents. The HTTP
+// assertions below run first and deliberately do not depend on
+// any helper export: against the pre-fix server they fail on the
+// rendered page (malformed read shown as a successful empty
+// "No upcoming routines", or the leaked jin routine visible with
+// Routines (2)), which is the behaviour this repair changes.
+test("live board: malformed routines response is unavailable, valid shapes still read", { timeout: 30000 }, async () => {
+  const stubBoard = (leader) => ({
+    schema: "quest-board-snapshot/1",
+    generated_at: "2026-01-15T12:00:00Z",
+    revision: 7,
+    title: `${leader} stub board`,
+    leader,
+    goals: [{
+      id: `${leader}/G1`, title: `${leader} stub goal`, state: "active",
+      why: "Stub fixture", done_when: "Stub fixture done",
+      objectives: [], quests: [], done: [],
+    }],
+  });
+  // Mutable per-leader routines bodies, swapped between phases.
+  let maraRoutinesBody = { unexpected: true };
+  const port = await freePort();
+  const stub = createHttpServer((req, res) => {
+    const parts = String(req.url || "").split(/[/?]/).filter(Boolean);
+    const leader = parts[2] || "";
+    const kind = parts[3] || "";
+    res.setHeader("Content-Type", "application/json");
+    if (kind === "board" && (leader === "mara" || leader === "jin")) {
+      res.end(JSON.stringify(stubBoard(leader)));
+    } else if (kind === "routines" && leader === "mara") {
+      res.end(JSON.stringify(maraRoutinesBody));
+    } else if (kind === "routines" && leader === "jin") {
+      res.end(JSON.stringify([{ id: "jin-r", leader: "jin", title: "Jin stub routine", schedule: "daily 07:00" }]));
+    } else if (kind === "routines" && leader === "xena") {
+      res.end(JSON.stringify({ leader: "xena", revision: 1, items: [{ id: "xena-r", title: "Xena stub routine", schedule: "daily 08:00" }] }));
+    } else { res.statusCode = 404; res.end(JSON.stringify({})); }
+  });
+  const boardPort = await freePort();
+  const srv = typeof createBoardServer === "function"
+    ? createBoardServer({
+      questUrl: `http://127.0.0.1:${port}`,
+      leader: "mara",
+      leaders: [
+        { leader: "mara", token: "stub-token" },
+        { leader: "jin", token: "stub-token-jin" },
+      ],
+      tack: true,
+      host: "127.0.0.1", port: boardPort,
+    })
+    : null;
+  try {
+    await new Promise((resolve) => stub.listen(port, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${port}`;
+    assert.ok(srv, "createBoardServer exported by board-server.mjs");
+    await new Promise((resolve) => srv.listen(boardPort, "127.0.0.1", resolve));
+    const boardBase = `http://127.0.0.1:${boardPort}`;
+    const routinesSection = (html) => {
+      const m = html.match(/<section[^>]*data-route-slot="routines"[^>]*>([\s\S]*?)<\/section>/);
+      assert.ok(m, `rail section routines present on Board page`);
+      return m[1];
+    };
+
+    // --- Phase 1 (behavioural): malformed 200 routines body on the
+    // real Board page. Pre-fix this rendered Routines (0) with
+    // "No upcoming routines" and no error — a fabricated success.
+    let r = await getPage(`${boardBase}/tack?leader=mara`);
+    console.log(`routines-malformed page: status=${r.status} hasUnavailable=${r.text.includes("Routines unavailable")} hasEmptyState=${r.text.includes("No upcoming routines")}`);
+    assert.equal(r.status, 200, "board still renders when routines response is malformed");
+    const malformedSection = routinesSection(r.text);
+    console.log(`routines-malformed observed section: ${malformedSection.slice(0, 200)}`);
+    assert.ok(
+      malformedSection.includes("Routines unavailable"),
+      "malformed routines response is explicit unavailable on the Board, not a successful empty read (section was: "
+        + malformedSection.slice(0, 200) + ")",
+    );
+    assert.match(malformedSection, /malformed/, "unavailable note names the malformed response");
+    assert.ok(!malformedSection.includes("No upcoming routines"), "malformed read is not dressed as a successful empty read");
+    assert.ok(malformedSection.includes('Routines <span class="tack-count-badge">0</span>'), "malformed read contributes no routines");
+
+    // --- Phase 2 (behavioural): the mara-scoped endpoint returns a
+    // jin routine alongside a mara one. The jin routine must be
+    // rejected entirely — no title, no leader, no count.
+    maraRoutinesBody = [
+      { id: "jin-secret-check", leader: "jin", title: "Jin leaked routine", schedule: "daily 09:00" },
+      { id: "mara-check", leader: "mara", title: "Mara own routine", schedule: "daily 06:00" },
+    ];
+    r = await getPage(`${boardBase}/tack?leader=mara`);
+    assert.equal(r.status, 200);
+    const scopedSection = routinesSection(r.text);
+    console.log(`routines-cross-leader observed section: ${scopedSection.slice(0, 240)}`);
+    assert.ok(scopedSection.includes("Mara own routine"), "mara's own routine still renders");
+    assert.ok(!scopedSection.includes("Jin leaked routine"), "jin routine returned by mara-scoped endpoint never renders on mara-only Board");
+    assert.ok(!scopedSection.includes("jin-secret-check"), "rejected routine id never renders");
+    assert.ok(scopedSection.includes('Routines <span class="tack-count-badge">1</span>'), "rejected cross-leader routine does not inflate the routines count");
+    assert.ok(!scopedSection.includes("Routines unavailable"), "clean scoped read is not marked unavailable");
+
+    // --- Phase 3: direct helper checks for the valid wire shapes,
+    // after the behavioural HTTP proof above.
+    const malformed = await boardServer.fetchQuestRoutines(base, { leader: "mara", token: "stub-token" }, 5);
+    console.log(`routines-malformed helper observed: items=${JSON.stringify(malformed.items.map((i) => i.id))} error=${malformed.error}`);
+    assert.equal(malformed.error, null, "now-valid mara routines body reads cleanly");
+    assert.deepEqual(malformed.items.map((i) => i.id), ["mara-check"], "cross-leader jin routine rejected by the scoped read");
+    const arrayShape = await boardServer.fetchQuestRoutines(base, { leader: "jin", token: "stub-token" }, 5);
+    assert.equal(arrayShape.error, null, "bare-array routines response still reads");
+    assert.equal(arrayShape.items.length, 1, "bare-array routine kept");
+    assert.equal(arrayShape.items[0].title, "Jin stub routine");
+    const itemsShape = await boardServer.fetchQuestRoutines(base, { leader: "xena", token: "stub-token" }, 5);
+    assert.equal(itemsShape.error, null, "{items:[...]} routines response still reads");
+    assert.equal(itemsShape.items.length, 1, "{items} routine kept");
+    assert.equal(itemsShape.items[0].title, "Xena stub routine");
+    console.log("routines-shapes observed: malformed -> unavailable on page; cross-leader rejected (Routines (1)); array and {items} -> clean reads");
+
+    // --- Phase 4 (behavioural): the Routines page reader applies
+    // the same scope rule as the Board rail — a jin record inside
+    // the mara-scoped {items:[...]} response never renders there
+    // either, while mara's own routine still does.
+    maraRoutinesBody = { items: [
+      { id: "jin-secret-check", leader: "jin", title: "Jin leaked routine", schedule: "daily 09:00", enabled: true },
+      { id: "mara-check", leader: "mara", title: "Mara own routine", schedule: "daily 06:00", enabled: true },
+    ] };
+    r = await getPage(`${boardBase}/routines?leader=mara`);
+    assert.equal(r.status, 200);
+    console.log(`routines-cross-leader-page observed: maraOwn=${r.text.includes("Mara own routine")} jinLeaked=${r.text.includes("Jin leaked routine")}`);
+    assert.ok(r.text.includes("Mara own routine"), "mara's own routine still renders on the Routines page");
+    assert.ok(!r.text.includes("Jin leaked routine"), "jin routine returned by mara-scoped endpoint never renders on the mara Routines page");
+    assert.ok(!r.text.includes("jin-secret-check"), "rejected routine id never renders on the Routines page");
+
+    // --- Phase 5 (envelope scope): the installed routines API
+    // returns {leader, items, revision}. If the mara-scoped
+    // endpoint answers with a jin envelope whose items omit any
+    // per-record leader/owner, the whole response is another
+    // leader's scope: neither reader may assign those items to
+    // mara (Board count/rail or Routines page). Both degrade to
+    // explicit unavailable, then recover on a valid envelope.
+    maraRoutinesBody = { leader: "jin", revision: 1, items: [
+      { id: "jin-r", title: "Jin envelope routine", schedule: "daily 07:00", enabled: true },
+    ] };
+    r = await getPage(`${boardBase}/tack?leader=mara`);
+    assert.equal(r.status, 200);
+    const envelopeSection = routinesSection(r.text);
+    console.log(`routines-envelope observed section: ${envelopeSection.slice(0, 240)}`);
+    assert.ok(envelopeSection.includes("Routines unavailable"), "jin envelope on mara-scoped read is explicit unavailable on the Board");
+    assert.ok(!envelopeSection.includes("Jin envelope routine"), "jin envelope routine never renders as mara's on the Board");
+    assert.ok(!envelopeSection.includes("jin-r"), "jin envelope routine id never renders on the Board");
+    assert.ok(envelopeSection.includes('Routines <span class="tack-count-badge">0</span>'), "jin envelope routines do not inflate mara's count");
+    const envelopeHelper = await boardServer.fetchQuestRoutines(base, { leader: "mara", token: "stub-token" }, 5);
+    console.log(`routines-envelope helper observed: items=${JSON.stringify(envelopeHelper.items.map((i) => i.id))} error=${envelopeHelper.error}`);
+    assert.ok(envelopeHelper.error, "fetchQuestRoutines surfaces the envelope leader mismatch as an error");
+    assert.match(envelopeHelper.error, /leader/, "envelope mismatch error names the leader scope problem");
+    assert.deepEqual(envelopeHelper.items, [], "envelope mismatch accepts no items");
+    r = await getPage(`${boardBase}/routines?leader=mara`);
+    assert.equal(r.status, 200);
+    console.log(`routines-envelope-page observed: jinEnvelope=${r.text.includes("Jin envelope routine")} unavailable=${r.text.includes("Unavailable")}`);
+    assert.ok(!r.text.includes("Jin envelope routine"), "jin envelope routine never renders on the mara Routines page");
+    assert.ok(!r.text.includes("jin-r"), "jin envelope routine id never renders on the Routines page");
+    assert.ok(r.text.includes("Unavailable"), "Routines page shows the envelope mismatch as unavailable, not another scope's data");
+    // Recovery: a matching envelope reads cleanly again.
+    maraRoutinesBody = { leader: "mara", revision: 2, items: [
+      { id: "mara-check", title: "Mara own routine", schedule: "daily 06:00", enabled: true },
+    ] };
+    r = await getPage(`${boardBase}/tack?leader=mara`);
+    assert.ok(routinesSection(r.text).includes("Mara own routine"), "matching envelope recovers on the Board after refresh");
+    r = await getPage(`${boardBase}/routines?leader=mara`);
+    assert.ok(r.text.includes("Mara own routine"), "matching envelope recovers on the Routines page after refresh");
+  } finally {
+    if (srv) await new Promise((resolve) => srv.close(resolve));
+    await new Promise((resolve) => stub.close(resolve));
+  }
+});
+
+
+
+// Repair: new task on a live Board must create through the
+// installed owner API without an --action-cmd. The action command
+// is optional when the quest service is configured: a board
+// started with questUrl and NO actionCmd shows the goal-first
+// form and a goal/Misc create lands upstream (read back via the
+// owner's objectives list), a refused goal is definitive with
+// nothing persisted, an unauthorized leader is refused, and a
+// duplicate submission under one idempotency key creates once.
+test("live board: new task creates through the owner API without an action command", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara"] };
+  const state = { ...boardFirstState(), tokens: [MARA_RW, JIN_TOKEN] };
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    // Deliberately no actionCmd: optional on a live board.
+    host: "127.0.0.1", port,
+  });
+  const base2 = `http://127.0.0.1:${port}`;
+  const postCreate = async (body, headers = {}) => {
+    const res = await fetch(`${base2}/actions/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  const listUpstream = async () => {
+    const r = await httpJson("GET", `${fakeUrl}/v1/leaders/${LEADER}/objectives`, undefined, SECRET);
+    assert.equal(r.status, 200, r.text);
+    return r.body.items || [];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const page = await getPage(`${base2}/tack?leader=mara`);
+    assert.equal(page.status, 200);
+    assert.ok(page.text.includes("tack-new-task-form"), "live board without actionCmd shows the new-task form");
+    // Goal-first create through the owner API.
+    const created = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: "", place: "goal",
+      title: "Live created goal task", idempotency_key: "live-create-goal-1",
+    }, { "Idempotency-Key": "live-create-goal-1" });
+    console.log(`live-create goal observed: status=${created.status} ok=${created.body?.ok} objective=${created.body?.objective?.id} title=${created.body?.objective?.title}`);
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.body.ok, true, created.text);
+    assert.equal(created.body.objective.title, "Live created goal task");
+    assert.equal(created.body.objective.goal_id, `${LEADER}/G1`, "created objective carries the chosen goal");
+    assert.equal(created.body.objective.quest, "misc", "goal-first create without a quest lands under the goal (quest misc)");
+    // Duplicate submission under the same key replays, creates once.
+    const dupe = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: "", place: "goal",
+      title: "Live created goal task", idempotency_key: "live-create-goal-1",
+    }, { "Idempotency-Key": "live-create-goal-1" });
+    assert.equal(dupe.body.ok, true, dupe.text);
+    assert.equal(dupe.body.objective.id, created.body.objective.id, "duplicate create replays the same objective");
+    let upstream = await listUpstream();
+    assert.equal(upstream.filter((o) => o.title === "Live created goal task").length, 1, "exactly one created goal task upstream after duplicate submission");
+    // Explicit Misc create retains Misc placement.
+    const misc = await postCreate({
+      leader: LEADER, goal_id: "", quest: "misc", place: "misc",
+      title: "Live created misc task", idempotency_key: "live-create-misc-1",
+    }, { "Idempotency-Key": "live-create-misc-1" });
+    console.log(`live-create misc observed: status=${misc.status} ok=${misc.body?.ok} quest=${misc.body?.objective?.quest} goal=${misc.body?.objective?.goal_id}`);
+    assert.equal(misc.status, 201, misc.text);
+    assert.equal(misc.body.ok, true, misc.text);
+    assert.equal(misc.body.objective.quest, "misc", "explicit Misc placement retained upstream");
+    assert.ok(!misc.body.objective.goal_id, "Misc create carries no goal");
+    upstream = await listUpstream();
+    assert.equal(upstream.filter((o) => o.title === "Live created misc task").length, 1, "misc task read back upstream");
+    // Refused upstream: definitive refusal, nothing persisted,
+    // then a valid create still works (recovery without replaying
+    // writes). The fake's create handler is intentionally
+    // permissive, so script the owner's 422 refusal on this route
+    // (consumed once) — the board must map it definitive with the
+    // service's code/field, exactly like a serve-mode refusal.
+    const scripted = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+      method: "POST", path: `/v1/leaders/${LEADER}/objectives`,
+      respond: { status: 422, body: { code: "invalid_quest", message: "quest does not name a quest of this leader", field: "quest" } },
+    });
+    assert.equal(scripted.status, 200, scripted.text);
+    const refused = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q404`, place: "goal",
+      title: "Doomed live task", idempotency_key: "live-create-doomed-1",
+    }, { "Idempotency-Key": "live-create-doomed-1" });
+    console.log(`live-create refused observed: status=${refused.status} definitive=${refused.body?.definitive} code=${refused.body?.code} error=${refused.body?.error}`);
+    assert.equal(refused.body.ok, false, refused.text);
+    assert.equal(refused.body.definitive, true, "upstream refusal is definitive: explicit retry is safe");
+    assert.equal(refused.body.code, "invalid_quest", "upstream refusal code is preserved");
+    upstream = await listUpstream();
+    assert.ok(!upstream.some((o) => o.title === "Doomed live task"), "refused create persisted nothing");
+    const foreign = await postCreate({
+      leader: "nobody", goal_id: "", quest: "misc", place: "misc",
+      title: "Foreign live task", idempotency_key: "live-create-foreign-1",
+    }, { "Idempotency-Key": "live-create-foreign-1" });
+    assert.equal(foreign.body.ok, false, foreign.text);
+    assert.equal(foreign.body.definitive, true, "unauthorized leader is definitively refused");
+    upstream = await listUpstream();
+    assert.ok(!upstream.some((o) => o.title === "Foreign live task"), "foreign create stored nothing in mara scope");
+    // Board placement after refresh (not only persistence): the
+    // fake serves a stored board snapshot, so refresh it with the
+    // snapshot the record builder produces for the created records
+    // (goal task nested under its goal_id, misc task unlinked) and
+    // reload the Board. The goal-first task must render under its
+    // chosen goal's card, never in Misc; explicit Misc stays Misc.
+    const refreshedState = structuredClone(state);
+    refreshedState.boards[LEADER].goals[0].objectives.push(created.body.objective);
+    refreshedState.boards[LEADER].goals.find((g) => g.id === "none").objectives.push(misc.body.objective);
+    refreshedState.objectives = [created.body.objective, misc.body.objective];
+    const reput = await httpJson("PUT", `${fakeUrl}/__fake/state`, refreshedState);
+    assert.equal(reput.status, 200, reput.text);
+    const refreshed = await getPage(`${base2}/tack?leader=${LEADER}`);
+    assert.equal(refreshed.status, 200, refreshed.text.slice(0, 200));
+    const goalStart = refreshed.text.indexOf(`data-goal="${LEADER}/G1"`);
+    const miscStart = refreshed.text.indexOf('class="tack-card tack-misc"');
+    assert.ok(goalStart > -1 && miscStart > goalStart, "goal card precedes the Misc section on the refreshed Board");
+    const goalSection = refreshed.text.slice(goalStart, miscStart);
+    const miscSection = refreshed.text.slice(miscStart, refreshed.text.indexOf("</section>", miscStart));
+    console.log(`live-create placement observed: goalTaskInGoal=${goalSection.includes("Live created goal task")} goalTaskInMisc=${miscSection.includes("Live created goal task")} miscTaskInMisc=${miscSection.includes("Live created misc task")}`);
+    assert.ok(goalSection.includes("Live created goal task"), "task created for a goal renders under that goal after refresh");
+    assert.ok(!miscSection.includes("Live created goal task"), "task created for a goal does not render in Misc after refresh");
+    assert.ok(miscSection.includes("Live created misc task"), "explicit Misc task retains Misc placement after refresh");
+    console.log("live-create observed: goal+Misc created upstream without actionCmd, duplicate replays once, refusal definitive with no persistence");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
 
 // NOT-1787: tack.routine.v1 — preview and manage installed routines
 // through the live Node board. Preview writes nothing (no routines
@@ -1826,4 +2501,3 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
     await new Promise((resolve) => srv.close(resolve));
   }
 });
-

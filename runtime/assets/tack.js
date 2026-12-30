@@ -112,12 +112,34 @@
     document.querySelectorAll(selector).forEach(function (el) {
       el.classList.add('tack-selected');
       el.setAttribute('aria-current', 'true');
+      // tack.board.v1: opening a quest focuses its parent goal —
+      // the goal card holding the selected quest is marked
+      // tack-goal-focused so the quest reads in goal context.
+      var card = el.closest ? el.closest('[data-goal-key]') : null;
+      if (card && card.classList.contains('tack-goal-card')) {
+        document.querySelectorAll('.tack-goal-focused').forEach(function (c) { c.classList.remove('tack-goal-focused'); });
+        card.classList.add('tack-goal-focused');
+      }
     });
     syncScopeLinks();
+  }
+  // Returning from the Journal with ?goal=<leader>::<goalId> (the
+  // Board back-link keeps the focused goal in step) focuses that
+  // goal card even before any #quest selection applies.
+  function applyGoalFocus() {
+    var goal = null;
+    try { goal = new URLSearchParams(location.search).get('goal'); } catch (e) { return; }
+    if (!goal) return;
+    var card = document.querySelector('[data-goal-key="' + goal.replace(/(["\\])/g, '\\$1') + '"]');
+    if (!card) card = document.querySelector('[data-goal="' + goal.replace(/(["\\])/g, '\\$1') + '"]');
+    if (!card) return;
+    document.querySelectorAll('.tack-goal-focused').forEach(function (c) { c.classList.remove('tack-goal-focused'); });
+    card.classList.add('tack-goal-focused');
   }
   if (document.querySelector('[data-quest-key]')) {
     window.addEventListener('hashchange', applyHashSelection);
     applyHashSelection();
+    applyGoalFocus();
     document.querySelectorAll('[data-quest-key]').forEach(function (el) {
       el.addEventListener('click', function () {
         var key = el.getAttribute('data-quest-key');
@@ -126,6 +148,7 @@
       });
     });
   }
+  applyGoalFocus();
   function newIdempotencyKey() {
     if (window.crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
     return 'answer-' + Date.now() + '-' + Math.random().toString(16).slice(2);
@@ -200,6 +223,98 @@
           status.textContent = "Couldn't confirm whether that answer was sent — check status before answering again";
         }
         if (input) input.disabled = true;
+        if (button) {
+          button.disabled = false;
+          button.type = 'button';
+          button.textContent = 'Check status';
+          button.addEventListener('click', function () { location.reload(); });
+        }
+      }
+    });
+  });
+  // tack.board.v1 new work is goal-first: the form cannot send
+  // until a goal is chosen (Misc is an explicit choice, retained
+  // as place:"misc" with quest:"misc"), then posts through the
+  // same action proxy as answers with the same outcome rules —
+  // a confirmed create stays disabled, a definitive refusal
+  // retries explicitly under the same idempotency key, and an
+  // ambiguous failure never replays the create.
+  document.querySelectorAll('.tack-new-task-form').forEach(function (form) {
+    var pending = null; // { intent, key } for the in-flight/retried create
+    // Goal-first: a scoped goal value (<leader>::<goal>) already
+    // identifies its leader, so keep the trailing Leader selector
+    // (only needed to place an explicit Misc task) in step with
+    // the chosen goal — it can never disagree with it.
+    var goalSelect0 = form.querySelector('select[name="goal"]');
+    var leaderField0 = form.querySelector('[name="leader"]');
+    if (goalSelect0 && leaderField0) {
+      goalSelect0.addEventListener('change', function () {
+        var v = goalSelect0.value, sep = v.indexOf('::');
+        if (sep > 0) leaderField0.value = v.slice(0, sep);
+      });
+    }
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (form.dataset.tackUnconfirmed === 'true') return;
+      var goalSelect = form.querySelector('select[name="goal"]');
+      var leaderField = form.querySelector('[name="leader"]');
+      var titleInput = form.querySelector('input[name="title"]');
+      var button = form.querySelector('button[type="submit"]');
+      var status = form.querySelector('.tack-new-task-status');
+      var goalValue = goalSelect ? goalSelect.value : '';
+      var title = titleInput ? titleInput.value.trim() : '';
+      if (!goalValue) {
+        if (status) status.textContent = 'Choose a goal — or Misc — first';
+        if (goalSelect) goalSelect.focus();
+        return;
+      }
+      if (!title) { if (status) status.textContent = 'Write a task title first'; return; }
+      var leader = leaderField ? leaderField.value : '';
+      var goalId = '';
+      var place = 'goal';
+      var quest = '';
+      if (goalValue === 'misc') {
+        place = 'misc';
+        quest = 'misc';
+      } else {
+        var sep = goalValue.indexOf('::');
+        if (sep > 0) { leader = goalValue.slice(0, sep); goalId = goalValue.slice(sep + 2); }
+        else goalId = goalValue;
+      }
+      var intent = leader + '|' + place + '|' + goalId + '|' + title;
+      if (!pending || pending.intent !== intent) {
+        pending = { intent: intent, key: newIdempotencyKey() };
+      }
+      if (button) button.disabled = true;
+      if (status) status.textContent = 'Creating…';
+      fetch('/actions/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key },
+        body: JSON.stringify({
+          leader: leader, goal_id: goalId, quest: quest, place: place,
+          title: title, idempotency_key: pending.key,
+        }),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok !== false) {
+            if (status) status.textContent = 'Created';
+            if (button) button.textContent = 'Created';
+          } else if (!data || typeof data !== 'object' || data.definitive !== true) {
+            unconfirmed();
+          } else {
+            if (status) status.textContent = 'Failed — not created. Retry when ready';
+            if (button) { button.disabled = false; button.textContent = 'Retry task'; }
+          }
+          return null;
+        }, function () { unconfirmed(); });
+      }).catch(function () { unconfirmed(); });
+      function unconfirmed() {
+        form.dataset.tackUnconfirmed = 'true';
+        if (status) {
+          status.textContent = "Couldn't confirm whether that task was created — check status before creating it again";
+        }
+        if (titleInput) titleInput.disabled = true;
+        if (goalSelect) goalSelect.disabled = true;
         if (button) {
           button.disabled = false;
           button.type = 'button';
