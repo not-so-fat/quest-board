@@ -241,6 +241,18 @@
   // ambiguous failure never replays the create.
   document.querySelectorAll('.tack-new-task-form').forEach(function (form) {
     var pending = null; // { intent, key } for the in-flight/retried create
+    // Goal-first: a scoped goal value (<leader>::<goal>) already
+    // identifies its leader, so keep the trailing Leader selector
+    // (only needed to place an explicit Misc task) in step with
+    // the chosen goal — it can never disagree with it.
+    var goalSelect0 = form.querySelector('select[name="goal"]');
+    var leaderField0 = form.querySelector('[name="leader"]');
+    if (goalSelect0 && leaderField0) {
+      goalSelect0.addEventListener('change', function () {
+        var v = goalSelect0.value, sep = v.indexOf('::');
+        if (sep > 0) leaderField0.value = v.slice(0, sep);
+      });
+    }
     form.addEventListener('submit', function (e) {
       e.preventDefault();
       if (form.dataset.tackUnconfirmed === 'true') return;

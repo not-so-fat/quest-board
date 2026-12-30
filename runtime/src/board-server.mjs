@@ -206,6 +206,43 @@ export function sanitizeRoutines(items, leader = '') {
   return out;
 }
 
+// One scoped routines read for one grant (tack.board.v1):
+// GET /v1/leaders/<leader>/routines with that grant's own token.
+// Best-effort by design: every failure — transport, non-200, or
+// a 200 whose body is neither an array nor an {items:[...]} —
+// degrades to an explicit error, never a fabricated empty list.
+// Nothing is cached across requests.
+export async function fetchQuestRoutines(questUrl, grant, questTimeout = 5) {
+  if (!questUrl || !grant?.leader) return { items: [], error: null };
+  const leaderSlug = encodeURIComponent(grant.leader)
+    .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const url = `${String(questUrl).replace(/\/+$/, '')}/v1/leaders/${leaderSlug}/routines`;
+  const headers = { Accept: 'application/json' };
+  if (grant.token) headers.Authorization = `Bearer ${grant.token}`;
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(questTimeout * 1000),
+    });
+    if (resp.status !== 200) {
+      return { items: [], error: `quest service routines request failed with HTTP ${resp.status}` };
+    }
+    const data = await resp.json();
+    // A 200 without an array (or {items:[...]}) is a malformed
+    // read, not a successful empty one: surface it as
+    // unavailable with retry instead of "No upcoming routines".
+    const items = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : null);
+    if (items === null) {
+      return { items: [], error: 'quest service routines response was malformed (expected an array or an items array)' };
+    }
+    return { items: sanitizeRoutines(items, grant.leader), error: null };
+  } catch (err) {
+    return { items: [], error: String(err?.message ?? err) };
+  }
+}
+
 function boardCounts(model) {
   const quests = [...(model.quests || []).filter((q) => !q.done), model.misc].filter(Boolean);
   let running = 0;
@@ -466,9 +503,16 @@ function railBoardHtml({ running = [], stuck = [], routines = [], routinesError 
   const routineList = routines.map((r) => (
     `<li><strong>${esc(r.title)}</strong> — ${esc(r.schedule || 'schedule unknown')}${r.timezone ? ` (${esc(r.timezone)})` : ''}${r.leader ? ` · ${esc(r.leader)}` : ''}</li>`
   )).join('');
-  const routinesBody = routinesError
+  // Partial data stays explicit without hiding healthy reads: a
+  // failed leader's routines are unavailable (with retry), but
+  // routines read successfully for another leader stay visible
+  // and counted — the heading count is the visible list's length.
+  const routinesErrorHtml = routinesError
     ? `<p class="tack-unavailable" role="status">Routines unavailable — upcoming routines could not be read: ${esc(routinesError)}. <a href="${esc(routinesRetryHref)}">Retry — refresh</a></p>`
-    : (routineList ? `<ul>${routineList}</ul>` : '<p>No upcoming routines.</p>');
+    : '';
+  const routinesBody = (routineList || routinesErrorHtml)
+    ? (routineList ? `<ul>${routineList}</ul>` : '') + routinesErrorHtml
+    : '<p>No upcoming routines.</p>';
   return `<section class="tack-card" data-route-slot="running"><h2>Running (${running.length})</h2>`
     + (runningList ? `<ul>${runningList}</ul>` : '<p>Nothing running right now.</p>')
     + '</section>'
@@ -493,13 +537,19 @@ function newTaskHtml(leaderEntries) {
       goalOptions.push(`<option value="${esc(scopedKey(e.leader, id))}">${esc(g[0])}${available.length > 1 ? ` (${esc(e.leader)})` : ''}</option>`);
     }
   }
+  // Goal-first even on All leaders: the form starts with the Goal
+  // choice, never a Leader selector. A scoped goal value
+  // (<leader>::<goal>) already identifies its leader — tack.js
+  // derives the leader from it (and keeps the trailing Leader
+  // selector, only needed to place an explicit Misc task, in
+  // step) — so the selector can never disagree with the goal.
   const leaderSelect = available.length > 1
-    ? `<label>Leader <select name="leader" aria-label="Leader">${available.map((e) => `<option value="${esc(e.leader)}">${esc(e.leader)}</option>`).join('')}</select></label>`
+    ? `<label>Leader (for Misc) <select name="leader" aria-label="Leader">${available.map((e) => `<option value="${esc(e.leader)}">${esc(e.leader)}</option>`).join('')}</select></label>`
     : `<input type="hidden" name="leader" value="${esc(available[0].leader)}">`;
   return `<details class="tack-card tack-details" data-route-slot="new-task"><summary>New task</summary>`
     + '<form class="tack-new-task-form">'
-    + leaderSelect
     + `<label>Goal <select name="goal" aria-label="Goal" required><option value="" selected>Choose a goal…</option>${goalOptions.join('')}<option value="misc">Misc (no goal)</option></select></label>`
+    + leaderSelect
     + '<label>Title <input name="title" aria-label="Task title" placeholder="Task title" autocomplete="off" required></label>'
     + '<button type="submit">New task</button><span class="tack-new-task-status" role="status"></span></form></details>';
 }
@@ -908,34 +958,12 @@ export function createBoardServer({
   }
 
   // Upcoming routines (tack.board.v1): one scoped server-side read
-  // per in-scope grant with that grant's own token
-  // (GET /v1/leaders/<leader>/routines). Best-effort by design: a
-  // failure degrades only the rail's Routines section to an
-  // explicit unavailable note — the board itself stays readable,
-  // and a refresh retries. Nothing is cached across requests.
+  // per in-scope grant with that grant's own token (see
+  // fetchQuestRoutines). A failure degrades only the rail's
+  // Routines section to an explicit unavailable note — the board
+  // itself stays readable, and a refresh retries.
   async function fetchRoutinesFor(grant) {
-    if (!questUrl || !grant?.leader) return { items: [], error: null };
-    const leaderSlug = encodeURIComponent(grant.leader)
-      .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
-    const url = `${String(questUrl).replace(/\/+$/, '')}/v1/leaders/${leaderSlug}/routines`;
-    const headers = { Accept: 'application/json' };
-    if (grant.token) headers.Authorization = `Bearer ${grant.token}`;
-    try {
-      const resp = await fetch(url, {
-        method: 'GET',
-        headers,
-        redirect: 'error',
-        signal: AbortSignal.timeout(questTimeout * 1000),
-      });
-      if (resp.status !== 200) {
-        return { items: [], error: `quest service routines request failed with HTTP ${resp.status}` };
-      }
-      const data = await resp.json();
-      const items = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
-      return { items: sanitizeRoutines(items, grant.leader), error: null };
-    } catch (err) {
-      return { items: [], error: String(err?.message ?? err) };
-    }
+    return fetchQuestRoutines(questUrl, grant, questTimeout);
   }
 
   async function loadSnapshot() {

@@ -11,6 +11,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import path from "node:path";
 // Namespace import, deliberately tolerant of a missing export:
@@ -1416,7 +1417,7 @@ function boardFirstQuest(leader, qn, title) {
   };
 }
 
-function boardFirstState({ maraRunningSignal = "running" } = {}) {
+function boardFirstState({ maraRunningSignal = "running", jinRoutine = false } = {}) {
   const maraRunning = boardFirstObjective(LEADER, 1, {
     title: "Running fixture objective", status: "active",
     waiting_on: "run", signal_state: maraRunningSignal,
@@ -1479,7 +1480,18 @@ function boardFirstState({ maraRunningSignal = "running" } = {}) {
       owner: `leader:${LEADER}`, created_at: "2026-01-15T05:00:00-08:00",
       last_fired_at: null, last_objective_id: null, version: 1,
       extra: { enabled_at: "2026-01-15T05:00:00-08:00" },
-    }],
+    }, ...(jinRoutine ? [{
+      id: "jin-check", leader: JIN, title: "Jin fixture check",
+      label: null, schedule: "daily 07:00", timezone: "America/Los_Angeles",
+      instructions: "Run the jin fixture check.",
+      enabled: true, hosted_scheduler: false,
+      goal_id: `${JIN}/G1`, quest: `${JIN}/G1/Q1`, no_goal_reason: null,
+      action_class: "internal", done_tier: "verified",
+      done_check: "the check run is verified by a stored result",
+      owner: `leader:${JIN}`, created_at: "2026-01-15T05:00:00-08:00",
+      last_fired_at: null, last_objective_id: null, version: 1,
+      extra: { enabled_at: "2026-01-15T05:00:00-08:00" },
+    }] : [])],
   };
 }
 
@@ -1560,6 +1572,16 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.ok(r.text.includes('value="mara::mara/G1"'), "goal choice offers the scoped goal");
     assert.ok(r.text.includes('value="misc"'), "explicit Misc choice retained");
     assert.ok(/<option[^>]*value="misc"[^>]*>Misc/.test(r.text), "Misc option is labelled Misc");
+    // Goal-first on All leaders: the Goal choice renders before any
+    // Leader selector (the scoped goal value already identifies
+    // its leader, so a leading/disagreeing selector is wrong).
+    const formAt = r.text.indexOf("tack-new-task-form");
+    const formHtml = r.text.slice(formAt, r.text.indexOf("</form>", formAt));
+    assert.ok(formAt > -1 && formHtml.includes('name="goal"'), "new-task form has a goal choice");
+    const leaderAfterGoal = formHtml.indexOf('name="leader"') === -1
+      || formHtml.indexOf('name="goal"') < formHtml.indexOf('name="leader"');
+    assert.ok(leaderAfterGoal, "new-task form starts with the goal choice, not the leader selector");
+    console.log("board-first new-task observed: Goal renders before Leader; scoped goal carries its leader");
     // The action proxy carries the goal-first choice to the owner API
     // surface (the fixture action command echoes its envelope).
     const createdGoal = await httpJson("POST", `${base}/actions/create`, {
@@ -1586,6 +1608,11 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.ok(js.text.includes("tack-goal-focused"), "opening a quest focuses its parent goal card");
     const boardJs = await getPage(`${base}/assets/board.js`);
     assert.ok(boardJs.text.includes("get('goal')") || boardJs.text.includes('get("goal")'), "journal reads the goal focus param");
+    // Repair: the Journal back-link must preserve the leader in
+    // ?goal= (scoped leader::goal), or two leaders sharing a bare
+    // goal ID focus the first leader's goal card on return.
+    assert.ok(boardJs.text.includes("leader+'::'+q.goal"), "journal back-link scopes ?goal= by leader");
+    console.log("board-first journal observed: back-link writes scoped ?goal=<leader>::<goal>");
     const css = await getPage(`${base}/assets/tack.css`);
     assert.ok(css.text.includes(".tack-needs-strip{"), "needs strip styled");
     assert.ok(css.text.includes(".tack-pip"), "state pips styled");
@@ -1654,8 +1681,71 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.equal(r.status, 200);
     assert.ok(sectionOf(r.text, "routines").includes("Morning fixture check"), "routines recover on refresh");
     console.log("board-first routines-unavailable observed: explicit unavailable with board intact, recovery on next refresh");
+
+    // --- Partial routines: one leader failing must not hide the
+    // other leader's successfully read routines. (The fake's
+    // script matching is by route template, so the failing
+    // leader is mara — fetched first in an All-leaders load —
+    // and the healthy reader is jin, with its own routine.)
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, boardFirstState({ maraRunningSignal: "unknown", jinRoutine: true }));
+    assert.equal(put.status, 200, put.text);
+    const maraDown = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+      method: "GET", path: `/v1/leaders/${LEADER}/routines`,
+      respond: { status: 503, body: { code: "store_unavailable", message: "down", field: null } },
+    });
+    assert.equal(maraDown.status, 200, maraDown.text);
+    r = await getPage(`${base}/tack?leader=all`);
+    assert.equal(r.status, 200, "board still renders when one leader's routines fail");
+    const partialRoutines = sectionOf(r.text, "routines");
+    console.log(`board-first routines-partial: section=${partialRoutines.slice(0, 220)}`);
+    assert.ok(partialRoutines.includes("Jin fixture check"), "healthy leader's routines stay visible when another leader fails");
+    assert.ok(partialRoutines.includes("Routines (1)"), "routines heading count matches the visible successful routines");
+    assert.ok(partialRoutines.includes("Routines unavailable"), "the failing leader's routines are explicit partial data, with retry");
+    assert.ok(!partialRoutines.includes("Morning fixture check"), "failing leader's routines are not fabricated");
+    assert.ok(!partialRoutines.includes("No upcoming routines"), "partial failure is not dressed as a successful empty read");
+    console.log("board-first routines-partial observed: jin routine visible + mara unavailable explicit, count Routines (1)");
+
   } finally {
     await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// Repair: a 200 routines response without an array or an items
+// array is a malformed read — unavailable with retry, never a
+// fabricated "No upcoming routines" success. The fake's script
+// validator refuses to queue such a body (it validates against
+// the wire schema), so this drives the same scoped read against
+// a loopback stub quest service; valid array and {items} shapes
+// must still read cleanly.
+test("live board: malformed routines response is unavailable, valid shapes still read", { timeout: 30000 }, async () => {
+  assert.equal(typeof boardServer.fetchQuestRoutines, "function", "fetchQuestRoutines exported by board-server.mjs");
+  const port = await freePort();
+  const stub = createHttpServer((req, res) => {
+    const leader = String(req.url || "").split("/")[3] || "";
+    res.setHeader("Content-Type", "application/json");
+    if (leader === "mara") res.end(JSON.stringify({ unexpected: true }));
+    else if (leader === "jin") res.end(JSON.stringify([{ id: "jin-r", title: "Jin stub routine", schedule: "daily 07:00" }]));
+    else if (leader === "xena") res.end(JSON.stringify({ leader: "xena", revision: 1, items: [{ id: "xena-r", title: "Xena stub routine", schedule: "daily 08:00" }] }));
+    else { res.statusCode = 404; res.end(JSON.stringify({})); }
+  });
+  try {
+    await new Promise((resolve) => stub.listen(port, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${port}`;
+    const malformed = await boardServer.fetchQuestRoutines(base, { leader: "mara", token: "stub-token" }, 5);
+    console.log(`routines-malformed observed: items=${malformed.items.length} error=${malformed.error}`);
+    assert.deepEqual(malformed.items, [], "malformed response yields no routines");
+    assert.match(String(malformed.error), /malformed/, "malformed response is an explicit error, not a successful empty read");
+    const arrayShape = await boardServer.fetchQuestRoutines(base, { leader: "jin", token: "stub-token" }, 5);
+    assert.equal(arrayShape.error, null, "bare-array routines response still reads");
+    assert.equal(arrayShape.items.length, 1, "bare-array routine kept");
+    assert.equal(arrayShape.items[0].title, "Jin stub routine");
+    const itemsShape = await boardServer.fetchQuestRoutines(base, { leader: "xena", token: "stub-token" }, 5);
+    assert.equal(itemsShape.error, null, "{items:[...]} routines response still reads");
+    assert.equal(itemsShape.items.length, 1, "{items} routine kept");
+    assert.equal(itemsShape.items[0].title, "Xena stub routine");
+    console.log("routines-shapes observed: malformed -> unavailable error; array and {items} -> clean reads");
+  } finally {
+    await new Promise((resolve) => stub.close(resolve));
   }
 });
 

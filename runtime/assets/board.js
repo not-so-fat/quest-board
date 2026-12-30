@@ -109,7 +109,12 @@ function syncJournalBackLink(q){
   url.hash='quest='+encodeURIComponent(key)
   // tack.board.v1: the parent goal rides the back-link too, so
   // returning to the Board restores the same goal-focused context.
-  if(q.goal)url.searchParams.set('goal',q.goal);else url.searchParams.delete('goal')
+  // On an All-leaders board the goal is scoped by leader
+  // (leader::goal): two leaders can share a bare goal ID, and a
+  // bare ?goal= would focus the first matching goal card instead
+  // of this quest's parent goal.
+  const goalKey=leader&&leader!=='all'?leader+'::'+q.goal:String(q.goal)
+  if(q.goal)url.searchParams.set('goal',goalKey);else url.searchParams.delete('goal')
   journalBackLink.href=url.toString()
  }catch{}
 }
