@@ -948,7 +948,18 @@ test('14 NOT-1774 live parent lead owns new leftovers for same/different/absent 
       if (variant.name === 'different recorder') body.scratch_flagged = ['tmp/not1774-scratch.txt'];
       const rec = await recordAs(variant.oid, variant.run, body);
       assert.equal(rec.status, 200, `${variant.name}: ${JSON.stringify(rec.body)}`);
-      assert.equal(rec.body.status, 'done', `${variant.name}: summary-only mentions close the parent (no structured queue)`);
+      // The dated summary explicitly reports the three queued Dealer
+      // passes ("Queued Dealer passes: ... (Dealer <UUID>)") with no
+      // structured dealer_queue mapping: that reported queue keeps
+      // the parent open with all three IDs outstanding — it is not a
+      // mere prose mention of unrelated UUIDs (contrast test 16).
+      assert.equal(rec.body.status, 'waiting', `${variant.name}: summary-only reported queue keeps the parent open`);
+      assert.equal(rec.body.waiting_on, 'other', `${variant.name}: waiting on queue reconciliation`);
+      assert.deepEqual(rec.body.dealer_outstanding, QUEUE_UUIDS, `${variant.name}: all three queued UUIDs outstanding`);
+      const recordedParent = h.repo.getObjective(variant.oid);
+      assert.deepEqual(recordedParent.extra.dealer_queue.queued, QUEUE_UUIDS, `${variant.name}: queued IDs persisted`);
+      assert.deepEqual(recordedParent.extra.dealer_queue.outstanding, QUEUE_UUIDS, `${variant.name}: outstanding IDs persisted`);
+      assert.match(recordedParent.extra.dealer_queue.reason, /dealer_queue_unmapped/, `${variant.name}: reconciliation reason persisted`);
       const kids = h.children(variant.oid).filter((k) => TITLES.includes(k.title));
       assert.equal(kids.length, 4, `${variant.name}: four leftovers created`);
       for (const kid of kids) {
@@ -1265,5 +1276,98 @@ test('16 NOT-1774 invalid/conflicting dealer assignments cannot partially settle
     const okParent = h.repo.getObjective('mara/OOK');
     assert.equal('dealer_queue' in (okParent.extra ?? {}), false, 'no queue recorded from prose');
     assert.equal(h.repo.getObjective('mara/OOK-one').dealer_issue, null, 'prose UUIDs bind nothing');
+  } finally { await h.svc.close(); }
+});
+
+// NOT-1774 repair round 2:
+// (a) An incomplete reported queue cannot settle to ANY terminal
+//     status: an explicit canceled record (not only done) keeps the
+//     parent open, and a later record carrying no stored result for
+//     its source cannot bypass the outstanding IDs persisted by the
+//     first settlement.
+// (b) A dealer_queue assignment may bind only a leftover of this
+//     result (planned or linked) or a linked child of the recorded
+//     parent — never an unrelated open objective. Binding to an
+//     unrelated objective refuses the whole record atomically.
+test('17 NOT-1774 unmapped queue blocks canceled and later no-result records; assignments cannot bind unrelated objectives', async () => {
+  const h = await setup();
+  try {
+    // --- (a) explicit canceled with an unmapped structured queue ---
+    h.repo.upsertObjective(objective('mara/OQC', {
+      lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+    }));
+    h.repo.upsertAttempt(mkAttempt('mara/OQC/A1', 'run-qc'));
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-qc', status: 'complete',
+      summary: 'Done but the Dealer queue is unmapped',
+      ledger: 'mara/OQC', outcome: 'done',
+      leftovers: [{ title: 'Queued follow-up', id: 'mara/OQC-one' }],
+      dealer_queue: { queued: [...QUEUE_UUIDS] },
+    });
+    const canceled = await h.postObj('record', {
+      source: 'run-qc', status: 'canceled',
+    }, { oid: 'mara/OQC' });
+    assert.equal(canceled.status, 200, JSON.stringify(canceled.body));
+    assert.equal(canceled.body.status, 'waiting', 'canceled cannot close a parent with an unmapped queue');
+    assert.equal(canceled.body.waiting_on, 'other');
+    assert.deepEqual(canceled.body.dealer_outstanding, QUEUE_UUIDS);
+    assert.equal(h.repo.getObjective('mara/OQC').status, 'waiting', 'parent stays open in the store');
+    assert.deepEqual(
+      h.repo.getObjective('mara/OQC').extra.dealer_queue.outstanding, QUEUE_UUIDS,
+      'outstanding IDs persisted for later records',
+    );
+    // --- (a2) later record without that stored result ---
+    for (const terminal of ['canceled', 'done']) {
+      const later = await h.postObj('record', {
+        source: 'manual-reconcile-no-result', status: terminal,
+      }, { oid: 'mara/OQC' });
+      assert.equal(later.status, 200, `${terminal}: ${JSON.stringify(later.body)}`);
+      assert.equal(
+        later.body.status, 'waiting',
+        `later no-result ${terminal} record cannot bypass persisted outstanding IDs`,
+      );
+      assert.deepEqual(later.body.dealer_outstanding, QUEUE_UUIDS);
+      assert.equal(h.repo.getObjective('mara/OQC').status, 'waiting');
+    }
+    // --- (b) assignment to an unrelated open objective refuses ---
+    h.repo.upsertObjective(objective('mara/OQU', {
+      lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+    }));
+    h.repo.upsertAttempt(mkAttempt('mara/OQU/A1', 'run-qu'));
+    // An unrelated open objective: same leader, but neither a planned
+    // or linked leftover of this result nor a child of the parent.
+    h.repo.upsertObjective(objective('mara/UNRELATED', {
+      title: 'Unrelated open work', parent: null, status: 'active',
+      lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+    }));
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-qu', status: 'complete',
+      summary: 'Done with a queue mapped at unrelated work',
+      ledger: 'mara/OQU', outcome: 'done',
+      leftovers: [{ title: 'Real leftover one', id: 'mara/OQU-one' }],
+      dealer_queue: {
+        queued: [QUEUE_UUIDS[0]],
+        assignments: [{ dealer_run: QUEUE_UUIDS[0], objective_id: 'mara/UNRELATED' }],
+      },
+    });
+    const before = {
+      revision: h.repo.revision,
+      parent: h.repo.getObjective('mara/OQU'),
+      unrelated: h.repo.getObjective('mara/UNRELATED'),
+      evidence: h.evidence('mara/OQU'),
+    };
+    const refused = await h.postObj('record', { source: 'run-qu' }, { oid: 'mara/OQU' });
+    assert.equal(refused.status, 422, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, 'result_invalid');
+    assert.match(refused.body.field ?? '', /dealer_queue/);
+    assert.equal(h.repo.revision, before.revision, 'refusal commits no revision move');
+    const parentAfter = h.repo.getObjective('mara/OQU');
+    assert.equal(parentAfter.status, before.parent.status, 'parent unchanged');
+    assert.equal(parentAfter.version, before.parent.version, 'parent version unchanged');
+    assert.equal(h.repo.getObjective('mara/OQU-one'), null, 'no partial leftover child created');
+    const unrelatedAfter = h.repo.getObjective('mara/UNRELATED');
+    assert.equal(unrelatedAfter.dealer_issue, null, 'unrelated objective not dealer-bound');
+    assert.equal(unrelatedAfter.status, before.unrelated.status, 'unrelated objective status unchanged');
+    assert.deepEqual(h.evidence('mara/OQU'), before.evidence, 'no evidence leaked');
   } finally { await h.svc.close(); }
 });
