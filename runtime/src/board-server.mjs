@@ -2,9 +2,11 @@
 // proxying. Port of src/quest_board/server.py.
 //
 // Two snapshot sources, exactly one per server:
-// - live: questUrl + leader -- every page request performs one
-//   scoped GET /v1/leaders/<leader>/board against the quest
-//   service. Nothing stale is served and no fallback copy is kept, so
+// - live: questUrl + leader(s) -- every page request performs one
+//   scoped GET /v1/leaders/<leader>/board per in-scope grant
+//   (tack.scope.v1: configured leaders each read with their own
+//   token, keyed by leader+object ID) against the quest service.
+//   Nothing stale is served and no fallback copy is kept, so
 //   the first load after a service commit already shows it, and
 //   an unavailable service answers an explicit 502 instead of a
 //   stale page. The fetch carries If-None-Match with the last 200's
@@ -48,6 +50,97 @@ export const BOARD_VERSION = RUNTIME_VERSION;
 // only when the server is started with tack enabled (--tack).
 // Without it the standalone journal is unchanged at /.
 export const TACK_CONTRACT = 'tack.shell.v1';
+
+// Tack scope contract (tack.scope.v1): one installed board reads
+// every configured leader grant server-side, keyed by leader plus
+// object ID so two leaders sharing a bare goal/quest/objective ID
+// stay distinct. A grant that fails (expired/refused) degrades to
+// an explicit unavailable section for that leader only.
+export const TACK_SCOPE_CONTRACT = 'tack.scope.v1';
+
+export function scopedKey(leader, id) {
+  return `${leader}::${id}`;
+}
+
+// Normalize configured grants from the legacy single
+// leader+token pair and/or an explicit leaders list. Entries may
+// be bare leader names or {leader|id|name, token|questToken}
+// objects; leaderTokens maps leader -> token. Each grant keeps
+// its own token; a leader without an explicit token falls back
+// to the shared token only when it is the legacy primary leader,
+// so one scope's credential is never sent for another scope.
+export function normalizeGrants({ leader = '', questToken = null, leaders = null, leaderTokens = null } = {}) {
+  const list = [];
+  if (Array.isArray(leaders)) {
+    list.push(...leaders);
+  } else if (leaders && typeof leaders === 'object') {
+    for (const [name, value] of Object.entries(leaders)) {
+      list.push(value && typeof value === 'object' ? { leader: name, ...value } : { leader: name, token: value });
+    }
+  }
+  if (!list.length && leaderTokens && typeof leaderTokens === 'object') {
+    for (const name of Object.keys(leaderTokens)) list.push({ leader: name });
+  }
+  const nameOf = (e) => (typeof e === 'string' ? e : String((e && (e.leader || e.id || e.name)) ?? ''));
+  if (leader && !list.some((e) => nameOf(e) === String(leader))) {
+    list.unshift({ leader: String(leader), token: questToken });
+  }
+  const grants = [];
+  const seen = new Set();
+  for (const entry of list) {
+    const name = nameOf(entry);
+    if (!name) throw new Error('leader in leaders is required');
+    if (seen.has(name)) throw new Error(`duplicate leader in leaders: ${name}`);
+    seen.add(name);
+    let token = null;
+    if (entry && typeof entry === 'object') token = entry.token ?? entry.questToken ?? entry.secret ?? null;
+    if (token === null || token === undefined) {
+      token = (leaderTokens && typeof leaderTokens === 'object' ? leaderTokens[name] : null) ?? null;
+    }
+    if ((token === null || token === undefined) && String(leader) === name) token = questToken ?? null;
+    grants.push({ leader: name, token: token ?? null });
+  }
+  return grants;
+}
+
+// Shared scoped model every Tack screen renders from: one
+// per-leader journal model plus a composite-keyed goal index.
+// Unavailable leaders carry an error and no model, so their
+// section can never render another scope's data.
+export function scopedModel(entries, scope = 'all') {
+  const leaders = (entries || []).map((e) => {
+    const leader = String(e.leader || '');
+    if (!e.snapshot) {
+      return {
+        leader, available: false,
+        error: String(e.error || 'unavailable'),
+        revision: null, title: leader, model: null,
+        diagnostics: 0, sessionCount: 0,
+      };
+    }
+    const sessionLabels = new Set();
+    for (const sig of e.snapshot.signals || []) {
+      if (sig && sig.kind === 'session' && sig.key) sessionLabels.add(String(sig.key));
+    }
+    return {
+      leader, available: true, error: null,
+      revision: e.snapshot.revision ?? null,
+      title: e.snapshot.title || 'Quests',
+      model: journalModel(e.snapshot),
+      diagnostics: Array.isArray(e.snapshot.diagnostics) ? e.snapshot.diagnostics.length : 0,
+      sessionCount: sessionLabels.size,
+    };
+  });
+  const goals = [];
+  for (const l of leaders) {
+    if (!l.model) continue;
+    for (const [id, g] of Object.entries(l.model.goals)) {
+      goals.push({ key: scopedKey(l.leader, id), leader: l.leader, id, title: g[0] });
+    }
+  }
+  const needs = leaders.reduce((n, l) => n + (l.model ? needsCount(l.model) : 0), 0);
+  return { contract: TACK_SCOPE_CONTRACT, scope, leaders, goals, needs };
+}
 
 const ACTION_NAME_RE = /^[a-z][a-z0-9-]*$/;
 export const ASSETS = {
@@ -228,20 +321,201 @@ ${railAsks || '<p>Nothing needs you right now.</p>'}
 `;
 }
 
+// Scoped Tack page (tack.scope.v1): Board -> All leaders ->
+// select one leader -> return to All. Every section is keyed by
+// leader plus object ID (data-goal-key / data-quest-key), the
+// leader filter rides every nav link so it survives navigation,
+// and an unavailable leader renders an explicit section with a
+// refresh link — never another scope's data. Reads already
+// happened server-side per grant; only the scoped model reaches
+// the page. The needs-you rail stays a closed <details>.
+export function renderScopedTackPage(scoped, { grants = [], params = null, searchParams = null, query = null, hash = '' } = {}) {
+  const scope = String(scoped.scope || 'all');
+  // Preserve every other query filter (and the #quest selection
+  // when the caller knows it) on every scope/nav link, so
+  // returning to All, switching leader, or opening the Journal
+  // never drops the project context. The fragment is not sent to
+  // the server, so in the browser tack.js re-applies the live
+  // hash to these links on load/hashchange; a caller that does
+  // know the hash (tests, other renderers) can pass it here.
+  const baseParams = new URLSearchParams();
+  const rawParams = params ?? searchParams ?? query ?? null;
+  if (rawParams instanceof URLSearchParams) {
+    for (const [k, v] of rawParams) baseParams.append(k, v);
+  } else if (typeof rawParams === 'string') {
+    for (const [k, v] of new URLSearchParams(rawParams.replace(/^\?/, ''))) baseParams.append(k, v);
+  } else if (Array.isArray(rawParams)) {
+    for (const pair of rawParams) if (pair) baseParams.append(String(pair[0]), String(pair[1] ?? ''));
+  } else if (rawParams && typeof rawParams === 'object') {
+    for (const [k, v] of Object.entries(rawParams)) {
+      if (v === null || v === undefined) continue;
+      if (Array.isArray(v)) for (const item of v) baseParams.append(k, String(item));
+      else baseParams.append(k, String(v));
+    }
+  }
+  baseParams.delete('leader');
+  baseParams.delete('scope');
+  const hashPart = hash ? (String(hash).startsWith('#') ? String(hash) : `#${hash}`) : '';
+  const hashQuest = hashPart ? new URLSearchParams(hashPart.slice(1)).get('quest') : null;
+  const scopeHref = (leader, path = '/tack') => {
+    const p = new URLSearchParams();
+    p.set('leader', String(leader));
+    for (const [k, v] of baseParams) p.append(k, v);
+    // The Journal serves one leader, so a known scoped
+    // selection also rides its link as ?quest=<leader>::<id>:
+    // from All leaders this is how the server knows which
+    // leader's journal to open (the fragment alone never
+    // reaches it; in the browser tack.js applies the same
+    // transfer from the live hash).
+    if (path === '/journal' && hashQuest && hashQuest.includes('::')) p.set('quest', hashQuest);
+    return `${path}?${p.toString()}${hashPart}`;
+  };
+  const configured = grants.map((g) => String(g.leader || g));
+  const optionLeaders = [];
+  for (const name of [...configured, ...scoped.leaders.map((l) => l.leader)]) {
+    if (name && !optionLeaders.includes(name)) optionLeaders.push(name);
+  }
+  const options = [`<option value="all"${scope === 'all' ? ' selected' : ''}>All leaders</option>`]
+    .concat(optionLeaders.map((name) => `<option value="${esc(name)}"${scope === name ? ' selected' : ''}>${esc(name)}</option>`))
+    .join('');
+  const firstAvailable = scoped.leaders.find((l) => l.available);
+  const title = firstAvailable ? firstAvailable.title : (scope === 'all' ? 'Quests' : `${scope} board`);
+  const heading = scope === 'all' ? 'All leaders' : title;
+  const unavailable = scoped.leaders.filter((l) => !l.available);
+  const notice = unavailable.length
+    ? `<p class="tack-notice" role="status">Partial data: ${unavailable.length} of ${scoped.leaders.length} leader${scoped.leaders.length === 1 ? '' : 's'} unavailable — unavailable sections are shown explicitly below with no data from another scope. Reload to retry.</p>`
+    : '';
+
+  const sections = scoped.leaders.map((entry) => {
+    const leader = entry.leader;
+    if (!entry.available || !entry.model) {
+      return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-unavailable="true">`
+        + `<h2>${esc(leader)}</h2>`
+        + `<p class="tack-unavailable" role="status">Unavailable — this leader's grant could not be read (it may have expired or been refused): ${esc(entry.error || 'unavailable')}. No data from another leader is shown here. <a class="tack-scope-link" href="${esc(scopeHref(scope))}">Retry — refresh</a></p>`
+        + `</section>`;
+    }
+    const model = entry.model;
+    const diag = entry.diagnostics
+      ? `<p class="tack-notice" role="status">Partial data: ${entry.diagnostics} record${entry.diagnostics === 1 ? '' : 's'} could not be read in full and ${entry.diagnostics === 1 ? 'is' : 'are'} shown as unknown below. Reload to retry.</p>`
+      : '';
+    const goalCards = Object.entries(model.goals).map(([id, g]) => {
+      const mine = model.quests.filter((q) => q.goal === id);
+      const items = mine.map((q) => `<li><a href="#quest=${esc(encodeURIComponent(scopedKey(leader, q.id)))}" data-quest-key="${esc(scopedKey(leader, q.id))}">${esc(q.title)}</a></li>`).join('');
+      return `<section class="tack-card tack-goal-card" data-leader="${esc(leader)}" data-goal="${esc(id)}" data-goal-key="${esc(scopedKey(leader, id))}"><h3>${esc(g[0])}</h3><ul>${items || '<li>No open quests</li>'}</ul></section>`;
+    }).join('');
+    const rows = [];
+    for (const q of [...model.quests, model.misc]) {
+      for (const t of q.tasks) {
+        rows.push(
+          `<tr data-leader="${esc(leader)}" data-goal-key="${esc(scopedKey(leader, q.goal || ''))}" data-quest-key="${esc(scopedKey(leader, q.id))}" data-objective-key="${esc(`${leader}::${q.id}::${t.id}`)}">`
+          + `<td data-label="Objective">${esc(t.label)}</td>`
+          + `<td data-label="Quest">${esc(q.title)}</td>`
+          + `<td data-label="Worker">${esc(t.worker)}</td>`
+          + `<td data-label="State">${tackBadge(t)}</td></tr>`,
+        );
+      }
+    }
+    return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-available="true">`
+      + `<h2>${esc(leader)} <span class="tack-badge" data-state="active">Revision ${esc(entry.revision ?? 'unknown')}</span></h2>`
+      + diag
+      + `<div class="tack-goals">${goalCards}</div>`
+      + `<table class="tack-table"><caption>Objectives</caption><thead><tr>`
+      + `<th scope="col">Objective</th><th scope="col">Quest</th><th scope="col">Worker</th><th scope="col">State</th>`
+      + `</tr></thead><tbody>${rows.join('') || '<tr><td data-label="Objective" colspan="4">No objectives</td></tr>'}</tbody></table>`
+      + `</section>`;
+  }).join('');
+
+  const railAsks = [];
+  for (const entry of scoped.leaders) {
+    if (!entry.available || !entry.model) continue;
+    for (const q of [...entry.model.quests, entry.model.misc]) {
+      for (const t of q.tasks) {
+        if (t.ask && !q.done) {
+          railAsks.push(
+            `<div class="tack-ask"><p><strong>${esc(t.label)}</strong> — ${esc(t.ask)}</p>`
+            + `<form class="tack-answer-form" data-leader="${esc(entry.leader)}" data-goal="${esc(q.goal)}" data-goal-key="${esc(scopedKey(entry.leader, q.goal || ''))}" data-quest="${esc(q.id)}" data-quest-key="${esc(scopedKey(entry.leader, q.id))}" data-objective="${esc(t.id)}">`
+            + '<input name="answer" aria-label="Your answer" placeholder="Your answer" autocomplete="off" required>'
+            + '<button type="submit">Answer</button><span class="tack-answer-status" role="status"></span></form></div>',
+          );
+        }
+      }
+    }
+  }
+  const railLeaders = scoped.leaders.map((l) => (
+    l.available
+      ? `<li>${esc(l.leader)} — available (revision ${esc(l.revision ?? 'unknown')})</li>`
+      : `<li>${esc(l.leader)} — unavailable</li>`
+  )).join('');
+  const leaderLinks = ['all', ...optionLeaders.filter((n) => n !== scoped.leaders.find((l) => !configured.includes(l.leader))?.leader || configured.includes(n))]
+    .filter((v, i, a) => a.indexOf(v) === i)
+    .map((name) => `<a class="tack-scope-link" href="${esc(scopeHref(name))}"${scope === name ? ' aria-current="page"' : ''}>${name === 'all' ? 'All leaders' : esc(name)}</a>`)
+    .join(' ');
+  const revisions = scoped.leaders.filter((l) => l.available).map((l) => String(l.revision ?? '')).join(',');
+  const sessionTotal = scoped.leaders.reduce((n, l) => n + (l.sessionCount || 0), 0);
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="tack-contract" content="${TACK_CONTRACT}">
+<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">
+<title>${esc(title)} · Tack</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tack.css">
+</head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-scope="${TACK_SCOPE_CONTRACT}" data-scope="${esc(scope)}" data-revision="${esc(revisions)}">
+<header class="tack-header">
+<button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
+<p class="tack-brand">Tack</p><span class="tack-title">${esc(title)}</span>
+<label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader">${options}</select></label>
+</header>
+<div class="tack-layout">
+<nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
+<a class="tack-scope-link" href="${esc(scopeHref(scope))}" aria-current="page">Board</a>
+<a class="tack-scope-link" href="${esc(scopeHref(scope, '/journal'))}">Journal</a>
+</nav>
+<main class="tack-main" data-route="board">
+<h1>${esc(heading)}</h1>
+<p class="tack-leader-links">${leaderLinks}</p>
+${notice}
+${sections}
+</main>
+<aside class="tack-rail" aria-label="Contextual">
+<details class="tack-card tack-details" data-route-slot="needs-you"><summary>Needs you (${scoped.needs})</summary>
+${railAsks.join('') || '<p>Nothing needs you right now.</p>'}
+</details>
+<section class="tack-card" data-route-slot="leader"><h2>Leader</h2><ul>${railLeaders}</ul></section>
+<section class="tack-card" data-route-slot="sessions"><h2>Sessions</h2><p>${sessionTotal} session${sessionTotal === 1 ? '' : 's'} attached to this board.</p></section>
+</aside>
+</div>
+<script id="data" type="application/json">${scriptJson(scoped)}</script>
+<script src="/assets/tack.js"></script>
+</body></html>
+`;
+}
+
 export function validateBoardServerOptions({
   snapshotCmd = '',
   questUrl = '',
   leader = '',
+  leaders = null,
+  leaderTokens = null,
   questTimeout = 5,
 } = {}) {
+  // Normalize early so duplicate/empty configured leaders fail
+  // with the same message createBoardServer would raise.
+  const grantList = (leaders || leaderTokens || leader)
+    ? normalizeGrants({ leader, leaders, leaderTokens })
+    : [];
   if (questUrl && snapshotCmd) {
     throw new Error('pass only one of snapshot_cmd and quest_url');
   }
-  if (questUrl && !leader) {
+  if (snapshotCmd && (((Array.isArray(leaders) && leaders.length) || (!Array.isArray(leaders) && leaders)) || leaderTokens)) {
+    throw new Error('leaders require quest_url');
+  }
+  if (questUrl && !leader && !grantList.length) {
     throw new Error('leader is required when quest_url is given');
   }
   if (leader && !questUrl) {
     throw new Error('leader requires quest_url');
+  }
+  if (grantList.length && !questUrl) {
+    throw new Error('leaders require quest_url');
   }
   if (!questUrl && !snapshotCmd) {
     throw new Error('one of snapshot_cmd and quest_url is required');
@@ -258,6 +532,8 @@ export function createBoardServer({
   port = 8765,
   questUrl = '',
   leader = '',
+  leaders = null,
+  leaderTokens = null,
   questToken = null,
   questTimeout = 5,
   actionTimeout = 10,
@@ -265,12 +541,25 @@ export function createBoardServer({
   version = BOARD_VERSION,
   tack = false,
 } = {}) {
-  validateBoardServerOptions({ snapshotCmd, questUrl, leader, questTimeout });
+  validateBoardServerOptions({ snapshotCmd, questUrl, leader, leaders, leaderTokens, questTimeout });
   const tackEnabled = Boolean(tack);
+  // Configured grants (tack.scope.v1): the legacy single
+  // leader+token is the one-grant case; `leaders` adds scoped
+  // grants, each with its own token and revalidate cache.
+  const grants = questUrl
+    ? normalizeGrants({ leader, questToken, leaders, leaderTokens })
+    : [];
+  const primaryLeader = grants[0]?.leader || leader;
 
-  // Last 200 board, reused only when the service answers 304 for
-  // its revision (see fetchBoardSnapshot), plus its rendered page.
-  const revalidate = { etag: '', snapshot: null };
+  // Last 200 board per leader, reused only when the service
+  // answers 304 for its revision (see fetchBoardSnapshot), plus
+  // its rendered page. Keyed by leader so one scope's cached
+  // revision is never served for another.
+  const revalidates = new Map();
+  const revalidateFor = (grantLeader) => {
+    if (!revalidates.has(grantLeader)) revalidates.set(grantLeader, { etag: '', snapshot: null });
+    return revalidates.get(grantLeader);
+  };
   let rendered = { snapshot: null, html: '' };
   const pageFor = (snapshot) => {
     if (rendered.snapshot !== snapshot) rendered = { snapshot, html: renderPage(snapshot) };
@@ -282,11 +571,46 @@ export function createBoardServer({
     return renderedTack.html;
   };
 
+  async function loadSnapshotFor(grant) {
+    return fetchBoardSnapshot(questUrl, grant.leader, {
+      token: grant.token, timeout: questTimeout, revalidate: revalidateFor(grant.leader),
+    });
+  }
+
   async function loadSnapshot() {
     if (questUrl) {
-      return fetchBoardSnapshot(questUrl, leader, { token: questToken, timeout: questTimeout, revalidate });
+      const grant = grants[0] || { leader: primaryLeader, token: questToken };
+      return loadSnapshotFor(grant);
     }
     return runSnapshotCmd(snapshotCmd);
+  }
+
+  // Scoped load (tack.scope.v1): resolve the requested scope to
+  // configured grants only — an unconfigured leader is an
+  // unavailable entry fetched with no other grant's token. Each
+  // grant reads server-side with its own token; a SnapshotError
+  // degrades that leader to an unavailable entry, never to
+  // another scope's cached or fetched board.
+  async function loadScoped(scopeParam) {
+    if (scopeParam && scopeParam !== 'all' && !grants.some((g) => g.leader === scopeParam)) {
+      return {
+        scope: scopeParam,
+        entries: [{ leader: scopeParam, snapshot: null, error: 'leader is not authorized on this board' }],
+      };
+    }
+    const targets = (!scopeParam || scopeParam === 'all')
+      ? grants
+      : grants.filter((g) => g.leader === scopeParam);
+    const entries = [];
+    for (const grant of targets) {
+      try {
+        entries.push({ leader: grant.leader, snapshot: await loadSnapshotFor(grant), error: null });
+      } catch (err) {
+        if (!(err instanceof SnapshotError)) throw err;
+        entries.push({ leader: grant.leader, snapshot: null, error: err.message });
+      }
+    }
+    return { scope: scopeParam || 'all', entries };
   }
 
   const server = createServer(async (req, res) => {
@@ -302,7 +626,16 @@ export function createBoardServer({
     };
 
     try {
-      const path = String(req.url ?? '').split('?', 1)[0];
+      // Raw path, exactly as sent: routing must not normalize dot
+      // segments away (a request for /actions/Hold/../x is a 404,
+      // not a valid action named x). Only the query is parsed.
+      const rawUrl = String(req.url ?? '');
+      const path = rawUrl.split('?', 1)[0];
+      const queryIndex = rawUrl.indexOf('?');
+      const searchParams = new URLSearchParams(queryIndex >= 0 ? rawUrl.slice(queryIndex + 1) : '');
+      // tack.scope.v1 filter: ?leader=<id|all> (alias ?scope=).
+      // Absent means the legacy/default scope (see routing below).
+      const scopeParam = searchParams.get('leader') ?? searchParams.get('scope') ?? null;
       const method = req.method ?? 'GET';
 
       if (method === 'GET') {
@@ -332,6 +665,100 @@ export function createBoardServer({
           const isTackPage = path === '/tack' || (tackEnabled && path === '/');
           if (path === '/tack' && !tackEnabled) {
             send(404, 'not found');
+            return;
+          }
+          // Scoped reads (tack.scope.v1): with multiple configured
+          // grants — or an explicit ?leader= filter — reads stay
+          // server-side per grant. The journal serves the single
+          // scoped (or primary) leader; the Tack board serves the
+          // shared scoped model. Failures degrade per leader to an
+          // unavailable section instead of another scope's data.
+          if (questUrl && (grants.length > 1 || scopeParam)) {
+            if (path === '/journal' || (path === '/' && !isTackPage)) {
+              // The Journal serves ONE leader. From All leaders
+              // the selected project is only in the #quest=
+              // fragment (which never reaches the server), so
+              // tack.js also carries it as ?quest=<leader>::<id>;
+              // route that leader here instead of always falling
+              // back to the primary leader — otherwise Jin's
+              // selection would open Mara's journal and the
+              // back-link would be rewritten to Mara's quest.
+              // An explicit single-leader scope still wins; an
+              // unconfigured selected leader fails closed below.
+              const questParam = searchParams.get('quest') || '';
+              const questLeader = questParam.includes('::')
+                ? questParam.slice(0, questParam.indexOf('::'))
+                : '';
+              const targetLeader = (scopeParam && scopeParam !== 'all')
+                ? scopeParam
+                : (questLeader || primaryLeader);
+              const grant = grants.find((g) => g.leader === targetLeader);
+              if (!grant) {
+                send(502, `quest board unavailable: leader is not authorized on this board`);
+                return;
+              }
+              let scopedSnapshot;
+              try {
+                scopedSnapshot = await loadSnapshotFor(grant);
+              } catch (err) {
+                if (!(err instanceof SnapshotError)) throw err;
+                send(502, `quest board unavailable: ${err.message}`);
+                return;
+              }
+              const jHeaders = { 'Cache-Control': 'no-store' };
+              const jRevision = scopedSnapshot.revision;
+              if ((typeof jRevision === 'number' && Number.isInteger(jRevision)) || typeof jRevision === 'bigint') {
+                jHeaders.ETag = `"${jRevision}"`;
+              }
+              const backParams = new URLSearchParams(searchParams);
+              backParams.delete('scope');
+              // The selection rides back as the #quest= fragment
+              // (board.js syncs it from the shown quest); the
+              // routing-only quest query param is not part of
+              // the board URL.
+              backParams.delete('quest');
+              backParams.set('leader', scopeParam || 'all');
+              const backHref = `/tack?${backParams.toString()}`;
+              send(200, renderPage(scopedSnapshot, { backHref, backLeader: targetLeader }), 'text/html; charset=utf-8', jHeaders);
+              return;
+            }
+            const { scope, entries } = await loadScoped(scopeParam);
+            const scopedHeaders = {
+              'Cache-Control': 'no-store',
+              'X-Tack-Contract': TACK_CONTRACT,
+              'X-Tack-Scope': TACK_SCOPE_CONTRACT,
+            };
+            if (path === '/snapshot.json') {
+              if (scope !== 'all') {
+                const entry = entries[0];
+                if (!entry || !entry.snapshot) {
+                  send(502, `quest board unavailable: ${entry?.error || 'unavailable'}`, 'text/plain; charset=utf-8', scopedHeaders);
+                  return;
+                }
+                const revision = entry.snapshot.revision;
+                if ((typeof revision === 'number' && Number.isInteger(revision)) || typeof revision === 'bigint') {
+                  scopedHeaders.ETag = `"${revision}"`;
+                }
+                send(200, pyJsonDumps(entry.snapshot), 'application/json', scopedHeaders);
+                return;
+              }
+              send(200, pyJsonDumps({
+                contract: TACK_SCOPE_CONTRACT,
+                scope,
+                leaders: entries.map((e) => (e.snapshot
+                  ? { leader: e.leader, available: true, revision: e.snapshot.revision ?? null, snapshot: e.snapshot }
+                  : { leader: e.leader, available: false, error: e.error })),
+              }), 'application/json', scopedHeaders);
+              return;
+            }
+            const availableEntries = entries.filter((e) => e.snapshot);
+            if (scope !== 'all' && availableEntries.length === 1) {
+              const revision = availableEntries[0].snapshot.revision;
+              if ((typeof revision === 'number' && Number.isInteger(revision)) || typeof revision === 'bigint') {
+                scopedHeaders.ETag = `"${revision}"`;
+              }
+            }
+            send(200, renderScopedTackPage(scopedModel(entries, scope), { grants, params: searchParams }), 'text/html; charset=utf-8', scopedHeaders);
             return;
           }
           let snapshot;
@@ -491,8 +918,11 @@ export function createBoardServer({
   });
 
   server.boardConfig = {
-    snapshotCmd, actionCmd, host, port, questUrl, leader, questTimeout,
+    snapshotCmd, actionCmd, host, port, questUrl, leader: primaryLeader, questTimeout,
     tack: tackEnabled,
+    // Grant leader names only — tokens never leave the server.
+    leaders: grants.map((g) => g.leader),
+    scopeContract: TACK_SCOPE_CONTRACT,
   };
   return server;
 }

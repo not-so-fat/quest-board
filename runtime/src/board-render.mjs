@@ -74,9 +74,19 @@ function sessionsSection(snapshot) {
   return `<details class="sessions" id="sessions"><summary>Sessions (${rows.length})</summary><ul>${items}</ul></details>`;
 }
 
-export function renderPage(snapshot) {
+export function renderPage(snapshot, { backHref = '', backLeader = '' } = {}) {
   const model = journalModel(snapshot);
   const title = snapshot.title || 'Quests';
+  // Scoped Journal (tack.scope.v1): the Board -> Journal link must
+  // always have a path back to the same scoped board. When the
+  // server supplies backHref, render that nav (with every filter
+  // preserved in the href; board.js re-applies the live quest
+  // selection as #quest=<leader>::<quest>). Without it the
+  // standalone journal is unchanged.
+  const leaderForBack = String(backLeader || snapshot.leader || '');
+  const backNav = backHref
+    ? `<nav class="tack-journal-nav" aria-label="Tack"><a class="tack-journal-back" id="tack-journal-back" data-tack-leader="${esc(leaderForBack)}" href="${esc(backHref)}">← Board</a></nav>`
+    : '';
   return `<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="300">
 <title>${esc(title)}</title>
@@ -84,6 +94,7 @@ export function renderPage(snapshot) {
 <link rel="preload" href="/assets/barlow-condensed-medium.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="stylesheet" href="/assets/board.css">
 </head><body data-revision="${esc(snapshot.revision ?? '')}" data-needs-count="${needsCount(model)}">
+${backNav}
 <main class="board journal"><header><div class=switch><button id=prev aria-label="Previous quest"><svg viewBox="0 0 20 24"><path d="M3 12 16 2V22Z M10 7 15 12 10 17"/></svg></button>Quests<button id=next aria-label="Next quest"><svg viewBox="0 0 20 24"><path d="M17 12 4 2V22Z M10 7 5 12 10 17"/></svg></button></div><button id=needs></button><div class=key></div><div class=goals></div></header>
 <div class=frame><nav aria-label="Quest list"><div id=list></div><div id=misc></div><details><summary>Completed</summary><div id=completed></div></details></nav>
 <article><button id=back>‹ &nbsp; Quests</button><div id=page tabindex=0></div></article></div></main>

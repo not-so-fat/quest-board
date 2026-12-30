@@ -1,4 +1,5 @@
-// Tack shell (contract tack.shell.v1): mobile navigation and
+// Tack shell (contract tack.shell.v1, scope tack.scope.v1):
+// mobile navigation, leader-scope filter navigation, and
 // one-shot answer forms. The menu button opens/closes the sky
 // navigation on phone widths; Escape closes it and returns focus
 // to the trigger. Resizing to desktop width clears the phone-open
@@ -42,6 +43,89 @@
     if (typeof desktop.addEventListener === 'function') desktop.addEventListener('change', onDesktop);
     else if (typeof desktop.addListener === 'function') desktop.addListener(onDesktop);
   }
+  // tack.scope.v1: the leader filter (Board -> All leaders ->
+  // select one -> return to All) navigates server-side, preserving
+  // every other query filter and the hash selection, so returning
+  // to a project keeps its context. Selections key by
+  // leader+object (data-quest-key="leader::questId") so two
+  // leaders sharing a bare quest ID never collide.
+  var leaderSelect = document.getElementById('tack-leader');
+  if (leaderSelect) {
+    leaderSelect.addEventListener('change', function () {
+      var url = new URL(location.href);
+      url.searchParams.set('leader', leaderSelect.value);
+      location.assign(url.toString());
+    });
+  }
+  // tack.scope.v1: scope/nav links are server-rendered with every
+  // query filter preserved, but the #quest= selection is a
+  // fragment the server never sees. Re-apply the live hash (and
+  // any filter added to this URL since render) to every
+  // .tack-scope-link on load and on every hashchange, so leader
+  // links, the Board link, the Journal link and the retry link
+  // all carry the current selection back across navigation.
+  var scopeLinkBases = new Map();
+  document.querySelectorAll('a.tack-scope-link').forEach(function (a) {
+    scopeLinkBases.set(a, a.getAttribute('href') || '');
+  });
+  function syncScopeLinks() {
+    scopeLinkBases.forEach(function (base, a) {
+      try {
+        var url = new URL(base, location.href);
+        new URLSearchParams(location.search).forEach(function (v, k) {
+          if (k === 'leader' || k === 'scope') return;
+          if (!url.searchParams.has(k)) url.searchParams.set(k, v);
+        });
+        // The Journal serves ONE leader, but from All leaders its
+        // link carries leader=all and the selected project only
+        // in the #quest=<leader>::<id> fragment, which never
+        // reaches the server. Transfer a scoped selection into
+        // the Journal link's query (?quest=...) so the server
+        // routes the selected leader's journal instead of the
+        // primary leader's.
+        if (url.pathname === '/journal' && location.hash) {
+          try {
+            var questKey = new URLSearchParams(decodeURIComponent(location.hash.replace(/^#/, ''))).get('quest');
+            if (questKey && questKey.includes('::')) url.searchParams.set('quest', questKey);
+          } catch (e) { /* keep the server-rendered href */ }
+        }
+        if (location.hash) url.hash = location.hash;
+        a.href = url.toString();
+      } catch (e) { /* keep the server-rendered href */ }
+    });
+  }
+  if (scopeLinkBases.size) {
+    syncScopeLinks();
+    window.addEventListener('hashchange', syncScopeLinks);
+  }
+  function applyHashSelection() {
+    var raw = location.hash.replace(/^#/, '');
+    if (!raw) return;
+    var key = null;
+    try { key = new URLSearchParams(decodeURIComponent(raw)).get('quest'); } catch (e) { return; }
+    if (!key) return;
+    var selector = '[data-quest-key="' + key.replace(/(["\\])/g, '\\$1') + '"]';
+    document.querySelectorAll('.tack-selected').forEach(function (el) {
+      el.classList.remove('tack-selected');
+      el.removeAttribute('aria-current');
+    });
+    document.querySelectorAll(selector).forEach(function (el) {
+      el.classList.add('tack-selected');
+      el.setAttribute('aria-current', 'true');
+    });
+    syncScopeLinks();
+  }
+  if (document.querySelector('[data-quest-key]')) {
+    window.addEventListener('hashchange', applyHashSelection);
+    applyHashSelection();
+    document.querySelectorAll('[data-quest-key]').forEach(function (el) {
+      el.addEventListener('click', function () {
+        var key = el.getAttribute('data-quest-key');
+        if (key) history.replaceState(null, '', '#quest=' + encodeURIComponent(key));
+        applyHashSelection();
+      });
+    });
+  }
   function newIdempotencyKey() {
     if (window.crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
     return 'answer-' + Date.now() + '-' + Math.random().toString(16).slice(2);
@@ -72,6 +156,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key },
         body: JSON.stringify({
+          leader: form.dataset.leader || '',
           goal_id: form.dataset.goal || '', quest_id: form.dataset.quest || '',
           objective_id: form.dataset.objective || '', answer: value,
           idempotency_key: pending.key,

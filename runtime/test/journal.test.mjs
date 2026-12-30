@@ -119,6 +119,32 @@ test('journal render: the mockup structure -- top frame, two panes, objectives',
   assert.ok(data.quests[0].tasks.length > 0);
 });
 
+test('journal css: quest-list nav rules stay scoped off the Tack back-link nav', () => {
+  // Regression (journal-back-nav-inherits-full-height): the bare
+  // `nav` rules sized the quest list to the viewport on mobile
+  // (min-height:calc(100svh - 226px) => 618px at 390x844), and the
+  // .tack-journal-nav back-link is also a <nav>, so the scoped
+  // Journal started below the fold under a tall empty area.
+  const css = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.css'), 'utf8');
+  // No bare nav selector anywhere: every nav rule is scoped to the
+  // quest list inside .frame (desktop, both mobile blocks, .open).
+  assert.ok(!/(^|[}\n])nav\{/.test(css), 'no bare nav{ rule leaks onto other nav landmarks');
+  assert.ok(!/(^|[,}])\.open nav\{/.test(css), 'mobile .open hiding stays scoped to the quest list');
+  for (const scoped of ['.frame>nav{', '.frame>nav{border:0', '.open .frame>nav{', '.frame>nav{min-height:calc(100svh - 226px)']) {
+    assert.ok(css.includes(scoped), `board.css scopes the quest-list nav rule: ${scoped}`);
+  }
+  // The back-link nav also resets the quest-list layout explicitly,
+  // so it stays a one-line strip at every width.
+  const backRule = /\.tack-journal-nav\{([^}]*)\}/.exec(css);
+  assert.ok(backRule, 'board.css defines .tack-journal-nav');
+  for (const reset of ['display:block', 'min-height:0', 'border:0', 'padding:0', 'overflow:visible']) {
+    assert.ok(backRule[1].includes(reset), `.tack-journal-nav resets ${reset}`);
+  }
+  // The back-link itself renders only in the scoped Journal.
+  const page = renderPage(journalBoard(), { backHref: '/board?leader=mara', backLeader: 'mara' });
+  assert.match(page, /<nav class="tack-journal-nav"[^>]*><a[^>]*id="tack-journal-back"/);
+});
+
 test('journal model: goals, quest order, marks, workers, done cap, misc', () => {
   const model = journalModel(journalBoard());
   assert.deepEqual(model.goals[`${LEADER}/G1`], ['The Fixture Forge', '#acc394', 'Ship the fixture robot']);
