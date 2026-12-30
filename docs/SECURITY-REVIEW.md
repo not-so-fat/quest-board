@@ -79,7 +79,14 @@ commit's message, author name, or email local-part cannot leave
 the release gate green -- as well as re-deriving the count and
 metadata categories at the reviewed SHA, so the record cannot
 drift from the history -- including at the tip -- without a test
-failure. The commit carrying this re-recorded scope is itself beyond
+failure. One narrow prose exception applies to the diff-content
+and commit-message structural greps: the generic hosted-runner
+account home path (a public CI username naming the hosted
+toolcache root a setup action hardcodes on macOS) is stripped
+token-wise before those greps, since it is not a personal home
+path. Any other personal home path still fails, and the scan
+self-tests both halves (generic token clean, other home caught).
+The commit carrying this re-recorded scope is itself beyond
 it and is covered by those through-HEAD scans when they run at
 that commit.
 

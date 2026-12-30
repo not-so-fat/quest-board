@@ -42,6 +42,13 @@
 # The pattern literals below are regex fragments, not concrete
 # values, so this file does not itself match them. The one allowed
 # bearer-token family is the invented qs-fixture- test token family.
+# One narrow structural exception applies to prose scans (diff
+# content and commit messages): the generic hosted-runner account
+# home path -- GitHub's public CI username, which names the hosted
+# toolcache root setup-python hardcodes on macOS -- is not a
+# personal home path, so that exact token is stripped before the
+# structural grep. Any other personal home path still matches, and
+# the self-test below proves both halves.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -62,6 +69,15 @@ TSNET_RE='[A-Za-z0-9][A-Za-z0-9-]*\.ts\.net'
 HOME_RE='/(Users|home)/[A-Za-z]'
 CRED_RE='AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]+|BEGIN [A-Z ]*PRIVATE KEY|sk-[A-Za-z0-9]{20,}|xox[bpas]-[A-Za-z0-9-]+'
 STRUCT_RE="$TAILNET_RE|$HUDDO_RE|$TSNET_RE|$HOME_RE"
+
+# Assembled by printf (like the self-test values below) so this file
+# carries no literal match for the token it strips.
+GENERIC_RUNNER_HOME="$(printf '/%s/%s' Users runner)"
+strip_generic_runner_home() {
+  # $1 = input file; stdout is the file with every occurrence of the
+  # generic hosted-runner home token replaced by a neutral path.
+  sed "s|$GENERIC_RUNNER_HOME|/generic-runner-home|g" "$1"
+}
 
 doc_field() {
   # $1 = field name, $2 = file; prints first value or nothing.
@@ -132,7 +148,8 @@ messages_dirty() {
   # line (subject and body) is scanned for both pattern families.
   filtered="$tmp.filtered"
   grep -v -i -E '^Co-authored-by:' "$tmp" > "$filtered" || true
-  grep -q -E "$STRUCT_RE|$CRED_RE" "$filtered"
+  strip_generic_runner_home "$filtered" > "$filtered.stripped"
+  grep -q -E "$STRUCT_RE|$CRED_RE" "$filtered.stripped"
   rc=$?
   if [ "$rc" -eq 1 ]; then
     trailers="$tmp.trailers"
@@ -141,7 +158,7 @@ messages_dirty() {
     rc=$?
     rm -f "$trailers"
   fi
-  rm -f "$tmp" "$filtered"
+  rm -f "$tmp" "$filtered" "$filtered.stripped"
   # grep exits 1 on no match (clean); anything else above 1 is an error.
   if [ "$rc" -gt 1 ]; then
     return 2
@@ -383,6 +400,19 @@ tip_before_cred_coauthor="$(git -C "$TIPREPO" rev-parse HEAD)"
 bad_cred_coauthor="$(printf 'ghp_%s' 'abcdefghij1234567890')"
 git -C "$TIPREPO" commit -q --allow-empty -m "clean message credential coauthor" -m "Co-authored-by: probe <$bad_cred_coauthor@example.com>"
 messages_dirty "$tip_before_cred_coauthor..HEAD" "$TIPREPO"; tip_msg_cred_coauthor_rc=$?
+# The generic hosted-runner home exception is exactly that one
+# public CI account token: a tip commit mentioning only it (assembled
+# by printf so this file's own diff carries no literal match) must
+# stay clean, while one mentioning any other personal home path
+# must still be caught.
+tip_before_generic_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+generic_home_msg="$(printf '/%s/%s/hostedtoolcache' Users runner)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $generic_home_msg in prose"
+messages_dirty "$tip_before_generic_home..HEAD" "$TIPREPO"; tip_msg_generic_home_rc=$?
+tip_before_personal_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+personal_home_msg="$(printf '/%s/%s' Users alice)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $personal_home_msg in prose"
+messages_dirty "$tip_before_personal_home..HEAD" "$TIPREPO"; tip_msg_personal_home_rc=$?
 if [ "$tip_msg_clean_rc" -ne 1 ]; then
   fail "self-test: clean ancestor messages were flagged or unscannable (rc=$tip_msg_clean_rc)"
 elif [ "$tip_msg_head_rc" -ne 0 ]; then
@@ -403,15 +433,20 @@ elif [ "$tip_msg_coauthor_rc" -ne 1 ]; then
   fail "self-test: co-author-trailer-only message was flagged or unscannable (rc=$tip_msg_coauthor_rc)"
 elif [ "$tip_msg_cred_coauthor_rc" -ne 0 ]; then
   fail "self-test: credential-shaped co-author trailer through HEAD was not caught (rc=$tip_msg_cred_coauthor_rc)"
+elif [ "$tip_msg_generic_home_rc" -ne 1 ]; then
+  fail "self-test: generic hosted-runner home message was flagged or unscannable (rc=$tip_msg_generic_home_rc)"
+elif [ "$tip_msg_personal_home_rc" -ne 0 ]; then
+  fail "self-test: personal-home tip commit message was not caught (rc=$tip_msg_personal_home_rc)"
 else
-  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, host co-author trailers are counted categorically, and credential-shaped co-author trailers are caught"
+  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, host co-author trailers are counted categorically, credential-shaped co-author trailers are caught, the generic hosted-runner home is exempt, and any other personal home still fails"
 fi
 
 # Diff-content scan over the full history reachable from HEAD
 # (covers the reviewed SHA and any later docs/test-only commits).
 git log -p HEAD --no-color |
   grep -E '^(\+|-)' | grep -v -E '^(\+\+\+|---)' > "$WORK/diffcontent.txt" || true
-if grep -q -E "$STRUCT_RE" "$WORK/diffcontent.txt"; then
+strip_generic_runner_home "$WORK/diffcontent.txt" > "$WORK/diffcontent.stripped"
+if grep -q -E "$STRUCT_RE" "$WORK/diffcontent.stripped"; then
   fail "structural owner-data pattern found in history diff content"
 else
   ok "history diff content: no concrete tailnet address, room id, tailnet hostname, or personal home path"

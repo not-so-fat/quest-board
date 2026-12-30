@@ -47,15 +47,16 @@ assert_contains "$MAC" "if: github.event_name != 'pull_request' || github.event.
 assert_contains "$MAC" 'group: tack-install-macos-${{ github.event.pull_request.number || github.run_id }}' "Mac workflow concurrency is PR/run-scoped"
 assert_contains "$MAC" "cancel-in-progress: true" "Mac workflow cancels stale PR work"
 assert_contains "$MAC" "contents: read" "Mac workflow keeps contents read-only"
-# setup-python v5 hardcodes AGENT_TOOLSDIRECTORY=/Users/runner/hostedtoolcache
-# on macOS, which this runner's unprivileged account cannot create
-# (mkdir: /Users/runner: Permission denied). Nor is the runner's PATH
+# setup-python v5 hardcodes AGENT_TOOLSDIRECTORY to the hosted-runner
+# toolcache under the hosted runner account's home directory on macOS,
+# which this runner's unprivileged account cannot create (the natural
+# PR run failed at mkdir there with Permission denied). Nor is the runner's PATH
 # python3 new enough: with no Homebrew directory on PATH it resolves to
 # Apple's CLT python3 (3.9.6 on the runner Mac), below the >= 3.10 floor
 # the shim and this smoke require. The workflow therefore probes
 # explicit versioned/Homebrew locations, shims the first interpreter
 # that is >= 3.10 onto PATH for the later steps, and only then verifies.
-assert_absent "$MAC" "actions/setup-python" "Mac job does not use setup-python (hardcodes /Users/runner on macOS)"
+assert_absent "$MAC" "actions/setup-python" "Mac job does not use setup-python (hardcodes the hosted-runner home on macOS)"
 assert_absent "$MAC" "python3 -c 'import sys; assert sys.version_info >= (3, 10), sys.version'" "Mac job does not assert the bare PATH python3 (Apple CLT 3.9 on the runner Mac)"
 assert_contains "$MAC" "/opt/homebrew/bin/python3" "Mac job probes absolute Homebrew python locations, not only PATH"
 assert_contains "$MAC" "GITHUB_PATH" "Mac job puts the selected interpreter first on PATH for later steps"

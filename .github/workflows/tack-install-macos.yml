@@ -38,9 +38,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # No setup-python action on this leg: on macOS it unconditionally
-      # installs into /Users/runner/hostedtoolcache, a hosted-runner path
-      # this runner's unprivileged account cannot create
-      # ("mkdir: /Users/runner: Permission denied"). Nor can the bare
+      # installs into the hosted-runner toolcache under the hosted
+      # runner account's home directory, a path this runner's
+      # unprivileged account cannot create (the natural PR run failed
+      # at mkdir there with Permission denied). Nor can the bare
       # PATH python3 be trusted here: the runner's PATH has no Homebrew
       # directory, so python3 resolves to Apple's CLT interpreter
       # (3.9.6 on the runner Mac), below the >= 3.10 floor the shim and
