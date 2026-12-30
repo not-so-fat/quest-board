@@ -47,7 +47,12 @@ assert_contains "$MAC" "if: github.event_name != 'pull_request' || github.event.
 assert_contains "$MAC" 'group: tack-install-macos-${{ github.event.pull_request.number || github.run_id }}' "Mac workflow concurrency is PR/run-scoped"
 assert_contains "$MAC" "cancel-in-progress: true" "Mac workflow cancels stale PR work"
 assert_contains "$MAC" "contents: read" "Mac workflow keeps contents read-only"
-assert_contains "$MAC" 'python-version: "3.12"' "Mac job keeps the Python toolchain setup"
+# setup-python v5 hardcodes AGENT_TOOLSDIRECTORY=/Users/runner/hostedtoolcache
+# on macOS, which this runner's unprivileged account cannot create
+# (mkdir: /Users/runner: Permission denied). The Mac's system python3
+# (>= 3.10, verified in-workflow) is used instead, as in agent-runner#128.
+assert_absent "$MAC" "actions/setup-python" "Mac job does not use setup-python (hardcodes /Users/runner on macOS)"
+assert_contains "$MAC" "python3 --version" "Mac job shows/verifies the system python3"
 assert_contains "$MAC" 'node-version: "20"' "Mac job keeps the Node toolchain setup"
 assert_contains "$MAC" "bash tests/tack-install.sh" "Mac job runs the tack-install smoke"
 assert_contains "$MAC" "push:" "Mac workflow preserves push coverage"

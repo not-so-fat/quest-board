@@ -37,9 +37,17 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      # No setup-python action on this leg: on macOS it unconditionally
+      # installs into /Users/runner/hostedtoolcache, a hosted-runner path
+      # this runner's unprivileged account cannot create
+      # ("mkdir: /Users/runner: Permission denied"). The Mac's system
+      # python3 is used instead (the arrangement in
+      # not-so-fat/agent-runner#128); tests/tack-install.sh requires
+      # python3 >= 3.10 and fails fast if it is missing or too old.
+      - name: Verify system Python 3
+        run: |
+          python3 --version
+          python3 -c 'import sys; assert sys.version_info >= (3, 10), sys.version'
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
