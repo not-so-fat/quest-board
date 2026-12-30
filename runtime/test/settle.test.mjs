@@ -788,7 +788,7 @@ test('12 quest close: open/no-done_when refusals, stored evidence keeps by, ques
   } finally { await h.svc.close(); }
 });
 
-test('13 settlement children take the recording chat as lead (NOT-1734): leftover + scratch stamped once on replay, parent stays main', async () => {
+test('13 settlement children inherit the live parent lead (NOT-1774 supersedes recording chat): leftover + scratch stamped once, raised_in keeps recorder provenance, parent stays main', async () => {
   const h = await setup();
   try {
     const SIDE = 'orca:side';
@@ -827,9 +827,12 @@ test('13 settlement children take the recording chat as lead (NOT-1734): leftove
     const kids = h.children();
     assert.equal(kids.length, 2, 'each settlement child exists exactly once after replay');
     for (const kid of kids) {
-      assert.equal(kid.session, SIDE, `${kid.id} session is the recording chat`);
-      assert.equal(kid.raised_in, SIDE, `${kid.id} raised_in is the recording chat`);
-      assert.equal(kid.lead, SIDE, `${kid.id} lead is the recording chat`);
+      // NOT-1774: the parent's lead (main) is live, so it owns the
+      // new settlement children for lead/session even though the
+      // side chat recorded them; raised_in keeps the recorder.
+      assert.equal(kid.session, MAIN, `${kid.id} session inherits the live parent lead's session`);
+      assert.equal(kid.lead, MAIN, `${kid.id} lead inherits the live parent lead`);
+      assert.equal(kid.raised_in, SIDE, `${kid.id} raised_in keeps recording-chat provenance`);
       assert.equal(kid.parent, 'mara/O1');
     }
     assert.match(kids.find((k) => k.id.includes('cleanup')).title, /scratch leftover tmp\/scratch\.txt/);
