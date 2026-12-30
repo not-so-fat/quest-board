@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Tack-install workflow split (NOT-1775): the Ubuntu leg stays in ci.yml
+# under its existing check name; the macOS leg runs on the maintainers'
+# self-hosted Mac in its own workflow so a queued Mac cannot block the
+# required CI jobs or the tag-triggered release workflow.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+WORKFLOWS="$REPO_ROOT/.github/workflows"
+CI="$WORKFLOWS/ci.yml"
+MAC="$WORKFLOWS/tack-install-macos.yml"
+RELEASE="$WORKFLOWS/release.yml"
+
+fails=0
+ok() { echo "ok    $*"; }
+fail() { echo "FAIL  $*"; fails=$((fails + 1)); }
+
+assert_contains() { # file needle label
+  if [ -f "$1" ] && grep -qF "$2" "$1"; then
+    ok "$3"
+  else
+    fail "$3 (missing '$2' in ${1##*/})"
+  fi
+}
+assert_absent() { # file needle label
+  if [ -f "$1" ] && ! grep -qF "$2" "$1"; then
+    ok "$3"
+  else
+    fail "$3 (unexpected '$2' in ${1##*/})"
+  fi
+}
+
+echo "== ci.yml: Ubuntu tack-install preserved, no hosted/self-hosted Mac =="
+# The Ubuntu check keeps its pre-split rendered name exactly.
+assert_contains "$CI" "name: tack-install (ubuntu-24.04)" "ci.yml Ubuntu check name preserved"
+assert_contains "$CI" "runs-on: ubuntu-24.04" "ci.yml Ubuntu tack-install runs on ubuntu-24.04"
+assert_contains "$CI" "bash tests/tack-install.sh" "ci.yml Ubuntu tack-install still runs the smoke"
+assert_absent "$CI" "macos-latest" "ci.yml has no hosted macOS leg"
+assert_absent "$CI" "self-hosted" "ci.yml has no self-hosted leg"
+
+echo "== tack-install-macos.yml: self-hosted Mac leg =="
+[ -f "$MAC" ] || fail "tack-install-macos.yml exists"
+assert_contains "$MAC" "runs-on: [self-hosted, macOS, ARM64]" "Mac job runs on the self-hosted ARM64 Mac"
+assert_contains "$MAC" "timeout-minutes: 10" "Mac job keeps the 10-minute timeout"
+assert_contains "$MAC" "if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository" "Mac job skips fork PRs"
+assert_contains "$MAC" 'group: tack-install-macos-${{ github.event.pull_request.number || github.run_id }}' "Mac workflow concurrency is PR/run-scoped"
+assert_contains "$MAC" "cancel-in-progress: true" "Mac workflow cancels stale PR work"
+assert_contains "$MAC" "contents: read" "Mac workflow keeps contents read-only"
+assert_contains "$MAC" 'python-version: "3.12"' "Mac job keeps the Python toolchain setup"
+assert_contains "$MAC" 'node-version: "20"' "Mac job keeps the Node toolchain setup"
+assert_contains "$MAC" "bash tests/tack-install.sh" "Mac job runs the tack-install smoke"
+assert_contains "$MAC" "push:" "Mac workflow preserves push coverage"
+assert_contains "$MAC" "pull_request:" "Mac workflow preserves pull_request coverage"
+
+echo "== no hosted Mac anywhere; release does not wait for the Mac =="
+if grep -rnF "macos-latest" "$WORKFLOWS" >/dev/null 2>&1; then
+  fail "no workflow references macos-latest"
+  grep -rnF "macos-latest" "$WORKFLOWS" >&2 || true
+else
+  ok "no workflow references macos-latest"
+fi
+assert_absent "$RELEASE" "tack-install-macos" "release.yml does not reference the Mac workflow"
+assert_absent "$RELEASE" "workflow_run" "release.yml does not wait on another workflow"
+
+if [ "$fails" -ne 0 ]; then
+  echo "tack-install-workflows: $fails failure(s)" >&2
+  exit 1
+fi
+echo "tack-install-workflows: all checks passed"

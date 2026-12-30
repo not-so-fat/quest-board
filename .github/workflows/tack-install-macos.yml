@@ -1,0 +1,47 @@
+name: tack-install (macOS)
+
+# The macOS clean install of the packed public artifact (tests/tack-install.sh).
+# Kept out of ci.yml on purpose: the CI workflow's jobs and the
+# tag-triggered release workflow must not wait on this check, and a macOS
+# machine that never starts must not block either. So this runs on the
+# maintainers' own Mac (self-hosted runner, unprivileged job account)
+# instead of a hosted macOS leg. It runs on every main push and every
+# pull request from a branch of this repository, and reports its own check.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+
+concurrency:
+  group: tack-install-macos-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tack-install:
+    # This repository is public: code from a fork never runs on our Macs.
+    # This condition keeps fork pull requests off the runner; it assumes
+    # the repository setting "Require approval for all external
+    # contributors" is what stops a fork that edits this file.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 10
+    runs-on: [self-hosted, macOS, ARM64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run tack-install smoke
+        run: bash tests/tack-install.sh

@@ -235,6 +235,13 @@ else
   fail "clean-environment install"
 fi
 
+echo "== tack-install workflow split (NOT-1775) =="
+if bash tests/tack-install-workflows.sh; then
+  ok "tack-install workflows: Ubuntu leg stays in ci.yml, macOS leg on the self-hosted Mac, no hosted macOS"
+else
+  fail "tack-install workflows"
+fi
+
 echo "== tack-install smoke (npm) =="
 if bash tests/tack-install.sh; then
   ok "tack-install: clean npm install renders synthetic snapshot on loopback"

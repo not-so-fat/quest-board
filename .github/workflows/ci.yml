@@ -60,13 +60,9 @@ jobs:
         run: bash tests/run.sh
 
   tack-install:
-    name: tack-install (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: tack-install (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
