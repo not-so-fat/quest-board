@@ -571,7 +571,15 @@ export class Runner {
       const rec = this.repo.getObjective(oid);
       if (rec && typeof rec.ask === 'string' && rec.ask.includes('?')) askQuestion = true;
       const secret = leader === this.given.caller.leader ? this.caller() : this.admin();
-      const [st, body] = await this.req('POST', `/v1/leaders/${leader}/objectives/${oid}/update`, {},
+      // NOT-1769: an empty update touches no status field, so it now
+      // legitimately accepts a legacy row that already violates a
+      // write rule. The validate probe therefore revalidates with a
+      // status-touching no-op patch (check_by set to its stored
+      // value), which must leave the row valid or refuse with the
+      // violated rule's code — the same merged-record validation
+      // the vendored cases expect.
+      const [st, body] = await this.req('POST', `/v1/leaders/${leader}/objectives/${oid}/update`,
+        { check_by: rec?.check_by ?? null },
         { secret, ifMatch: this.versionOf(oid) });
       if (st >= 400) codes.push(body.code);
     }

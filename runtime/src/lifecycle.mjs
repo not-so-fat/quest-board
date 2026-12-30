@@ -475,10 +475,15 @@ export function validateMergedObjective(repo, record, { previous = null, touched
         }
       }
     }
-    if (['owner', 'other'].includes(record.waiting_on) && !readable(record.check_by)) {
+    // The ask/check_by rules guard open rows (the read-side
+    // invariants are open-only too): a done/canceled row is history,
+    // and its stored wait fields are inert — e.g. record-to-done
+    // with a final owner ask (parity R42) carries no check_by duty.
+    const open = !['done', 'canceled'].includes(record.status);
+    if (open && ['owner', 'other'].includes(record.waiting_on) && !readable(record.check_by)) {
       throw err(422, 'check_by_required', 'waiting_on owner/other needs check_by', 'check_by');
     }
-    if (record.waiting_on === 'owner' && !readable(record.ask)) {
+    if (open && record.waiting_on === 'owner' && !readable(record.ask)) {
       throw err(422, 'ask_required', 'waiting_on owner needs a concrete ask', 'ask');
     }
     if (readable(record.ask) && record.waiting_on !== 'owner'

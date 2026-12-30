@@ -113,9 +113,11 @@ through the read-side reviews above.
 A legacy row that already violates a rule accepts a write that
 touches none of the status fields (`ask`, `asked_at`, `waiting_on`,
 `check_by`, `status`, `depends_on`); a write that touches any of
-them must leave the row valid. Canceling or closing an objective
-that others depend on succeeds and writes nothing to the
-dependents; the read side reports `dependency_broken`.
+them must leave the row valid. The ask/check_by rules guard open
+rows, as the read-side invariants do: a done/canceled row is
+history and its stored wait fields are inert. Canceling or closing
+an objective that others depend on succeeds and writes nothing to
+the dependents; the read side reports `dependency_broken`.
 
 ## Non-goals (follow-up tickets)
 

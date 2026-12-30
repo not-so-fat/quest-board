@@ -410,9 +410,11 @@ export function depReasonsFromSnapshot(snapInput, obj) {
 //                       and no edge that closes a cycle
 // A legacy row that already violates a rule accepts a write that
 // touches none of the status fields below; a write that touches any
-// of them must leave the row valid. Canceling an objective others
-// depend on is not a write to the dependents: their rows are left
-// alone and the read side reports `dependency_broken`.
+// of them must leave the row valid (the ask/check_by rules guard
+// open rows, as the read-side invariants do). Canceling an
+// objective others depend on is not a write to the dependents:
+// their rows are left alone and the read side reports
+// `dependency_broken`.
 export const STATUS_WRITE_FIELDS = Object.freeze([
   'ask', 'asked_at', 'waiting_on', 'check_by', 'status', 'depends_on',
 ]);
