@@ -14,6 +14,14 @@
 // (filled) = a run is underway; planned (hollow) = an agent picks
 // it up next; otherwise no mark. Done objectives show dimmed, the
 // most recent DONE_SHOWN per quest; canceled ones never show.
+//
+// NOT-1768: the ask mark is the shared owner-request predicate
+// (open, waiting_on owner, concrete ask, not superseded). Board
+// snapshot entries carry server-computed `status_reviews` codes, so
+// superseded/ask-less rows are not asks here either; a snapshot
+// without codes falls back to the same predicate without the
+// supersession evidence.
+import { isOwnerRequest } from './status-invariants.mjs';
 
 // Mockup goal palette, in goal order, for goals without a colour.
 export const GOAL_COLOURS = [
@@ -53,7 +61,7 @@ function colourOf(goal, index) {
 }
 
 export function isAsk(o) {
-  return !OPEN_HIDDEN.has(o.status) && o.waiting_on === 'owner' && str(o.ask) !== '';
+  return isOwnerRequest(o);
 }
 
 export function isLive(o) {

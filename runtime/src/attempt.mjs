@@ -18,6 +18,12 @@
 // automatic admission.
 
 import { ApiError } from './errors.mjs';
+// NOT-1768: dependency traversal, due-check and owner-request
+// predicates come from the shared status invariant table; admission
+// evaluation only adds its session/claim/run blockers on top.
+import {
+  depReasonsFromSnapshot, hasDueWait, isCheckDue, isOwnerRequest,
+} from './status-invariants.mjs';
 import { workLeadOf, maybeLogQuestTakeover, routeForLead } from './quest-lead.mjs';
 import { hasExplicitSession, sessionLabelOf } from './session-label.mjs';
 
@@ -168,10 +174,28 @@ export function buildContext(repo, clock) {
       }
     }
   } catch { /* fall back to getResult per run */ }
+  ctx.objectiveEvents = [];
+  ctx.unreadableObjectiveIds = [];
   for (const o of objectives) {
-    let events = [];
-    try { events = repo.listObjectiveEvents(o.id, 'evidence'); } catch { events = []; }
-    if (events?.length) ctx.evidenceIds.add(o.id);
+    // Evidence feeds depReasons; answers feed the shared
+    // owner-request/supersession predicate. A kind-specific read
+    // failure keeps the previous evidence behavior (that objective
+    // simply contributes no events of the failed kind) while the
+    // objective is named unreadable so supersession fails closed.
+    const seenEvents = new Set();
+    let failed = false;
+    for (const kind of ['evidence', 'answer']) {
+      let events = [];
+      try { events = repo.listObjectiveEvents(o.id, kind) ?? []; } catch { failed = true; events = []; }
+      for (const ev of events) {
+        const key = ev?.id ?? ev;
+        if (seenEvents.has(key)) continue;
+        seenEvents.add(key);
+        ctx.objectiveEvents.push(ev);
+        if (ev?.kind === 'evidence') ctx.evidenceIds.add(o.id);
+      }
+    }
+    if (failed) ctx.unreadableObjectiveIds.push(o.id);
     if (o.extra?.evidence) ctx.evidenceIds.add(o.id);
   }
   ctx.cappedClients = cappedClients(ctx);
@@ -413,35 +437,12 @@ export function dealerInfo(ctx, obj) {
 }
 
 export function depReasons(ctx, obj) {
-  // Recursive completion check (NOT-1664), mirroring work.mjs:
-  // every reachable descendant must exist, be done (never
-  // canceled) and carry evidence — a done parent does not clear a
+  // Shared traversal (NOT-1768), mirroring work.mjs: every
+  // reachable descendant must exist, be done (never canceled) and
+  // carry evidence — a done parent does not clear a
   // done-but-unevidenced (or missing/unfinished/canceled/cyclic)
   // descendant. Admission fails closed on any reason.
-  const reasons = [];
-  const visiting = [];
-  const seen = new Set();
-  const visit = (nodeId) => {
-    if (visiting.includes(nodeId)) {
-      reasons.push(`depends_on cycle detected at ${nodeId}`);
-      return;
-    }
-    if (seen.has(nodeId)) return;
-    seen.add(nodeId);
-    visiting.push(nodeId);
-    const node = ctx.byId.get(nodeId);
-    if (!node) {
-      reasons.push(`depends_on ${nodeId} missing`);
-    } else {
-      if (node.status === 'canceled') reasons.push(`depends_on ${nodeId} invalid (canceled)`);
-      else if (node.status !== 'done') reasons.push(`depends_on ${nodeId} not done`);
-      else if (!ctx.evidenceIds.has(nodeId)) reasons.push(`depends_on ${nodeId} done without evidence`);
-      for (const dep of node.depends_on ?? []) visit(dep);
-    }
-    visiting.pop();
-  };
-  for (const dep of obj.depends_on ?? []) visit(dep);
-  return [...new Set(reasons)];
+  return depReasonsFromSnapshot(ctx, obj);
 }
 
 export function waitingOnImplicit(obj) {
@@ -478,9 +479,7 @@ function isUptime(obj) {
 
 export function tierOf(ctx, obj, focus) {
   if (obj.status === 'review') return 0;
-  const waiting = obj.waiting_on != null ? String(obj.waiting_on).trim().toLowerCase() : null;
-  if (obj.check_by && String(obj.check_by).slice(0, 10) <= ctx.today
-    && waiting !== null && waiting !== '' && waiting !== 'none') return 0;
+  if (hasDueWait(obj, ctx.today)) return 0;
   if (isUptime(obj)) return 1;
   if (focus.includes(obj.quest)) return 2;
   return 3;
@@ -541,12 +540,17 @@ export function evaluate(ctx, obj, focus) {
   }
 
   const tier = tierOf(ctx, obj, focus);
-  const due = Boolean(obj.check_by && String(obj.check_by).slice(0, 10) <= ctx.today);
   const isReview = status === 'review';
   const waitingOn = obj.waiting_on;
   const isWaiting = waitingOn != null && waitingOn !== 'none';
-  const dueHandle = Boolean(due && status === 'active' && isWaiting);
+  // NOT-1768: shared check_due predicate for the due-handle shape;
+  // dispatch eligibility itself is unchanged (active rows only).
+  const dueHandle = Boolean(status === 'active' && isCheckDue(obj, ctx.today));
   const handle = Boolean(isReview || dueHandle);
+  // Shared owner-request predicate, surfaced for callers; the
+  // blocker set below is unchanged (a waiting row blocks unless it
+  // is a due handle, review returns aside).
+  const ownerRequest = isOwnerRequest(obj, ctx);
 
   if (!isReview) {
     if (status !== 'active' && !['hold', 'done', 'canceled'].includes(status)) {
@@ -614,7 +618,7 @@ export function evaluate(ctx, obj, focus) {
   if (assigned == null && !handle) autoReasons.push('no client available');
 
   return {
-    blockers, tier, action: handle ? 'handle' : 'start', handle,
+    blockers, tier, action: handle ? 'handle' : 'start', handle, ownerRequest,
     assignedClient: assigned, auto: autoReasons.length === 0,
     autoReasons, unknowns, dealer, goal, quest, goalId, unresolved, inflightRuns,
   };
