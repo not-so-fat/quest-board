@@ -187,12 +187,19 @@ export function annotateBoardModel(model, snapshot) {
 
 // Upcoming routines only: enabled records, reduced to the fields
 // the rail shows (never instructions or other stored extras).
+// A record naming a different leader than the grant this read was
+// scoped to is rejected outright: a malformed (or hostile) response
+// to the mara-scoped endpoint must never render a jin routine —
+// or inflate mara's count — on the mara-only Board. Records that
+// omit the leader take the grant's leader.
 export function sanitizeRoutines(items, leader = '') {
+  const expected = leader ? String(leader) : '';
   const out = [];
   for (const r of items || []) {
     if (!r || !r.id || r.enabled === false) continue;
+    if (expected && r.leader && String(r.leader) !== expected) continue;
     const rid = String(r.id);
-    const rleader = String(r.leader || leader || '');
+    const rleader = expected || String(r.leader || '');
     out.push({
       key: scopedKey(rleader, rid),
       leader: rleader,
@@ -211,7 +218,8 @@ export function sanitizeRoutines(items, leader = '') {
 // Best-effort by design: every failure — transport, non-200, or
 // a 200 whose body is neither an array nor an {items:[...]} —
 // degrades to an explicit error, never a fabricated empty list.
-// Nothing is cached across requests.
+// Nothing is cached across requests. Records belonging to another
+// leader are rejected by sanitizeRoutines (see there).
 export async function fetchQuestRoutines(questUrl, grant, questTimeout = 5) {
   if (!questUrl || !grant?.leader) return { items: [], error: null };
   const leaderSlug = encodeURIComponent(grant.leader)
