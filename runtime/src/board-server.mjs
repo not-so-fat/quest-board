@@ -26,6 +26,7 @@
 // service -- it never appears in a page, header, or log line.
 
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,6 +41,11 @@ import {
   runSnapshotCmd,
   shlexSplit,
 } from './board-snapshot.mjs';
+// The quest service's own schedule maths (routines.mjs): the
+// Routines surface previews and labels trigger times with the
+// same parser and due-instant computation the scheduler fires
+// with, so the board never invents a cadence of its own.
+import { parseSchedule, latestDue, isValidTimeZone } from './routines.mjs';
 
 import { RUNTIME_VERSION } from './version.mjs';
 
@@ -57,6 +63,236 @@ export const TACK_CONTRACT = 'tack.shell.v1';
 // stay distinct. A grant that fails (expired/refused) degrades to
 // an explicit unavailable section for that leader only.
 export const TACK_SCOPE_CONTRACT = 'tack.scope.v1';
+
+// Tack routine contract (tack.routine.v1): preview and manage
+// installed routines through the live Node board. Reads are
+// scoped server-side per grant via the quest service's
+// GET /v1/leaders/{l}/routines; writes (create/pause/resume/
+// fire) are audited server-side through the same owner's
+// /v1/leaders/{l}/routines operations with that leader's own
+// grant token — tokens never reach the page. Preview is pure:
+// it validates and describes a draft without contacting the
+// quest service, so it writes nothing.
+export const TACK_ROUTINE_CONTRACT = 'tack.routine.v1';
+
+const ROUTINE_TRIGGER_KINDS = ['schedule', 'event', 'manual'];
+const ROUTINE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const ROUTINE_WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+const ROUTINE_WEEKDAY_NAMES = {
+  mon: 'Monday', tue: 'Tuesday', wed: 'Wednesday', thu: 'Thursday',
+  fri: 'Friday', sat: 'Saturday', sun: 'Sunday',
+};
+
+// Which of the three board trigger kinds a routine record is:
+// the kind the Routines composer saved (extra.tack_trigger),
+// falling back to the service's own meaning — a routine with a
+// schedule the local tick fires is a scheduled routine.
+export function routineTriggerKind(record) {
+  const raw = String(record?.extra?.tack_trigger || '').toLowerCase();
+  if (raw === 'event') return 'event';
+  if (raw === 'manual' || raw === 'by-hand' || raw === 'byhand') return 'manual';
+  if (raw === 'schedule' || raw === 'scheduled') return 'schedule';
+  return 'schedule';
+}
+
+function quoteRoutineLeader(leader) {
+  return encodeURIComponent(leader).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+// Human label for a service schedule string, parsed by the
+// service's own parser so a stored 'weekly Monday 06:00' and a
+// composed 'weekly mon 06:00' read the same.
+export function routineScheduleLabel(schedule) {
+  try {
+    const spec = parseSchedule(schedule);
+    const hhmm = `${String(spec.hour).padStart(2, '0')}:${String(spec.minute).padStart(2, '0')}`;
+    if (spec.kind === 'daily') return `Every day at ${hhmm}`;
+    if (spec.kind === 'weekly') {
+      const day = [...spec.weekdays][0];
+      return `Weekly on ${ROUTINE_WEEKDAY_NAMES[ROUTINE_WEEKDAYS[day]]} at ${hhmm}`;
+    }
+    return `Cron ${spec.canonical}`;
+  } catch {
+    return String(schedule ?? '');
+  }
+}
+
+// The first due instant strictly after nowMs for a parsed
+// schedule in its zone, derived from the scheduler's own
+// latestDue: take the most recent due at or before now+8d, then
+// walk back occurrence by occurrence until the previous one is
+// at or before now. Occurrences are at most weekly for every
+// schedule form the service accepts, so the walk is short.
+export function nextRoutineDue(spec, timezone, nowMs) {
+  const horizon = latestDue(spec, timezone, nowMs + 8 * 86400000);
+  if (horizon == null) return null;
+  let due = horizon;
+  for (let i = 0; i < 20; i += 1) {
+    const prev = latestDue(spec, timezone, due - 60000);
+    if (prev == null || prev >= due || prev <= nowMs) break;
+    due = prev;
+  }
+  return due > nowMs ? due : null;
+}
+
+function routineDueLabel(ms, timezone) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: timezone, weekday: 'short', year: 'numeric', month: '2-digit',
+    day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  }).formatToParts(new Date(ms));
+  const get = (t) => parts.find((p) => p.type === t)?.value || '';
+  return `${get('weekday')} ${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')} ${timezone}`;
+}
+
+function slugifyRoutineId(title) {
+  return String(title ?? '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    .slice(0, 48).replace(/-+$/g, '');
+}
+
+function routineStepList(instructions) {
+  const steps = [];
+  for (const chunk of String(instructions ?? '').split(/\r?\n+/)) {
+    for (const sentence of chunk.split(/(?<=[.!?])\s+/)) {
+      const step = sentence.trim();
+      if (step) steps.push(step);
+    }
+  }
+  return steps;
+}
+
+// Compose the service schedule string for a scheduled draft.
+// Returns {schedule} or {error} (field 'schedule').
+function composeSchedule(draft) {
+  const frequency = String(draft.frequency || 'daily').toLowerCase();
+  if (frequency === 'cron') {
+    return { schedule: String(draft.cron || '').trim() };
+  }
+  const time = String(draft.time || '').trim();
+  if (frequency === 'weekly') {
+    const dow = String(draft.weekday || 'mon').toLowerCase().slice(0, 3);
+    return { schedule: `weekly ${dow} ${time}` };
+  }
+  return { schedule: `daily ${time}` };
+}
+
+// Validate and describe a routine draft without touching the
+// quest service (preview writes nothing). Ambiguous or invalid
+// input comes back as per-field errors so the draft stays
+// editable in the composer; a valid draft returns the trigger
+// interpretation, the steps read from the described work, and
+// the first firing. Event and by-hand routines have no local
+// schedule: they are saved disabled with their trigger kind in
+// extra.tack_trigger, so the local tick never fires them and
+// only an explicit Run once (manual fire) creates an objective.
+export function previewRoutineDraft(draft = {}, { grants = null, nowMs = Date.now() } = {}) {
+  const errors = [];
+  const fail = (field, message) => errors.push({ field, message });
+  const leader = String(draft.leader || '');
+  if (grants && grants.length && !grants.some((g) => String(g.leader || g) === leader)) {
+    fail('leader', 'leader is not authorized on this board');
+  }
+  const title = String(draft.title || '').trim();
+  if (!title) fail('title', 'give the routine a name');
+  let id = String(draft.id || '').trim();
+  if (!id && title) id = slugifyRoutineId(title);
+  if (!id) fail('id', 'a routine id like \'morning-check\' is required');
+  else if (!ROUTINE_ID_RE.test(id)) fail('id', 'routine id must start alphanumeric and contain only letters, digits, - and _');
+  const instructions = String(draft.instructions || '').trim();
+  if (!instructions) fail('instructions', 'describe the work the routine should do');
+  const kindRaw = String(draft.trigger_kind || draft.triggerKind || 'schedule').toLowerCase();
+  const triggerKind = kindRaw === 'scheduled' ? 'schedule'
+    : kindRaw === 'by-hand' ? 'manual' : kindRaw;
+  if (!ROUTINE_TRIGGER_KINDS.includes(triggerKind)) {
+    fail('trigger_kind', 'choose a trigger: scheduled, event, or by hand');
+  }
+  const timezone = String(draft.timezone || 'America/Los_Angeles').trim();
+  if (!isValidTimeZone(timezone)) fail('timezone', `unknown time zone ${JSON.stringify(timezone)}`);
+  const filesUnder = String(draft.files_under || draft.filesUnder || 'misc').trim() || 'misc';
+  let schedule = null;
+  let spec = null;
+  if (triggerKind === 'schedule' && ROUTINE_TRIGGER_KINDS.includes(triggerKind)) {
+    const composed = composeSchedule(draft);
+    try {
+      spec = parseSchedule(composed.schedule);
+      schedule = spec.canonical;
+    } catch (e) {
+      fail('schedule', e.message);
+    }
+  }
+  const eventDescription = String(draft.event_description || draft.eventDescription || '').trim();
+  if (triggerKind === 'event' && !eventDescription) {
+    fail('event_description', 'say what event this routine waits for');
+  }
+  if (errors.length) return { errors, preview: null };
+  const enabled = triggerKind === 'schedule' ? draft.enabled !== false : false;
+  let triggerLabel;
+  let firstFiring;
+  if (triggerKind === 'schedule') {
+    triggerLabel = `${routineScheduleLabel(schedule)} (${timezone})`;
+    const due = nextRoutineDue(spec, timezone, nowMs);
+    const at = due == null ? null : new Date(due).toISOString();
+    firstFiring = {
+      kind: 'scheduled', at,
+      label: due == null
+        ? 'No upcoming firing time'
+        : `First firing ${routineDueLabel(due, timezone)}`,
+    };
+  } else if (triggerKind === 'event') {
+    triggerLabel = `Event: ${eventDescription}`;
+    firstFiring = {
+      kind: 'event', at: null,
+      label: `When ${eventDescription} happens — run it by hand until an event source is connected`,
+    };
+  } else {
+    triggerLabel = 'By hand';
+    firstFiring = {
+      kind: 'manual', at: null,
+      label: 'By hand — when you press Run once',
+    };
+  }
+  return {
+    errors,
+    preview: {
+      id, title, leader, triggerKind, triggerLabel,
+      schedule, timezone, instructions, filesUnder,
+      goalId: draft.goal_id ?? null,
+      quest: String(draft.quest || 'misc'),
+      eventDescription: triggerKind === 'event' ? eventDescription : null,
+      enabled, on: enabled,
+      steps: routineStepList(instructions),
+      firstFiring,
+    },
+  };
+}
+
+// The quest-service create body for a validated draft. Event
+// and by-hand kinds carry a placeholder daily schedule the tick
+// can never reach because the routine is saved disabled; the
+// authoritative trigger kind rides in extra (unknown create
+// keys are stored there by the service).
+export function buildRoutineCreateBody(preview) {
+  const body = {
+    id: preview.id,
+    title: preview.title,
+    schedule: preview.triggerKind === 'schedule' ? preview.schedule : 'daily 00:00',
+    timezone: preview.timezone,
+    instructions: preview.instructions,
+    enabled: preview.enabled,
+    // A draft may aim at a goal/quest; forward it verbatim so
+    // the service's own goal/quest validation adjudicates (a
+    // refused aim stays a definitive refusal, never silently
+    // dropped to misc by the board).
+    quest: preview.quest || 'misc',
+    goal_id: preview.goalId ?? null,
+    files_under: preview.filesUnder,
+    tack_trigger: preview.triggerKind,
+  };
+  if (preview.triggerKind === 'event') {
+    body.event_description = preview.eventDescription;
+  }
+  return body;
+}
 
 export function scopedKey(leader, id) {
   return `${leader}::${id}`;
@@ -297,6 +533,7 @@ export function renderTackPage(snapshot) {
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a href="/tack" aria-current="page">Board</a>
+<a class="tack-scope-link" href="/routines?leader=${esc(leader)}">Routines</a>
 <a href="/journal">Journal</a>
 </nav>
 <main class="tack-main" data-route="board">
@@ -467,6 +704,7 @@ export function renderScopedTackPage(scoped, { grants = [], params = null, searc
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(scopeHref(scope))}" aria-current="page">Board</a>
+<a class="tack-scope-link" href="${esc(scopeHref(scope, '/routines'))}">Routines</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/journal'))}">Journal</a>
 </nav>
 <main class="tack-main" data-route="board">
@@ -484,6 +722,229 @@ ${railAsks.join('') || '<p>Nothing needs you right now.</p>'}
 </aside>
 </div>
 <script id="data" type="application/json">${scriptJson(scoped)}</script>
+<script src="/assets/tack.js"></script>
+</body></html>
+`;
+}
+
+// Routines surface (tack.routine.v1): grouped schedule / event /
+// by-hand rows with the Routine, Trigger, Last result, Files
+// under and On columns, trigger filters that preserve the leader
+// scope, and a composer that starts closed — describe the work,
+// preview the interpreted trigger, steps and first firing (which
+// writes nothing), then save. Procedures are opt-in starting
+// points, Dealer first: loading one only fills the editable
+// draft. Reads already happened server-side per grant; an
+// unavailable leader renders an explicit section with a retry
+// link and no data from another scope.
+export function renderRoutinesPage(entries, { grants = [], scope = 'all', params = null, triggerFilter = 'all', scoped = false, nowMs = Date.now() } = {}) {
+  const configured = grants.map((g) => String(g.leader || g));
+  const baseParams = new URLSearchParams();
+  if (params instanceof URLSearchParams) {
+    for (const [k, v] of params) baseParams.append(k, v);
+  } else if (typeof params === 'string') {
+    for (const [k, v] of new URLSearchParams(params.replace(/^\?/, ''))) baseParams.append(k, v);
+  } else if (params && typeof params === 'object') {
+    for (const [k, v] of Object.entries(params)) {
+      if (v === null || v === undefined) continue;
+      if (Array.isArray(v)) for (const item of v) baseParams.append(k, String(item));
+      else baseParams.append(k, String(v));
+    }
+  }
+  baseParams.delete('leader');
+  baseParams.delete('scope');
+  baseParams.delete('trigger');
+  const hrefFor = (leader, path = '/routines', trigger = null) => {
+    const p = new URLSearchParams();
+    p.set('leader', String(leader));
+    for (const [k, v] of baseParams) p.append(k, v);
+    if (trigger) p.set('trigger', trigger);
+    return `${path}?${p.toString()}`;
+  };
+  const filter = ROUTINE_TRIGGER_KINDS.includes(triggerFilter) ? triggerFilter : 'all';
+  const optionLeaders = [];
+  for (const name of [...configured, ...entries.map((e) => e.leader)]) {
+    if (name && !optionLeaders.includes(name)) optionLeaders.push(name);
+  }
+  const options = (configured.length > 1
+    ? [`<option value="all"${scope === 'all' ? ' selected' : ''}>All leaders</option>`]
+    : [])
+    .concat(optionLeaders.map((name) => `<option value="${esc(name)}"${scope === name ? ' selected' : ''}>${esc(name)}</option>`))
+    .join('');
+  const composerLeader = scope !== 'all' && configured.includes(scope) ? scope : (configured[0] || entries[0]?.leader || '');
+  const composerLeaderOptions = configured.map((name) => (
+    `<option value="${esc(name)}"${name === composerLeader ? ' selected' : ''}>${esc(name)}</option>`
+  )).join('');
+  const unavailable = entries.filter((e) => !e.available);
+  const notice = unavailable.length
+    ? `<p class="tack-notice" role="status">Partial data: ${unavailable.length} of ${entries.length} leader${entries.length === 1 ? '' : 's'} unavailable — unavailable sections are shown explicitly below with no routines from another scope. Reload to retry.</p>`
+    : '';
+  const filterChips = [['all', 'All'], ['schedule', 'Scheduled'], ['event', 'Events'], ['manual', 'By hand']]
+    .map(([value, label]) => `<a class="tack-scope-link tack-routine-filter" href="${esc(hrefFor(scope, '/routines', value))}"${filter === value ? ' aria-current="page"' : ''}>${label}</a>`)
+    .join('');
+  const kindHeadings = { schedule: 'Scheduled', event: 'Events', manual: 'By hand' };
+  const emptyText = {
+    schedule: 'No scheduled routines yet.',
+    event: 'No event routines yet.',
+    manual: 'No by-hand routines yet.',
+  };
+  const counts = { schedule: 0, event: 0, manual: 0 };
+  for (const entry of entries) {
+    if (!entry.available) continue;
+    for (const rec of entry.routines || []) counts[routineTriggerKind(rec)] += 1;
+  }
+  const routineRow = (leader, record) => {
+    const kind = routineTriggerKind(record);
+    const rid = String(record.id || '');
+    const version = record.version ?? '';
+    const tzName = String(record.timezone || 'America/Los_Angeles');
+    let triggerCell;
+    let onCell;
+    if (kind === 'schedule') {
+      let nextLabel = '';
+      if (record.enabled) {
+        try {
+          const spec = parseSchedule(record.schedule);
+          const due = nextRoutineDue(spec, tzName, nowMs);
+          if (due != null) nextLabel = `<br><span class="tack-routine-next">Next: ${esc(routineDueLabel(due, tzName))}</span>`;
+        } catch { /* the stored schedule label still renders */ }
+      }
+      triggerCell = `${esc(routineScheduleLabel(record.schedule))} (${esc(tzName)})${nextLabel}`;
+      onCell = record.enabled
+        ? `<span class="tack-badge" data-state="active">On</span> <button type="button" class="tack-routine-action" data-routine-action="pause" data-leader="${esc(leader)}" data-routine-id="${esc(rid)}" data-version="${esc(version)}">Pause</button>`
+        : `<span class="tack-badge" data-state="paused">Paused</span> <button type="button" class="tack-routine-action" data-routine-action="resume" data-leader="${esc(leader)}" data-routine-id="${esc(rid)}" data-version="${esc(version)}">Resume</button>`;
+    } else if (kind === 'event') {
+      const when = String(record.extra?.event_description || record.extra?.tack_event || '').trim();
+      triggerCell = `Event: ${esc(when || 'when its event happens')}`;
+      onCell = '<span class="tack-badge" data-state="open">Event</span>';
+    } else {
+      triggerCell = 'By hand';
+      onCell = '<span class="tack-badge" data-state="open">By hand</span>';
+    }
+    const lastResult = record.last_fired_at
+      ? `${esc(String(record.last_fired_at))}${record.last_objective_id ? `<br><span class="tack-routine-last-objective">${esc(String(record.last_objective_id))}</span>` : ''}`
+      : 'Never fired';
+    const filesUnder = String(record.extra?.files_under || record.quest || 'misc');
+    return `<tr data-leader="${esc(leader)}" data-routine-id="${esc(rid)}" data-version="${esc(version)}" data-trigger-kind="${kind}">`
+      + `<td data-label="Routine"><strong>${esc(record.title || rid)}</strong><br><span class="tack-routine-id">${esc(rid)}</span><br>`
+      + `<button type="button" class="tack-routine-action" data-routine-action="fire" data-leader="${esc(leader)}" data-routine-id="${esc(rid)}" data-version="${esc(version)}">Run once</button> <span class="tack-routine-action-status" role="status"></span></td>`
+      + `<td data-label="Trigger">${triggerCell}</td>`
+      + `<td data-label="Last result">${lastResult}</td>`
+      + `<td data-label="Files under">${esc(filesUnder)}</td>`
+      + `<td data-label="On">${onCell}</td></tr>`;
+  };
+  const sections = entries.map((entry) => {
+    const leader = entry.leader;
+    if (!entry.available) {
+      return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-unavailable="true">`
+        + `<h2>${esc(leader)}</h2>`
+        + `<p class="tack-unavailable" role="status">Unavailable — this leader's routines could not be read: ${esc(entry.error || 'unavailable')}. No routines from another leader are shown here. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines', filter === 'all' ? null : filter))}">Retry — refresh</a></p>`
+        + `</section>`;
+    }
+    const routines = Array.isArray(entry.routines) ? entry.routines : [];
+    const groups = ROUTINE_TRIGGER_KINDS
+      .filter((kind) => filter === 'all' || filter === kind)
+      .map((kind) => {
+        const mine = routines.filter((r0) => routineTriggerKind(r0) === kind);
+        const rows = mine.map((r0) => routineRow(leader, r0)).join('')
+          || `<tr><td data-label="Routine">${emptyText[kind]}</td><td data-label="Trigger"></td><td data-label="Last result"></td><td data-label="Files under"></td><td data-label="On"></td></tr>`;
+        return `<section class="tack-routine-group" data-trigger-group="${kind}"><h3>${kindHeadings[kind]} (${mine.length})</h3>`
+          + `<table class="tack-table tack-routine-table"><caption>${esc(leader)} ${esc(kindHeadings[kind].toLowerCase())} routines</caption><thead><tr>`
+          + '<th scope="col">Routine</th><th scope="col">Trigger</th><th scope="col">Last result</th><th scope="col">Files under</th><th scope="col">On</th>'
+          + `</tr></thead><tbody>${rows}</tbody></table></section>`;
+      }).join('');
+    return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-available="true"><h2>${esc(leader)}</h2>${groups}</section>`;
+  }).join('');
+  const leaderList = entries.map((e) => (
+    e.available ? `<li>${esc(e.leader)} — available (${(e.routines || []).length} routines)</li>` : `<li>${esc(e.leader)} — unavailable</li>`
+  )).join('');
+  const timezones = ['America/Los_Angeles', 'America/New_York', 'UTC', 'Europe/London', 'Asia/Tokyo']
+    .map((tz, i) => `<option value="${tz}"${i === 0 ? ' selected' : ''}>${tz}</option>`).join('');
+  const weekdayOptions = ROUTINE_WEEKDAYS
+    .map((d) => `<option value="${d}">${ROUTINE_WEEKDAY_NAMES[d]}</option>`).join('');
+  const pageData = {
+    contract: TACK_ROUTINE_CONTRACT,
+    scope,
+    trigger: filter,
+    leaders: entries.map((e) => ({
+      leader: e.leader, available: Boolean(e.available), error: e.error || null,
+      routines: e.available ? (e.routines || []) : [],
+    })),
+  };
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="tack-contract" content="${TACK_CONTRACT}">
+<meta name="tack-routine" content="${TACK_ROUTINE_CONTRACT}">
+${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<title>Routines · Tack</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tack.css">
+</head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-routine="${TACK_ROUTINE_CONTRACT}" data-scope="${esc(scope)}">
+<header class="tack-header">
+<button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
+<p class="tack-brand">Tack</p><span class="tack-title">Routines</span>
+<label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader">${options}</select></label>
+</header>
+<div class="tack-layout">
+<nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines', filter === 'all' ? null : filter))}" aria-current="page">Routines</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
+</nav>
+<main class="tack-main" data-route="routines">
+<h1>Routines</h1>
+${notice}
+<p class="tack-leader-links tack-routine-filters" aria-label="Trigger filters">${filterChips}</p>
+<details class="tack-card tack-details" id="tack-routine-procedures"><summary>Procedures</summary>
+<p>Starting points you can load into the composer below and edit. Loading a procedure writes nothing — a routine exists only once you preview it and press Save under your leader.</p>
+<ul class="tack-procedures">
+<li><button type="button" class="tack-procedure-use" data-procedure="dealer">Use this procedure</button> <strong>Dealer queue</strong> — Optional: nothing is set up or runs until you save it yourself. When a Dealer pass lands, work the queue in order and record each result.</li>
+<li><button type="button" class="tack-procedure-use" data-procedure="morning-check">Use this procedure</button> <strong>Morning check</strong> — Every day at 06:00, run the morning check and report what changed.</li>
+</ul>
+</details>
+<details class="tack-card tack-details" id="tack-routine-composer"><summary>New routine — describe the work</summary>
+<form id="tack-routine-form" class="tack-routine-form" autocomplete="off">
+<label>Owner leader <select name="leader" aria-label="Owner leader">${composerLeaderOptions}</select></label>
+<label>Routine name <input name="title" placeholder="e.g. Morning check" required></label>
+<label>Routine ID <input name="id" placeholder="morning-check"></label>
+<fieldset class="tack-routine-triggers"><legend>Trigger</legend>
+<label><input type="radio" name="trigger_kind" value="schedule" checked> Scheduled</label>
+<label><input type="radio" name="trigger_kind" value="event"> Event</label>
+<label><input type="radio" name="trigger_kind" value="manual"> By hand</label>
+</fieldset>
+<div data-trigger-field="schedule" class="tack-routine-fields">
+<label>Frequency <select name="frequency" aria-label="Frequency"><option value="daily">Every day</option><option value="weekly">Weekly</option><option value="cron">Cron</option></select></label>
+<label data-freq-field="daily weekly">Time <input name="time" type="time" value="06:00"></label>
+<label data-freq-field="weekly" hidden>Weekday <select name="weekday" aria-label="Weekday">${weekdayOptions}</select></label>
+<label data-freq-field="cron" hidden>Cron <input name="cron" value="0 6 * * 1,4" placeholder="0 6 * * 1,4"></label>
+<label>Time zone <select name="timezone" aria-label="Time zone">${timezones}</select></label>
+<label class="tack-routine-enabled"><input type="checkbox" name="enabled" checked> On when saved (scheduled routines)</label>
+</div>
+<div data-trigger-field="event" class="tack-routine-fields" hidden>
+<label>When this happens <input name="event_description" placeholder="e.g. a Dealer pass lands"></label>
+<p class="tack-routine-note">Saved ready to run by hand; it fires on its own once an event source is connected.</p>
+</div>
+<div data-trigger-field="manual" class="tack-routine-fields" hidden>
+<p class="tack-routine-note">Runs only when you press Run once — it never fires on a schedule.</p>
+</div>
+<label>Describe the work <textarea name="instructions" rows="3" placeholder="What should happen each time this routine fires?" required></textarea></label>
+<label>Files under <input name="files_under" value="misc"></label>
+<div class="tack-routine-buttons">
+<button type="button" id="tack-routine-preview-btn">Preview routine</button>
+<button type="submit" id="tack-routine-save" disabled>Save routine</button>
+<span class="tack-routine-status" id="tack-routine-status" role="status"></span>
+</div>
+<div id="tack-routine-preview" class="tack-routine-preview" hidden></div>
+</form>
+</details>
+${sections}
+</main>
+<aside class="tack-rail" aria-label="Contextual">
+<section class="tack-card" data-route-slot="routines-summary"><h2>Routines</h2>
+<p>Scheduled ${counts.schedule} · Events ${counts.event} · By hand ${counts.manual}</p>
+<p>Previewing writes nothing. Saving, pausing, resuming and running once go through your leader's routines on this board's server.</p></section>
+<section class="tack-card" data-route-slot="leader"><h2>Leader</h2><ul>${leaderList}</ul></section>
+</aside>
+</div>
+<script id="data" type="application/json">${scriptJson(pageData)}</script>
 <script src="/assets/tack.js"></script>
 </body></html>
 `;
@@ -613,6 +1074,87 @@ export function createBoardServer({
     return { scope: scopeParam || 'all', entries };
   }
 
+  // Scoped routines read (tack.routine.v1): the same grant
+  // resolution as the board, one GET
+  // /v1/leaders/{l}/routines per in-scope leader with that
+  // leader's own token. A failed read degrades that leader to
+  // an unavailable entry — never another scope's routines.
+  async function loadRoutinesFor(grant) {
+    const url = `${String(questUrl).replace(/\/+$/, '')}/v1/leaders/${quoteRoutineLeader(grant.leader)}/routines`;
+    const headers = { Accept: 'application/json' };
+    if (grant.token) headers.Authorization = `Bearer ${grant.token}`;
+    let resp;
+    try {
+      resp = await fetch(url, {
+        method: 'GET', headers, redirect: 'error',
+        signal: AbortSignal.timeout(questTimeout * 1000),
+      });
+    } catch (exc) {
+      throw new SnapshotError(`quest service routines unavailable: ${exc?.message ?? exc}`);
+    }
+    let data = null;
+    try { data = JSON.parse(await resp.text()); } catch { data = null; }
+    if (resp.status !== 200 || resp.redirected === true || !data || !Array.isArray(data.items)) {
+      const detail = data && typeof data.message === 'string' ? `: ${data.message.slice(0, 200)}` : '';
+      throw new SnapshotError(`quest service routines request failed with HTTP ${resp.status}${detail}`);
+    }
+    return data.items.filter((r0) => r0 && typeof r0 === 'object');
+  }
+
+  async function loadRoutinesScoped(scopeParam) {
+    const fallback = grants.length ? grants : [{ leader: primaryLeader, token: questToken }];
+    if (scopeParam && scopeParam !== 'all' && !fallback.some((g) => g.leader === scopeParam)) {
+      return {
+        scope: scopeParam, scoped: Boolean(scopeParam),
+        entries: [{ leader: scopeParam, available: false, error: 'leader is not authorized on this board', routines: null }],
+      };
+    }
+    const scope = scopeParam || (fallback.length > 1 ? 'all' : fallback[0].leader);
+    const targets = scope === 'all' ? fallback : fallback.filter((g) => g.leader === scope);
+    const entries = [];
+    for (const grant of targets) {
+      try {
+        entries.push({ leader: grant.leader, available: true, error: null, routines: await loadRoutinesFor(grant) });
+      } catch (err) {
+        if (!(err instanceof SnapshotError)) throw err;
+        entries.push({ leader: grant.leader, available: false, error: err.message, routines: null });
+      }
+    }
+    return { scope, scoped: fallback.length > 1 || Boolean(scopeParam), entries };
+  }
+
+  // One audited routines write through the owner's operations.
+  // Resolves {status, body}; rejects on transport failure so the
+  // caller can answer definitive:false (the write may have
+  // committed) instead of inviting a blind replay.
+  async function questRoutineWrite(grant, routinePath, body, { idempotencyKey = null, ifMatch = null } = {}) {
+    const url = `${String(questUrl).replace(/\/+$/, '')}/v1/leaders/${quoteRoutineLeader(grant.leader)}${routinePath}`;
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+    if (grant.token) headers.Authorization = `Bearer ${grant.token}`;
+    if (idempotencyKey) headers['Idempotency-Key'] = String(idempotencyKey);
+    if (ifMatch !== null && ifMatch !== undefined && ifMatch !== '') headers['If-Match'] = String(ifMatch);
+    const resp = await fetch(url, {
+      method: 'POST', headers, redirect: 'error',
+      body: JSON.stringify(body ?? {}),
+      signal: AbortSignal.timeout(questTimeout * 1000),
+    });
+    let parsed = null;
+    try { parsed = JSON.parse(await resp.text()); } catch { parsed = null; }
+    return { status: resp.status, body: parsed };
+  }
+
+  async function readJsonObject(req) {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const text = Buffer.concat(chunks).toString('utf8').trim();
+    if (!text) return {};
+    const parsed = JSON.parse(text);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('body must be a JSON object');
+    }
+    return parsed;
+  }
+
   const server = createServer(async (req, res) => {
     const send = (status, body, contentType = 'text/plain; charset=utf-8', extraHeaders = {}) => {
       const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
@@ -657,7 +1199,33 @@ export function createBoardServer({
           }
           return;
         }
-        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json') {
+        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines') {
+          // Routines (tack.routine.v1) rides the Tack shell: it
+          // exists only with --tack and a live quest service to
+          // read scoped routines from.
+          if (path === '/routines') {
+            if (!tackEnabled) {
+              send(404, 'not found');
+              return;
+            }
+            const routineHeaders = {
+              'Cache-Control': 'no-store',
+              'X-Tack-Contract': TACK_CONTRACT,
+              'X-Tack-Routine': TACK_ROUTINE_CONTRACT,
+            };
+            if (!questUrl) {
+              send(502, 'quest board unavailable: routines need the quest service', 'text/plain; charset=utf-8', routineHeaders);
+              return;
+            }
+            const triggerParam = searchParams.get('trigger') || 'all';
+            const loaded = await loadRoutinesScoped(scopeParam);
+            if (loaded.scoped) routineHeaders['X-Tack-Scope'] = TACK_SCOPE_CONTRACT;
+            send(200, renderRoutinesPage(loaded.entries, {
+              grants, scope: loaded.scope, params: searchParams,
+              triggerFilter: triggerParam, scoped: loaded.scoped,
+            }), 'text/html; charset=utf-8', routineHeaders);
+            return;
+          }
           // Route slots: the Tack shell exists only when enabled
           // (--tack); without it /tack stays unavailable and /
           // remains the standalone journal exactly as before.
@@ -791,6 +1359,91 @@ export function createBoardServer({
       }
 
       if (method === 'POST') {
+        // Routines writes (tack.routine.v1), Tack only: preview
+        // is pure (no quest-service call, writes nothing);
+        // create/pause/resume/fire proxy server-side through
+        // the owner's /v1/leaders/{l}/routines operations with
+        // the scoped grant's own token and the client's
+        // Idempotency-Key forwarded, so a duplicate submission
+        // replays upstream instead of firing twice. Failures
+        // are structured like action failures: a 4xx refusal
+        // with the service's {code,message,field} is
+        // definitive (safe explicit retry, draft kept); a
+        // transport/5xx outcome is definitive:false (check
+        // status first, never blind-replay).
+        const routineAction = /^\/routines\/([^/]+)\/(pause|resume|fire)$/.exec(path);
+        if (tackEnabled && (path === '/routines/preview' || path === '/routines' || routineAction)) {
+          const sendRoutineError = (status, error, definitive, extra = {}) => {
+            send(status, pyJsonDumps({ ok: false, definitive, error, ...extra }), 'application/json');
+          };
+          let payload;
+          try {
+            payload = await readJsonObject(req);
+          } catch (exc) {
+            sendRoutineError(400, `bad routines body: ${exc?.message ?? exc}`, true);
+            return;
+          }
+          if (path === '/routines/preview') {
+            const { errors, preview } = previewRoutineDraft(payload, { grants });
+            if (errors.length) {
+              sendRoutineError(422, errors[0].message, true, { code: 'validation_failed', errors });
+            } else {
+              send(200, pyJsonDumps({ ok: true, preview }), 'application/json');
+            }
+            return;
+          }
+          if (!questUrl) {
+            sendRoutineError(501, 'no quest service configured', true);
+            return;
+          }
+          const leaderName = String(payload.leader || '');
+          const grant = grants.find((g) => g.leader === leaderName);
+          if (!grant) {
+            sendRoutineError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
+            return;
+          }
+          const idempotencyKey = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
+          const writeAndMap = async (routinePath2, body, { okKey, ifMatch = null } = {}) => {
+            let upstream;
+            try {
+              upstream = await questRoutineWrite(grant, routinePath2, body, { idempotencyKey, ifMatch });
+            } catch (exc) {
+              sendRoutineError(502, `routine request failed: ${exc?.message ?? exc}`, false);
+              return;
+            }
+            if ((upstream.status === 200 || upstream.status === 201) && upstream.body && typeof upstream.body === 'object') {
+              send(upstream.status, pyJsonDumps({ ok: true, [okKey]: upstream.body }), 'application/json');
+              return;
+            }
+            if (upstream.status >= 400 && upstream.status < 500 && upstream.body && typeof upstream.body.message === 'string') {
+              sendRoutineError(upstream.status, upstream.body.message, true, {
+                code: upstream.body.code || 'refused', field: upstream.body.field ?? null,
+              });
+              return;
+            }
+            sendRoutineError(502, `routine request failed with HTTP ${upstream.status}`, false);
+          };
+          if (path === '/routines') {
+            const { errors, preview } = previewRoutineDraft(payload, { grants: [grant] });
+            if (errors.length) {
+              sendRoutineError(422, errors[0].message, true, { code: 'validation_failed', errors });
+              return;
+            }
+            await writeAndMap('/routines', buildRoutineCreateBody(preview), { okKey: 'routine' });
+            return;
+          }
+          const routineId = decodeURIComponent(routineAction[1]);
+          const verb = routineAction[2];
+          if (!ROUTINE_ID_RE.test(routineId)) {
+            sendRoutineError(422, `invalid routine id ${JSON.stringify(routineId)}`, true, { code: 'validation_failed', field: 'id' });
+            return;
+          }
+          await writeAndMap(
+            `/routines/${quoteRoutineLeader(routineId)}/${verb}`, {},
+            { okKey: verb === 'fire' ? 'objective' : 'routine', ifMatch: payload.version },
+          );
+          return;
+        }
         const match = /^\/actions\/([^/]+)$/.exec(path);
         if (!match || !ACTION_NAME_RE.test(match[1])) {
           send(404, 'not found');
@@ -923,6 +1576,7 @@ export function createBoardServer({
     // Grant leader names only — tokens never leave the server.
     leaders: grants.map((g) => g.leader),
     scopeContract: TACK_SCOPE_CONTRACT,
+    routineContract: TACK_ROUTINE_CONTRACT,
   };
   return server;
 }

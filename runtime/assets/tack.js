@@ -209,4 +209,291 @@
       }
     });
   });
+  // tack.routine.v1: the Routines composer. Describe the work,
+  // preview the interpreted trigger/steps/first firing (the
+  // preview endpoint writes nothing), then save. Fields stay
+  // editable after a preview: any edit marks the preview stale
+  // and disables Save until the new wording is previewed. A
+  // definitive refusal keeps the whole draft in the fields for
+  // an explicit retry under the same idempotency key; an
+  // ambiguous outcome locks the form into a read-only Check
+  // status reload so a committed save is never replayed blind.
+  var routineForm = document.getElementById('tack-routine-form');
+  if (routineForm) {
+    var previewBtn = document.getElementById('tack-routine-preview-btn');
+    var saveBtn = document.getElementById('tack-routine-save');
+    var routineStatus = document.getElementById('tack-routine-status');
+    var previewPanel = document.getElementById('tack-routine-preview');
+    var previewedHash = null;
+    var pendingSave = null; // { hash, key }
+    function field(name) { return routineForm.querySelector('[name="' + name + '"]'); }
+    function slugify(text) {
+      return String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '');
+    }
+    function collectDraft() {
+      var kind = routineForm.querySelector('[name="trigger_kind"]:checked');
+      var enabledEl = field('enabled');
+      return {
+        leader: field('leader') ? field('leader').value : '',
+        title: field('title') ? field('title').value.trim() : '',
+        id: field('id') ? field('id').value.trim() : '',
+        trigger_kind: kind ? kind.value : 'schedule',
+        frequency: field('frequency') ? field('frequency').value : 'daily',
+        time: field('time') ? field('time').value : '',
+        weekday: field('weekday') ? field('weekday').value : 'mon',
+        cron: field('cron') ? field('cron').value.trim() : '',
+        timezone: field('timezone') ? field('timezone').value : 'America/Los_Angeles',
+        event_description: field('event_description') ? field('event_description').value.trim() : '',
+        instructions: field('instructions') ? field('instructions').value.trim() : '',
+        files_under: field('files_under') ? field('files_under').value.trim() : 'misc',
+        enabled: enabledEl ? enabledEl.checked : true,
+      };
+    }
+    function draftHash(draft) { return JSON.stringify(draft); }
+    function setStatus(text) { if (routineStatus) routineStatus.textContent = text; }
+    function syncTriggerFields() {
+      var kind = routineForm.querySelector('[name="trigger_kind"]:checked');
+      var kindValue = kind ? kind.value : 'schedule';
+      routineForm.querySelectorAll('[data-trigger-field]').forEach(function (el) {
+        el.hidden = el.getAttribute('data-trigger-field') !== kindValue;
+      });
+      var frequency = field('frequency') ? field('frequency').value : 'daily';
+      routineForm.querySelectorAll('[data-freq-field]').forEach(function (el) {
+        el.hidden = el.getAttribute('data-freq-field').split(' ').indexOf(frequency) < 0;
+      });
+      var enabledEl = field('enabled');
+      if (enabledEl && enabledEl.parentElement) {
+        enabledEl.parentElement.hidden = kindValue !== 'schedule';
+      }
+    }
+    function markStale() {
+      if (previewedHash && draftHash(collectDraft()) !== previewedHash) {
+        if (saveBtn) saveBtn.disabled = true;
+        if (previewPanel && !previewPanel.hidden) {
+          previewPanel.classList.add('tack-routine-preview-stale');
+          var note = previewPanel.querySelector('.tack-routine-preview-note');
+          if (note) note.textContent = 'Edited since preview — preview again to save these exact words.';
+        }
+      }
+    }
+    routineForm.addEventListener('input', function () { markStale(); syncTriggerFields(); });
+    routineForm.addEventListener('change', function () { markStale(); syncTriggerFields(); });
+    var idInput = field('id');
+    var titleInput = field('title');
+    if (titleInput && idInput) {
+      titleInput.addEventListener('input', function () {
+        if (idInput.dataset.touched !== 'true') idInput.value = slugify(titleInput.value);
+      });
+      idInput.addEventListener('input', function () { idInput.dataset.touched = 'true'; });
+    }
+    function renderPreview(preview) {
+      if (!previewPanel) return;
+      previewPanel.hidden = false;
+      previewPanel.classList.remove('tack-routine-preview-stale');
+      while (previewPanel.firstChild) previewPanel.removeChild(previewPanel.firstChild);
+      var heading = document.createElement('p');
+      heading.className = 'tack-routine-preview-title';
+      heading.textContent = 'Preview — nothing is saved yet';
+      previewPanel.appendChild(heading);
+      var trigger = document.createElement('p');
+      trigger.innerHTML = '<strong>Trigger:</strong> ';
+      trigger.appendChild(document.createTextNode(preview.triggerLabel || ''));
+      previewPanel.appendChild(trigger);
+      var stepsLabel = document.createElement('p');
+      stepsLabel.innerHTML = '<strong>Steps:</strong>';
+      previewPanel.appendChild(stepsLabel);
+      var steps = document.createElement('ol');
+      (preview.steps || []).forEach(function (step) {
+        var li = document.createElement('li');
+        li.textContent = step;
+        steps.appendChild(li);
+      });
+      previewPanel.appendChild(steps);
+      var firing = document.createElement('p');
+      firing.innerHTML = '<strong>First firing:</strong> ';
+      firing.appendChild(document.createTextNode((preview.firstFiring && preview.firstFiring.label) || ''));
+      previewPanel.appendChild(firing);
+      var files = document.createElement('p');
+      files.innerHTML = '<strong>Files under:</strong> ';
+      files.appendChild(document.createTextNode(preview.filesUnder || 'misc'));
+      previewPanel.appendChild(files);
+      var note = document.createElement('p');
+      note.className = 'tack-routine-preview-note';
+      note.textContent = 'Check the wording — edit any field and preview again.';
+      previewPanel.appendChild(note);
+    }
+    function runPreview() {
+      var draft = collectDraft();
+      if (previewBtn) previewBtn.disabled = true;
+      setStatus('Previewing…');
+      return fetch('/routines/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(draft),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (previewBtn) previewBtn.disabled = false;
+          if (r.ok && data && data.ok && data.preview) {
+            renderPreview(data.preview);
+            previewedHash = draftHash(draft);
+            if (saveBtn) saveBtn.disabled = false;
+            setStatus('');
+          } else if (data && data.definitive === true && Array.isArray(data.errors)) {
+            setStatus('Not ready: ' + data.errors.map(function (e) { return e.field + ' — ' + e.message; }).join('; '));
+          } else {
+            setStatus("Couldn't preview — fix the draft and preview again");
+          }
+          return null;
+        }, function () {
+          if (previewBtn) previewBtn.disabled = false;
+          setStatus("Couldn't preview — fix the draft and preview again");
+          return null;
+        });
+      }).catch(function () {
+        if (previewBtn) previewBtn.disabled = false;
+        setStatus("Couldn't preview — fix the draft and preview again");
+        return null;
+      });
+    }
+    if (previewBtn) previewBtn.addEventListener('click', runPreview);
+    function unconfirmedSave() {
+      routineForm.dataset.tackUnconfirmed = 'true';
+      setStatus("Couldn't confirm whether that routine was saved — check status before saving again");
+      routineForm.querySelectorAll('input,select,textarea').forEach(function (el) { el.disabled = true; });
+      if (previewBtn) previewBtn.disabled = true;
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.type = 'button';
+        saveBtn.textContent = 'Check status';
+        saveBtn.addEventListener('click', function () { location.reload(); });
+      }
+    }
+    routineForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (routineForm.dataset.tackUnconfirmed === 'true') return;
+      var draft = collectDraft();
+      var hash = draftHash(draft);
+      if (!previewedHash || previewedHash !== hash) {
+        setStatus('Preview this draft first — then save the exact words you previewed');
+        return;
+      }
+      if (!pendingSave || pendingSave.hash !== hash) {
+        pendingSave = { hash: hash, key: newIdempotencyKey() };
+      }
+      if (saveBtn) saveBtn.disabled = true;
+      setStatus('Saving…');
+      fetch('/routines', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingSave.key },
+        body: JSON.stringify(Object.assign({}, draft, { idempotency_key: pendingSave.key })),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok) {
+            setStatus('Saved');
+            location.reload();
+          } else if (data && typeof data === 'object' && data.definitive === true) {
+            // Definitive refusal: nothing was saved, so the
+            // draft (still in the fields, untouched) retries
+            // explicitly under the same idempotency key.
+            setStatus('Failed — not saved: ' + (data.error || 'refused') + '. Your draft is kept — fix it and save again.');
+            if (saveBtn) saveBtn.disabled = false;
+          } else {
+            unconfirmedSave();
+          }
+          return null;
+        }, function () { unconfirmedSave(); });
+      }).catch(function () { unconfirmedSave(); });
+    });
+    // Opt-in procedures: loading one only fills the editable
+    // draft (and opens the composer); nothing is saved or run
+    // until the owner previews and saves it.
+    var procedures = {
+      dealer: {
+        title: 'Dealer queue watch', trigger_kind: 'event',
+        event_description: 'a Dealer pass lands',
+        instructions: 'Work the Dealer queue in order. Record the result on its objective.',
+        files_under: 'misc',
+      },
+      'morning-check': {
+        title: 'Morning check', trigger_kind: 'schedule', frequency: 'daily',
+        time: '06:00', timezone: 'America/Los_Angeles',
+        instructions: 'Run the morning check. Report what changed.',
+        files_under: 'misc',
+      },
+    };
+    document.querySelectorAll('[data-procedure]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var spec = procedures[btn.getAttribute('data-procedure')];
+        if (!spec) return;
+        Object.keys(spec).forEach(function (name) {
+          if (name === 'trigger_kind') {
+            var radio = routineForm.querySelector('[name="trigger_kind"][value="' + spec[name] + '"]');
+            if (radio) { radio.checked = true; radio.dispatchEvent(new Event('change', { bubbles: true })); }
+            return;
+          }
+          var el = field(name);
+          if (el) {
+            el.value = spec[name];
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        });
+        if (idInput) { delete idInput.dataset.touched; idInput.value = slugify(spec.title || ''); }
+        var composer = document.getElementById('tack-routine-composer');
+        if (composer) composer.open = true;
+        syncTriggerFields();
+        markStale();
+        setStatus('Procedure loaded — preview it, then save when it reads right. Nothing is saved yet.');
+        if (titleInput) titleInput.focus();
+      });
+    });
+    syncTriggerFields();
+  }
+  // tack.routine.v1 row actions: pause, resume, run once. One
+  // idempotency key per button intent: a double-click or an
+  // explicit retry after a definitive refusal reuses it (the
+  // quest service replays the first firing instead of firing
+  // again); an ambiguous outcome locks the button into a
+  // read-only Check status reload instead of a blind replay.
+  document.querySelectorAll('.tack-routine-action').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      if (btn.dataset.tackUnconfirmed === 'true') { location.reload(); return; }
+      var status = null;
+      var td = btn.closest('td');
+      if (td) status = td.querySelector('.tack-routine-action-status');
+      if (!btn.dataset.idemKey) btn.dataset.idemKey = newIdempotencyKey();
+      var version = btn.getAttribute('data-version');
+      btn.disabled = true;
+      if (status) status.textContent = 'Working…';
+      fetch('/routines/' + encodeURIComponent(btn.getAttribute('data-routine-id') || '') + '/' + btn.getAttribute('data-routine-action'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': btn.dataset.idemKey },
+        body: JSON.stringify({
+          leader: btn.getAttribute('data-leader') || '',
+          version: version ? Number(version) : undefined,
+          idempotency_key: btn.dataset.idemKey,
+        }),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok) {
+            if (status) status.textContent = 'Done';
+            location.reload();
+          } else if (data && typeof data === 'object' && data.definitive === true) {
+            if (status) status.textContent = 'Failed — ' + (data.error || 'refused');
+            btn.disabled = false;
+          } else {
+            unconfirmedAction(btn, status);
+          }
+          return null;
+        }, function () { unconfirmedAction(btn, status); });
+      }).catch(function () { unconfirmedAction(btn, status); });
+    });
+    function unconfirmedAction(button, status) {
+      button.dataset.tackUnconfirmed = 'true';
+      if (status) status.textContent = "Couldn't confirm — check status before trying again";
+      button.disabled = false;
+      button.textContent = 'Check status';
+    }
+  });
 })();
