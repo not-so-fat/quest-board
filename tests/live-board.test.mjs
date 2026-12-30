@@ -13,7 +13,13 @@ import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import path from "node:path";
-import { renderTackPage } from "../runtime/src/board-server.mjs";
+// Namespace import, deliberately tolerant of a missing export:
+// on a pre-fix tree the Tack renderer does not exist yet, and the
+// red-first run must fail on the behaviour assertions below (the
+// keyboard menu, the structured refusal), not on a module-link
+// error that proves nothing about the criterion.
+import * as boardServer from "../runtime/src/board-server.mjs";
+const { createBoardServer, renderTackPage } = boardServer;
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -218,7 +224,16 @@ before(async () => {
     "--host", "127.0.0.1", "--port", String(tackPort),
     "--tack",
   ]);
-  await waitFor(`${tackUrl}/healthz`);
+  // Tolerant wait: on a pre-fix tree the child exits rejecting
+  // --tack and this port never answers. Recording that instead
+  // of throwing here lets the browser test run and fail on its
+  // own menu/keyboard assertion (see the red-first run), rather
+  // than the whole suite dying in setup on a startup error.
+  try {
+    await waitFor(`${tackUrl}/healthz`, 5000);
+  } catch (err) {
+    console.log(`tack server did not come up (pre-fix?): ${err.message}`);
+  }
 });
 
 after(() => {
@@ -615,8 +630,13 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
     };
 
     // --- Mobile 390x844: keyboard open, Escape focus return, reopen.
+    // The first assertion is the criterion itself: a menu trigger
+    // exists in the tab order at phone width. On a tree without
+    // the Tack shell this wait times out (no #tack-menu to focus),
+    // which is the keyboard defect, recorded as such.
     await setViewport(390, 844);
     await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+    await waitFor(`!!document.getElementById('tack-menu')`, "tack menu trigger present and keyboard-focusable at mobile width");
     await waitFor(`!!document.querySelector('.tack-shell')`, "tack shell at mobile width");
     let s = await shellState();
     console.log(`tack browser mobile initial: ${JSON.stringify(s)}`);
@@ -629,6 +649,7 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
     s = await waitFor(`document.querySelector('.tack-shell').classList.contains('nav-open') && document.getElementById('tack-menu').getAttribute('aria-expanded') === 'true'`, "menu opened by Space key");
     s = await shellState();
     console.log(`tack browser mobile after Space: (keyboard) ${JSON.stringify(s)}`);
+    assert.equal(s.activeId, "tack-menu", "keyboard open starts from focus on the menu trigger");
     assertNoHScroll(s, "mobile menu open");
 
     await evaluate(`document.querySelector('#tack-nav a').focus()`);
@@ -681,8 +702,24 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
       try {
         if (answerMode === "fail") {
           await cdp.send("Fetch.failRequest", { requestId, errorReason: "Failed" });
+        } else if (answerMode === "ambiguous") {
+          // The real server's shape for a failure with no JSON
+          // verdict from the action command (asserted in the
+          // structured-refusal test): parsable, but explicitly
+          // definitive:false — tack.js must treat it as unconfirmed.
+          const body = Buffer.from(JSON.stringify({ ok: false, definitive: false, error: "action command exited 3" })).toString("base64");
+          await cdp.send("Fetch.fulfillRequest", {
+            requestId, responseCode: 502,
+            responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+            body,
+          });
         } else if (answerMode === "refuse") {
-          const body = Buffer.from(JSON.stringify({ ok: false, error: "refused by fixture" })).toString("base64");
+          // Exactly the shape the real board server now sends for
+          // a definitive refusal (asserted against the real server
+          // in the structured-refusal test below): a parsable JSON
+          // {ok:false, definitive:true} body, not a bare {ok:false}
+          // invented for this browser test.
+          const body = Buffer.from(JSON.stringify({ ok: false, definitive: true, error: "refused by fixture" })).toString("base64");
           await cdp.send("Fetch.fulfillRequest", {
             requestId, responseCode: 502,
             responseHeaders: [{ name: "Content-Type", value: "application/json" }],
@@ -736,9 +773,31 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
     assert.equal(answerPosts.length, 1, "ambiguous failure never replays the answer");
     console.log("tack browser: ambiguous answer held at one POST; recovery is reload/readback, not replay");
 
+    // Structured ambiguity: the real server's {ok:false,
+    // definitive:false} JSON (action died with no verdict) must
+    // land in the same no-replay path, not the retry path.
+    await cdp.send("Page.navigate", { url: `${tackUrl}/` });
+    await waitFor(`!!document.querySelector('.tack-answer-form') && document.readyState === 'complete'`, "answer form after reload (ambiguous-json)");
+    await cdp.send("Fetch.enable", {
+      patterns: [{ urlPattern: "*actions/answer*", requestStage: "Request" }],
+    });
+    answerPosts.length = 0;
+    answerMode = "ambiguous";
+    await fillAndSubmit("Structured ambiguous fixture answer");
+    await waitFor(`document.querySelector('.tack-answer-status').textContent.includes("Couldn't confirm")`, "unconfirmed after structured ambiguous failure");
+    a = await answerState();
+    console.log(`tack browser structured-ambiguous answer: ${JSON.stringify(a)} posts=${answerPosts.length}`);
+    assert.equal(answerPosts.length, 1, "exactly one answer POST was attempted");
+    assert.notEqual(a.buttonText, "Retry answer", "definitive:false never offers a blind retry");
+    assert.equal(a.buttonType, "button", "structured ambiguity also lands on the check-status action");
+
     // Definitive refusal: the server answered ok:false, so retry is
-    // explicit — and it reuses the same idempotency key, so even a
-    // downstream replay is deduped. Editing the answer is a new intent.
+    // explicit — and it reuses the same idempotency key, which the
+    // server forwards to the action command in the envelope (the
+    // downstream service owns dedupe on that key; this test proves
+    // the forwarding, in the browser below and against the real
+    // server in the structured-refusal test after this one).
+    // Editing the answer is a new intent.
     await cdp.send("Page.navigate", { url: `${tackUrl}/` });
     await waitFor(`!!document.querySelector('.tack-answer-form') && document.readyState === 'complete'`, "answer form after reload");
     // Navigation can reset Fetch interception; re-enable it.
@@ -771,6 +830,82 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
   } finally {
     try { if (cdp) cdp.ws.close(); } catch { /* already gone */ }
     chrome.kill("SIGTERM");
+  }
+});
+
+test("live board: action failures are structured JSON (definitive refusal retries, ambiguous does not) and Idempotency-Key is forwarded", { timeout: 30000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const servers = [];
+  const startWithAction = async (fixture) => {
+    const port = await freePort();
+    const srv = createBoardServer({
+      snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-cmd.sh")}`,
+      actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", fixture)}`,
+      host: "127.0.0.1", port,
+    });
+    servers.push(srv);
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    return `http://127.0.0.1:${port}`;
+  };
+  const postAction = async (url, body, headers = {}) => {
+    const res = await fetch(`${url}/actions/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null: unparsable */ }
+    return { status: res.status, body: parsed, text };
+  };
+  try {
+    // Definitive refusal: exit 1 with the documented refusal JSON
+    // on stdout. The real server must answer parsable JSON
+    // {ok:false, definitive:true, refusal:{...}} — the shape the
+    // browser test's refuse mode reproduces — so tack.js can offer
+    // an explicit retry instead of falling into "unconfirmed".
+    const refuseUrl = await startWithAction("action-cmd-refuse.sh");
+    const refused = await postAction(refuseUrl, { answer: "fixture answer" }, { "Idempotency-Key": "hdr-key-1" });
+    console.log(`tack refusal (real server): status=${refused.status} body=${refused.text.slice(0, 160)}`);
+    assert.equal(refused.status, 502);
+    assert.ok(refused.body && typeof refused.body === "object", "refusal is parsable JSON, not text/plain");
+    assert.equal(refused.body.ok, false);
+    assert.equal(refused.body.definitive, true, "a documented refusal is definitive: explicit retry is safe");
+    assert.equal(refused.body.refusal?.code, "refused_by_fixture", "downstream refusal verdict is preserved");
+    // The Idempotency-Key header is not dropped: it reaches the
+    // action command inside the envelope payload.
+    assert.equal(
+      refused.body.refusal?.echo?.payload?.idempotency_key, "hdr-key-1",
+      "Idempotency-Key header forwarded into envelope payload.idempotency_key",
+    );
+
+    // Ambiguous failure: exit 3, no JSON verdict. The server must
+    // say so explicitly (definitive:false) so tack.js keeps the
+    // no-replay "Check status" path instead of offering a retry
+    // that could replay a committed write.
+    const brokenUrl = await startWithAction("action-cmd-broken.sh");
+    const broken = await postAction(brokenUrl, { answer: "fixture answer" });
+    console.log(`tack broken action (real server): status=${broken.status} body=${broken.text.slice(0, 160)}`);
+    assert.equal(broken.status, 502);
+    assert.ok(broken.body && typeof broken.body === "object", "ambiguous failure is parsable JSON with an explicit verdict");
+    assert.equal(broken.body.ok, false);
+    assert.equal(broken.body.definitive, false, "no JSON verdict: outcome stays unconfirmed, never a blind retry");
+
+    // Header forwarding on the healthy --tack server too, and a
+    // payload key is never overwritten by the header default.
+    const viaHeader = await fetch(`${tackUrl}/actions/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": "hdr-key-2" },
+      body: JSON.stringify({ answer: "fixture answer" }),
+    });
+    const viaHeaderBody = await viaHeader.json();
+    assert.equal(viaHeader.status, 200, JSON.stringify(viaHeaderBody));
+    assert.equal(viaHeaderBody.echo.payload.idempotency_key, "hdr-key-2", "header key forwarded when payload has none");
+    const viaPayload = await httpJson("POST", `${tackUrl}/actions/answer`, { answer: "fixture answer", idempotency_key: "payload-key-1" });
+    assert.equal(viaPayload.body.echo.payload.idempotency_key, "payload-key-1", "payload key preserved on the healthy path");
+    console.log("tack structured refusal: definitive JSON for refusals, definitive:false for unconfirmed failures, Idempotency-Key forwarded (header fallback, payload preserved)");
+  } finally {
+    for (const srv of servers) await new Promise((resolve) => srv.close(resolve));
   }
 });
 

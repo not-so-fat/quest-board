@@ -5,12 +5,14 @@
 // state so the nav shows in its desktop column again. Answer
 // forms submit once per answer value, under a stable idempotency
 // key: a confirmed write stays disabled (retry never replays
-// it); a definitive refusal (the server answered that it did not
-// succeed) re-enables an explicit retry reusing the same key; an
-// ambiguous failure (no response, or a body that cannot be
-// parsed — the write may already have committed) never replays
-// the answer: the control becomes a read-only "Check status"
-// reload so the owner sees the server's readback first.
+// it); a definitive refusal (the server answered with a
+// structured {ok:false, definitive:true} that the write did not
+// happen) re-enables an explicit retry reusing the same key; an
+// ambiguous failure (no response, an unparsable body, or a
+// structured {ok:false, definitive:false} — the write may
+// already have committed) never replays the answer: the control
+// becomes a read-only "Check status" reload so the owner sees
+// the server's readback first.
 (function () {
   var shell = document.querySelector('.tack-shell');
   if (!shell) return;
@@ -56,8 +58,10 @@
       var value = input && input.value.trim();
       if (!value) { if (status) status.textContent = 'Write an answer first'; return; }
       // One key per distinct answer value: an explicit retry of
-      // the same text reuses it (so a downstream replay is
-      // deduped); editing the text is a new intent, new key.
+      // the same text reuses it (the board server forwards it to
+      // the action command in the envelope, header or payload;
+      // dedupe on it is the downstream service's contract), and
+      // editing the text is a new intent, new key.
       if (!pending || pending.value !== value) {
         pending = { value: value, key: newIdempotencyKey() };
       }
@@ -78,9 +82,15 @@
             // a retry can never replay this write.
             if (status) status.textContent = 'Sent';
             if (button) button.textContent = 'Sent';
+          } else if (!data || typeof data !== 'object' || data.definitive === false) {
+            // The server explicitly says the outcome is unknown
+            // (definitive:false): the write may have committed.
+            // Same no-replay handling as a lost response.
+            unconfirmed();
           } else {
-            // Definitive refusal: the server answered and did not
-            // succeed, so an explicit retry is safe — same key.
+            // Definitive refusal: the server answered in structured
+            // JSON that the write did not happen, so an explicit
+            // retry is safe — same key.
             if (status) status.textContent = 'Failed — not sent. Retry when ready';
             if (button) { button.disabled = false; button.textContent = 'Retry answer'; }
           }

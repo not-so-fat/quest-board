@@ -300,11 +300,16 @@ test('5 actions: envelope roundtrip and refusal statuses', async () => {
 
     const badJson = await getText(`${base}/actions/hold`, { method: 'POST', body: '{no' });
     assert.equal(badJson.status, 400);
-    assert.ok(badJson.text.startsWith('bad action body:'));
+    // Action failures are structured JSON {ok:false, definitive,
+    // error}; a bad body never ran the action, so it is definitive.
+    const badJsonBody = JSON.parse(badJson.text);
+    assert.equal(badJsonBody.ok, false);
+    assert.equal(badJsonBody.definitive, true);
+    assert.ok(badJsonBody.error.startsWith('bad action body:'));
 
     const arrayBody = await getText(`${base}/actions/hold`, { method: 'POST', body: '[1,2]' });
     assert.equal(arrayBody.status, 400);
-    assert.ok(arrayBody.text.includes('body must be a JSON object'));
+    assert.ok(JSON.parse(arrayBody.text).error.includes('body must be a JSON object'));
 
     const noBody = await getText(`${base}/actions/hold`, { method: 'POST' });
     assert.equal(noBody.status, 200);
@@ -320,7 +325,10 @@ test('5 actions: envelope roundtrip and refusal statuses', async () => {
       method: 'POST', body: '{"goal_id":"G1"}',
     });
     assert.equal(refused.status, 501);
-    assert.equal(refused.text, 'no action command configured');
+    const refusedBody = JSON.parse(refused.text);
+    assert.equal(refusedBody.ok, false);
+    assert.equal(refusedBody.definitive, true);
+    assert.equal(refusedBody.error, 'no action command configured');
   } finally {
     await close(bare);
   }
@@ -345,7 +353,12 @@ test('6 actions: failing, non-JSON, and timed-out commands give explicit 502s', 
     try {
       const r = await getText(`${base}/actions/hold`, { method: 'POST', body: '{}' });
       assert.equal(r.status, 502);
-      assert.equal(r.text, c.expect);
+      // Structured JSON: neither case carries a JSON verdict from
+      // the command, so both stay definitive:false (unconfirmed).
+      const body = JSON.parse(r.text);
+      assert.equal(body.ok, false);
+      assert.equal(body.definitive, false);
+      assert.equal(body.error, c.expect);
     } finally {
       await close(server);
     }
@@ -359,8 +372,11 @@ test('6 actions: failing, non-JSON, and timed-out commands give explicit 502s', 
     const started = Date.now();
     const r = await getText(`${timedBase}/actions/hold`, { method: 'POST', body: '{}' });
     assert.equal(r.status, 502);
-    assert.ok(r.text.startsWith('action command failed:'), r.text);
-    assert.ok(r.text.includes('timed out'), r.text);
+    const timedBody = JSON.parse(r.text);
+    assert.equal(timedBody.ok, false);
+    assert.equal(timedBody.definitive, false);
+    assert.ok(timedBody.error.startsWith('action command failed:'), r.text);
+    assert.ok(timedBody.error.includes('timed out'), r.text);
     assert.ok(Date.now() - started < 5000);
   } finally {
     await close(timed);

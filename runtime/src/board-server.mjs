@@ -370,8 +370,20 @@ export function createBoardServer({
           return;
         }
         const action = match[1];
+        // Action failures are structured JSON, never bare text:
+        // {ok:false, definitive, error}. definitive:true means the
+        // write certainly did not run/commit (bad body, no action
+        // command, or the action command's documented refusal), so
+        // a client may offer an explicit retry. definitive:false
+        // means the outcome is unknown (command died with no JSON
+        // verdict, timed out, or printed no JSON): a client must
+        // not replay blindly — it checks status first. The journal
+        // client reads ok/r.ok the same way it read the old text.
+        const sendActionError = (status, error, definitive, extra = {}) => {
+          send(status, pyJsonDumps({ ok: false, definitive, error, ...extra }), 'application/json');
+        };
         if (!actionCmd) {
-          send(501, 'no action command configured');
+          sendActionError(501, 'no action command configured', true);
           return;
         }
         // Mirror the Python Content-Length read: an unparsable or
@@ -409,8 +421,16 @@ export function createBoardServer({
             throw new Error('body must be a JSON object');
           }
         } catch (exc) {
-          send(400, `bad action body: ${exc?.message ?? exc}`);
+          sendActionError(400, `bad action body: ${exc?.message ?? exc}`, true);
           return;
+        }
+        // Forward the Idempotency-Key header into the envelope the
+        // action command receives (payload.idempotency_key): the
+        // header is not dropped. An explicit payload key wins; the
+        // header is the fallback for clients that send it there.
+        const headerKey = req.headers['idempotency-key'];
+        if (typeof headerKey === 'string' && headerKey && payload.idempotency_key === undefined) {
+          payload.idempotency_key = headerKey;
         }
         const envelope = { action, snapshot_schema: SNAPSHOT_SCHEMA, payload };
         const argv = [...shlexSplit(actionCmd), action];
@@ -418,19 +438,33 @@ export function createBoardServer({
         try {
           proc = await runCommandCapture(argv, { input: pyJsonDumps(envelope), timeoutMs: actionTimeout * 1000 });
         } catch (exc) {
-          send(502, `action command failed: ${exc?.message ?? exc}`);
+          // Spawn failure/timeout: the command may have run and
+          // committed before dying — outcome unknown.
+          sendActionError(502, `action command failed: ${exc?.message ?? exc}`, false);
           return;
         }
         if (proc.code !== 0) {
           const detail = lastStderrLine(proc.stderr);
-          send(502, `action command exited ${proc.code}` + (detail ? `: ${detail}` : ''));
+          const error = `action command exited ${proc.code}` + (detail ? `: ${detail}` : '');
+          // A JSON object on stdout at a non-zero exit is the real
+          // quest CLI's documented refusal verdict (exit 1: the
+          // service refused, nothing committed). Preserve it as
+          // `refusal` and mark definitive so clients may retry
+          // explicitly. No JSON verdict: outcome unknown.
+          let refusal = null;
+          try {
+            const parsed = JSON.parse(proc.stdout);
+            if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) refusal = parsed;
+          } catch { /* no JSON verdict */ }
+          if (refusal) sendActionError(502, error, true, { refusal });
+          else sendActionError(502, error, false);
           return;
         }
         let result;
         try {
           result = JSON.parse(proc.stdout);
         } catch {
-          send(502, 'action command did not print JSON');
+          sendActionError(502, 'action command did not print JSON', false);
           return;
         }
         send(200, pyJsonDumps(result), 'application/json');
