@@ -79,6 +79,30 @@ async function setup(repoArg = null) {
   return { svc, repo, addObj, signal, evidence, claim, createAttempt, transition };
 }
 
+// NOT-1752 helpers: seed stored attempt history directly (imports and
+// pre-fix rows can hold shapes the API transitions no longer produce),
+// read the serve work view through the real service, and inspect its
+// per-objective blocker reasons.
+function seedAttempt(h, oid, n, run, state, over = {}) {
+  return h.repo.upsertAttempt({
+    id: `${oid}/A${n}`, objective_id: oid, leader: oid.split('/')[0],
+    kind: 'manual', state, run, version: 1,
+    created_at: NOW, updated_at: NOW, extra: {}, ...over,
+  });
+}
+
+async function workView(h, leader = 'mara') {
+  const res = await h.svc.request('GET', `/v1/leaders/${leader}/work`, { token: 't-main-write' });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  return res.body;
+}
+
+const blockedReasons = (w, oid) =>
+  w.blocked.find((b) => b.objective_id === oid)?.reasons ?? [];
+const isCandidate = (w, oid) => w.candidates.some((c) => c.objective_id === oid);
+const runBlockerOf = (w, oid) =>
+  blockedReasons(w, oid).filter((r) => /^run .* in flight/.test(r));
+
 test('1 automatic admission claims all keys with attempt id as idempotency key', async () => {
   const h = await setup();
   try {
@@ -757,3 +781,195 @@ test('14 shared-database retry: unresolved attempt landing after the pre-check r
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('15 NOT-1752 a fresh lost signal alone ends the run in both the work view and claim', async () => {
+  const h = await setup();
+  try {
+    // One shared terminal set, including 'lost', behind both paths.
+    const attemptMod = await import('../src/attempt.mjs');
+    const workMod = await import('../src/work.mjs');
+    assert.ok(attemptMod.TERMINAL_RUN_STATES?.has('lost'), 'shared set includes lost');
+    assert.equal(workMod.TERMINAL_RUN_STATES, attemptMod.TERMINAL_RUN_STATES,
+      'work view and admission share the same terminal set object');
+
+    // The lost run is linked only by a stored claim row: no attempt row
+    // (hence no resolved/superseded attempt evidence) and no matching
+    // last_run_end. Only the fresh lost signal can end this run.
+    h.addObj('mara/O1', { keys: ['k15'] });
+    h.repo.upsertClaim({
+      key: 'k15', leader: 'mara', objective_id: 'mara/O1',
+      attempt_id: 'mara/O1/A1', run: 'run-lost', version: 1,
+      created_at: NOW, extra: {},
+    });
+    h.signal('run', 'run-lost', { state: 'lost' }); // observed NOW: fresh
+    assert.equal(h.repo.listAttempts('mara/O1').length, 0, 'no attempt evidence seeded');
+    assert.equal(h.repo.getObjective('mara/O1').extra.last_run_end, undefined);
+
+    const w = await workView(h);
+    assert.deepEqual(runBlockerOf(w, 'mara/O1'), [], 'work view clears the lost run blocker');
+    assert.ok(isCandidate(w, 'mara/O1'), 'work view lists the objective as a candidate');
+
+    const cl = await h.claim('mara/O1');
+    assert.equal(cl.status, 200, JSON.stringify(cl.body));
+    assert.equal(cl.body.attempt_id, 'mara/O1/A1', 'fresh claim creates the next attempt');
+    assert.equal(h.repo.getClaim('k15').attempt_id, 'mara/O1/A1');
+  } finally { await h.svc.close(); }
+});
+
+test('16 NOT-1752 complete A1 with an old running signal does not block when only A2 is named by last_run_end', async () => {
+  const h = await setup();
+  try {
+    h.addObj('mara/O1', {
+      keys: ['k16'],
+      extra: { last_run_end: { run: 'run-a2', state: 'complete', at: NOW } },
+    });
+    seedAttempt(h, 'mara/O1', 1, 'run-a1', 'complete');
+    seedAttempt(h, 'mara/O1', 2, 'run-a2', 'complete');
+    // A1's run still carries an old running signal; the latest
+    // last_run_end marker names only A2 and so cannot clear A1.
+    h.repo.putSignal({
+      kind: 'run', key: 'run-a1', leader: 'mara', body: { state: 'running' },
+      observed_at: OLD, version: 1, extra: {},
+    });
+
+    const w = await workView(h);
+    assert.deepEqual(runBlockerOf(w, 'mara/O1'), [], 'work view clears both ended runs');
+    assert.ok(isCandidate(w, 'mara/O1'), 'work view lists the objective as a candidate');
+
+    const cl = await h.claim('mara/O1');
+    assert.equal(cl.status, 200, JSON.stringify(cl.body));
+    assert.equal(cl.body.attempt_id, 'mara/O1/A3', 'fresh claim creates A3');
+    assert.equal(h.repo.listAttempts('mara/O1').length, 3);
+  } finally { await h.svc.close(); }
+});
+
+test('17 NOT-1752 a latest complete or failed attempt with no signal and no marker permits redispatch', async () => {
+  const h = await setup();
+  try {
+    // Latest attempt complete; omit its run signal and any last_run_end.
+    h.addObj('mara/O1', { keys: ['k17a'] });
+    seedAttempt(h, 'mara/O1', 1, 'run-done-quiet', 'complete');
+    // Latest attempt failed; omit its run signal and any last_run_end.
+    h.addObj('mara/O2', { keys: ['k17b'] });
+    seedAttempt(h, 'mara/O2', 1, 'run-failed-quiet', 'failed');
+    assert.equal(h.repo.getSignal('run', 'run-done-quiet'), null);
+    assert.equal(h.repo.getSignal('run', 'run-failed-quiet'), null);
+
+    const w = await workView(h);
+    for (const oid of ['mara/O1', 'mara/O2']) {
+      assert.deepEqual(runBlockerOf(w, oid), [], `work view clears ${oid}`);
+      assert.ok(isCandidate(w, oid), `work view candidate ${oid}`);
+    }
+    for (const [oid, key] of [['mara/O1', 'k17a'], ['mara/O2', 'k17b']]) {
+      const cl = await h.claim(oid);
+      assert.equal(cl.status, 200, `${oid}: ${JSON.stringify(cl.body)}`);
+      assert.equal(cl.body.attempt_id, `${oid}/A2`, 'fresh claim creates the next attempt');
+      assert.equal(h.repo.getClaim(key).objective_id, oid);
+    }
+  } finally { await h.svc.close(); }
+});
+
+test('18 NOT-1752 a later resolved attempt on the same objective supersedes an earlier run; another objective does not', async () => {
+  const h = await setup();
+  try {
+    // Same objective: earlier run (expired pending attempt, no signal
+    // at all) superseded by a later complete attempt. Seeded out of
+    // canonical order (A2 stored before A1) to prove ordering is by
+    // attempt number, not storage order.
+    h.addObj('mara/O1', { keys: ['k18a'] });
+    seedAttempt(h, 'mara/O1', 2, 'run-new', 'complete');
+    seedAttempt(h, 'mara/O1', 1, 'run-old', 'pending', { created_at: OLD, updated_at: OLD });
+    // Canonical numeric order, not lexicographic: A10 (complete)
+    // supersedes the A2 run (expired pending, no signal).
+    h.addObj('mara/O2', { keys: ['k18b'] });
+    seedAttempt(h, 'mara/O2', 10, 'run-a10', 'complete');
+    seedAttempt(h, 'mara/O2', 2, 'run-a2-old', 'pending', { created_at: OLD, updated_at: OLD });
+    // Another objective's later resolved attempt reusing the same run
+    // id must have no effect on mara/O3 (matching is by objective+run).
+    h.addObj('mara/O3', { keys: ['k18c'] });
+    seedAttempt(h, 'mara/O3', 1, 'run-keep', 'pending', { created_at: OLD, updated_at: OLD });
+    h.addObj('mara/O4', { keys: ['k18d'] });
+    seedAttempt(h, 'mara/O4', 1, 'run-keep', 'complete');
+    seedAttempt(h, 'mara/O4', 2, 'run-other', 'complete');
+
+    const w = await workView(h);
+    for (const oid of ['mara/O1', 'mara/O2']) {
+      assert.deepEqual(runBlockerOf(w, oid), [], `work view clears superseded run for ${oid}`);
+      assert.ok(isCandidate(w, oid), `work view candidate ${oid}`);
+    }
+    assert.deepEqual(runBlockerOf(w, 'mara/O3'), ['run run-keep in flight (run signal unknown)'],
+      'another objective\'s resolved attempt does not clear this run');
+
+    for (const oid of ['mara/O1', 'mara/O2']) {
+      const before = h.repo.listAttempts(oid).length;
+      const cl = await h.claim(oid);
+      assert.equal(cl.status, 200, `${oid}: ${JSON.stringify(cl.body)}`);
+      assert.equal(h.repo.listAttempts(oid).length, before + 1, 'fresh claim creates next attempt');
+    }
+    const refused = await h.claim('mara/O3');
+    assert.equal(refused.status, 422, JSON.stringify(refused.body));
+    assert.equal(refused.body.code, 'not_auto_startable');
+    assert.match(refused.body.message, /run run-keep in flight/);
+    assert.equal(h.repo.listAttempts('mara/O3').length, 1, 'refused claim created no attempt');
+
+    // Supersession clears the run blocker only: a still-unresolved
+    // (accepted) earlier attempt keeps the unresolved-attempt safeguard.
+    h.addObj('mara/O5', { keys: ['k18e'] });
+    seedAttempt(h, 'mara/O5', 1, 'run-held', 'accepted');
+    seedAttempt(h, 'mara/O5', 2, 'run-held-new', 'complete');
+    const w2 = await workView(h);
+    assert.deepEqual(runBlockerOf(w2, 'mara/O5'), [],
+      'superseded accepted run drops out of the work view');
+    assert.match(blockedReasons(w2, 'mara/O5').join('; '), /unresolved attempt mara\/O5\/A1/,
+      'unresolved-attempt safeguard intact');
+    const held = await h.claim('mara/O5');
+    assert.equal(held.status, 409, JSON.stringify(held.body));
+    assert.equal(held.body.code, 'attempt_unresolved');
+    assert.equal(h.repo.listAttempts('mara/O5').length, 2, 'refused claim created no attempt');
+  } finally { await h.svc.close(); }
+});
+
+test('19 NOT-1752 ended history plus a genuinely live current run still blocks both paths', async () => {
+  const h = await setup();
+  try {
+    // Ended history (A1/A2 complete) plus a live current run (A3
+    // accepted, fresh running signal): the current run blocks.
+    h.addObj('mara/O1', {
+      keys: ['k19a'],
+      extra: { last_run_end: { run: 'run-hist-2', state: 'complete', at: NOW } },
+    });
+    seedAttempt(h, 'mara/O1', 1, 'run-hist-1', 'complete');
+    seedAttempt(h, 'mara/O1', 2, 'run-hist-2', 'complete');
+    seedAttempt(h, 'mara/O1', 3, 'run-live', 'accepted');
+    h.signal('run', 'run-live', { state: 'running' });
+    // A missing signal alone never clears an unresolved current run:
+    // A1 accepted with no run signal (and no resolved later attempt).
+    h.addObj('mara/O2', { keys: ['k19b'] });
+    seedAttempt(h, 'mara/O2', 1, 'run-mystery', 'accepted');
+    // A live run linked only via extra.current_run (no attempt row):
+    // the claim-path run check itself must refuse.
+    h.addObj('mara/O3', { keys: ['k19c'], extra: { current_run: 'run-extra-live' } });
+    h.signal('run', 'run-extra-live', { state: 'running' });
+
+    const w = await workView(h);
+    assert.deepEqual(runBlockerOf(w, 'mara/O1'), ['run run-live in flight'],
+      'work view blocks on the live current run only, not ended history');
+    assert.deepEqual(runBlockerOf(w, 'mara/O2'),
+      ['run run-mystery in flight (run signal unknown)'],
+      'missing signal does not clear an unresolved current run');
+    assert.deepEqual(runBlockerOf(w, 'mara/O3'), ['run run-extra-live in flight']);
+
+    for (const oid of ['mara/O1', 'mara/O2']) {
+      const before = h.repo.listAttempts(oid).length;
+      const cl = await h.claim(oid);
+      assert.ok([409, 422].includes(cl.status), `${oid}: ${JSON.stringify(cl.body)}`);
+      assert.equal(h.repo.listAttempts(oid).length, before, 'refused claim created no attempt');
+    }
+    const extraRefused = await h.claim('mara/O3');
+    assert.equal(extraRefused.status, 422, JSON.stringify(extraRefused.body));
+    assert.equal(extraRefused.body.code, 'not_auto_startable');
+    assert.match(extraRefused.body.message, /run run-extra-live in flight/);
+    assert.equal(h.repo.listAttempts('mara/O3').length, 0, 'refused claim created no attempt');
+  } finally { await h.svc.close(); }
+});
+
