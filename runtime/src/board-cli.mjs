@@ -12,13 +12,17 @@ import { SnapshotError, validateSnapshot } from './board-snapshot.mjs';
 export const VERSION = BOARD_VERSION;
 
 const USAGE = 'usage: quest-board [-h] [--version] {serve,validate} ...';
-const SERVE_USAGE = 'usage: quest-board serve [-h] [--snapshot-cmd SNAPSHOT_CMD] [--quest-url QUEST_URL] [--leader LEADER] [--quest-token QUEST_TOKEN] [--quest-token-file QUEST_TOKEN_FILE] [--quest-timeout QUEST_TIMEOUT] [--action-cmd ACTION_CMD] [--host HOST] [--port PORT] [--tack]';
+const SERVE_USAGE = 'usage: quest-board serve [-h] [--snapshot-cmd SNAPSHOT_CMD] [--quest-url QUEST_URL] [--leader LEADER] [--leader-token LEADER=TOKEN] [--quest-token QUEST_TOKEN] [--quest-token-file QUEST_TOKEN_FILE] [--quest-timeout QUEST_TIMEOUT] [--action-cmd ACTION_CMD] [--host HOST] [--port PORT] [--tack]';
 const VALIDATE_USAGE = 'usage: quest-board validate [-h] path';
 
 const SERVE_VALUE_FLAGS = new Set([
-  'snapshot-cmd', 'quest-url', 'leader', 'quest-token', 'quest-token-file',
+  'snapshot-cmd', 'quest-url', 'leader', 'leader-token', 'quest-token', 'quest-token-file',
   'quest-timeout', 'action-cmd', 'host', 'port',
 ]);
+// Repeatable value flags (tack.scope.v1 configured grants):
+// --leader may repeat to configure several leaders and
+// --leader-token LEADER=TOKEN gives each its own grant token.
+const SERVE_REPEATABLE_FLAGS = new Set(['leader', 'leader-token']);
 // Boolean serve flags: --tack publishes the Tack shell
 // (tack.shell.v1) at / and /tack; bare --tack (or --tack=true).
 const SERVE_BOOLEAN_FLAGS = new Set(['tack']);
@@ -29,7 +33,7 @@ function flagKey(name) {
 
 // Parse `--flag value` / `--flag=value` pairs from args. Returns
 // {values, positionals} or {error} with an argparse-style message.
-function parseFlags(args, valueFlags, booleanFlags = new Set()) {
+function parseFlags(args, valueFlags, booleanFlags = new Set(), repeatableFlags = new Set()) {
   const values = {};
   const positionals = [];
   for (let i = 0; i < args.length; i += 1) {
@@ -57,6 +61,11 @@ function parseFlags(args, valueFlags, booleanFlags = new Set()) {
         return { error: `argument --${name}: expected one argument` };
       }
       values[flagKey(name)] = value;
+      if (repeatableFlags.has(name)) {
+        const listKey = `${flagKey(name)}List`;
+        if (!Array.isArray(values[listKey])) values[listKey] = [];
+        values[listKey].push(value);
+      }
     } else if (arg === '-h' || arg === '--help') {
       values.help = true;
     } else {
@@ -109,7 +118,7 @@ export async function main(argv = [], { stdout = process.stdout, stderr = proces
 export const runBoard = main;
 
 async function serveCommand(rest, { stderr, env }) {
-  const parsed = parseFlags(rest, SERVE_VALUE_FLAGS, SERVE_BOOLEAN_FLAGS);
+  const parsed = parseFlags(rest, SERVE_VALUE_FLAGS, SERVE_BOOLEAN_FLAGS, SERVE_REPEATABLE_FLAGS);
   if (parsed.error) return usageError(parsed.error, SERVE_USAGE, stderr);
   const { values, positionals } = parsed;
   if (values.help) {
@@ -122,7 +131,12 @@ async function serveCommand(rest, { stderr, env }) {
 
   const snapshotCmd = values.snapshotCmd ?? '';
   const questUrl = values.questUrl ?? '';
-  const leader = values.leader ?? '';
+  // tack.scope.v1 grants: --leader repeats for each configured
+  // leader; the first is the legacy primary leader.
+  const leaderList = Array.isArray(values.leaderList) && values.leaderList.length
+    ? [...values.leaderList]
+    : (values.leader ? [values.leader] : []);
+  const leader = leaderList[0] ?? '';
   const actionCmd = values.actionCmd ?? '';
   const host = values.host ?? '127.0.0.1';
   const portRaw = values.port ?? '8765';
@@ -152,14 +166,27 @@ async function serveCommand(rest, { stderr, env }) {
   if (Boolean(snapshotCmd) === Boolean(questUrl)) {
     return fail('pass exactly one of --snapshot-cmd and --quest-url');
   }
-  if (questUrl && !leader) {
+  if (questUrl && !leaderList.length) {
     return fail('--leader is required with --quest-url');
   }
-  if (leader && !questUrl) {
+  if (leaderList.length && !questUrl) {
     return fail('--leader requires --quest-url');
+  }
+  if (new Set(leaderList).size !== leaderList.length) {
+    return fail('--leader must not repeat a leader');
   }
   if (questTimeout <= 0) {
     return fail('--quest-timeout must be positive');
+  }
+
+  // Per-leader grant tokens: --leader-token LEADER=TOKEN, repeated.
+  const leaderTokens = {};
+  for (const raw of values.leaderTokenList ?? []) {
+    const eq = String(raw).indexOf('=');
+    if (eq <= 0) {
+      return usageError(`argument --leader-token: expected LEADER=TOKEN, got '${raw}'`, SERVE_USAGE, stderr);
+    }
+    leaderTokens[String(raw).slice(0, eq)] = String(raw).slice(eq + 1);
   }
 
   let token = null;
@@ -181,6 +208,9 @@ async function serveCommand(rest, { stderr, env }) {
     server = createBoardServer({
       snapshotCmd, actionCmd, host, port,
       questUrl, leader, questToken: token, questTimeout,
+      leaders: leaderList.length
+        ? leaderList.map((name) => ({ leader: name, token: leaderTokens[name] ?? null }))
+        : null,
       tack: values.tack === true,
     });
   } catch (exc) {

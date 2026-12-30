@@ -51,6 +51,19 @@
 .tack-goals{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:16px;margin-bottom:20px}
 .tack-goals .tack-card{margin:0}
 .tack-goals ul{margin:6px 0 0;padding-left:18px}
+/* tack.scope.v1: per-leader sections, unavailable grants, and
+   leader+object selection. Scoped under .tack-shell like every
+   other Tack rule; sections stack inside the existing layout. */
+.tack-scope-section{min-width:0;margin-bottom:28px}
+.tack-scope-section>h2{font-size:20px;margin:0 0 12px;overflow-wrap:anywhere}
+.tack-goal-card h3{font-size:16px;margin:0 0 6px;overflow-wrap:anywhere}
+.tack-unavailable{background:#fff1f1;border:1px solid #c0392b;border-radius:10px;padding:12px 14px;font-size:14px;overflow-wrap:anywhere}
+.tack-unavailable a{font-weight:800;color:var(--tack-navy)}
+.tack-leader-links{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+.tack-leader-links a{font-weight:700;color:var(--tack-navy);background:var(--tack-sky);border-radius:999px;padding:4px 12px;text-decoration:none;overflow-wrap:anywhere}
+.tack-leader-links a[aria-current="page"]{background:var(--tack-navy);color:#fff}
+.tack-selected{outline:3px solid var(--tack-lemon-deep);outline-offset:-1px;background:#fffbe8}
+.tack-rail ul{margin:6px 0 0;padding-left:18px}
 @media (max-width:1100px){.tack-layout{grid-template-columns:200px minmax(0,1fr)}.tack-rail{grid-column:1/-1;padding:0 24px 24px}}
 @media (max-width:760px){
   .tack-menu{display:inline-block}
