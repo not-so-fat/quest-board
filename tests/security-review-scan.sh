@@ -45,10 +45,14 @@
 # One narrow structural exception applies to prose scans (diff
 # content and commit messages): the generic hosted-runner account
 # home path -- GitHub's public CI username, which names the hosted
-# toolcache root setup-python hardcodes on macOS -- is not a
-# personal home path, so that exact token is stripped before the
-# structural grep. Any other personal home path still matches, and
-# the self-test below proves both halves.
+# toolcache root setup-python hardcodes on macOS -- as an exact
+# path component is not a personal home path, so that exact token
+# is stripped before the structural grep. The strip requires a
+# path-component boundary after the username (a slash, end of
+# line, or a character that cannot continue a username), so a
+# different username merely sharing the runner prefix is not
+# stripped. Any other personal home path still matches, and the
+# self-test below proves both halves.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -76,7 +80,13 @@ GENERIC_RUNNER_HOME="$(printf '/%s/%s' Users runner)"
 strip_generic_runner_home() {
   # $1 = input file; stdout is the file with every occurrence of the
   # generic hosted-runner home token replaced by a neutral path.
-  sed "s|$GENERIC_RUNNER_HOME|/generic-runner-home|g" "$1"
+  # The token must end at a path-component boundary -- a following
+  # slash, the end of the line, or a character that cannot continue
+  # a username -- so a different username merely sharing the runner
+  # prefix keeps its personal-home shape and still matches below.
+  sed -e "s|$GENERIC_RUNNER_HOME/|/generic-runner-home/|g" \
+      -e "s|$GENERIC_RUNNER_HOME\$|/generic-runner-home|g" \
+      -e "s|$GENERIC_RUNNER_HOME\([^-0-9A-Za-z_./]\)|/generic-runner-home\1|g" "$1"
 }
 
 doc_field() {
@@ -401,10 +411,11 @@ bad_cred_coauthor="$(printf 'ghp_%s' 'abcdefghij1234567890')"
 git -C "$TIPREPO" commit -q --allow-empty -m "clean message credential coauthor" -m "Co-authored-by: probe <$bad_cred_coauthor@example.com>"
 messages_dirty "$tip_before_cred_coauthor..HEAD" "$TIPREPO"; tip_msg_cred_coauthor_rc=$?
 # The generic hosted-runner home exception is exactly that one
-# public CI account token: a tip commit mentioning only it (assembled
-# by printf so this file's own diff carries no literal match) must
-# stay clean, while one mentioning any other personal home path
-# must still be caught.
+# public CI account token as a whole path component: a tip commit
+# mentioning only it (assembled by printf so this file's own diff
+# carries no literal match) must stay clean, while one mentioning
+# any other personal home path -- including a different username
+# that merely shares the runner prefix -- must still be caught.
 tip_before_generic_home="$(git -C "$TIPREPO" rev-parse HEAD)"
 generic_home_msg="$(printf '/%s/%s/hostedtoolcache' Users runner)"
 git -C "$TIPREPO" commit -q --allow-empty -m "mention $generic_home_msg in prose"
@@ -413,6 +424,10 @@ tip_before_personal_home="$(git -C "$TIPREPO" rev-parse HEAD)"
 personal_home_msg="$(printf '/%s/%s' Users alice)"
 git -C "$TIPREPO" commit -q --allow-empty -m "mention $personal_home_msg in prose"
 messages_dirty "$tip_before_personal_home..HEAD" "$TIPREPO"; tip_msg_personal_home_rc=$?
+tip_before_runner_prefix_home="$(git -C "$TIPREPO" rev-parse HEAD)"
+runner_prefix_home_msg="$(printf '/%s/%s%s/%s' Users runner Alice private)"
+git -C "$TIPREPO" commit -q --allow-empty -m "mention $runner_prefix_home_msg in prose"
+messages_dirty "$tip_before_runner_prefix_home..HEAD" "$TIPREPO"; tip_msg_runner_prefix_home_rc=$?
 if [ "$tip_msg_clean_rc" -ne 1 ]; then
   fail "self-test: clean ancestor messages were flagged or unscannable (rc=$tip_msg_clean_rc)"
 elif [ "$tip_msg_head_rc" -ne 0 ]; then
@@ -437,8 +452,10 @@ elif [ "$tip_msg_generic_home_rc" -ne 1 ]; then
   fail "self-test: generic hosted-runner home message was flagged or unscannable (rc=$tip_msg_generic_home_rc)"
 elif [ "$tip_msg_personal_home_rc" -ne 0 ]; then
   fail "self-test: personal-home tip commit message was not caught (rc=$tip_msg_personal_home_rc)"
+elif [ "$tip_msg_runner_prefix_home_rc" -ne 0 ]; then
+  fail "self-test: runner-prefix personal-home tip commit message was not caught (rc=$tip_msg_runner_prefix_home_rc)"
 else
-  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, host co-author trailers are counted categorically, credential-shaped co-author trailers are caught, the generic hosted-runner home is exempt, and any other personal home still fails"
+  ok "self-test: tip message and metadata (domain, name, email) beyond an older ref are caught, host co-author trailers are counted categorically, credential-shaped co-author trailers are caught, the generic hosted-runner home is exempt, and any other personal home (including a username sharing the runner prefix) still fails"
 fi
 
 # Diff-content scan over the full history reachable from HEAD

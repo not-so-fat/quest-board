@@ -82,10 +82,14 @@ drift from the history -- including at the tip -- without a test
 failure. One narrow prose exception applies to the diff-content
 and commit-message structural greps: the generic hosted-runner
 account home path (a public CI username naming the hosted
-toolcache root a setup action hardcodes on macOS) is stripped
-token-wise before those greps, since it is not a personal home
-path. Any other personal home path still fails, and the scan
-self-tests both halves (generic token clean, other home caught).
+toolcache root a setup action hardcodes on macOS), as an exact
+path component, is stripped before those greps, since it is not
+a personal home path. The strip requires a path-component
+boundary after the username, so a different username merely
+sharing the runner prefix is not stripped. Any other personal
+home path still fails, and the scan self-tests both halves
+(generic token clean, other home caught, including a username
+sharing the runner prefix).
 The commit carrying this re-recorded scope is itself beyond
 it and is covered by those through-HEAD scans when they run at
 that commit.
