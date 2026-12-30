@@ -341,6 +341,115 @@ test('failure modes: invalid stored row and unreadable events are named in diagn
     'other rows still return reviews');
 });
 
+test('board conditional read across PT midnight revalidates: check_due appears without a write', () => {
+  const repo = baseRepo();
+  const OID = 'personal/T-midnight-due';
+  repo.upsertObjective(objective(OID, {
+    title: 'Due at midnight',
+    waiting_on: 'owner', check_by: '2026-12-30',
+    ask: 'Approve?', asked_at: '2026-12-28T12:00:00-08:00',
+  }));
+  // Mutable clock: FixedClock underneath, re-set across PT midnight.
+  let fixed = new FixedClock('2026-12-29T23:30:00-08:00');
+  const clk = {
+    nowIso: () => fixed.nowIso(),
+    todayIso: () => fixed.todayIso(),
+    set: (iso) => { fixed = new FixedClock(iso); },
+  };
+  const entryOf = (body) => {
+    for (const g of body.goals) {
+      const hit = (g.objectives || []).find((o) => o.id === OID);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
+  // 2026-12-29 23:30 PT: check_by (tomorrow) is not due yet.
+  const timing = {};
+  const [s1, b1, h1] = serveGetBoard(repo, clk, LEADER, undefined, timing);
+  assert.equal(s1, 200);
+  assert.deepEqual(entryOf(b1).status_reviews ?? [], []);
+  const etag = h1.ETag;
+  assert.equal(etag, `"${b1.revision}"`);
+  // The board projection must expire at the next PT date boundary so
+  // the HTTP image cache cannot serve it past midnight.
+  const midnightMs = Date.parse('2026-12-30T00:00:00-08:00');
+  assert.ok(timing.nextSignalChange > Date.parse('2026-12-29T23:30:00-08:00')
+    && timing.nextSignalChange <= midnightMs,
+  `nextSignalChange ${timing.nextSignalChange} must be capped at PT midnight ${midnightMs}`);
+
+  // Same-day conditional read still revalidates as 304.
+  const [s304] = serveGetBoard(repo, clk, LEADER, etag);
+  assert.equal(s304, 304);
+
+  // Across PT midnight, with no write and the same revision, the
+  // conditional read must NOT answer 304: check_by is now due.
+  clk.set('2026-12-30T00:30:00-08:00');
+  const [s2, b2, h2] = serveGetBoard(repo, clk, LEADER, etag);
+  assert.equal(s2, 200, 'conditional board read across PT midnight revalidates');
+  assert.equal(h2.ETag, etag, 'etag value is still the revision');
+  assert.deepEqual(entryOf(b2).status_reviews, ['check_due']);
+});
+
+test('unreadable events fail closed on the board: a concrete owner ask is not an owner request', () => {
+  const repo = baseRepo();
+  const OID = 'personal/T-unreadable-ask';
+  repo.upsertObjective(objective(OID, {
+    title: 'Ask with unreadable events',
+    waiting_on: 'owner', check_by: '2026-12-30',
+    ask: 'Approve the unreadable thing?', asked_at: '2026-12-28T12:00:00-08:00',
+  }));
+  const original = repo.listObjectiveEvents.bind(repo);
+  repo.listObjectiveEvents = (oid, kind = null) => {
+    if (oid === OID) throw new Error('injected events failure');
+    return original(oid, kind);
+  };
+  try {
+    // Asks view already fails closed.
+    assert.deepEqual(asks(repo).asks.map((a) => a.objective_id), []);
+    const { body, byId } = boardObjectives(repo);
+    const entry = byId.get(OID);
+    // The board entry carries the fail-closed indication, and no
+    // guessed ask_superseded review.
+    assert.equal(entry.ask_unverifiable, true);
+    assert.deepEqual(entry.status_reviews ?? [], []);
+    // The journal does not mark it as an ask.
+    const model = journalModel(body);
+    const task = model.quests.flatMap((q) => q.tasks)
+      .concat(model.misc.tasks).find((t) => t.id === OID);
+    assert.equal(task.ask, '');
+    // The unreadable row is still named in board diagnostics.
+    assert.ok((body.diagnostics || []).some((d) => d.objective_id === OID
+      && d.code === 'objective_events_unreadable'), JSON.stringify(body.diagnostics));
+  } finally {
+    repo.listObjectiveEvents = original;
+  }
+  // Events readable again: the flag clears and the ask is live again.
+  const { byId } = boardObjectives(repo);
+  assert.notEqual(byId.get(OID).ask_unverifiable, true);
+  assert.deepEqual(asks(repo).asks.map((a) => a.objective_id), [OID]);
+
+  // A snapshot that only carries the diagnostics (no entry flag)
+  // still fails closed in the journal.
+  const snap = {
+    schema: 'quest-board-snapshot/1', generated_at: NOW, leader: LEADER, revision: 1,
+    diagnostics: [{
+      id: OID, objective_id: OID, code: 'objective_events_unreadable',
+      path: '/', message: 'objective events could not be read: boom',
+    }],
+    goals: [{
+      id: 'personal/G1', title: 'G', quests: [],
+      objectives: [
+        { id: OID, title: 'Ask with unreadable events', status: 'waiting', waiting_on: 'owner', ask: 'Approve?', quest: 'misc' },
+      ],
+      done: [],
+    }],
+  };
+  const model = journalModel(snap);
+  const task = model.misc.tasks.find((t) => t.id === OID);
+  assert.equal(task.ask, '');
+});
+
 test('ask_without_owner_wait and journal snapshot codes: stored ask on a non-owner wait is history', () => {
   const repo = baseRepo();
   repo.upsertObjective(objective('personal/T-stray-ask', {

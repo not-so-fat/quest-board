@@ -32,10 +32,11 @@ import { TERMINAL_RUN_STATES, runEndedByAttemptEvidence } from './attempt.mjs';
 // traversal, status reviews) live in one invariant table; this
 // module only scopes rows and renders them.
 import {
-  computeStatusReviews, depReasonsFromSnapshot, hasDueWait, isCheckDue,
-  isOwnerRequest, isPastCheckBy, normalizeStatusSnapshot, hasNewerAnswer,
-  reviewCodesByObjective, waitingOnOf,
+  computeStatusReviews, depReasonsFromSnapshot, hasDueWait, isAskUnverifiable,
+  isCheckDue, isOwnerRequest, isPastCheckBy, normalizeStatusSnapshot,
+  hasNewerAnswer, reviewCodesByObjective, waitingOnOf,
 } from './status-invariants.mjs';
+import { nextPtMidnightMs } from './clock.mjs';
 
 export { TERMINAL_RUN_STATES };
 
@@ -62,6 +63,23 @@ const DATE_RE = /(\d{4}-\d{2}-\d{2})/;
 
 const publicRows = new WeakMap();
 const boardRows = new WeakMap();
+// NOT-1768 repair: board review codes depend on the PT calendar date
+// (check_due), but the board ETag is the store revision alone. A
+// revision ETag issued (as a 200) on one PT date must not validate a
+// conditional read on a later date: a check_by becoming due at PT
+// midnight changes the projection with no write. Record the PT date
+// each (leader, revision) 200 was issued on; a matching conditional
+// request from another date (or an unknown one, e.g. after a restart)
+// revalidates in full instead of answering 304. The ETag value keeps
+// its revision-only form.
+const boardEtagIssuedOn = new Map();
+function boardEtagKey(leader, revision) {
+  return `${leader}\0${revision}`;
+}
+function noteBoardEtagIssued(leader, revision, today) {
+  if (boardEtagIssuedOn.size > 1000) boardEtagIssuedOn.clear();
+  boardEtagIssuedOn.set(boardEtagKey(leader, revision), today);
+}
 
 export function cleanRecord(record) {
   if (publicRows.has(record)) return publicRows.get(record);
@@ -1159,7 +1177,11 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   const snap = captureReadSnapshot(repo, leader, true);
   const revision = snap.revision;
   const etag = `"${revision}"`;
-  if (ifNoneMatch === etag) return [304, {}, { ETag: etag }];
+  const today = clock.todayIso();
+  if (ifNoneMatch === etag
+    && boardEtagIssuedOn.get(boardEtagKey(leader, revision)) === today) {
+    return [304, {}, { ETag: etag }];
+  }
 
   const goals = snap.goals.filter((g) => g.leader === leader);
   // NOT-1709: invalid objective rows are omitted from the board
@@ -1207,6 +1229,13 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
     if (start > nowDt) timing.nextSignalChange = Math.min(timing.nextSignalChange, start);
     else if (end > nowDt) timing.nextSignalChange = Math.min(timing.nextSignalChange, end);
   }
+  // The review codes depend on today's PT date, so the cached board
+  // projection (the dispatcher's image cache expires at
+  // nextSignalChange) must also expire at the next PT midnight.
+  if (nowDt) {
+    timing.nextSignalChange = Math.min(
+      timing.nextSignalChange, nextPtMidnightMs(nowDt.getTime()));
+  }
   const signalFresh = (sig) => {
     if (!sig || !nowDt) return false;
     const observed = parseDt(sig.observed_at);
@@ -1233,16 +1262,24 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   const objectiveEntry = (obj) => {
     const state = objectiveSignal(obj);
     const codes = reviewCodes.get(String(obj.id)) ?? [];
+    // Fail closed when the objective's events are unreadable: no
+    // ask_superseded code is guessed, but the entry carries the
+    // ask_unverifiable indication so snapshot-only readers (the
+    // journal) do not present the ask as an owner request.
+    const unverifiable = isAskUnverifiable(obj, boardStatusSnap);
     const cached = boardRows.get(obj);
     const cachedCodes = cached?.status_reviews ?? [];
     if (cached && cached.signal_state === state
+      && (cached.ask_unverifiable === true) === unverifiable
       && cachedCodes.length === codes.length
       && cachedCodes.every((c, i) => c === codes[i])) return cached;
     const oe = { ...cleanRecord(obj) };
     if (oe.detail == null) delete oe.detail;
     oe.signal_state = state;
     delete oe.status_reviews;
+    delete oe.ask_unverifiable;
     if (codes.length) oe.status_reviews = [...codes];
+    if (unverifiable) oe.ask_unverifiable = true;
     if (isImmutableRecord(obj)) boardRows.set(obj, freezeRecord(oe));
     return oe;
   };
@@ -1399,5 +1436,6 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
     }
     body.signals.push(entry);
   }
+  noteBoardEtagIssued(leader, revision, today);
   return [200, body, { ETag: etag }];
 }

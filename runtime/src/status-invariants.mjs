@@ -290,14 +290,31 @@ export function isAskSuperseded(obj, snapInput) {
   return hasNewerAnswer(obj, snap) || hasNewerResult(obj, snap);
 }
 
+// Fail-closed supersession check: when an objective's events could
+// not be read, an otherwise-owner-request ask cannot be verified as
+// un-superseded. That is not a guessed ask_superseded review; it is
+// the ask_unverifiable indication the board entry carries so every
+// snapshot-only surface (the journal) suppresses the ask too.
+export function isAskUnverifiable(obj, snapInput = null) {
+  if (!isOpenObjective(obj)) return false;
+  if (waitingOnOf(obj) !== 'owner' || !hasConcreteAsk(obj)) return false;
+  if (obj.ask_unverifiable === true) return true;
+  if (snapInput == null) return false;
+  const snap = normalizeStatusSnapshot(snapInput);
+  return snap.unreadableObjectiveIds.has(obj.id);
+}
+
 // An owner request is exactly: open, waiting_on owner, a concrete
 // ask, and not superseded. A board snapshot entry may carry the
 // review codes computed server-side (`status_reviews`); when it
 // does, those codes decide supersession on snapshot-only surfaces
-// (the board journal) without a second predicate.
+// (the board journal) without a second predicate. A snapshot entry
+// may also carry `ask_unverifiable` (events unreadable on the server
+// read): supersession is unknown there, so the ask fails closed.
 export function isOwnerRequest(obj, snapInput = null) {
   if (!isOpenObjective(obj)) return false;
   if (waitingOnOf(obj) !== 'owner' || !hasConcreteAsk(obj)) return false;
+  if (obj.ask_unverifiable === true) return false;
   if (Array.isArray(obj.status_reviews)) {
     if (obj.status_reviews.includes('ask_superseded')
       || obj.status_reviews.includes('owner_wait_without_ask')

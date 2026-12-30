@@ -65,7 +65,12 @@ nothing is stored, there is no timer, and reads never mutate a row.
   optional `status_reviews` list of codes (absent when clean). The
   journal page renders no new UI in this ticket, but its ask mark
   already follows the shared owner-request predicate, including
-  snapshot-carried codes.
+  snapshot-carried codes. Because the codes depend on today's PT
+  date, the board projection expires at the next PT midnight: the
+  cached projection is capped at that boundary and a revision ETag
+  issued on an earlier PT date revalidates in full instead of
+  answering 304, so a `check_by` becoming due at midnight appears
+  with no intervening write.
 - **Admission evaluation** (`attempt.mjs`): dependency reasons, the
   due/tier shape and the owner-request verdict all come from the
   same module; refusals and messages are unchanged.
@@ -75,8 +80,13 @@ nothing is stored, there is no timer, and reads never mutate a row.
 - An objective whose events cannot be read is named in
   `diagnostics` as `objective_events_unreadable` on the work, asks
   and board reads. Supersession for that row fails closed (it is
-  not presented as an owner request, and no superseded review is
-  guessed from a partial history); every other row still returns.
+  not presented as an owner request on any surface, and no
+  superseded review is guessed from a partial history); every
+  other row still returns. On the board the entry additionally
+  carries `ask_unverifiable: true` when the row would otherwise be
+  an owner request, and the journal treats both that flag and a
+  snapshot-level `objective_events_unreadable` diagnostic as
+  suppressing the ask.
 - An invalid stored row is omitted from the projections and named
   under `diagnostics` (`invalid_stored_row`, NOT-1709); a
   dependency on it reads as missing, i.e. `dependency_broken`.

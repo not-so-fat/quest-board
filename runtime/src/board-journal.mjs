@@ -20,7 +20,11 @@
 // snapshot entries carry server-computed `status_reviews` codes, so
 // superseded/ask-less rows are not asks here either; a snapshot
 // without codes falls back to the same predicate without the
-// supersession evidence.
+// supersession evidence. An objective whose events were unreadable
+// on the server read fails closed: the entry carries
+// `ask_unverifiable`, and a snapshot that only names the objective
+// in `objective_events_unreadable` diagnostics is treated the same
+// way here, so no surface presents an unverifiable ask as pending.
 import { isOwnerRequest } from './status-invariants.mjs';
 
 // Mockup goal palette, in goal order, for goals without a colour.
@@ -118,6 +122,19 @@ export function journalModel(snapshot) {
   // row names the person who answers, so that fallback reads "You".
   const named = str(snapshot && snapshot.owner && snapshot.owner.name);
   const owner = named && named !== str(snapshot && snapshot.leader) ? named : 'You';
+  // Fail closed on objectives the server could not read events for
+  // (see the module note): mark their entries unverifiable before
+  // the shared predicate sees them, without mutating the snapshot.
+  const unreadableIds = new Set();
+  for (const d of (snapshot && snapshot.diagnostics) || []) {
+    if (d && d.code === 'objective_events_unreadable') {
+      const id = d.objective_id || d.id;
+      if (id) unreadableIds.add(String(id));
+    }
+  }
+  const asRead = (o) => (o && unreadableIds.has(String(o.id)) && o.ask_unverifiable !== true
+    ? { ...o, ask_unverifiable: true }
+    : o);
   const goals = {};
   const quests = [];
   const miscObjectives = [];
@@ -131,7 +148,7 @@ export function journalModel(snapshot) {
     for (const o of objectives) {
       const key = o && o.quest ? String(o.quest) : '';
       if (!byQuest.has(key)) byQuest.set(key, []);
-      byQuest.get(key).push(o);
+      byQuest.get(key).push(asRead(o));
     }
     const questIds = new Set();
     for (const q of goal.quests || []) {

@@ -30,6 +30,33 @@ function todayPT(date) {
   return formatPT(date).slice(0, 10);
 }
 
+// Epoch ms of the next Pacific-Time midnight strictly after the given
+// instant (DST transitions happen at 02:00 local, so one offset
+// refinement after the first guess lands on the right midnight).
+// Read projections whose content depends on the PT calendar date
+// (the board's check_due codes) expire at this instant.
+export function nextPtMidnightMs(instant = new Date()) {
+  const ms = instant instanceof Date ? instant.getTime() : Number(instant);
+  const partsAt = (t) => {
+    const parts = {};
+    for (const p of ptFormatter.formatToParts(new Date(t))) parts[p.type] = p.value;
+    return parts;
+  };
+  const offsetAt = (t) => {
+    const p = partsAt(t);
+    const wallAsUTC = Date.UTC(
+      Number(p.year), Number(p.month) - 1, Number(p.day),
+      Number(p.hour), Number(p.minute), Number(p.second),
+    );
+    return wallAsUTC - Math.floor(t / 1000) * 1000;
+  };
+  const here = partsAt(ms);
+  const nextWallMidnight = Date.UTC(Number(here.year), Number(here.month) - 1, Number(here.day) + 1, 0, 0, 0);
+  let midnight = nextWallMidnight - offsetAt(ms);
+  midnight = nextWallMidnight - offsetAt(midnight);
+  return midnight;
+}
+
 export class PTClock {
   now() { return new Date(); }
   nowIso() { return formatPT(this.now()); }
