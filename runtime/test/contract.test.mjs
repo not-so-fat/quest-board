@@ -183,7 +183,7 @@ test('5 OpenAPI walk regression: scopes, error codes, success and 401/403 per op
   const requiredCodes = [
     'title_required', 'invalid_quest', 'closed_quest', 'invalid_parent',
     'canceled_anchor', 'session_required', 'direct_close', 'immutable_field',
-    'check_by_required', 'ask_required', 'proposal_ids_invalid',
+    'check_by_required', 'ask_required', 'ask_needs_owner_wait', 'dependency_invalid', 'proposal_ids_invalid',
     'merged_check_unresolvable', 'owner_quote_required', 'not_handed_over',
     'payload_conflict', 'key_conflict', 'blocked_dependency', 'on_hold',
     'other_session', 'attempt_unresolved', 'attempt_expired',
