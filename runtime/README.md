@@ -293,6 +293,98 @@ runtime/
   against `schema/agent-result-1.schema.json` with `validation.py`
   messages; non-`--check` submission reads stdin (or `--input`) and
   posts to `/v1/runs/{run}/result`.
+- **Settlement ownership and queued Dealer passes (NOT-1774)**:
+  settlement children created by `record` (result leftovers and
+  scratch cleanups) take their owning chat by precedence — a
+  **live parent lead wins**: when the recorded parent carries a
+  valid `lead` that is not confirmed gone, new children inherit
+  the parent's `lead` and `session`, whoever the recorder was
+  (same chat, a different chat, or an unlabeled record). Their
+  `raised_in` keeps recording-chat provenance (the resolved
+  recorder label, stamped once at creation), and the recorded
+  parent itself is never restamped. Where no live parent lead
+  owns the work (lead absent/empty or confirmed ended), the
+  pre-existing recording-chat rule is kept unchanged:
+  `lead`/`session`/`raised_in` all take the caller's resolved
+  label (null when unlabeled). Pre-existing children — including
+  leftover entries that name an existing objective by `link` —
+  are never restamped or recreated. A done result may also report
+  Dealer passes that are already queued but not yet bound to a
+  tracker, through the structured `dealer_queue` field only:
+
+  ```json
+  {
+    "schema": "agent-result/1",
+    "run": "rrun-bd1a730c505db4c09dbd6d60060d9b58",
+    "status": "complete",
+    "summary": "Status invariants recorded",
+    "ledger": "personal/2026-12-29-status-invariants-design",
+    "outcome": "done",
+    "leftovers": [
+      { "title": "NOT-1768 status reviews", "id": "personal/OQ2-1768-child" },
+      { "title": "NOT-1769 write validation", "id": "personal/OQ2-1769-child" },
+      { "title": "NOT-1770 display reviews", "id": "personal/OQ2-1770-child" }
+    ],
+    "dealer_queue": {
+      "queued": [
+        "208b4f6e-0d24-439c-a25e-c26af7005db5",
+        "d058378e-751f-4ccb-83ae-f7eaafe7adf8",
+        "d61d9716-0636-4b7d-86b4-47205053b330"
+      ],
+      "assignments": [
+        { "dealer_run": "208b4f6e-0d24-439c-a25e-c26af7005db5", "objective_id": "personal/OQ2-1768-child" },
+        { "dealer_run": "d058378e-751f-4ccb-83ae-f7eaafe7adf8", "objective_id": "personal/OQ2-1769-child" },
+        { "dealer_run": "d61d9716-0636-4b7d-86b4-47205053b330", "objective_id": "personal/OQ2-1770-child" }
+      ]
+    }
+  }
+  ```
+
+  `queued` lists the Dealer run UUIDs already queued (one per
+  pass); each `assignments` entry maps one queued UUID explicitly
+  to the open waiting objective that will carry it as its
+  structured `dealer_issue` link. Settlement sets the target's
+  `dealer_issue` to the UUID and its status to `waiting`
+  (`waiting_on: other`; a pre-existing target keeps its own
+  lead/session/raised_in). An assignment target must be a
+  leftover of the recorded result — a planned settlement child
+  or a leftover named by `link` — or a linked child of the
+  recorded parent; an unrelated objective cannot be bound.
+  Assignments are resolved before any
+  write: a non-UUID `dealer_run` (a Linear key is not a UUID),
+  a duplicate run or objective, a run absent from `queued`, an
+  unresolvable, closed or cross-leader target, a target that is
+  not such a leftover or linked child, a target already
+  carrying a different link, or a UUID already linked elsewhere
+  refuses the whole record with `422 result_invalid` and no
+  partial settlement — the same validation runs when the result
+  is stored. When the reported queue has no complete mapping
+  (including the summary-only case: `queued` without
+  `assignments`, or a summary that explicitly reports the queued
+  Dealer passes — queue-report language such as "Queued Dealer
+  passes:" with the UUIDs in that report — with no structured
+  `dealer_queue` at all), the parent stays open (`waiting`/`other`)
+  with `extra.dealer_queue` recording the queued IDs, the
+  outstanding (unmapped) IDs and a `dealer_queue_unmapped`
+  reconciliation reason, plus one reconciliation evidence line;
+  it may close only once every queued UUID is mapped, and no
+  terminal status (`done` or `canceled`, requested or derived)
+  settles while outstanding IDs remain — including on a later
+  record that carries no stored result reporting the queue,
+  where the persisted outstanding IDs still block the close.
+  Only UUIDs inside the queue-report sentence itself count —
+  a queue-report sentence naming no UUID reports no queue, even
+  if an unrelated UUID appears in another sentence. A persisted
+  outstanding UUID resolves only against an open tracker for
+  that parent (an open linked child carrying the link, or a
+  persisted assignment target still open with the link); a
+  `dealer_issue` link on an unrelated or closed objective
+  resolves nothing.
+  UUIDs merely mentioned in prose without queue-report language
+  bind nothing and a result with no reported queue settles
+  exactly as before — a destination is never inferred from
+  text order. Record replay is idempotent: no
+  duplicate children, links or evidence.
 
 ## Security constraints carried to Node
 

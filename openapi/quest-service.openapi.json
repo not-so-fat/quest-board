@@ -970,6 +970,41 @@
           },
           "kept": {
             "type": "array"
+          },
+          "dealer_queue": {
+            "type": "object",
+            "description": "Queued Dealer passes reported by this run (NOT-1774). queued lists the Dealer run UUIDs already queued; assignments maps each queued UUID explicitly to the open waiting objective that carries it as its structured dealer_issue link. UUIDs in prose bind nothing; a Linear key is not a Dealer run UUID.",
+            "additionalProperties": false,
+            "properties": {
+              "queued": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                }
+              },
+              "assignments": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "dealer_run",
+                    "objective_id"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "dealer_run": {
+                      "type": "string",
+                      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                    },
+                    "objective_id": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       },

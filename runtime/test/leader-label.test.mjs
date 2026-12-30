@@ -453,8 +453,12 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     // A stored result on a main parent under a Quest with no lead,
     // recorded twice as orca:side (replay included).
     const seedParent = (oid, run, questId, leftoverTitle) => {
+      // NOT-1774: these NOT-1734 cases deliberately seed NO live
+      // parent lead (lead null), so the recording chat remains the
+      // fallback owner. The live-parent-lead precedence case is
+      // added at the end of this test.
       repo.upsertObjective(fullObjective(oid, {
-        session: MAIN, raised_in: MAIN, lead: MAIN, quest: questId,
+        session: MAIN, raised_in: MAIN, lead: null, quest: questId,
         goal_id: 'personal/G1',
       }));
       repo.upsertAttempt({
@@ -495,7 +499,7 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     assert.equal(kids.length, 2, 'leftover + scratch child exist once after replay');
     kids.forEach((k) => assertStamped(k, SIDE));
     assert.equal(repo.getObjective('personal/O-follow').session, MAIN, 'parent stays main');
-    assert.equal(repo.getObjective('personal/O-follow').lead, MAIN, 'parent lead stays main');
+    assert.equal(repo.getObjective('personal/O-follow').lead, null, 'parent lead stays null (fallback case)');
 
     const leftoverId = kids.find((k) => !k.id.includes('cleanup')).id;
     assert.ok(candIds(await workAs(SIDE)).includes(leftoverId), 'side sees its follow-up in /work');
@@ -566,5 +570,46 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     assert.equal(endedDenied.body.code, 'other_session');
     const endedPrepared = await prepare(endedKids[0].id, MAIN);
     assert.equal(endedPrepared.status, 200, JSON.stringify(endedPrepared.body));
+
+    // --- NOT-1774: a LIVE parent lead owns the follow-up ---
+    const PARENTCHAT = 'orca:parent-live';
+    repo.putSignal({
+      kind: 'session', key: PARENTCHAT, leader: 'personal',
+      body: { state: 'live' }, observed_at: NOW, version: 1, extra: {},
+    });
+    repo.upsertObjective(fullObjective('personal/O-follow-liveparent', {
+      session: PARENTCHAT, raised_in: PARENTCHAT, lead: PARENTCHAT, quest: 'personal/G1/Q1',
+      goal_id: 'personal/G1',
+    }));
+    repo.upsertAttempt({
+      id: 'personal/O-follow-liveparent/A1', objective_id: 'personal/O-follow-liveparent',
+      leader: 'personal', kind: 'manual', state: 'accepted', run: 'rrun-follow-5',
+      version: 1, created_at: NOW, updated_at: NOW, extra: {},
+    });
+    repo.putResult({
+      run: 'rrun-follow-5', leader: 'personal',
+      result: {
+        schema: 'agent-result/1', run: 'rrun-follow-5', status: 'complete',
+        summary: 'result with a live-parent follow-up', ledger: 'personal/O-follow-liveparent',
+        outcome: 'done', leftovers: [{ title: 'Live parent follow-up' }],
+      },
+      received_at: NOW, revision: 1,
+    });
+    const recLive = await recordAs('personal/O-follow-liveparent', 'rrun-follow-5', SIDE);
+    assert.equal(recLive.status, 200, JSON.stringify(recLive.body));
+    const liveKids = childrenOf('personal/O-follow-liveparent');
+    assert.equal(liveKids.length, 1);
+    assert.equal(liveKids[0].lead, PARENTCHAT, 'live parent lead owns the settlement child');
+    assert.equal(liveKids[0].session, PARENTCHAT, 'live parent session owns the settlement child');
+    assert.equal(liveKids[0].raised_in, SIDE, 'raised_in keeps recording-chat provenance');
+    assert.ok(candIds(await workAs(PARENTCHAT)).includes(liveKids[0].id),
+      'owning parent chat selects its follow-up in /work');
+    assert.ok(!candIds(await workAs(SIDE)).includes(liveKids[0].id),
+      'recording chat does not own a live-parent follow-up');
+    const liveDenied = await prepare(liveKids[0].id, SIDE);
+    assert.equal(liveDenied.status, 409, JSON.stringify(liveDenied.body));
+    assert.equal(liveDenied.body.code, 'other_session');
+    const livePrepared = await prepare(liveKids[0].id, PARENTCHAT);
+    assert.equal(livePrepared.status, 200, JSON.stringify(livePrepared.body));
   } finally { await svc.close(); }
 });

@@ -18,7 +18,7 @@ import { releaseRunClaims } from './attempt.mjs';
 import {
   maybeLogQuestTakeover, workLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
 } from './quest-lead.mjs';
-import { ledgerMatchesObjective, sessionLabelOf } from './session-label.mjs';
+import { isValidSessionLabel, ledgerMatchesObjective, sessionLabelOf } from './session-label.mjs';
 import { commitObjectiveWrite, validateMergedObjective } from './lifecycle.mjs';
 import { SchemaValidator, pyRepr } from './validation.mjs';
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
@@ -127,6 +127,14 @@ export function extractRefs(text) {
   return [...String(text ?? '').matchAll(REF_RE)].map((m) => m[1]);
 }
 
+// Dealer run UUIDs (NOT-1774 queue assignments): hex in either
+// case. Defined here because dealerIssueId below must recognize a
+// full UUID before the generic ticket-ref extraction.
+export const DEALER_RUN_UUID_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const DEALER_RUN_UUID_RE_G =
+  /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
+
 export function hasNamedLink(text, dealerIssue = null) {
   if (dealerIssue) return true;
   const t = String(text ?? '');
@@ -137,6 +145,10 @@ export function hasNamedLink(text, dealerIssue = null) {
 export function dealerIssueId(obj) {
   const raw = (obj ?? {}).dealer_issue;
   if (raw == null || raw === '') return null;
+  // A full Dealer run UUID is its own ref, in either case: the
+  // generic ref extraction would otherwise truncate an uppercase
+  // UUID at its first hex-letter/digit segment.
+  if (typeof raw === 'string' && DEALER_RUN_UUID_RE.test(raw.trim())) return raw.trim();
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     if (Object.keys(raw).length === 0) return null;
     for (const key of ['issue', 'id', 'key', 'ticket', 'ref', 'url', 'dealer_issue']) {
@@ -238,7 +250,236 @@ export function validateResultEntries(result) {
   if (outcome != null && !(outcome in OUTCOME_TO_STATUS)) {
     errors.push(['/outcome', `outcome ${pyRepr(outcome)} is not one of done/partial/blocked/failed`]);
   }
+  errors.push(...validateDealerQueue(result));
   return errors;
+}
+
+// ---------- queued Dealer passes (NOT-1774) ----------
+//
+// A done result may report Dealer passes that are already queued
+// but not yet bound to a tracker objective, via the structured
+// `dealer_queue` field:
+//
+//   dealer_queue: {
+//     queued: ["<dealer run UUID>", ...],
+//     assignments: [
+//       { dealer_run: "<dealer run UUID>", objective_id: "<objective id>" },
+//       ...
+//     ],
+//   }
+//
+// `queued` is the reported queue; `assignments` maps each queued
+// Dealer run UUID explicitly to the open waiting Objective that
+// will carry it as its structured `dealer_issue` link (one UUID
+// per objective, one objective per UUID). An assignment target
+// must be a leftover of this result (a planned settlement child
+// or a leftover `link`) or a linked child of the recorded parent
+// — never an unrelated objective. UUIDs mentioned in prose are
+// never read here: no destination is ever inferred from text
+// order, a Linear key is not a Dealer run UUID, and arbitrary
+// UUID mentions bind nothing. Shape and conflict errors are
+// result_invalid refusals shared by submit (stored result
+// validation) and record settlement, so a bad queue can neither
+// be stored nor settle.
+//
+// The one prose exception is the original summary-only report
+// (2026-12-29): a summary that explicitly reports a queued
+// Dealer queue — queue-report language ("queued Dealer passes:",
+// "Dealer runs remain queued:") with Dealer run UUIDs in that
+// report — counts as a reported queue with no assignments, so
+// its UUIDs stay outstanding on the parent until mapped. A
+// summary that merely mentions UUIDs without queue-report
+// language is an ordinary mention: it binds nothing and settles
+// normally. UUIDs outside the queue-report sentence never count,
+// even when that sentence names no UUID. Outstanding IDs are also
+// persisted on the parent (`extra.dealer_queue`), and while any
+// remain unmapped the parent cannot settle to a terminal status
+// (done or canceled) — including on a later record that carries
+// no stored result. A persisted outstanding UUID resolves only
+// against an open tracker for this parent (an open linked child
+// carrying the link, or a persisted assignment target still open
+// with the link); a link on an unrelated or closed objective
+// resolves nothing.
+// (DEALER_RUN_UUID_RE/_G are defined beside dealerIssueId above.)
+// Explicit queue-report language: a queue word (queued / queue /
+// pending) and a Dealer word in the same report clause, in
+// either order. Bare UUIDs, Linear keys, or the word "Dealer"
+// alone never match.
+const DEALER_QUEUE_REPORT_RE =
+  /\b(?:queued|queue|pending)\b[^\n.!?]{0,60}\bdealer\b|\bdealer\b[^\n.!?]{0,60}\b(?:queued|queue|pending)\b/i;
+
+// Dealer run UUIDs are case-insensitive identities: the schema
+// accepts upper- and lowercase hex, so every duplicate, queue
+// membership and existing-link comparison normalizes case (the
+// first reported spelling is the one kept in stored output).
+const normDealerRun = (value) => (typeof value === 'string' ? value.toLowerCase() : value);
+
+// Dealer run UUIDs reported by a summary-only queue report: only
+// the UUIDs inside the sentence carrying the queue-report language
+// (in reported order, deduped) count. UUIDs in other sentences —
+// however near — are ordinary mentions and never become
+// outstanding: a queue-report sentence that names no UUID reports
+// no queue at all. No destination is inferred — these UUIDs carry
+// no assignments and stay outstanding. A summary without
+// queue-report language reports nothing.
+export function summaryDealerQueueOf(result) {
+  if (!isPlainRecord(result) || typeof result.summary !== 'string') return [];
+  const summary = result.summary;
+  const match = DEALER_QUEUE_REPORT_RE.exec(summary);
+  if (!match) return [];
+  const sentenceStart = (sep) => {
+    let start = 0;
+    let idx = summary.indexOf(sep);
+    while (idx >= 0 && idx < match.index) {
+      start = idx + sep.length;
+      idx = summary.indexOf(sep, start);
+    }
+    return start;
+  };
+  let start = sentenceStart('\n');
+  for (const sep of ['. ', '! ', '? ']) {
+    const s = sentenceStart(sep);
+    if (s > start && s <= match.index) start = s;
+  }
+  const rest = summary.slice(match.index);
+  // The report window ends at the first sentence punctuation OR
+  // newline, whichever comes first: a UUID on the next line is in
+  // another sentence however that sentence later ends.
+  const punctRel = rest.search(/[.!?](?:\s|$)/);
+  const newlineRel = rest.indexOf('\n');
+  let endRel = punctRel;
+  if (newlineRel >= 0 && (endRel < 0 || newlineRel < endRel)) endRel = newlineRel;
+  const end = endRel >= 0 ? match.index + endRel : summary.length;
+  const window = summary.slice(start, end);
+  const seenRuns = new Set();
+  const fromWindow = [];
+  for (const m of window.matchAll(DEALER_RUN_UUID_RE_G)) {
+    const key = normDealerRun(m[0]);
+    if (seenRuns.has(key)) continue;
+    seenRuns.add(key);
+    fromWindow.push(m[0]);
+  }
+  return fromWindow;
+}
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function validateDealerQueue(result) {
+  const errors = [];
+  if (!isPlainRecord(result) || !('dealer_queue' in result)) return errors;
+  const queue = result.dealer_queue;
+  if (!isPlainRecord(queue)) {
+    return [['/dealer_queue', 'dealer_queue must be an object with queued and/or assignments']];
+  }
+  for (const key of Object.keys(queue)) {
+    if (!['queued', 'assignments'].includes(key)) {
+      errors.push([`/dealer_queue/${key}`, `dealer_queue field ${key} is not part of the dealer_queue shape`]);
+    }
+  }
+  const queued = [];
+  if (queue.queued != null) {
+    if (!Array.isArray(queue.queued)) {
+      errors.push(['/dealer_queue/queued', 'dealer_queue.queued must be a list of Dealer run UUIDs']);
+    } else {
+      const seen = new Set();
+      queue.queued.forEach((run, i) => {
+        if (typeof run !== 'string' || !DEALER_RUN_UUID_RE.test(run)) {
+          errors.push([`/dealer_queue/queued/${i}`,
+            `dealer_queue.queued entry ${i} must be a Dealer run UUID`]);
+          return;
+        }
+        if (seen.has(normDealerRun(run))) {
+          errors.push([`/dealer_queue/queued/${i}`,
+            `dealer_queue.queued entry ${i} duplicates Dealer run ${run}`]);
+          return;
+        }
+        seen.add(normDealerRun(run));
+        queued.push(run);
+      });
+    }
+  }
+  if (queue.assignments != null) {
+    if (!Array.isArray(queue.assignments)) {
+      errors.push(['/dealer_queue/assignments', 'dealer_queue.assignments must be a list']);
+    } else {
+      const seenRuns = new Set();
+      const seenObjectives = new Set();
+      const queuedSet = new Set(queued.map(normDealerRun));
+      queue.assignments.forEach((entry, i) => {
+        if (!isPlainRecord(entry)) {
+          errors.push([`/dealer_queue/assignments/${i}`,
+            `dealer_queue.assignments entry ${i} must be an object with dealer_run and objective_id`]);
+          return;
+        }
+        for (const key of Object.keys(entry)) {
+          if (!['dealer_run', 'objective_id'].includes(key)) {
+            errors.push([`/dealer_queue/assignments/${i}/${key}`,
+              `dealer_queue.assignments entry ${i} field ${key} is not part of the assignment shape`]);
+          }
+        }
+        const run = entry.dealer_run;
+        if (typeof run !== 'string' || !DEALER_RUN_UUID_RE.test(run)) {
+          errors.push([`/dealer_queue/assignments/${i}/dealer_run`,
+            `dealer_queue.assignments entry ${i} dealer_run must be a Dealer run UUID`]);
+        } else {
+          if (seenRuns.has(normDealerRun(run))) {
+            errors.push([`/dealer_queue/assignments/${i}/dealer_run`,
+              `dealer_queue.assignments entry ${i} duplicates Dealer run ${run}`]);
+          }
+          seenRuns.add(normDealerRun(run));
+          if (queue.queued != null && Array.isArray(queue.queued) && !queuedSet.has(normDealerRun(run))) {
+            errors.push([`/dealer_queue/assignments/${i}/dealer_run`,
+              `dealer_queue.assignments entry ${i} Dealer run ${run} is not in the reported queued list`]);
+          }
+        }
+        const oid = entry.objective_id;
+        if (typeof oid !== 'string' || !oid.trim()) {
+          errors.push([`/dealer_queue/assignments/${i}/objective_id`,
+            `dealer_queue.assignments entry ${i} needs an objective_id naming the waiting objective`]);
+        } else {
+          if (seenObjectives.has(oid)) {
+            errors.push([`/dealer_queue/assignments/${i}/objective_id`,
+              `dealer_queue.assignments entry ${i} duplicates objective ${oid}`]);
+          }
+          seenObjectives.add(oid);
+        }
+      });
+    }
+  }
+  return errors;
+}
+
+// Normalized queue for a validated result: queued UUIDs in
+// reported order (the structured `queued` list first, then any
+// summary-only reported queue, then assignment-only runs in
+// assignment order), plus the explicit assignments verbatim.
+// Summary-reported UUIDs carry no assignments: they stay
+// outstanding until a later result maps them.
+export function dealerQueueOf(result) {
+  const empty = { queued: [], assignments: [] };
+  if (!isPlainRecord(result)) return empty;
+  const queue = isPlainRecord(result.dealer_queue) ? result.dealer_queue : {};
+  const queued = Array.isArray(queue.queued) ? [...queue.queued] : [];
+  const queuedKeys = new Set(queued.map(normDealerRun));
+  for (const run of summaryDealerQueueOf(result)) {
+    if (!queuedKeys.has(normDealerRun(run))) {
+      queued.push(run);
+      queuedKeys.add(normDealerRun(run));
+    }
+  }
+  const assignments = (Array.isArray(queue.assignments) ? queue.assignments : [])
+    .filter((a) => isPlainRecord(a)
+      && typeof a.dealer_run === 'string' && typeof a.objective_id === 'string')
+    .map((a) => ({ dealer_run: a.dealer_run, objective_id: a.objective_id }));
+  for (const a of assignments) {
+    if (!queuedKeys.has(normDealerRun(a.dealer_run))) {
+      queued.push(a.dealer_run);
+      queuedKeys.add(normDealerRun(a.dealer_run));
+    }
+  }
+  return { queued, assignments };
 }
 
 export function validateResultObject(result, expectedRun = null, expectedLedger = null) {
@@ -316,26 +557,33 @@ function keptPaths(result) {
   return kept;
 }
 
-function childRecord(parent, cid, title, session, form = 'leftover') {
+function childRecord(parent, cid, title, session, form = 'leftover', ownership = null) {
   // HF-1 (NOT-1695): settlement children are created by the record
-  // caller, so they take the caller's resolved label (explicit body
-  // label wins, else the legacy token session, else unlabeled) —
-  // never the parent's chat or a default. raised_in is stamped once
-  // here, from that same resolved label.
-  // NOT-1734: the same label is also the child's Objective `lead`.
-  // Routing decides on an Objective's live lead before any Quest
-  // hint (workLeadOf), so without it a follow-up recorded by a side
-  // chat under a main parent / lead-less Quest fell into the Quest's
-  // main fallback and the recording chat got other_session despite
-  // session === caller. An unlabeled record stamps lead null (no
-  // synthetic lead: Quest/main fallback is preserved), and a lead
-  // whose chat is later confirmed ended falls back through the
-  // existing routing exactly like any other Objective lead. The
-  // parent's own session/lead are never restamped here.
+  // caller, so `raised_in` takes the caller's resolved label
+  // (explicit body label wins, else the legacy token session, else
+  // unlabeled) — stamped once here. It is the provenance of who
+  // raised the child and never changes thereafter.
+  // NOT-1734: that same label was also the child's Objective
+  // `lead`, so a follow-up recorded by a side chat won routing
+  // over a main parent / lead-less Quest.
+  // NOT-1774 precedence change: when the recorded parent carries
+  // a LIVE lead, newly created settlement children (leftovers and
+  // scratch cleanups alike) inherit the parent's lead and session
+  // as their owning chat, whoever recorded them — lead-first
+  // routing (workLeadOf) then attributes them to the owning chat
+  // even for a different or absent recorder. `raised_in` keeps
+  // the recording chat's provenance. Where no live parent lead
+  // owns the work (lead absent/empty or confirmed ended), the
+  // NOT-1734 caller rule is kept exactly: lead/session/raised_in
+  // all take the caller's resolved label (null when unlabeled).
+  // Pre-existing children are never restamped here — this record
+  // is only written for a child being created now.
   const sess = session ?? null;
+  const ownerLead = ownership ? ownership.lead : sess;
+  const ownerSession = ownership ? ownership.session : sess;
   return {
     id: cid, leader: parent.leader ?? null, title, label: null,
-    owner: `leader:${parent.leader}`, lead: sess, session: sess,
+    owner: `leader:${parent.leader}`, lead: ownerLead, session: ownerSession,
     raised_in: sess, status: 'active',
     waiting_on: 'none', check_by: null, goal_id: parent.goal_id ?? null,
     quest: parent.quest || 'misc', no_goal_reason: parent.no_goal_reason ?? null,
@@ -380,6 +628,16 @@ function planChildren(repo, obj, result, scratchPaths, session) {
     if (existing != null && existing.title !== title) {
       throw err(409, 'key_conflict',
         `objective ${cid} already exists with a different title`, 'id');
+    }
+    // A planned leftover id must never silently adopt an existing
+    // objective that belongs to a different parent: settlement
+    // would treat it as an eligible planned target (e.g. for a
+    // dealer_queue assignment) though it is neither a child of the
+    // recorded parent nor a linked leftover. Only an existing
+    // child of this parent (a settlement replay) may be reused.
+    if (existing != null && existing.parent !== obj.id) {
+      throw err(409, 'key_conflict',
+        `objective ${cid} already exists but is not a child of ${obj.id}`, 'id');
     }
   }
   return plan;
@@ -905,11 +1163,193 @@ export function createSettleHandlers(repo, clock) {
       }
       scratchPaths.push(...asArray(body.scratch_flagged));
       const effectiveResult = isRunSource && !dealerLinked ? result : null;
-      // HF-1: leftover/scratch children created by a leader record take
-      // the caller's resolved label (explicit body session wins);
-      // record itself never restamps the recorded Objective's chat.
+      // NOT-1774: a live parent lead owns newly created settlement
+      // children (see childRecord). "Live" is the routing rule:
+      // a valid label that is not confirmed gone in Session
+      // evidence. No live parent lead -> caller fallback (NOT-1734).
       const childLabel = sessionLabelOf(body, token);
+      const liveParentLead = (typeof obj.lead === 'string' && isValidSessionLabel(obj.lead)
+        && !sessionConfirmedGoneInRepo(repo, obj.lead)) ? obj.lead : null;
+      const childOwnership = liveParentLead ? {
+        lead: liveParentLead,
+        session: (typeof obj.session === 'string' && isValidSessionLabel(obj.session))
+          ? obj.session : liveParentLead,
+      } : null;
       const plan = planChildren(repo, obj, effectiveResult, scratchPaths, childLabel);
+
+      // NOT-1774 dealer queue: resolve every explicit assignment
+      // BEFORE any write, against existing objectives and the
+      // planned settlement children. A missing, closed,
+      // cross-leader, already-differently-linked or
+      // duplicate-linked target refuses the whole record inside
+      // the atomic transaction — nothing partially settles. An
+      // assignment target must be a leftover of this result (a
+      // planned settlement child or a leftover `link`) or a
+      // linked child of the recorded parent; binding an unrelated
+      // objective refuses the whole record too.
+      const currentDealerQueue = effectiveResult
+        ? dealerQueueOf(effectiveResult)
+        : { queued: [], assignments: [] };
+      const persistedDealerQueue = isPlainRecord(obj.extra?.dealer_queue)
+        ? obj.extra.dealer_queue : null;
+      const dealerUuids = (values) => {
+        const seen = new Set();
+        const out = [];
+        for (const v of (Array.isArray(values) ? values : [])) {
+          if (typeof v !== 'string' || !DEALER_RUN_UUID_RE.test(v)) continue;
+          const key = normDealerRun(v);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(v);
+        }
+        return out;
+      };
+      // Outstanding UUIDs persisted by an earlier settlement of
+      // this parent, minus any now resolved to an open tracker for
+      // THIS parent. A persisted UUID resolves only when an open
+      // (non-terminal) objective carrying that dealer_issue link is
+      // (a) a linked child of this parent, or (b) the target of a
+      // persisted assignment for that run on this parent. A link on
+      // an unrelated objective, or on any closed objective, resolves
+      // nothing: those passes still have no corresponding open
+      // tracker for this parent. They block terminal settlement
+      // until mapped — including on a later record whose source
+      // carries no stored result reporting the queue again.
+      const persistedAssignments = (Array.isArray(persistedDealerQueue?.assignments)
+        ? persistedDealerQueue.assignments : [])
+        .filter((a) => isPlainRecord(a)
+          && typeof a.dealer_run === 'string' && DEALER_RUN_UUID_RE.test(a.dealer_run)
+          && typeof a.objective_id === 'string')
+        .map((a) => ({ dealer_run: a.dealer_run, objective_id: a.objective_id }));
+      const resolvedPersistedRuns = new Set();
+      for (const other of repo.listObjectives()) {
+        if (['done', 'canceled'].includes(other.status)) continue;
+        const linked = dealerIssueId(other);
+        if (!linked) continue;
+        const isLinkedChild = other.parent === obj.id;
+        const isPersistedAssignmentTarget = persistedAssignments.some(
+          (a) => a.objective_id === other.id
+            && a.dealer_run.toLowerCase() === String(linked).toLowerCase(),
+        );
+        if (isLinkedChild || isPersistedAssignmentTarget) {
+          resolvedPersistedRuns.add(String(linked).toLowerCase());
+        }
+      }
+      const persistedOutstanding = dealerUuids(persistedDealerQueue?.outstanding)
+        .filter((run) => !resolvedPersistedRuns.has(run.toLowerCase()));
+      let dealerQueue = { queued: [], assignments: [] };
+      let dealerAssignmentsToBind = [];
+      let hasDealerQueue = false;
+      let dealerOutstanding = [];
+      if (currentDealerQueue.queued.length > 0) {
+        hasDealerQueue = true;
+        dealerQueue = currentDealerQueue;
+        dealerAssignmentsToBind = currentDealerQueue.assignments;
+        const plannedIds = new Set(plan.map(([cid]) => cid));
+        const linkedLeftoverIds = new Set();
+        if (effectiveResult && Array.isArray(effectiveResult.leftovers)) {
+          for (const entry of effectiveResult.leftovers) {
+            const parsed = parseLeftover(entry);
+            if (parsed.link) linkedLeftoverIds.add(String(parsed.link));
+          }
+        }
+        const assignedRuns = new Set();
+        dealerQueue.assignments.forEach((assignment, i) => {
+          const field = `/dealer_queue/assignments/${i}/objective_id`;
+          const targetId = assignment.objective_id;
+          assignedRuns.add(normDealerRun(assignment.dealer_run));
+          if (targetId === obj.id) {
+            throw err(422, 'result_invalid',
+              `dealer_queue.assignments entry ${i} must not name the recorded parent`, field);
+          }
+          const existing = repo.getObjective(targetId);
+          if (existing == null && !plannedIds.has(targetId)) {
+            throw err(422, 'result_invalid',
+              `dealer_queue.assignments entry ${i} objective ${targetId} does not resolve `
+              + 'to an existing objective or a planned leftover', field);
+          }
+          // A planned id that already exists is eligible only when
+          // that objective is a child of the recorded parent (a
+          // planned leftover of THIS result or its replay) — never
+          // an unrelated objective that happens to share the id.
+          const isPlannedLeftover = plannedIds.has(targetId)
+            && (existing == null || existing.parent === obj.id);
+          const isLinkedLeftover = linkedLeftoverIds.has(targetId);
+          const isLinkedChild = existing != null && existing.parent === obj.id;
+          if (!isPlannedLeftover && !isLinkedLeftover && !isLinkedChild) {
+            throw err(422, 'result_invalid',
+              `dealer_queue.assignments entry ${i} objective ${targetId} is not a leftover `
+              + `of this result or a linked child of ${obj.id}`, field);
+          }
+          if (existing != null) {
+            if (obj.leader && existing.leader && existing.leader !== obj.leader) {
+              throw err(422, 'result_invalid',
+                `dealer_queue.assignments entry ${i} objective ${targetId} belongs to another leader`, field);
+            }
+            if (['done', 'canceled'].includes(existing.status)) {
+              throw err(422, 'result_invalid',
+                `dealer_queue.assignments entry ${i} objective ${targetId} is ${existing.status}; `
+                + 'a queued Dealer run needs an open waiting objective', field);
+            }
+            const currentLink = dealerIssueId(existing);
+            if (currentLink && normDealerRun(currentLink) !== normDealerRun(assignment.dealer_run)) {
+              throw err(422, 'result_invalid',
+                `dealer_queue.assignments entry ${i} objective ${targetId} already carries `
+                + `dealer link ${currentLink}`, field);
+            }
+          }
+          for (const other of repo.listObjectives()) {
+            if (other.id !== targetId
+              && normDealerRun(dealerIssueId(other)) === normDealerRun(assignment.dealer_run)) {
+              throw err(422, 'result_invalid',
+                `Dealer run ${assignment.dealer_run} is already linked to objective ${other.id}`, field);
+            }
+          }
+        });
+        dealerOutstanding = dealerQueue.queued.filter(
+          (run) => !assignedRuns.has(normDealerRun(run)),
+        );
+        for (const run of persistedOutstanding) {
+          const key = normDealerRun(run);
+          if (!assignedRuns.has(key)
+            && !dealerOutstanding.some((r) => normDealerRun(r) === key)) {
+            dealerOutstanding.push(run);
+            if (!dealerQueue.queued.some((r) => normDealerRun(r) === key)) {
+              dealerQueue.queued.push(run);
+            }
+          }
+        }
+      } else if (persistedOutstanding.length) {
+        // Later record without a stored result reporting the
+        // queue (or with a result reporting none): the persisted
+        // outstanding IDs and their reconciliation reason carry
+        // over until mapped. No assignments are (re)bound here —
+        // bindings were applied by the record that reported them.
+        hasDealerQueue = true;
+        const queued = dealerUuids(persistedDealerQueue.queued);
+        const queuedKeys = new Set(queued.map(normDealerRun));
+        for (const run of persistedOutstanding) {
+          if (!queuedKeys.has(normDealerRun(run))) {
+            queued.push(run);
+            queuedKeys.add(normDealerRun(run));
+          }
+        }
+        dealerQueue = {
+          queued,
+          assignments: persistedAssignments,
+        };
+        dealerOutstanding = [...persistedOutstanding];
+      }
+      if (dealerOutstanding.length) {
+        // Reported queue without a complete mapping: the parent
+        // stays open carrying every outstanding ID until it is
+        // mapped. No terminal status settles — a done outcome
+        // waits, and an explicit canceled (or done) request
+        // waits instead of closing. An explicit owner ask still
+        // wins the wait reason.
+        if (['done', 'canceled'].includes(finalStatus)) finalStatus = 'waiting';
+        if (!askReq && waitingReq !== 'owner') finalWaiting = 'other';
+      }
 
       let grade = null;
       if (finalStatus === 'done') {
@@ -936,6 +1376,21 @@ export function createSettleHandlers(repo, clock) {
         });
         extra.done_grades = grades;
       }
+      if (hasDealerQueue) {
+        extra.dealer_queue = {
+          source,
+          queued: [...dealerQueue.queued],
+          assignments: dealerQueue.assignments.map((a) => ({
+            dealer_run: a.dealer_run, objective_id: a.objective_id,
+          })),
+          outstanding: [...dealerOutstanding],
+          reason: dealerOutstanding.length
+            ? 'dealer_queue_unmapped: queued Dealer run(s) have no objective assignment; '
+              + 'the parent stays open until each outstanding UUID is mapped to a waiting objective'
+            : null,
+          at: clock.nowIso(),
+        };
+      }
       const pendingLeft = (extra.pending_scratch ?? [])
         .filter((p) => !(isRunSource && p?.run === source));
       if (pendingLeft.length) extra.pending_scratch = pendingLeft;
@@ -945,6 +1400,10 @@ export function createSettleHandlers(repo, clock) {
       rec.status = finalStatus;
       rec.waiting_on = finalWaiting;
       const touchedFields = ['status', 'waiting_on'];
+      if (hasDealerQueue && dealerOutstanding.length && finalWaiting === 'other' && !rec.check_by) {
+        rec.check_by = clock.todayIso();
+        touchedFields.push('check_by');
+      }
       if (askReq) {
         rec.ask = askReq;
         rec.asked_at = clock.nowIso();
@@ -957,18 +1416,58 @@ export function createSettleHandlers(repo, clock) {
       rec.extra = extra;
       validateMergedObjective(repo, rec, { previous: current, touchedFields });
 
-      const createdIds = [];
+      // The memory repository cannot roll back an earlier child on
+      // refusal. Validate the complete batch before the first write.
+      const children = new Map();
+      const bindings = [];
+      const bindingFields = ['status', 'waiting_on', 'check_by'];
       for (const [cid, title, form] of plan) {
-        if (repo.getObjective(cid) == null) {
-          commitObjectiveWrite(repo, childRecord(obj, cid, title, childLabel, form));
-          createdIds.push(cid);
+        if (!children.has(cid) && repo.getObjective(cid) == null) {
+          const child = childRecord(obj, cid, title, childLabel, form, childOwnership);
+          validateMergedObjective(repo, child);
+          children.set(cid, child);
         }
+      }
+      // NOT-1774: bind each assigned queued Dealer run to its
+      // target through the structured dealer_issue link and make
+      // the target the open waiting tracker for that pass. Only
+      // the link/status move on a pre-existing target — its
+      // ownership (lead/session/raised_in) is preserved. An
+      // identical replay binding is left untouched.
+      if (dealerAssignmentsToBind.length) {
+        for (const assignment of dealerAssignmentsToBind) {
+          const target = children.get(assignment.objective_id) ?? repo.getObjective(assignment.objective_id);
+          const rec = structuredClone(target);
+          rec.dealer_issue = assignment.dealer_run;
+          rec.status = 'waiting';
+          rec.waiting_on = 'other';
+          if (!rec.check_by) rec.check_by = clock.todayIso();
+          if (normDealerRun(target.dealer_issue) !== normDealerRun(rec.dealer_issue)
+            || target.status !== rec.status
+            || target.waiting_on !== rec.waiting_on || target.check_by !== rec.check_by) {
+            validateMergedObjective(repo, rec, { previous: target, touchedFields: bindingFields });
+            bindings.push({ rec, target });
+          }
+        }
+      }
+      const createdIds = [...children.keys()];
+      for (const child of children.values()) commitObjectiveWrite(repo, child);
+      for (const binding of bindings) {
+        commitObjectiveWrite(repo, binding.rec, binding.target, { touchedFields: bindingFields });
       }
       const saved = commitObjectiveWrite(repo, rec, current, { touchedFields });
 
       const core = `automated ${pyFmt(source)}: ${summary}`;
       if (!evidenceLines(repo, obj.id, 'evidence').some((l) => l.includes(core))) {
         appendEvidence(repo, clock, obj, `${ptStamp()} ${core}`);
+      }
+      if (hasDealerQueue && dealerOutstanding.length) {
+        const recon = 'dealer queue reconciliation (dealer_queue_unmapped): '
+          + `${dealerOutstanding.length} queued Dealer run(s) outstanding without an objective mapping: `
+          + `${dealerOutstanding.join(', ')}; parent stays open until mapped`;
+        if (!evidenceLines(repo, obj.id, 'evidence').some((l) => l.includes(recon))) {
+          appendEvidence(repo, clock, obj, `${ptStamp()} ${recon}`);
+        }
       }
 
       if (grade !== null && !dealerLinked) {
@@ -1006,6 +1505,10 @@ export function createSettleHandlers(repo, clock) {
       out.recorded_source = source;
       out.children = plan.map(([cid]) => cid);
       out.created_children = createdIds;
+      if (hasDealerQueue) {
+        out.dealer_queue = structuredClone(extra.dealer_queue);
+        out.dealer_outstanding = [...dealerOutstanding];
+      }
       if (grade !== null) {
         out.done_check_grade = grade;
         out.grade = grade;
