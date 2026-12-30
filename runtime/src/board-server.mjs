@@ -437,6 +437,29 @@ export function annotateBoardModel(model, snapshot) {
       progress[q.id] = { done, total: (q.tasks || []).length };
     }
   }
+  // Goal-direct tasks (goal_id set, no quest) annotate from the
+  // same raw records and carry their goal's raw progress.
+  for (const [gid, tasks] of Object.entries(model.goalTasks || {})) {
+    const ids = new Set((tasks || []).map((t) => String(t.id)));
+    let done = 0;
+    let total = 0;
+    for (const t of tasks || []) {
+      const c = classifyBoardTask(t, rawById.get(String(t.id)) || null);
+      t.board_state = c.state;
+      if (c.reason) t.stuck_reason = c.reason;
+      else delete t.stuck_reason;
+    }
+    for (const o of snapshot?.goals || []) {
+      for (const raw of o?.objectives || []) {
+        if (!raw || !ids.has(String(raw.id)) || raw.status === 'canceled') continue;
+        total += 1;
+        if (raw.status === 'done') done += 1;
+      }
+    }
+    progress[`__goal__${gid}`] = total
+      ? { done, total }
+      : { done: tasks.filter((t) => t.done).length, total: tasks.length };
+  }
   return progress;
 }
 
@@ -759,6 +782,7 @@ function goalProgressBarHtml(done, total) {
 function goalCardsHtml(model, { leader, progress = {}, journalQuestHref }) {
   return Object.entries(model.goals).map(([id, g]) => {
     const mine = model.quests.filter((q) => q.goal === id);
+    const direct = (model.goalTasks || {})[id] || [];
     let done = 0;
     let total = 0;
     const allTasks = [];
@@ -771,6 +795,15 @@ function goalCardsHtml(model, { leader, progress = {}, journalQuestHref }) {
       }
       allTasks.push(...(q.tasks || []));
     }
+    // Goal-direct objectives (created for this goal with no quest)
+    // count and render on this goal's card, not in Misc.
+    const directProgress = progress[`__goal__${id}`];
+    if (directProgress) { done += directProgress.done || 0; total += directProgress.total || 0; }
+    else {
+      done += direct.filter((t) => t.done).length;
+      total += direct.length;
+    }
+    allTasks.push(...direct);
     const items = mine.map((q) => {
       const p = progress[q.id] || {
         done: (q.tasks || []).filter((t) => t.done).length,
@@ -787,6 +820,12 @@ function goalCardsHtml(model, { leader, progress = {}, journalQuestHref }) {
         + `<span class="tack-quest-progress">${pipsHtml(q.tasks, p)}</span>`
         + `</li>`;
     }).join('');
+    const directItems = direct.map((t) => (
+      `<li class="tack-quest-row tack-goal-task-row">`
+      + `<span class="tack-quest-title">${esc(t.label)}</span>`
+      + tackBadge(t)
+      + `</li>`
+    )).join('');
     const pills = statePillsHtml(allTasks);
     return `<section class="tack-card tack-goal-card" data-leader="${esc(leader)}" data-goal="${esc(id)}" data-goal-key="${esc(scopedKey(leader, id))}">`
       + `<div class="tack-goal-head"><div class="tack-goal-headline">`
@@ -795,7 +834,7 @@ function goalCardsHtml(model, { leader, progress = {}, journalQuestHref }) {
       + `</div><p class="tack-goal-count">${done} of ${total} objectives done</p></div>`
       + goalProgressBarHtml(done, total)
       + (pills ? `<p class="tack-goal-pills">${pills}</p>` : '')
-      + `<ul class="tack-quest-list">${items || '<li>No open quests</li>'}</ul></section>`;
+      + `<ul class="tack-quest-list">${items + directItems || '<li>No open quests</li>'}</ul></section>`;
   }).join('');
 }
 
@@ -812,9 +851,17 @@ function miscHtml(items) {
 }
 
 function miscItemsFor(model, leader, journalMiscHref) {
-  return ((model.misc && model.misc.tasks) || []).map((task) => ({
-    leader, task, href: journalMiscHref(leader),
-  }));
+  // Goal-direct tasks also sit in the model misc list (the Journal
+  // shows them there); on the Board they render under their goal,
+  // so Board Misc keeps only genuinely goal-less work.
+  const directIds = new Set(
+    Object.values(model.goalTasks || {}).flat().map((t) => String(t.id)),
+  );
+  return ((model.misc && model.misc.tasks) || [])
+    .filter((task) => !directIds.has(String(task.id)))
+    .map((task) => ({
+      leader, task, href: journalMiscHref(leader),
+    }));
 }
 
 // Open tasks of one annotated model grouped for the rail/strip,
@@ -1107,7 +1154,12 @@ export function renderScopedTackPage(scoped, { grants = [], params = null, searc
     goalCardsAll += goalCardsHtml(entry.model, { leader, progress: entry.progress || {}, journalQuestHref });
     miscItemsAll.push(...miscItemsFor(entry.model, leader, journalMiscHref));
   }
-  const goalsEmpty = goalCardsAll ? '' : '<p class="tack-empty">No goals yet for this leader.</p>';
+  // An empty goals area is only a fact when every selected leader
+  // was actually read: with any unavailable leader in scope, their
+  // goals are unknown — the unavailable notice stands alone and
+  // must never be joined by a fabricated "No goals yet".
+  const goalsEmpty = (!goalCardsAll && !unavailableSections.length)
+    ? '<p class="tack-empty">No goals yet for this leader.</p>' : '';
   const sections = diagNotices.join('')
     + goalsEmpty + `<div class="tack-goals">${goalCardsAll}</div>`
     + miscHtml(miscItemsAll)

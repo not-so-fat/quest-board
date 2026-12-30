@@ -1258,12 +1258,18 @@ test("live board: tack.scope.v1 all leaders stay distinct, expired grant unavail
     assert.equal(r.status, 200);
     assert.ok(/data-leader="jin"[^>]*data-unavailable="true"/.test(r.text));
     assert.ok(!r.text.includes("Mara shared objective"), "unavailable scope never falls back to another leader's data");
+    // The unread leader's goals are unknown, not empty: the
+    // unavailable notice stands alone, never beside a fabricated
+    // "No goals yet" for a scope that could not be read.
+    console.log(`scope unavailable-jin-only observed: unavailable=${/data-unavailable="true"/.test(r.text)} noGoalsYet=${r.text.includes("No goals yet")}`);
+    assert.ok(!r.text.includes("No goals yet"), "unavailable leader is never also reported as having no goals");
 
     // An unconfigured leader name is likewise an unavailable
     // section, fetched with no other grant's token.
     r = await getPage(`${base}/tack?leader=nobody`);
     assert.equal(r.status, 200);
     assert.ok(/data-leader="nobody"[^>]*data-unavailable="true"/.test(r.text), "unconfigured leader is unavailable, not leaked");
+    assert.ok(!r.text.includes("No goals yet"), "unconfigured/unavailable leader is never also reported as having no goals");
     assert.ok(!r.text.includes("Mara shared objective") && !r.text.includes("Jin shared objective"));
 
     // Restore the grant and refresh: jin reads again.
@@ -2022,6 +2028,29 @@ test("live board: new task creates through the owner API without an action comma
     assert.equal(foreign.body.definitive, true, "unauthorized leader is definitively refused");
     upstream = await listUpstream();
     assert.ok(!upstream.some((o) => o.title === "Foreign live task"), "foreign create stored nothing in mara scope");
+    // Board placement after refresh (not only persistence): the
+    // fake serves a stored board snapshot, so refresh it with the
+    // snapshot the record builder produces for the created records
+    // (goal task nested under its goal_id, misc task unlinked) and
+    // reload the Board. The goal-first task must render under its
+    // chosen goal's card, never in Misc; explicit Misc stays Misc.
+    const refreshedState = structuredClone(state);
+    refreshedState.boards[LEADER].goals[0].objectives.push(created.body.objective);
+    refreshedState.boards[LEADER].goals.find((g) => g.id === "none").objectives.push(misc.body.objective);
+    refreshedState.objectives = [created.body.objective, misc.body.objective];
+    const reput = await httpJson("PUT", `${fakeUrl}/__fake/state`, refreshedState);
+    assert.equal(reput.status, 200, reput.text);
+    const refreshed = await getPage(`${base2}/tack?leader=${LEADER}`);
+    assert.equal(refreshed.status, 200, refreshed.text.slice(0, 200));
+    const goalStart = refreshed.text.indexOf(`data-goal="${LEADER}/G1"`);
+    const miscStart = refreshed.text.indexOf('class="tack-card tack-misc"');
+    assert.ok(goalStart > -1 && miscStart > goalStart, "goal card precedes the Misc section on the refreshed Board");
+    const goalSection = refreshed.text.slice(goalStart, miscStart);
+    const miscSection = refreshed.text.slice(miscStart, refreshed.text.indexOf("</section>", miscStart));
+    console.log(`live-create placement observed: goalTaskInGoal=${goalSection.includes("Live created goal task")} goalTaskInMisc=${miscSection.includes("Live created goal task")} miscTaskInMisc=${miscSection.includes("Live created misc task")}`);
+    assert.ok(goalSection.includes("Live created goal task"), "task created for a goal renders under that goal after refresh");
+    assert.ok(!miscSection.includes("Live created goal task"), "task created for a goal does not render in Misc after refresh");
+    assert.ok(miscSection.includes("Live created misc task"), "explicit Misc task retains Misc placement after refresh");
     console.log("live-create observed: goal+Misc created upstream without actionCmd, duplicate replays once, refusal definitive with no persistence");
   } finally {
     await new Promise((resolve) => srv.close(resolve));

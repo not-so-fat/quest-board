@@ -138,6 +138,11 @@ export function journalModel(snapshot) {
   const goals = {};
   const quests = [];
   const miscObjectives = [];
+  // Goal-direct objectives: open work carrying a goal_id but no
+  // quest (quest 'misc'), created goal-first. They belong under
+  // their goal on the Board — never in Misc — while the Journal
+  // misc list (no quest page to show them under) keeps them too.
+  const goalDirect = new Map();
   let colourIndex = 0;
   for (const goal of (snapshot && snapshot.goals) || []) {
     const objectives = goal.objectives || [];
@@ -168,6 +173,19 @@ export function journalModel(snapshot) {
     }
     for (const [key, list] of byQuest) {
       if (!questIds.has(key)) miscObjectives.push(...list);
+      // The same unmatched objectives also group under their goal
+      // when one is named (explicit goal_id, else the snapshot
+      // nesting under a listed goal): the Board renders them on
+      // that goal's card and keeps them out of Board Misc.
+      const goalId = listed ? goal.id : null;
+      for (const o of list) {
+        if (questIds.has(key)) continue;
+        const gid = (o && o.goal_id && goals[String(o.goal_id)])
+          ? String(o.goal_id) : goalId;
+        if (!gid) continue;
+        if (!goalDirect.has(gid)) goalDirect.set(gid, []);
+        goalDirect.get(gid).push(o);
+      }
     }
   }
   // Latest-touched quest first, board order as the tiebreak.
@@ -179,6 +197,9 @@ export function journalModel(snapshot) {
     owner,
     goals,
     quests: ordered,
+    goalTasks: Object.fromEntries(
+      [...goalDirect.entries()].map(([gid, list]) => [gid, visibleTasks(list, owner)]),
+    ),
     misc: {
       id: 'misc',
       title: 'Miscellaneous',
