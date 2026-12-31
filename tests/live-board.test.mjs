@@ -21,6 +21,11 @@ import path from "node:path";
 // error that proves nothing about the criterion.
 import * as boardServer from "../runtime/src/board-server.mjs";
 const { createBoardServer, renderTackPage } = boardServer;
+// Namespace import for the same reason: the tools test below seeds
+// the fake board through the real snapshot signal projection
+// (work.mjs projectBoardSignal) instead of hand-writing board
+// signal entries the installed board never actually returns.
+import * as workModule from "../runtime/src/work.mjs";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -2583,6 +2588,8 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     assert.ok(r.text.includes("Mara board goal"), "goal title renders");
     assert.ok(r.text.includes('data-leader-chip="mara"'), "goal page carries the leader chip without leaking jin rows");
     assert.ok(!r.text.includes("Jin planned objective"), "scoped goal read never leaks another leader's objectives");
+    assert.ok(!r.text.includes('aria-current="page">Journal'), "goal page does not mark Journal as the current nav item");
+    assert.ok(r.text.includes('href="/tools?leader='), "goal page nav carries the Tools link (merged tool connections surface)");
     // Summary cards: Owner / Measure / Why / Limits / Progress.
     for (const label of ["Owner", "Measure", "Why", "Limits", "Progress"]) {
       assert.ok(r.text.includes(`>${label}<`), `goal summary card ${label} present`);
@@ -3007,6 +3014,579 @@ test("live board: tack.goal.v1 completed objectives never show a live or waiting
     const stuckRow = rowFor(r.text, "Stuck fixture objective");
     assert.ok(stuckRow.includes('data-run-state="waiting">Waiting on run'), "open objective waiting on a run still shows the waiting chip");
     console.log("goal-done-chip observed: Done rows read None yet with no chip; open rows keep Running/Waiting chips");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+
+// NOT-1794: tack.tools.v1 — show local tool connections and
+// subscription readiness. One tool disconnects and reconnects
+// through the board server (audited server-side through the
+// owner's signals API with that leader's own grant); one plan is
+// exhausted (held actions), one window has reset, and local
+// agent / Orca / box health reads explicitly, with unavailable
+// distinct from disconnected. No credential ever reaches the page.
+test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect without leaking tokens", { timeout: 90000 }, async (t) => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_SIG = { ...TOKEN, scopes: ["read:mara", "write:mara", "signals"] };
+  const JIN_SIG = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin", "signals"] };
+  const PLANTED = "sk-fixture-tool-secret-9";
+  const future = new Date(Date.now() + 86400000).toISOString();
+  const past = new Date(Date.now() - 86400000).toISOString();
+  const fresh = new Date().toISOString();
+  // PT calendar dates for the date-only hold cases: the service
+  // caps a date-only until through that whole PT day, so a
+  // date-only until equal to today (PT) is held, never reset.
+  const ptParts = (d) => Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(d).map((p) => [p.type, p.value]));
+  const ptTodayDate = ptParts(new Date());
+  const ptDate = (offsetDays) => {
+    const base = Date.UTC(Number(ptTodayDate.year), Number(ptTodayDate.month) - 1, Number(ptTodayDate.day));
+    const d = new Date(base + offsetDays * 86400000);
+    const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(d.getUTCDate()).padStart(2, "0");
+    return `${d.getUTCFullYear()}-${mm}-${dd}`;
+  };
+  const ptToday = ptDate(0);
+  const ptYesterday = ptDate(-1);
+  // Seed through the real board snapshot projection: stored
+  // signals carry the full producer body (including the planted
+  // credential); the fake board serves only what the installed
+  // board's projection returns, exactly as in production.
+  const projectSignal = (sig) => {
+    assert.equal(typeof workModule.projectBoardSignal, "function",
+      "work.mjs exports projectBoardSignal (the real snapshot projection)");
+    const entry = workModule.projectBoardSignal(sig, sig.body?.state || "known");
+    assert.ok(!JSON.stringify(entry).includes(PLANTED),
+      "snapshot projection drops the planted tool credential");
+    return entry;
+  };
+  const capSignal = (key, body) => projectSignal({
+    kind: "client-cap", key, leader: null, observed_at: fresh, body,
+  });
+  const sessSignal = (key, body) => projectSignal({
+    kind: "session", key, leader: null, observed_at: fresh, body,
+  });
+  function toolsState({ jinRevoked = false, claudeDisconnected = false, claudeBody = null, geminiBody = null } = {}) {
+    const maraBoard = {
+      ...sharedBoard(LEADER, "Mara tools goal", "Mara tools quest", "Mara tools objective", null),
+      signals: [
+        // claudeBody, when given, is the exact signal body the
+        // board wrote upstream on disconnect/reconnect: feeding
+        // it back through the projection proves the round trip
+        // preserves subscription readiness instead of the test
+        // reseeding the original details by hand.
+        claudeBody
+          ? capSignal("claude-code", claudeBody)
+          : capSignal("claude-code", {
+            client: "claude-code", label: "Claude Code",
+            state: claudeDisconnected ? "disconnected" : "ready",
+            capped: claudeDisconnected, plan: "Owner subscription",
+            used: 40, limit: 100, reset_at: future, api_token: PLANTED,
+          }),
+        capSignal("codex", {
+          client: "codex", label: "Codex", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: future, until: future,
+        }),
+        // Exhausted by the numbers alone (no capped flag): the
+        // plan is spent, so its actions are held too.
+        capSignal("windsurf", {
+          client: "windsurf", label: "Windsurf", state: "ready", capped: false,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: future,
+        }),
+        // Capped with only an informational reset_at in the past
+        // and no service-recognized until: the service still holds
+        // this client, so the page must NOT call it spendable.
+        capSignal("cursor", {
+          client: "cursor", label: "Cursor", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: past,
+        }),
+        // Reset: the service-recognized until has passed, so the
+        // service releases the client and the page may say so.
+        // geminiBody, when given, is the exact body the board
+        // wrote on disconnecting this reset tool (readback below).
+        geminiBody
+          ? capSignal("gemini-cli", geminiBody)
+          : capSignal("gemini-cli", {
+            client: "gemini-cli", label: "Gemini CLI", state: "capped", capped: true,
+            plan: "Owner subscription", used: 100, limit: 100, reset_at: past, until: past,
+          }),
+        // Valid service caps the board must also read as held:
+        // a future service-recognized until alone (no capped flag,
+        // state ready) holds the client at the service.
+        capSignal("mistral", {
+          client: "mistral", label: "Mistral", state: "ready", capped: false,
+          plan: "Owner subscription", used: 10, limit: 100, until: future,
+        }),
+        // A non-null cap fact alone holds the client at the service.
+        capSignal("aider", {
+          client: "aider", label: "Aider", state: "ready", capped: false, cap: "fixture-cap",
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        // Zero slots alone holds the client at the service.
+        capSignal("continue", {
+          client: "continue", label: "Continue", state: "ready", capped: false, slots: 0,
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        // Every non-null cap shape holds the client at the service
+        // (body.cap != null), including object and array values the
+        // snapshot projection must carry as a safe presence boolean
+        // — never the raw value — and an empty string.
+        capSignal("amp", {
+          client: "amp", label: "Amp", state: "ready", capped: false,
+          cap: { limit: 10, note: "planted-cap-value-9" },
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        capSignal("cline", {
+          client: "cline", label: "Cline", state: "ready", capped: false,
+          cap: ["planted-cap-value-9"],
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        capSignal("trae", {
+          client: "trae", label: "Trae", state: "ready", capped: false, cap: "",
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        // Date-only until equal to today (PT): the service caps
+        // through that whole day, so this is held — never reset,
+        // even though Date.parse puts the date at midnight.
+        capSignal("zed", {
+          client: "zed", label: "Zed", state: "ready", capped: false,
+          plan: "Owner subscription", used: 10, limit: 100, until: ptToday,
+        }),
+        // Date-only until yesterday (PT): the hold has expired,
+        // so a capped tool reads reset, ready to spend again.
+        capSignal("ollama", {
+          client: "ollama", label: "Ollama", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, until: ptYesterday,
+        }),
+        sessSignal("local-agent", { state: "online", label: "Local agent" }),
+        sessSignal("orca", { state: "unknown", label: "Orca" }),
+        sessSignal("box", { state: "online", label: "Box" }),
+      ],
+    };
+    const jinBoard = {
+      ...sharedBoard(JIN, "Jin tools goal", "Jin tools quest", "Jin tools objective", null),
+      signals: [
+        capSignal("claude-code", {
+          client: "claude-code", label: "Jin Claude Code", state: "ready",
+          plan: "Owner subscription", used: 5, limit: 100, reset_at: future,
+        }),
+        sessSignal("local-agent", { state: "online", label: "Local agent" }),
+      ],
+    };
+    return {
+      tokens: [MARA_SIG, { ...JIN_SIG, revoked: jinRevoked }],
+      boards: { [LEADER]: maraBoard, [JIN]: jinBoard },
+    };
+  }
+  let put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState());
+  assert.equal(put.status, 200, put.text);
+
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const postTool = async (path2, body, headers = {}) => {
+    const res = await fetch(`${base}${path2}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, headers: res.headers, body: parsed, text };
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+
+    // --- Page shape: contract, closed connect panel, status table,
+    // held / reset / unavailable / connected states, no secrets.
+    let r = await getPage(`${base}/tools?leader=mara&view=grid`);
+    console.log(`tools page: status=${r.status} toolsHeader=${r.headers.get("x-tack-tools")}`);
+    // Behaviour first: the Tools surface itself (404 on a pre-fix tree).
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-tools"), "tack.tools.v1");
+    assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1");
+    assert.ok(r.text.includes('<meta name="tack-tools" content="tack.tools.v1">'), "tools contract meta");
+    assert.ok(r.text.includes('data-route="tools"'), "tools route landmark");
+    assert.ok(r.text.includes("<h1>Tools &amp; connections</h1>") || r.text.includes("<h1>Tools & connections</h1>"), "tools heading");
+    assert.ok(r.text.includes("bring their own subscriptions") || r.text.includes("bring your own subscription") || r.text.includes("Users bring"), "users bring their own subscriptions stated");
+    for (const col of ["Tool", "Connection", "Send / spend", "Status"]) {
+      assert.ok(r.text.includes(`<th scope="col">${col}</th>`), `column ${col} present`);
+      assert.ok(r.text.includes(`data-label="${col}"`), `stacked label ${col}`);
+    }
+    // Secondary choices (connect panel) stay closed until invoked.
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "no details starts open");
+    assert.ok(r.text.includes('id="tack-tools-connect"'), "connect panel present but closed");
+    assert.ok(r.text.includes("Deck"), "connect panel names the existing Deck flow");
+    assert.ok(!/<input[^>]*(token|password|secret)/i.test(r.text), "no credential input on the page");
+    // Connected tool: login/connection ready, may send/spend within
+    // plan, Disconnect action offered.
+    assert.ok(r.text.includes("Claude Code"), "connected tool listed");
+    assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="connected"/.test(r.text), "claude-code row is connected");
+    assert.ok(r.text.includes("within plan"), "send/spend policy for a ready tool");
+    assert.ok(/data-tool-action="disconnect"[^>]*data-tool-id="claude-code"/.test(r.text)
+      || /data-tool-id="claude-code"[^>]*data-tool-action="disconnect"/.test(r.text), "disconnect action for the connected tool");
+    // Exhausted plan/codex: actions held until reset, reset shown.
+    assert.ok(/data-tool-id="codex"[^>]*data-tool-state="held"/.test(r.text), "codex row is held (plan exhausted)");
+    const codexAt = r.text.indexOf('data-tool-id="codex"');
+    const codexRow = r.text.slice(codexAt, codexAt + 1200);
+    assert.ok(codexRow.includes("Held") && /exhausted/i.test(codexRow), "held row says the plan is exhausted");
+    assert.ok(codexRow.includes("May not send or spend") || codexRow.includes("may not send"), "held row blocks send/spend");
+    assert.ok(!/data-tool-action="(disconnect|reconnect)"[^>]*data-tool-id="codex"/.test(codexRow)
+      && !/data-tool-id="codex"[^>]*data-tool-action="(disconnect|reconnect)"/.test(codexRow), "held tool offers no action that could spend");
+    // Reset window: gemini-cli's service-recognized until has passed.
+    assert.ok(/data-tool-id="gemini-cli"[^>]*data-tool-state="reset"/.test(r.text), "gemini-cli row is reset");
+    assert.ok(r.text.includes("Reset"), "reset state labelled");
+    // A reset tool is spendable again, so the owner can turn it
+    // off: its row offers Disconnect like a connected tool's.
+    assert.ok(/data-tool-action="disconnect"[^>]*data-tool-id="gemini-cli"/.test(r.text)
+      || /data-tool-id="gemini-cli"[^>]*data-tool-action="disconnect"/.test(r.text),
+      "reset tool offers Disconnect");
+    assert.ok(!r.text.includes("planted-cap-value-9"), "raw cap value never reaches the page");
+    // Real plan/usage fields survive the snapshot projection:
+    // the connected row shows its plan and counters, not Unknown.
+    const claudeAt = r.text.indexOf('data-tool-id="claude-code"');
+    const claudeRow = r.text.slice(claudeAt, claudeAt + 1200);
+    assert.ok(claudeRow.includes("Owner subscription"), "connected row shows the projected plan");
+    assert.ok(claudeRow.includes("40 of 100 used"), "connected row shows projected usage counters");
+    assert.ok(codexRow.includes("100 of 100 used"), "held row shows projected usage counters");
+    // A past informational reset_at alone does not release a
+    // capped tool: cursor stays held (the service still holds it).
+    assert.ok(/data-tool-id="cursor"[^>]*data-tool-state="held"/.test(r.text),
+      "cursor row is held, not reset, on a past reset_at with no until");
+    const cursorAt = r.text.indexOf('data-tool-id="cursor"');
+    const cursorRow = r.text.slice(cursorAt, cursorAt + 1200);
+    assert.ok(cursorRow.includes("May not send or spend"), "cursor row blocks send/spend");
+    // Exhausted by the numbers alone is held as well.
+    assert.ok(/data-tool-id="windsurf"[^>]*data-tool-state="held"/.test(r.text),
+      "windsurf row is held (used >= limit)");
+    // Every other valid service cap shape is held too, with
+    // send/spend blocked and no Disconnect offered: a future
+    // service-recognized until alone, a non-null cap fact alone
+    // (string above, plus object / array / empty-string caps),
+    // and zero slots alone all hold the client at the service.
+    for (const heldId of ["mistral", "aider", "continue", "amp", "cline", "trae"]) {
+      assert.ok(new RegExp(`data-tool-id="${heldId}"[^>]*data-tool-state="held"`).test(r.text),
+        `${heldId} row is held (service cap shape)`);
+      const heldAt = r.text.indexOf(`data-tool-id="${heldId}"`);
+      const heldRow = r.text.slice(heldAt, heldAt + 1200);
+      assert.ok(heldRow.includes("May not send or spend"), `${heldId} row blocks send/spend`);
+      assert.ok(!/data-tool-action="disconnect"[^>]*data-tool-id="${heldId}"/.test(heldRow)
+        && !/data-tool-id="${heldId}"[^>]*data-tool-action="disconnect"/.test(heldRow),
+        `${heldId} row offers no Disconnect while held`);
+    }
+    // A date-only until equal to today (PT) caps through today:
+    // held, not reset, and send/spend stays blocked.
+    assert.ok(/data-tool-id="zed"[^>]*data-tool-state="held"/.test(r.text),
+      `zed row is held on a date-only until equal to PT today (${ptToday}), not reset`);
+    const zedAt = r.text.indexOf('data-tool-id="zed"');
+    const zedRow = r.text.slice(zedAt, zedAt + 1200);
+    assert.ok(zedRow.includes("May not send or spend"), "zed row blocks send/spend on its date-only hold");
+    // A date-only until yesterday (PT) has expired: reset.
+    assert.ok(/data-tool-id="ollama"[^>]*data-tool-state="reset"/.test(r.text),
+      `ollama row is reset on a date-only until before PT today (${ptYesterday})`);
+    // Local health: local agent + box connected, Orca unavailable —
+    // unavailable is distinct from disconnected.
+    assert.ok(r.text.includes("Local agent") && r.text.includes("Orca") && r.text.includes("Box"), "health rows listed");
+    assert.ok(/data-health-id="orca"[^>]*data-tool-state="unavailable"/.test(r.text)
+      || /data-tool-state="unavailable"[^>]*Orca/.test(r.text), "orca health is unavailable, not disconnected");
+    assert.ok(/data-health-id="local-agent"[^>]*data-tool-state="connected"/.test(r.text)
+      || /data-tool-state="connected"[^>]*Local agent/.test(r.text), "local agent health connected");
+    assert.ok(r.text.includes("health"), "health section labelled");
+    // Secrets never reach HTML, in any field.
+    assert.ok(!r.text.includes(SECRET), "grant token never in the tools page");
+    assert.ok(!r.text.includes(PLANTED), "planted tool credential never in the tools page");
+    assert.ok(!r.text.includes(JIN_SECRET), "another grant's token never in the page");
+    // Scope + context survive navigation; Board back-link intact.
+    assert.ok(/href="\/tools\?[^"]*leader=mara[^"]*view=grid/.test(r.text), "tools links preserve leader + filters");
+    assert.ok(/href="\/tack\?[^"]*leader=mara/.test(r.text), "Board link preserves scope");
+    assert.ok(/href="\/routines\?[^"]*leader=mara/.test(r.text), "Routines link preserves scope");
+    const board = await getPage(`${base}/tack?leader=mara&view=grid`);
+    assert.ok(/href="\/tools\?[^"]*leader=mara[^"]*view=grid/.test(board.text), "Board nav gains Tools with scope + filters preserved");
+    const plainTools = await getPage(`${pageUrl}/tools`);
+    assert.equal(plainTools.status, 404, "without --tack /tools is unavailable");
+
+    // --- Scope: jin alone never shows mara's tools; all shows both.
+    r = await getPage(`${base}/tools?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Jin Claude Code"), "jin tool reads in jin scope");
+    assert.ok(!r.text.includes(">Codex<") && !r.text.includes("gemini-cli"), "jin scope leaks no mara tool");
+    r = await getPage(`${base}/tools?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Claude Code") && r.text.includes("Jin Claude Code"), "all scope shows both leaders' tools");
+    r = await getPage(`${base}/tools?leader=nobody`);
+    assert.equal(r.status, 200);
+    assert.ok(/data-leader="nobody"[^>]*data-unavailable="true"/.test(r.text), "unconfigured leader is unavailable");
+    assert.ok(!r.text.includes("Claude Code"), "unavailable scope leaks no other leader's tools");
+
+    // --- Disconnect one tool (audited server-side, idempotent),
+    // refresh upstream state (the serve-mode board reflects the
+    // signal write automatically; the fake serves a stored board,
+    // so refresh it as the live-create test does), then the page
+    // reads disconnected and offers Reconnect.
+    const disc = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-claude-1" });
+    console.log(`tools disconnect: status=${disc.status} ok=${disc.body?.ok} state=${disc.body?.tool?.state}`);
+    assert.equal(disc.status, 200, disc.text);
+    assert.equal(disc.body.ok, true);
+    assert.ok(!disc.text.includes(SECRET) && !disc.text.includes(PLANTED), "disconnect response leaks no credential");
+    const discDupe = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-claude-1" });
+    assert.equal(discDupe.body.ok, true, discDupe.text);
+    const recordedDisc = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    const discPuts = recordedDisc.body.requests.filter((x) => x.method === "PUT" && x.path === "/v1/signals/client-cap/claude-code");
+    assert.ok(discPuts.length >= 1, "disconnect wrote the client-cap signal upstream");
+    assert.equal(discPuts[0].body.body.state, "disconnected", "upstream signal carries the disconnected state");
+    assert.equal(discPuts[0].body.leader, LEADER, "upstream signal is scoped to the owning leader");
+    assert.ok(discPuts[0].headers.authorization === "Bearer <redacted>", "grant token stayed server-side (fake log redacts it)");
+    // The service PUT replaces the stored signal record, so the
+    // disconnect body itself must carry the subscription
+    // readiness forward — plan, usage counters and reset detail
+    // — or the write would erase them for good.
+    const discBody = discPuts[0].body.body;
+    assert.equal(discBody.plan, "Owner subscription", "disconnect PUT preserves the plan");
+    assert.equal(discBody.used, 40, "disconnect PUT preserves usage used");
+    assert.equal(discBody.limit, 100, "disconnect PUT preserves the usage limit");
+    assert.equal(discBody.reset_at, future, "disconnect PUT preserves the reset detail");
+    assert.ok(!JSON.stringify(discBody).includes(PLANTED), "disconnect PUT carries no credential");
+
+    // Read back through the exact body the board wrote (the fake
+    // replaces the stored signal with it, as the service does):
+    // still disconnected, still showing its subscription.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: discBody }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=mara`);
+    assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="disconnected"/.test(r.text), "disconnected state reads back after refresh");
+    assert.ok(/data-tool-action="reconnect"[^>]*data-tool-id="claude-code"/.test(r.text)
+      || /data-tool-id="claude-code"[^>]*data-tool-action="reconnect"/.test(r.text), "reconnect offered for the disconnected tool");
+    const discRowAt = r.text.indexOf('data-tool-id="claude-code"');
+    const discRow = r.text.slice(discRowAt, discRowAt + 1200);
+    assert.ok(discRow.includes("Owner subscription") && discRow.includes("40 of 100 used"),
+      "disconnected row still shows the preserved plan and usage after the writes replaces the record");
+    assert.ok(!r.text.includes(SECRET) && !r.text.includes(PLANTED), "no credential after disconnect");
+
+    // --- Reconnect recovers; exhausted codex stays held throughout.
+    const recon = await postTool("/tools/claude-code/reconnect", { leader: LEADER }, { "Idempotency-Key": "tools-recon-claude-1" });
+    console.log(`tools reconnect: status=${recon.status} ok=${recon.body?.ok} state=${recon.body?.tool?.state}`);
+    assert.equal(recon.status, 200, recon.text);
+    assert.equal(recon.body.ok, true);
+    const recordedRecon = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    const reconPuts = recordedRecon.body.requests.filter((x) => x.method === "PUT" && x.path === "/v1/signals/client-cap/claude-code");
+    assert.ok(reconPuts.some((x) => x.body?.body?.state === "ready"), "reconnect wrote the ready signal upstream");
+    // Reconnect replaces the record too, so its body must carry
+    // the readiness it read from the disconnected signal forward.
+    const reconBody = reconPuts.find((x) => x.body?.body?.state === "ready").body.body;
+    assert.equal(reconBody.plan, "Owner subscription", "reconnect PUT preserves the plan");
+    assert.equal(reconBody.used, 40, "reconnect PUT preserves usage used");
+    assert.equal(reconBody.limit, 100, "reconnect PUT preserves the usage limit");
+    assert.equal(reconBody.reset_at, future, "reconnect PUT preserves the reset detail");
+    assert.ok(!JSON.stringify(reconBody).includes(PLANTED), "reconnect PUT carries no credential");
+    // Read back through the exact reconnect body, as the service
+    // would serve it after replacing the stored record.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: reconBody }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=mara`);
+    assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="connected"/.test(r.text), "reconnected tool reads connected again");
+    const reconRowAt = r.text.indexOf('data-tool-id="claude-code"');
+    const reconRow = r.text.slice(reconRowAt, reconRowAt + 1200);
+    assert.ok(reconRow.includes("Owner subscription") && reconRow.includes("40 of 100 used"),
+      "reconnected row shows the preserved plan and usage, recovered without reseeding");
+    assert.ok(/data-tool-id="codex"[^>]*data-tool-state="held"/.test(r.text), "exhausted plan stays held after reconnect");
+    assert.ok(!r.text.includes(SECRET) && !r.text.includes(PLANTED), "no credential after reconnect");
+
+    // --- Disconnect a reset (spendable-again) tool: the owner can
+    // turn it off like a connected one. The write carries its
+    // plan forward, drops the expired hold-until (carrying it
+    // would release the client at the service), and reads back
+    // disconnected through the exact body the board wrote.
+    const geminiDisc = await postTool("/tools/gemini-cli/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-gemini-reset-1" });
+    console.log(`tools reset disconnect: status=${geminiDisc.status} ok=${geminiDisc.body?.ok} state=${geminiDisc.body?.tool?.state}`);
+    assert.equal(geminiDisc.status, 200, geminiDisc.text);
+    assert.equal(geminiDisc.body.ok, true);
+    assert.equal(geminiDisc.body.tool.state, "disconnected");
+    assert.ok(!geminiDisc.text.includes(SECRET) && !geminiDisc.text.includes(PLANTED), "reset disconnect leaks no credential");
+    const recordedGemini = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    const geminiPuts = recordedGemini.body.requests.filter((x) => x.method === "PUT" && x.path === "/v1/signals/client-cap/gemini-cli");
+    assert.equal(geminiPuts.length, 1, "reset disconnect wrote the client-cap signal upstream once");
+    const geminiDiscBody = geminiPuts[0].body.body;
+    assert.equal(geminiDiscBody.state, "disconnected", "reset disconnect PUT carries the disconnected state");
+    assert.equal(geminiDiscBody.capped, true, "reset disconnect PUT caps the tool at the service");
+    assert.equal(geminiDiscBody.plan, "Owner subscription", "reset disconnect PUT preserves the plan");
+    assert.ok(!("until" in geminiDiscBody), "reset disconnect PUT drops the expired hold-until");
+    assert.ok(!JSON.stringify(geminiDiscBody).includes(PLANTED), "reset disconnect PUT carries no credential");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: reconBody, geminiBody: geminiDiscBody }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=mara`);
+    assert.ok(/data-tool-id="gemini-cli"[^>]*data-tool-state="disconnected"/.test(r.text),
+      "reset tool reads disconnected after disconnect readback");
+    assert.ok(/data-tool-action="reconnect"[^>]*data-tool-id="gemini-cli"/.test(r.text)
+      || /data-tool-id="gemini-cli"[^>]*data-tool-action="reconnect"/.test(r.text),
+      "disconnected former-reset tool offers Reconnect");
+    // Restore the reset seed for the guard cases below.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: reconBody }));
+    assert.equal(put.status, 200, put.text);
+
+    // --- Server-side state guard: a direct POST cannot bypass the
+    // page's offered actions. Reconnecting a held (exhausted) or
+    // already-connected tool, or any action on an unpaired tool,
+    // is definitively refused with NO upstream signal write.
+    const putCountFor = async (tool) => {
+      const rec = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+      return rec.body.requests.filter((x) => x.method === "PUT" && x.path === `/v1/signals/client-cap/${tool}`).length;
+    };
+    const guardCases = [
+      ["/tools/codex/reconnect", "codex", "tools-recon-held-1", "reconnect a held tool"],
+      ["/tools/claude-code/reconnect", "claude-code", "tools-recon-connected-1", "reconnect an already-connected tool"],
+      ["/tools/nope-tool/reconnect", "nope-tool", "tools-recon-unpaired-1", "reconnect an unpaired tool"],
+      ["/tools/nope-tool/disconnect", "nope-tool", "tools-disc-unpaired-1", "disconnect an unpaired tool"],
+      ["/tools/codex/disconnect", "codex", "tools-disc-held-1", "disconnect a held tool"],
+    ];
+    for (const [path2, tool, key, label] of guardCases) {
+      const beforeCount = await putCountFor(tool);
+      const refusedGuard = await postTool(path2, { leader: LEADER }, { "Idempotency-Key": key });
+      console.log(`tools guard ${label}: status=${refusedGuard.status} ok=${refusedGuard.body?.ok} definitive=${refusedGuard.body?.definitive}`);
+      assert.equal(refusedGuard.body.ok, false, `${label} is refused`);
+      assert.equal(refusedGuard.body.definitive, true, `${label} refusal is definitive`);
+      assert.equal(await putCountFor(tool), beforeCount, `${label} wrote no upstream signal`);
+      assert.ok(!refusedGuard.text.includes(SECRET) && !refusedGuard.text.includes(PLANTED),
+        `${label} response leaks no credential`);
+    }
+
+    // --- Refused write: definitive, retryable after recovery;
+    // unauthorized leader refused with no upstream write.
+    const scripted = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+      method: "PUT", path: "/v1/signals/client-cap/claude-code",
+      respond: { status: 403, body: { code: "forbidden", message: "signals scope required", field: null } },
+    });
+    assert.equal(scripted.status, 200, scripted.text);
+    const refused = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-refused-1" });
+    console.log(`tools refused disconnect: status=${refused.status} definitive=${refused.body?.definitive} code=${refused.body?.code}`);
+    assert.equal(refused.body.ok, false, refused.text);
+    assert.equal(refused.body.definitive, true, "upstream 403 is a definitive refusal: explicit retry is safe");
+    assert.equal(refused.body.code, "forbidden", "upstream refusal code preserved");
+    const retried = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-refused-1" });
+    assert.equal(retried.body.ok, true, retried.text);
+    const foreign = await postTool("/tools/claude-code/disconnect", { leader: "nobody" }, { "Idempotency-Key": "tools-disc-foreign-1" });
+    assert.equal(foreign.body.ok, false);
+    assert.equal(foreign.body.definitive, true, "unconfigured leader is definitively refused");
+    const recordedForeign = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    assert.ok(!recordedForeign.body.requests.some((x) => x.body?.leader === "nobody"), "foreign disconnect wrote nothing upstream");
+
+    // --- Partial data: jin's grant revoked upstream degrades to an
+    // explicit unavailable section beside readable mara tools.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ jinRevoked: true }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=all`);
+    console.log(`tools partial: status=${r.status} unavailable=${/data-unavailable="true"/.test(r.text)}`);
+    assert.equal(r.status, 200, "one leader down degrades to a section, not a whole-page failure");
+    assert.ok(r.text.includes("Partial data:"), "partial data stated explicitly");
+    assert.ok(/data-leader="jin"[^>]*data-unavailable="true"/.test(r.text), "jin section marked unavailable");
+    assert.ok(r.text.includes("Claude Code"), "healthy leader's tools still readable");
+    assert.ok(!r.text.includes("Jin Claude Code"), "unavailable scope shows no jin tool data");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState());
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(!/data-unavailable="true"/.test(r.text), "restored grant recovers on refresh");
+    assert.ok(r.text.includes("Jin Claude Code"), "jin tools read again after restore");
+
+    // --- Client + style contract for the actions.
+    const js = await getPage(`${base}/assets/tack.js`);
+    assert.equal(js.status, 200);
+    assert.ok(js.text.includes("tack-tool-action"), "tool row actions wired in tack.js");
+    assert.ok(js.text.includes("/tools/"), "tool actions post to the board server");
+    assert.ok(js.text.includes("definitive"), "definitive verdict drives tool retry handling");
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.equal(css.status, 200);
+    assert.ok(css.text.includes(".tack-tools"), "tools styles scoped in tack.css");
+    assert.ok(css.text.includes('[data-state="held"]'), "held badge style");
+    assert.ok(css.text.includes('[data-state="disconnected"]'), "disconnected badge style");
+    assert.ok(css.text.includes('[data-state="unavailable"]'), "unavailable badge style");
+    assert.ok(css.text.includes('[data-state="reset"]'), "reset badge style");
+    console.log("tools client: disconnect/reconnect wiring present; held/disconnected/unavailable/reset styles present");
+
+    // --- Browser segment: real page at both widths, connect panel
+    // closed until invoked, no horizontal scrolling. Skips only
+    // when no browser binary exists; CI owns screenshot proof.
+    const browser = findBrowserBinary();
+    if (!browser) {
+      t.skip("no Chrome/Chromium binary available; CI owns browser proof");
+    } else {
+      const debugPort = await freePort();
+      const profile = mkdtempSync(path.join(tmpdir(), "tack-tools-browser-"));
+      const chrome = spawn(browser, [
+        "--headless=new", "--disable-gpu", "--no-sandbox",
+        `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
+        `--user-data-dir=${profile}`, "about:blank",
+      ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+      children.push(chrome);
+      let cdp;
+      try {
+        let target = null;
+        const deadline = Date.now() + 20000;
+        while (Date.now() < deadline && !target) {
+          try {
+            const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+            if (res.ok) target = (await res.json()).find((x) => x.type === "page");
+          } catch { /* not up yet */ }
+          if (!target) await new Promise((res2) => setTimeout(res2, 250));
+        }
+        assert.ok(target, "browser did not expose a page target");
+        const ws = new WebSocket(target.webSocketDebuggerUrl);
+        await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+        cdp = new Cdp(ws);
+        await cdp.send("Page.enable");
+        await cdp.send("Runtime.enable");
+        const evaluate = async (expression) => {
+          const out = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+          if (out.exceptionDetails) throw new Error(out.exceptionDetails.exception?.description || "evaluate failed");
+          return out.result.value;
+        };
+        const waitFor2 = async (expression, label, timeoutMs = 10000) => {
+          const end = Date.now() + timeoutMs;
+          let last;
+          while (Date.now() < end) {
+            last = await evaluate(expression);
+            if (last) return last;
+            await new Promise((res2) => setTimeout(res2, 150));
+          }
+          throw new Error(`timed out waiting for ${label}; last=${JSON.stringify(last)}`);
+        };
+        for (const [w, h, mobile] of [[1440, 900, false], [390, 844, true]]) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile });
+          await cdp.send("Page.navigate", { url: `${base}/tools?leader=mara` });
+          await waitFor2(`!!document.querySelector('[data-route="tools"]') && document.readyState === 'complete'`, `tools page at ${w}px`);
+          const state = await evaluate(`({
+            innerWidth,
+            doc: document.documentElement.scrollWidth,
+            body: document.body.scrollWidth,
+            connectOpen: document.getElementById('tack-tools-connect')?.open,
+            held: !!document.querySelector('[data-tool-state="held"]'),
+          })`);
+          console.log(`tools browser ${w}x${h}: ${JSON.stringify(state)}`);
+          assert.equal(state.connectOpen, false, "connect panel starts closed");
+          assert.equal(state.held, true, "held state renders in the browser");
+          assert.ok(state.doc <= state.innerWidth && state.body <= state.innerWidth, `no horizontal scroll at ${w}px`);
+        }
+        await evaluate(`document.querySelector('#tack-tools-connect summary').click()`);
+        const opened = await evaluate(`document.getElementById('tack-tools-connect').open`);
+        assert.equal(opened, true, "connect panel opens when invoked");
+        console.log("tools browser: both widths render without clipping; connect panel closed until invoked");
+      } finally {
+        try { if (cdp) cdp.ws.close(); } catch { /* already gone */ }
+        chrome.kill("SIGTERM");
+      }
+    }
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }

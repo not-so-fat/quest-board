@@ -697,4 +697,52 @@
       button.textContent = 'Check status';
     }
   });
+  // tack.tools.v1 row actions: disconnect and reconnect one tool.
+  // One idempotency key per button intent: a double-click or an
+  // explicit retry after a definitive refusal reuses it (the
+  // quest service replays the first write instead of writing
+  // again); an ambiguous outcome locks the button into a
+  // read-only Check status reload instead of a blind replay. A
+  // confirmed write reloads so the server's readback — the
+  // refreshed readiness table — is the recovered state.
+  document.querySelectorAll('.tack-tool-action').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      if (btn.dataset.tackUnconfirmed === 'true') { location.reload(); return; }
+      var status = null;
+      var td = btn.closest('td');
+      if (td) status = td.querySelector('.tack-tool-action-status');
+      if (!btn.dataset.idemKey) btn.dataset.idemKey = newIdempotencyKey();
+      btn.disabled = true;
+      if (status) status.textContent = 'Working…';
+      fetch('/tools/' + encodeURIComponent(btn.getAttribute('data-tool-id') || '') + '/' + btn.getAttribute('data-tool-action'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': btn.dataset.idemKey },
+        body: JSON.stringify({
+          leader: btn.getAttribute('data-leader') || '',
+          idempotency_key: btn.dataset.idemKey,
+        }),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok) {
+            if (status) status.textContent = 'Done';
+            location.reload();
+          } else if (data && typeof data === 'object' && data.definitive === true) {
+            // Definitive refusal: nothing was written, so an
+            // explicit retry under the same key is safe.
+            if (status) status.textContent = 'Failed — ' + (data.error || 'refused');
+            btn.disabled = false;
+          } else {
+            unconfirmedTool(btn, status);
+          }
+          return null;
+        }, function () { unconfirmedTool(btn, status); });
+      }).catch(function () { unconfirmedTool(btn, status); });
+    });
+    function unconfirmedTool(button, status) {
+      button.dataset.tackUnconfirmed = 'true';
+      if (status) status.textContent = "Couldn't confirm — check status before trying again";
+      button.disabled = false;
+      button.textContent = 'Check status';
+    }
+  });
 })();

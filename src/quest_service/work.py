@@ -128,6 +128,19 @@ def _signal_state(signal):
     return str(state).lower() if state else None
 
 
+def _exhausted_by_numbers(body):
+    used = body.get("used", body.get("usage_used", body.get("used_units")))
+    limit = body.get("limit", body.get("usage_limit", body.get("limit_units")))
+    if used is None or limit is None:
+        return False
+    try:
+        used = float(used)
+        limit = float(limit)
+    except (TypeError, ValueError):
+        return False
+    return limit > 0 and used >= limit
+
+
 # ---------- evaluation context (one consistent read) ----------
 
 class _Ctx:
@@ -197,9 +210,12 @@ class _Ctx:
                         and str(until_raw)[:10] >= self.today and len(str(until_raw)) <= 10:
                     capped.add(client)
                 continue
-            # no until: an explicit cap fact caps until replaced
+            # no until: an explicit cap fact caps until replaced;
+            # used >= limit exhausts the plan window the same way
+            # (mirrors work.mjs exhaustedByNumbers)
             if body.get("cap") is not None or body.get("capped") or body.get("disabled") \
-                    or body.get("slots") == 0 or _signal_state(s) in ("capped", "full", "blocked"):
+                    or body.get("slots") == 0 or _signal_state(s) in ("capped", "full", "blocked", "exhausted") \
+                    or _exhausted_by_numbers(body):
                 capped.add(client)
         return capped
 

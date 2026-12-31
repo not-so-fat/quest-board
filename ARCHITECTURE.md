@@ -33,6 +33,11 @@ The board page and quest service share one repository and this architecture docu
 - Selects configured leader scopes for live reads or runs a supplied snapshot
   command. Routes actions to a configured command. The Node server also supports
   direct service requests for task creation and routine management.
+- Renders the Tack route views (board, routines, tools). Tools readiness
+  (`tack.tools.v1`) derives server-side from the snapshot's signals; the
+  snapshot projects only whitelisted client-cap/session signal body fields
+  for it, and disconnect/reconnect write through the owner's signals API
+  with the scoped grant's token after a server-side state check.
 
 ## Does not own
 
@@ -59,7 +64,7 @@ Provides
 | quest-service | CLI | [Server commands](runtime/bin/quest-service.mjs) | runtime 0.2.0 |
 | quest-board | CLI | [Node](runtime/src/board-cli.mjs), [Python](src/quest_board/cli.py) | runtime 0.2.0, npm renderer 0.1.1 |
 | Board page and actions | HTTP | [Node routes](runtime/src/board-server.mjs): `/tack`, `/journal`, `/snapshot.json`, `/routines`, `/goal`, `/actions/*` | runtime 0.2.0 |
-| tack.goal.v1 | HTTP | [Goal page](runtime/src/board-server.mjs): public `GET /goal?leader=&goal=<leader>::<id>&quest=<leader>::<id>` next to the Board. One scoped server-side snapshot read per configured grant (bare IDs work on a single-leader board); the page shows Owner/Why/Limits/Progress, the goal's quests in snapshot order with Done-when lines, and Objective/Check/State/Runs rows built from the full scoped snapshot (done goals and every non-canceled objective included, so rows agree with progress counts). A requested quest is the only focused section. Responses carry `X-Tack-Goal: tack.goal.v1` (beside `X-Tack-Contract`, and `X-Tack-Scope` on multi-grant boards), `Cache-Control: no-store`, and the `tack-goal` meta/`data-tack-goal` markers. New objective posts in context only inside a configured grant, through the existing scoped `/actions/create` write with that leader's own credentials server-side; a leader with no grant gets an explicit unavailable page with no form and no other scope's data. | runtime 0.2.0 |
+| tack.goal.v1 | HTTP | [Goal page](runtime/src/board-server.mjs): public `GET /goal?leader=&goal=<leader>::<id>&quest=<leader>::<id>` next to the Board. One scoped server-side snapshot read per configured grant (bare IDs work on a single-leader board); the page shows Owner/Why/Measure (the goal's stored `done_when`, explicit when unrecorded)/Limits/Progress, the goal's quests in snapshot order with Done-when lines, and Objective/Check/State/Runs rows built from the full scoped snapshot (done goals and every non-canceled objective included, so rows agree with progress counts). A requested quest is the only focused section. Responses carry `X-Tack-Goal: tack.goal.v1` (beside `X-Tack-Contract`, and `X-Tack-Scope` on multi-grant boards), `Cache-Control: no-store`, and the `tack-goal` meta/`data-tack-goal` markers. New objective posts in context only inside a configured grant, through the existing scoped `/actions/create` write with that leader's own credentials server-side; a leader with no grant gets an explicit unavailable page with no form and no other scope's data. | runtime 0.2.0 |
 
 Uses
 

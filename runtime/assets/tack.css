@@ -182,7 +182,7 @@
 .tack-routine-preview p{margin:6px 0}
 .tack-routine-preview ol{margin:4px 0;padding-left:22px}
 .tack-routine-preview-stale{opacity:.65;border-style:dashed}
-/* tack.goal.v1: goal page — crumbs, Owner/Why/Limits/Progress
+/* tack.goal.v1: goal page — crumbs, Owner/Why/Measure/Limits/Progress
    summary cards, ordered quest sections with Done-when lines, the
    Objective/Check/State/Runs table, run chips, and the closed
    in-context New objective form. Scoped under .tack-shell. */
@@ -224,6 +224,22 @@
 .tack-new-objective-status{font-weight:700;font-size:14px}
 .tack-goal-pick h3{margin:0 0 6px;font-size:16px}
 @media (max-width:1100px){.tack-layout{grid-template-columns:200px minmax(0,1fr)}.tack-rail{grid-column:1/-1;padding:0 24px 24px}.tack-goal-summary{grid-template-columns:1fr 1fr}}
+/* tack.tools.v1: Tools & connections — subscription readiness
+   table and local health rows. State badges reuse the board's
+   badge roles: connected is the sky active badge, held is the
+   stuck red, disconnected quiet grey, unavailable the paused
+   amber, reset the done green. */
+.tack-tools-intro{font-size:15px;margin:0 0 16px;overflow-wrap:anywhere}
+.tack-tools h3{font-size:17px;margin:14px 0 8px;overflow-wrap:anywhere}
+.tack-tools-table{margin-bottom:18px}
+.tack-badge[data-state="held"]{background:#d9534f;color:#fff}
+.tack-badge[data-state="disconnected"]{background:#e3ecf6;color:var(--tack-muted)}
+.tack-badge[data-state="unavailable"]{background:#f3e2b8;color:#6b4e00}
+.tack-badge[data-state="reset"]{background:#dce8dc;color:#33512f}
+.tack-tool-action{font:inherit;font-size:13px;font-weight:800;background:var(--tack-lemon);color:var(--tack-navy);border:2px solid var(--tack-navy);border-radius:8px;padding:4px 10px;cursor:pointer;margin-top:4px}
+.tack-tool-action:disabled{opacity:.55;cursor:default}
+.tack-tool-action-status{font-size:13px;font-weight:700}
+@media (max-width:1100px){.tack-layout{grid-template-columns:200px minmax(0,1fr)}.tack-rail{grid-column:1/-1;padding:0 24px 24px}}
 @media (max-width:760px){
   .tack-menu{display:inline-block}
   .tack-layout{grid-template-columns:minmax(0,1fr)}
