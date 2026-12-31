@@ -16,6 +16,7 @@ import { test } from 'node:test';
 import {
   buildMockUrl,
   buildTargetUrl,
+  frameDocumentUrl,
   navigateAndWaitForDocument,
   routeCheckExpression,
   screenshotNames,
@@ -41,6 +42,7 @@ function fakeBrowser({ navLoaderId = NEW_LOADER, navResult = null } = {}) {
     href: REAL_URL,
     selectorPresent: true,
     navigated: false,
+    reloaded: false,
   };
   const cdp = {
     onEvent(fn) {
@@ -63,6 +65,10 @@ function fakeBrowser({ navLoaderId = NEW_LOADER, navResult = null } = {}) {
     if (method === 'Page.navigate') {
       state.navigated = true;
       return navResult ?? { frameId: 'frame-1', loaderId: navLoaderId };
+    }
+    if (method === 'Page.reload') {
+      state.reloaded = true;
+      return {};
     }
     throw new Error(`unexpected ${method}`);
   }
@@ -192,6 +198,74 @@ test('new document for a different page rejects as a route mismatch naming the t
   await assertion;
 });
 
+test('new document whose CDP frame URL splits off the fragment (urlFragment) resolves', async () => {
+  // Real Chrome (CI, PR #66 @ 936865f): Page.frameNavigated reports
+  // `"url":"https://…/app/","urlFragment":"#/board"` — the fragment
+  // is NOT part of frame.url. Comparing frame.url verbatim to the
+  // hash-route target falsely throws "route mismatch" for the mock
+  // even though the committed document is exactly the target page
+  // (location.href carries the full `#/board`). The wait must
+  // reconstruct the document URL from url + urlFragment.
+  const browser = fakeBrowser();
+  const waiting = waitFor(browser, { timeoutMs: 5000 }).then((value) => value);
+  await tick();
+  browser.state.href = MOCK_URL;
+  browser.state.selectorPresent = true;
+  browser.frameNavigated({
+    loaderId: NEW_LOADER,
+    url: 'https://tack-mock.example/app/',
+    urlFragment: '#/board',
+  });
+  browser.loadFired();
+  const result = await waiting;
+  assert.equal(result.loaderId, NEW_LOADER);
+  assert.equal(result.url, MOCK_URL);
+  assert.equal(result.href, MOCK_URL);
+});
+
+test('new document committed at the wrong fragment still rejects as a route mismatch', async () => {
+  const browser = fakeBrowser();
+  const waiting = waitFor(browser, { timeoutMs: 5000 });
+  const assertion = assert.rejects(waiting, (err) => {
+    assert.match(err.message, /route mismatch/);
+    assert.ok(err.message.includes(MOCK_URL), `error must name the target URL: ${err.message}`);
+    return true;
+  });
+  await tick();
+  browser.state.href = 'https://tack-mock.example/app/#/goal';
+  browser.frameNavigated({
+    loaderId: NEW_LOADER,
+    url: 'https://tack-mock.example/app/',
+    urlFragment: '#/goal',
+  });
+  browser.loadFired();
+  await assertion;
+});
+
+test('same-document navigation with no loaderId reloads and waits for the new document', async () => {
+  // Real Chrome: re-navigating to the identical URL including its
+  // fragment (the second-viewport mock capture) is a same-document
+  // no-op — Page.navigate returns no loaderId and no new document
+  // ever commits. The wait must force a reload commit and still
+  // gate on a NEW loaderId, never settle on the current document.
+  const browser = fakeBrowser({ navResult: { frameId: 'frame-1' } });
+  let settled = false;
+  const waiting = waitFor(browser, { timeoutMs: 5000 }).then((value) => {
+    settled = true;
+    return value;
+  });
+  await tick();
+  await tick();
+  assert.equal(browser.state.reloaded, true, 'wait did not force a fresh document commit');
+  assert.equal(settled, false, 'settled on the stale document after a same-document navigation');
+  // The reload commits a new document at the target URL.
+  browser.commitNewDocument();
+  const result = await waiting;
+  assert.equal(settled, true);
+  assert.equal(result.loaderId, NEW_LOADER);
+  assert.equal(result.href, MOCK_URL);
+});
+
 test('route verification failure after commit and load rejects naming the target URL', async () => {
   const browser = fakeBrowser();
   const waiting = waitFor(browser, { timeoutMs: 300 });
@@ -225,6 +299,16 @@ test('route check expression verifies location.href plus the route selector', ()
   assert.equal(urlsMatch(REAL_URL, MOCK_URL), false);
   assert.equal(urlsMatch('https://tack-mock.example/app/#/goal', MOCK_URL), false);
   assert.equal(urlsMatch(null, MOCK_URL), false);
+  // CDP frame URLs: fragment split into urlFragment is rejoined;
+  // a fragment already folded into url is never doubled.
+  assert.equal(
+    frameDocumentUrl({ url: 'https://tack-mock.example/app/', urlFragment: '#/board' }),
+    MOCK_URL,
+  );
+  assert.equal(frameDocumentUrl({ url: MOCK_URL }), MOCK_URL);
+  assert.equal(frameDocumentUrl({ url: MOCK_URL, urlFragment: '#/board' }), MOCK_URL);
+  assert.equal(frameDocumentUrl({ url: REAL_URL }), REAL_URL);
+  assert.equal(frameDocumentUrl({}), null);
 });
 
 test('screenshot names and target URLs follow the requested route', () => {

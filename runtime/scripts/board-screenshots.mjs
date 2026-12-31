@@ -100,6 +100,22 @@ export function urlsMatch(actual, target) {
   }
 }
 
+// Current Chrome CDP splits the fragment out of a frame's URL:
+// Page.frameNavigated reports `"url":"https://…/app/"` plus a
+// separate `"urlFragment":"#/board"`, so frame.url alone never
+// equals a hash-route target (this falsely route-mismatched the
+// mock capture in CI, PR #66 @ 936865f, while the hash-less real
+// captures passed). Reconstruct the committed document URL before
+// comparing. Older Chrome folds the fragment into url and sends no
+// urlFragment, in which case url is used unchanged (never doubled).
+export function frameDocumentUrl(frame) {
+  const url = frame?.url;
+  if (!url) return url ?? null;
+  const fragment = frame?.urlFragment;
+  if (!fragment || url.includes('#')) return url;
+  return `${url}${fragment.startsWith('#') ? fragment : `#${fragment}`}`;
+}
+
 export function routeCheckExpression(targetUrl, selector) {
   void targetUrl;
   return `({ href: location.href, ok: !!document.querySelector(${JSON.stringify(selector)}) })`;
@@ -389,6 +405,22 @@ export async function navigateAndWaitForDocument({
       throw new Error(`navigation to ${url} failed: ${nav.errorText}`);
     }
     const navLoaderId = nav?.loaderId || null;
+    if (!navLoaderId) {
+      // No loaderId means Chrome treated this as a same-document
+      // navigation — the identical URL including its fragment (the
+      // second-viewport mock capture) or a hash-only change. No new
+      // document commits and no frameNavigated/load will ever
+      // arrive, so waiting would only time out (verified against
+      // real Chrome). Force a fresh commit via reload; the gate
+      // below then requires a loaderId other than the pre-navigation
+      // one, followed by load + route verification, so the stale
+      // document still cannot satisfy this capture.
+      try {
+        await session('Page.reload', { ignoreCache: true });
+      } catch (e) {
+        throw new Error(`navigation to ${url} failed: same-document reload: ${e.message ?? e}`);
+      }
+    }
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const committed = frames.find(({ frame }) => {
@@ -397,9 +429,10 @@ export async function navigateAndWaitForDocument({
         return previousLoaderId == null || frame.loaderId !== previousLoaderId;
       });
       if (committed) {
-        if (!urlsMatch(committed.frame.url, url)) {
+        const committedUrl = frameDocumentUrl(committed.frame);
+        if (!urlsMatch(committedUrl, url)) {
           throw new Error(
-            `route mismatch for ${url}: new main-frame document committed at ${committed.frame.url} (loaderId ${committed.frame.loaderId})`,
+            `route mismatch for ${url}: new main-frame document committed at ${committedUrl} (loaderId ${committed.frame.loaderId})`,
           );
         }
         if (loadSeqs.some((s) => s > committed.seq)) {
@@ -408,7 +441,7 @@ export async function navigateAndWaitForDocument({
             session, targetUrl: url, selector,
             timeoutMs: remaining, pollMs: Math.min(250, Math.max(pollMs, 5)), evalInPage,
           });
-          return { loaderId: committed.frame.loaderId, frameId: nav?.frameId ?? committed.frame.id, url: committed.frame.url, href };
+          return { loaderId: committed.frame.loaderId, frameId: nav?.frameId ?? committed.frame.id, url: committedUrl, href };
         }
       }
       await new Promise((r) => setTimeout(r, pollMs));
