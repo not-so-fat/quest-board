@@ -82,6 +82,19 @@ export const TACK_BOARD_CONTRACT = 'tack.board.v1';
 // quest service, so it writes nothing.
 export const TACK_ROUTINE_CONTRACT = 'tack.routine.v1';
 
+// Tack tools contract (tack.tools.v1): local tool connections and
+// AI subscription readiness on the installed board. Reads are
+// scoped server-side per grant from the board snapshot's signals
+// (client-cap signals are the Runner usage caps; session signals
+// keyed for the local agent, Orca and the box are local health).
+// Disconnect/reconnect are audited server-side through the
+// owner's PUT /v1/signals/client-cap/{tool} operation with that
+// leader's own grant token, so a disconnected tool also holds its
+// actions at the service. Only an allowlist of signal fields ever
+// reaches the page — a tool credential stored on a signal body is
+// dropped server-side and never rendered or returned.
+export const TACK_TOOLS_CONTRACT = 'tack.tools.v1';
+
 const ROUTINE_TRIGGER_KINDS = ['schedule', 'event', 'manual'];
 const ROUTINE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const ROUTINE_WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
@@ -314,6 +327,128 @@ export function buildRoutineCreateBody(preview) {
   }
   return body;
 }
+
+// ---- tack.tools.v1 derivation ----
+// Local health rows are the session signals a local producer
+// keys for the machine's own pieces: the local agent, Orca and
+// the box. A session signal naming one of these as its tool (in
+// the key or the body's tool/client) is that piece's health.
+const TOOL_HEALTH_ORDER = ['local-agent', 'orca', 'box'];
+const TOOL_HEALTH_LABELS = {
+  'local-agent': 'Local agent',
+  orca: 'Orca',
+  box: 'Box',
+};
+const TOOL_HELD_STATES = new Set(['capped', 'full', 'blocked', 'exhausted']);
+const TOOL_DISCONNECTED_STATES = new Set(['disconnected', 'offline', 'off', 'gone']);
+const TOOL_UNAVAILABLE_STATES = new Set(['unknown', 'unavailable', 'error', 'stale']);
+
+// Reduce one snapshot signal to the only tool fields the page may
+// ever show. Everything else on the signal (extra body fields in
+// particular — a credential a producer recorded there) is
+// dropped here, server-side, so it cannot reach HTML, the page
+// JSON, or any response. A signal naming another leader is
+// another scope's row and is rejected outright.
+export function sanitizeToolSignal(entry, leader = '') {
+  if (!entry || typeof entry !== 'object') return null;
+  if (leader && entry.leader !== undefined && entry.leader !== null
+    && String(entry.leader) !== String(leader)) {
+    return null;
+  }
+  const key = String(entry.key || '');
+  if (!key) return null;
+  const body = entry.body && typeof entry.body === 'object' && !Array.isArray(entry.body)
+    ? entry.body : {};
+  const pickStr = (...names) => {
+    for (const name of names) {
+      const value = body[name] ?? entry[name];
+      if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 120);
+    }
+    return null;
+  };
+  const pickNum = (...names) => {
+    for (const name of names) {
+      const value = body[name] ?? entry[name];
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+      if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value);
+    }
+    return null;
+  };
+  const resetRaw = pickStr('reset_at', 'resets_at', 'resetAt', 'until', 'capped_until', 'blocked_until');
+  const resetMs = resetRaw ? Date.parse(resetRaw) : null;
+  const stateRaw = String(pickStr('state', 'status', 'phase') || entry.state || '').toLowerCase() || null;
+  return {
+    kind: String(entry.kind || ''),
+    id: key,
+    tool: pickStr('tool', 'client'),
+    label: pickStr('label', 'name', 'tool', 'client') || key,
+    plan: pickStr('plan', 'subscription', 'plan_name'),
+    used: pickNum('used', 'usage_used', 'used_units'),
+    limit: pickNum('limit', 'usage_limit', 'limit_units'),
+    resetAtRaw: resetRaw,
+    resetAtMs: Number.isFinite(resetMs) ? resetMs : null,
+    stateRaw,
+    capped: body.capped === true || body.disabled === true,
+    disconnected: body.connected === false || body.disconnected === true,
+    observedAt: typeof entry.observed_at === 'string' ? entry.observed_at.slice(0, 40) : null,
+  };
+}
+
+// One tool's readiness state. Disconnected wins first (the owner
+// turned it off, whatever the cap says); a capped tool whose
+// reset instant has passed is reset — ready again, never still
+// held on a stale cap; a capped tool before its reset is held
+// (its actions stay held); an unknown/unavailable reading is
+// unavailable, distinct from both; anything else is connected.
+export function toolStateOf(tool, nowMs = Date.now()) {
+  if (tool.disconnected || TOOL_DISCONNECTED_STATES.has(tool.stateRaw)) return 'disconnected';
+  const exhaustedByNumbers = tool.used !== null && tool.limit !== null
+    && tool.limit > 0 && tool.used >= tool.limit;
+  const capped = tool.capped || exhaustedByNumbers || TOOL_HELD_STATES.has(tool.stateRaw);
+  if (capped && tool.resetAtMs !== null && tool.resetAtMs <= nowMs) return 'reset';
+  if (capped) return 'held';
+  if (tool.stateRaw === 'reset') return 'reset';
+  if (TOOL_UNAVAILABLE_STATES.has(tool.stateRaw)) return 'unavailable';
+  return 'connected';
+}
+
+// Derive one leader's subscription tools and local health rows
+// from its board snapshot signals. Only this leader's signals
+// count; another scope's signals are rejected in
+// sanitizeToolSignal.
+export function deriveTools(signals, leader = '', nowMs = Date.now()) {
+  const tools = [];
+  const health = [];
+  for (const entry of signals || []) {
+    const tool = sanitizeToolSignal(entry, leader);
+    if (!tool) continue;
+    if (tool.kind === 'client-cap') {
+      tools.push({ ...tool, state: toolStateOf(tool, nowMs) });
+    } else if (tool.kind === 'session') {
+      const healthId = TOOL_HEALTH_ORDER.includes(tool.id) ? tool.id
+        : TOOL_HEALTH_ORDER.includes(String(tool.tool || '').toLowerCase()) ? String(tool.tool).toLowerCase()
+          : null;
+      if (healthId) {
+        health.push({
+          ...tool, id: healthId,
+          label: TOOL_HEALTH_LABELS[healthId] || tool.label,
+          state: toolStateOf(tool, nowMs),
+        });
+      }
+    }
+  }
+  tools.sort((a, b) => String(a.label).localeCompare(String(b.label)));
+  health.sort((a, b) => TOOL_HEALTH_ORDER.indexOf(a.id) - TOOL_HEALTH_ORDER.indexOf(b.id));
+  return { tools, health };
+}
+
+export const TOOL_STATE_LABELS = {
+  connected: 'Connected',
+  held: 'Held — plan exhausted',
+  disconnected: 'Disconnected',
+  unavailable: 'Unavailable',
+  reset: 'Reset — ready again',
+};
 
 export function scopedKey(leader, id) {
   return `${leader}::${id}`;
@@ -1022,6 +1157,7 @@ ${newTaskHtml([{ leader, model }])}
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a href="/tack" aria-current="page">Board</a>
 <a class="tack-scope-link" href="/routines?leader=${esc(leader)}">Routines</a>
+<a class="tack-scope-link" href="/tools?leader=${esc(leader)}">Tools</a>
 <a href="/journal">Journal</a>
 </nav>
 <main class="tack-main" data-route="board">
@@ -1214,6 +1350,7 @@ ${newTaskHtml(scoped.leaders)}
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(scopeHref(scope))}" aria-current="page">Board</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/routines'))}">Routines</a>
+<a class="tack-scope-link" href="${esc(scopeHref(scope, '/tools'))}">Tools</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/journal'))}">Journal</a>
 </nav>
 <main class="tack-main" data-route="board">
@@ -1394,6 +1531,7 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines', filter === 'all' ? null : filter))}" aria-current="page">Routines</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Tools</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
 </nav>
 <main class="tack-main" data-route="routines">
@@ -1448,6 +1586,170 @@ ${sections}
 <section class="tack-card" data-route-slot="routines-summary"><h2>Routines</h2>
 <p>Scheduled ${counts.schedule} · Events ${counts.event} · By hand ${counts.manual}</p>
 <p>Previewing writes nothing. Saving, pausing, resuming and running once go through your leader's routines on this board's server.</p></section>
+<section class="tack-card" data-route-slot="leader"><h2>Leader</h2><ul>${leaderList}</ul></section>
+</aside>
+</div>
+<script id="data" type="application/json">${scriptJson(pageData)}</script>
+<script src="/assets/tack.js"></script>
+</body></html>
+`;
+}
+
+// Tools & connections surface (tack.tools.v1): per-leader tool
+// login/connection and send-or-spend policy beside subscription
+// readiness, then local agent / Orca / box health. Reads already
+// happened server-side per grant from the scoped board snapshot;
+// only sanitized tool fields reach the page (see
+// sanitizeToolSignal). Held, disconnected, unavailable and reset
+// are distinct states; a held tool offers no action that could
+// spend, a disconnected one offers Reconnect, a connected one
+// Disconnect. Secondary choices (the connect panel) stay closed
+// until invoked, and scope/filter context rides every link so
+// returning to the same project loses nothing.
+export function renderToolsPage(entries, { grants = [], scope = 'all', params = null, scoped = false, nowMs = Date.now() } = {}) {
+  const configured = grants.map((g) => String(g.leader || g));
+  const baseParams = new URLSearchParams();
+  if (params instanceof URLSearchParams) {
+    for (const [k, v] of params) baseParams.append(k, v);
+  } else if (typeof params === 'string') {
+    for (const [k, v] of new URLSearchParams(params.replace(/^\?/, ''))) baseParams.append(k, v);
+  } else if (params && typeof params === 'object') {
+    for (const [k, v] of Object.entries(params)) {
+      if (v === null || v === undefined) continue;
+      if (Array.isArray(v)) for (const item of v) baseParams.append(k, String(item));
+      else baseParams.append(k, String(v));
+    }
+  }
+  baseParams.delete('leader');
+  baseParams.delete('scope');
+  const hrefFor = (leader, path = '/tools') => {
+    const p = new URLSearchParams();
+    p.set('leader', String(leader));
+    for (const [k, v] of baseParams) p.append(k, v);
+    return `${path}?${p.toString()}`;
+  };
+  const optionLeaders = [];
+  for (const name of [...configured, ...entries.map((e) => e.leader)]) {
+    if (name && !optionLeaders.includes(name)) optionLeaders.push(name);
+  }
+  const options = (configured.length > 1
+    ? [`<option value="all"${scope === 'all' ? ' selected' : ''}>All leaders</option>`]
+    : [])
+    .concat(optionLeaders.map((name) => `<option value="${esc(name)}"${scope === name ? ' selected' : ''}>${esc(name)}</option>`))
+    .join('');
+  const policyText = {
+    connected: 'May send and spend within plan',
+    held: 'May not send or spend until reset',
+    disconnected: 'May not send or spend',
+    unavailable: 'Unknown — do not send or spend yet',
+    reset: 'May send and spend — plan reset',
+  };
+  const connectionText = {
+    connected: 'Logged in on this machine',
+    held: 'Logged in — plan exhausted',
+    disconnected: 'Not connected',
+    unavailable: 'Status unknown',
+    reset: 'Logged in — window reset',
+  };
+  const counts = { connected: 0, held: 0, disconnected: 0, unavailable: 0, reset: 0 };
+  for (const entry of entries) {
+    if (!entry.available) continue;
+    for (const tool of entry.tools || []) counts[tool.state] = (counts[tool.state] || 0) + 1;
+  }
+  const toolRow = (leader, tool) => {
+    const usage = tool.used !== null && tool.limit !== null
+      ? `<br>${esc(tool.used)} of ${esc(tool.limit)} used` : '';
+    const reset = tool.resetAtRaw
+      ? `<br>${tool.state === 'reset' ? 'Reset' : 'Resets'} ${esc(tool.resetAtRaw)}` : '';
+    const plan = tool.plan ? `${esc(tool.plan)}${usage}${reset}` : `Unknown${usage}${reset}`;
+    const action = tool.state === 'connected'
+      ? `<button type="button" class="tack-tool-action" data-tool-action="disconnect" data-tool-id="${esc(tool.id)}" data-leader="${esc(leader)}">Disconnect</button>`
+      : tool.state === 'disconnected'
+        ? `<button type="button" class="tack-tool-action" data-tool-action="reconnect" data-tool-id="${esc(tool.id)}" data-leader="${esc(leader)}">Reconnect</button>`
+        : '<span aria-hidden="true">—</span>';
+    return `<tr data-tool-id="${esc(tool.id)}" data-tool-state="${esc(tool.state)}" data-leader="${esc(leader)}">`
+      + `<td data-label="Tool"><strong>${esc(tool.label)}</strong><br><span class="tack-routine-id">${esc(tool.id)}</span></td>`
+      + `<td data-label="Connection">${esc(connectionText[tool.state] || tool.state)}</td>`
+      + `<td data-label="Send / spend">${esc(policyText[tool.state] || tool.state)}</td>`
+      + `<td data-label="Plan">${plan}</td>`
+      + `<td data-label="Status"><span class="tack-badge" data-state="${esc(tool.state)}">${esc(TOOL_STATE_LABELS[tool.state] || tool.state)}</span> ${action} <span class="tack-tool-action-status" role="status"></span></td></tr>`;
+  };
+  const healthRow = (tool) => (
+    `<tr data-health-id="${esc(tool.id)}" data-tool-state="${esc(tool.state)}">`
+    + `<td data-label="Tool"><strong>${esc(tool.label)}</strong></td>`
+    + `<td data-label="Status"><span class="tack-badge" data-state="${esc(tool.state)}">${esc(TOOL_STATE_LABELS[tool.state] || tool.state)}</span></td>`
+    + `<td data-label="Observed at">${esc(tool.observedAt || 'unknown')}</td></tr>`
+  );
+  const unavailable = entries.filter((e) => !e.available);
+  const notice = unavailable.length
+    ? `<p class="tack-notice" role="status">Partial data: ${unavailable.length} of ${entries.length} leader${entries.length === 1 ? '' : 's'} unavailable — unavailable sections are shown explicitly below with no tools from another scope. Reload to retry.</p>`
+    : '';
+  const sections = entries.map((entry) => {
+    const leader = entry.leader;
+    if (!entry.available) {
+      return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-unavailable="true">`
+        + `<h2>${esc(leader)}</h2>`
+        + `<p class="tack-unavailable" role="status">Unavailable — this leader's tools could not be read: ${esc(entry.error || 'unavailable')}. No tools from another leader are shown here. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Retry — refresh</a></p>`
+        + `</section>`;
+    }
+    const toolRows = (entry.tools || []).map((tool) => toolRow(leader, tool)).join('')
+      || '<tr><td data-label="Tool">No subscriptions reported on this machine yet.</td><td data-label="Connection"></td><td data-label="Send / spend"></td><td data-label="Plan">Unknown</td><td data-label="Status"></td></tr>';
+    const healthRows = (entry.health || []).map(healthRow).join('')
+      || '<tr><td data-label="Tool">No local health reported yet.</td><td data-label="Status"></td><td data-label="Observed at">unknown</td></tr>';
+    return `<section class="tack-scope-section tack-tools" data-leader="${esc(leader)}" data-available="true"><h2>${esc(leader)}</h2>`
+      + `<h3>AI subscriptions</h3>`
+      + `<table class="tack-table tack-tools-table"><caption>${esc(leader)} tool connections and subscription readiness</caption><thead><tr>`
+      + '<th scope="col">Tool</th><th scope="col">Connection</th><th scope="col">Send / spend</th><th scope="col">Plan</th><th scope="col">Status</th>'
+      + `</tr></thead><tbody>${toolRows}</tbody></table>`
+      + `<h3>Local agent, Orca and box health</h3>`
+      + `<table class="tack-table tack-tools-table"><caption>${esc(leader)} local health</caption><thead><tr>`
+      + '<th scope="col">Tool</th><th scope="col">Status</th><th scope="col">Observed at</th>'
+      + `</tr></thead><tbody>${healthRows}</tbody></table></section>`;
+  }).join('');
+  const leaderList = entries.map((e) => (
+    e.available ? `<li>${esc(e.leader)} — available (${(e.tools || []).length} tools)</li>` : `<li>${esc(e.leader)} — unavailable</li>`
+  )).join('');
+  const pageData = {
+    contract: TACK_TOOLS_CONTRACT,
+    scope,
+    leaders: entries.map((e) => ({
+      leader: e.leader, available: Boolean(e.available), error: e.error || null,
+      tools: e.available ? (e.tools || []) : [],
+      health: e.available ? (e.health || []) : [],
+    })),
+  };
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="tack-contract" content="${TACK_CONTRACT}">
+<meta name="tack-tools" content="${TACK_TOOLS_CONTRACT}">
+${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<title>Tools &amp; connections · Tack</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tack.css">
+</head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-tools="${TACK_TOOLS_CONTRACT}" data-scope="${esc(scope)}">
+<header class="tack-header">
+<button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
+<p class="tack-brand">Tack</p><span class="tack-title">Tools &amp; connections</span>
+<label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader">${options}</select></label>
+</header>
+<div class="tack-layout">
+<nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}" aria-current="page">Tools</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
+</nav>
+<main class="tack-main" data-route="tools">
+<h1>Tools &amp; connections</h1>
+${notice}
+<p class="tack-tools-intro">Users bring their own subscriptions: login lives inside each tool on this machine, and this board only reads readiness — it never asks for, stores, or shows a tool password or token.</p>
+<details class="tack-card tack-details" id="tack-tools-connect"><summary>Connect a tool</summary>
+<p>New tools connect through the existing Deck flow on this machine: pair the tool there, log in inside the tool itself, then return here — its readiness appears in the table. Reconnecting a disconnected tool below writes that pairing state through your leader's grant; no credential passes through this page.</p>
+</details>
+${sections}
+</main>
+<aside class="tack-rail" aria-label="Contextual">
+<section class="tack-card" data-route-slot="tools-summary"><h2>Readiness</h2>
+<p>Connected ${counts.connected} · Held ${counts.held} · Disconnected ${counts.disconnected} · Unavailable ${counts.unavailable} · Reset ${counts.reset}</p>
+<p>A held tool's actions stay held until its plan resets. Disconnecting a tool also holds its actions at the service; reconnecting clears that hold.</p></section>
 <section class="tack-card" data-route-slot="leader"><h2>Leader</h2><ul>${leaderList}</ul></section>
 </aside>
 </div>
@@ -1660,6 +1962,55 @@ export function createBoardServer({
     return { scope, scoped: fallback.length > 1 || Boolean(scopeParam), entries };
   }
 
+  // Scoped tools read (tack.tools.v1): the same grant resolution
+  // as the board, one scoped board read per in-scope leader with
+  // that leader's own token; readiness derives server-side from
+  // the snapshot's signals (see deriveTools). A failed read
+  // degrades that leader to an unavailable entry — never another
+  // scope's tools.
+  async function loadToolsScoped(scopeParam, nowMs = Date.now()) {
+    const fallback = grants.length ? grants : [{ leader: primaryLeader, token: questToken }];
+    if (scopeParam && scopeParam !== 'all' && !fallback.some((g) => g.leader === scopeParam)) {
+      return {
+        scope: scopeParam, scoped: Boolean(scopeParam),
+        entries: [{ leader: scopeParam, available: false, error: 'leader is not authorized on this board', tools: [], health: [] }],
+      };
+    }
+    const scope = scopeParam || (fallback.length > 1 ? 'all' : fallback[0].leader);
+    const targets = scope === 'all' ? fallback : fallback.filter((g) => g.leader === scope);
+    const entries = [];
+    for (const grant of targets) {
+      try {
+        const snapshot = await loadSnapshotFor(grant);
+        const { tools, health } = deriveTools(snapshot?.signals || [], grant.leader, nowMs);
+        entries.push({ leader: grant.leader, available: true, error: null, tools, health });
+      } catch (err) {
+        if (!(err instanceof SnapshotError)) throw err;
+        entries.push({ leader: grant.leader, available: false, error: err.message, tools: [], health: [] });
+      }
+    }
+    return { scope, scoped: fallback.length > 1 || Boolean(scopeParam), entries };
+  }
+
+  // One audited tools write through the owner's signals API
+  // (PUT /v1/signals/{kind}/{key}). Resolves {status, body};
+  // rejects on transport failure so the caller can answer
+  // definitive:false (the write may have committed).
+  async function questSignalWrite(grant, kind, key, body, { idempotencyKey = null } = {}) {
+    const url = `${String(questUrl).replace(/\/+$/, '')}/v1/signals/${encodeURIComponent(kind)}/${quoteRoutineLeader(key)}`;
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+    if (grant.token) headers.Authorization = `Bearer ${grant.token}`;
+    if (idempotencyKey) headers['Idempotency-Key'] = String(idempotencyKey);
+    const resp = await fetch(url, {
+      method: 'PUT', headers, redirect: 'error',
+      body: JSON.stringify(body ?? {}),
+      signal: AbortSignal.timeout(questTimeout * 1000),
+    });
+    let parsed = null;
+    try { parsed = JSON.parse(await resp.text()); } catch { parsed = null; }
+    return { status: resp.status, body: parsed };
+  }
+
   // One audited routines write through the owner's operations.
   // Resolves {status, body}; rejects on transport failure so the
   // caller can answer definitive:false (the write may have
@@ -1736,7 +2087,31 @@ export function createBoardServer({
           }
           return;
         }
-        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines') {
+        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/tools') {
+          // Tools & connections (tack.tools.v1) rides the Tack
+          // shell like Routines: only with --tack and a live quest
+          // service to read scoped readiness from.
+          if (path === '/tools') {
+            if (!tackEnabled) {
+              send(404, 'not found');
+              return;
+            }
+            const toolsHeaders = {
+              'Cache-Control': 'no-store',
+              'X-Tack-Contract': TACK_CONTRACT,
+              'X-Tack-Tools': TACK_TOOLS_CONTRACT,
+            };
+            if (!questUrl) {
+              send(502, 'quest board unavailable: tools need the quest service', 'text/plain; charset=utf-8', toolsHeaders);
+              return;
+            }
+            const loaded = await loadToolsScoped(scopeParam);
+            if (loaded.scoped) toolsHeaders['X-Tack-Scope'] = TACK_SCOPE_CONTRACT;
+            send(200, renderToolsPage(loaded.entries, {
+              grants, scope: loaded.scope, params: searchParams, scoped: loaded.scoped,
+            }), 'text/html; charset=utf-8', toolsHeaders);
+            return;
+          }
           // Routines (tack.routine.v1) rides the Tack shell: it
           // exists only with --tack and a live quest service to
           // read scoped routines from.
@@ -1918,6 +2293,80 @@ export function createBoardServer({
         // definitive (safe explicit retry, draft kept); a
         // transport/5xx outcome is definitive:false (check
         // status first, never blind-replay).
+        // Tools writes (tack.tools.v1), Tack only: disconnect and
+        // reconnect proxy server-side through the owner's
+        // PUT /v1/signals/client-cap/{tool} with the scoped
+        // grant's own token and the client's Idempotency-Key
+        // forwarded, so a duplicate submission replays upstream
+        // instead of writing twice. Disconnect caps the tool at
+        // the service (its actions are held there too);
+        // reconnect writes a ready, uncapped signal. Failures are
+        // structured like routine failures: a 4xx refusal with
+        // the service's {code,message,field} is definitive (safe
+        // explicit retry); a transport/5xx outcome is
+        // definitive:false (check status first, never replay).
+        // The response carries only the tool id and resulting
+        // state — never the upstream signal body or a credential.
+        const toolAction = /^\/tools\/([^/]+)\/(disconnect|reconnect)$/.exec(path);
+        if (tackEnabled && toolAction) {
+          const sendToolError = (status, error, definitive, extra = {}) => {
+            send(status, pyJsonDumps({ ok: false, definitive, error, ...extra }), 'application/json');
+          };
+          let payload;
+          try {
+            payload = await readJsonObject(req);
+          } catch (exc) {
+            sendToolError(400, `bad tools body: ${exc?.message ?? exc}`, true);
+            return;
+          }
+          if (!questUrl) {
+            sendToolError(501, 'no quest service configured', true);
+            return;
+          }
+          const toolId = decodeURIComponent(toolAction[1]);
+          const verb = toolAction[2];
+          if (!ROUTINE_ID_RE.test(toolId)) {
+            sendToolError(422, `invalid tool id ${JSON.stringify(toolId)}`, true, { code: 'validation_failed', field: 'tool' });
+            return;
+          }
+          const leaderName = String(payload.leader || '');
+          const grant = grants.find((g) => g.leader === leaderName);
+          if (!grant) {
+            sendToolError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
+            return;
+          }
+          const idempotencyKey = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
+          const signalBody = verb === 'disconnect'
+            ? { client: toolId, state: 'disconnected', capped: true }
+            : { client: toolId, state: 'ready', capped: false, disabled: false };
+          let upstream;
+          try {
+            upstream = await questSignalWrite(grant, 'client-cap', toolId, {
+              leader: grant.leader, body: signalBody,
+            }, { idempotencyKey });
+          } catch (exc) {
+            sendToolError(502, `tool request failed: ${exc?.message ?? exc}`, false);
+            return;
+          }
+          if ((upstream.status === 200 || upstream.status === 201) && upstream.body && typeof upstream.body === 'object') {
+            send(upstream.status, pyJsonDumps({
+              ok: true,
+              tool: {
+                id: toolId, leader: grant.leader,
+                state: verb === 'disconnect' ? 'disconnected' : 'connected',
+              },
+            }), 'application/json');
+            return;
+          }
+          if (upstream.status >= 400 && upstream.status < 500 && upstream.body && typeof upstream.body.message === 'string') {
+            sendToolError(upstream.status, upstream.body.message, true, {
+              code: upstream.body.code || 'refused', field: upstream.body.field ?? null,
+            });
+            return;
+          }
+          sendToolError(502, `tool request failed with HTTP ${upstream.status}`, false);
+          return;
+        }
         const routineAction = /^\/routines\/([^/]+)\/(pause|resume|fire)$/.exec(path);
         if (tackEnabled && (path === '/routines/preview' || path === '/routines' || routineAction)) {
           const sendRoutineError = (status, error, definitive, extra = {}) => {
@@ -2179,6 +2628,7 @@ export function createBoardServer({
     scopeContract: TACK_SCOPE_CONTRACT,
     boardContract: TACK_BOARD_CONTRACT,
     routineContract: TACK_ROUTINE_CONTRACT,
+    toolsContract: TACK_TOOLS_CONTRACT,
   };
   return server;
 }

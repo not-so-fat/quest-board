@@ -2501,3 +2501,337 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+// NOT-1794: tack.tools.v1 — show local tool connections and
+// subscription readiness. One tool disconnects and reconnects
+// through the board server (audited server-side through the
+// owner's signals API with that leader's own grant); one plan is
+// exhausted (held actions), one window has reset, and local
+// agent / Orca / box health reads explicitly, with unavailable
+// distinct from disconnected. No credential ever reaches the page.
+test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect without leaking tokens", { timeout: 90000 }, async (t) => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_SIG = { ...TOKEN, scopes: ["read:mara", "write:mara", "signals"] };
+  const JIN_SIG = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin", "signals"] };
+  const PLANTED = "sk-fixture-tool-secret-9";
+  const future = new Date(Date.now() + 86400000).toISOString();
+  const past = new Date(Date.now() - 86400000).toISOString();
+  const capSignal = (key, body) => ({
+    kind: "client-cap", key, leader: null, observed_at: past,
+    state: body.state || "known", body,
+  });
+  const sessSignal = (key, body) => ({
+    kind: "session", key, leader: null, observed_at: past,
+    state: body.state || "known", body,
+  });
+  function toolsState({ jinRevoked = false, claudeDisconnected = false } = {}) {
+    const maraBoard = {
+      ...sharedBoard(LEADER, "Mara tools goal", "Mara tools quest", "Mara tools objective", null),
+      signals: [
+        capSignal("claude-code", {
+          client: "claude-code", label: "Claude Code",
+          state: claudeDisconnected ? "disconnected" : "ready",
+          capped: claudeDisconnected, plan: "Owner subscription",
+          used: 40, limit: 100, reset_at: future, api_token: PLANTED,
+        }),
+        capSignal("codex", {
+          client: "codex", label: "Codex", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: future,
+        }),
+        capSignal("gemini-cli", {
+          client: "gemini-cli", label: "Gemini CLI", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: past,
+        }),
+        sessSignal("local-agent", { state: "online", label: "Local agent" }),
+        sessSignal("orca", { state: "unknown", label: "Orca" }),
+        sessSignal("box", { state: "online", label: "Box" }),
+      ],
+    };
+    const jinBoard = {
+      ...sharedBoard(JIN, "Jin tools goal", "Jin tools quest", "Jin tools objective", null),
+      signals: [
+        capSignal("claude-code", {
+          client: "claude-code", label: "Jin Claude Code", state: "ready",
+          plan: "Owner subscription", used: 5, limit: 100, reset_at: future,
+        }),
+        sessSignal("local-agent", { state: "online", label: "Local agent" }),
+      ],
+    };
+    return {
+      tokens: [MARA_SIG, { ...JIN_SIG, revoked: jinRevoked }],
+      boards: { [LEADER]: maraBoard, [JIN]: jinBoard },
+    };
+  }
+  let put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState());
+  assert.equal(put.status, 200, put.text);
+
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const postTool = async (path2, body, headers = {}) => {
+    const res = await fetch(`${base}${path2}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, headers: res.headers, body: parsed, text };
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+
+    // --- Page shape: contract, closed connect panel, status table,
+    // held / reset / unavailable / connected states, no secrets.
+    let r = await getPage(`${base}/tools?leader=mara&view=grid`);
+    console.log(`tools page: status=${r.status} toolsHeader=${r.headers.get("x-tack-tools")}`);
+    // Behaviour first: the Tools surface itself (404 on a pre-fix tree).
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-tools"), "tack.tools.v1");
+    assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1");
+    assert.ok(r.text.includes('<meta name="tack-tools" content="tack.tools.v1">'), "tools contract meta");
+    assert.ok(r.text.includes('data-route="tools"'), "tools route landmark");
+    assert.ok(r.text.includes("<h1>Tools &amp; connections</h1>") || r.text.includes("<h1>Tools & connections</h1>"), "tools heading");
+    assert.ok(r.text.includes("bring their own subscriptions") || r.text.includes("bring your own subscription") || r.text.includes("Users bring"), "users bring their own subscriptions stated");
+    for (const col of ["Tool", "Connection", "Send / spend", "Status"]) {
+      assert.ok(r.text.includes(`<th scope="col">${col}</th>`), `column ${col} present`);
+      assert.ok(r.text.includes(`data-label="${col}"`), `stacked label ${col}`);
+    }
+    // Secondary choices (connect panel) stay closed until invoked.
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "no details starts open");
+    assert.ok(r.text.includes('id="tack-tools-connect"'), "connect panel present but closed");
+    assert.ok(r.text.includes("Deck"), "connect panel names the existing Deck flow");
+    assert.ok(!/<input[^>]*(token|password|secret)/i.test(r.text), "no credential input on the page");
+    // Connected tool: login/connection ready, may send/spend within
+    // plan, Disconnect action offered.
+    assert.ok(r.text.includes("Claude Code"), "connected tool listed");
+    assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="connected"/.test(r.text), "claude-code row is connected");
+    assert.ok(r.text.includes("within plan"), "send/spend policy for a ready tool");
+    assert.ok(/data-tool-action="disconnect"[^>]*data-tool-id="claude-code"/.test(r.text)
+      || /data-tool-id="claude-code"[^>]*data-tool-action="disconnect"/.test(r.text), "disconnect action for the connected tool");
+    // Exhausted plan/codex: actions held until reset, reset shown.
+    assert.ok(/data-tool-id="codex"[^>]*data-tool-state="held"/.test(r.text), "codex row is held (plan exhausted)");
+    const codexAt = r.text.indexOf('data-tool-id="codex"');
+    const codexRow = r.text.slice(codexAt, codexAt + 1200);
+    assert.ok(codexRow.includes("Held") && /exhausted/i.test(codexRow), "held row says the plan is exhausted");
+    assert.ok(codexRow.includes("May not send or spend") || codexRow.includes("may not send"), "held row blocks send/spend");
+    assert.ok(!/data-tool-action="(disconnect|reconnect)"[^>]*data-tool-id="codex"/.test(codexRow)
+      && !/data-tool-id="codex"[^>]*data-tool-action="(disconnect|reconnect)"/.test(codexRow), "held tool offers no action that could spend");
+    // Reset window: gemini-cli's reset instant has passed.
+    assert.ok(/data-tool-id="gemini-cli"[^>]*data-tool-state="reset"/.test(r.text), "gemini-cli row is reset");
+    assert.ok(r.text.includes("Reset"), "reset state labelled");
+    // Local health: local agent + box connected, Orca unavailable —
+    // unavailable is distinct from disconnected.
+    assert.ok(r.text.includes("Local agent") && r.text.includes("Orca") && r.text.includes("Box"), "health rows listed");
+    assert.ok(/data-health-id="orca"[^>]*data-tool-state="unavailable"/.test(r.text)
+      || /data-tool-state="unavailable"[^>]*Orca/.test(r.text), "orca health is unavailable, not disconnected");
+    assert.ok(/data-health-id="local-agent"[^>]*data-tool-state="connected"/.test(r.text)
+      || /data-tool-state="connected"[^>]*Local agent/.test(r.text), "local agent health connected");
+    assert.ok(r.text.includes("health"), "health section labelled");
+    // Secrets never reach HTML, in any field.
+    assert.ok(!r.text.includes(SECRET), "grant token never in the tools page");
+    assert.ok(!r.text.includes(PLANTED), "planted tool credential never in the tools page");
+    assert.ok(!r.text.includes(JIN_SECRET), "another grant's token never in the page");
+    // Scope + context survive navigation; Board back-link intact.
+    assert.ok(/href="\/tools\?[^"]*leader=mara[^"]*view=grid/.test(r.text), "tools links preserve leader + filters");
+    assert.ok(/href="\/tack\?[^"]*leader=mara/.test(r.text), "Board link preserves scope");
+    assert.ok(/href="\/routines\?[^"]*leader=mara/.test(r.text), "Routines link preserves scope");
+    const board = await getPage(`${base}/tack?leader=mara&view=grid`);
+    assert.ok(/href="\/tools\?[^"]*leader=mara[^"]*view=grid/.test(board.text), "Board nav gains Tools with scope + filters preserved");
+    const plainTools = await getPage(`${pageUrl}/tools`);
+    assert.equal(plainTools.status, 404, "without --tack /tools is unavailable");
+
+    // --- Scope: jin alone never shows mara's tools; all shows both.
+    r = await getPage(`${base}/tools?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Jin Claude Code"), "jin tool reads in jin scope");
+    assert.ok(!r.text.includes(">Codex<") && !r.text.includes("gemini-cli"), "jin scope leaks no mara tool");
+    r = await getPage(`${base}/tools?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Claude Code") && r.text.includes("Jin Claude Code"), "all scope shows both leaders' tools");
+    r = await getPage(`${base}/tools?leader=nobody`);
+    assert.equal(r.status, 200);
+    assert.ok(/data-leader="nobody"[^>]*data-unavailable="true"/.test(r.text), "unconfigured leader is unavailable");
+    assert.ok(!r.text.includes("Claude Code"), "unavailable scope leaks no other leader's tools");
+
+    // --- Disconnect one tool (audited server-side, idempotent),
+    // refresh upstream state (the serve-mode board reflects the
+    // signal write automatically; the fake serves a stored board,
+    // so refresh it as the live-create test does), then the page
+    // reads disconnected and offers Reconnect.
+    const disc = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-claude-1" });
+    console.log(`tools disconnect: status=${disc.status} ok=${disc.body?.ok} state=${disc.body?.tool?.state}`);
+    assert.equal(disc.status, 200, disc.text);
+    assert.equal(disc.body.ok, true);
+    assert.ok(!disc.text.includes(SECRET) && !disc.text.includes(PLANTED), "disconnect response leaks no credential");
+    const discDupe = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-claude-1" });
+    assert.equal(discDupe.body.ok, true, discDupe.text);
+    const recordedDisc = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    const discPuts = recordedDisc.body.requests.filter((x) => x.method === "PUT" && x.path === "/v1/signals/client-cap/claude-code");
+    assert.ok(discPuts.length >= 1, "disconnect wrote the client-cap signal upstream");
+    assert.equal(discPuts[0].body.body.state, "disconnected", "upstream signal carries the disconnected state");
+    assert.equal(discPuts[0].body.leader, LEADER, "upstream signal is scoped to the owning leader");
+    assert.ok(discPuts[0].headers.authorization === "Bearer <redacted>", "grant token stayed server-side (fake log redacts it)");
+
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeDisconnected: true }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=mara`);
+    assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="disconnected"/.test(r.text), "disconnected state reads back after refresh");
+    assert.ok(/data-tool-action="reconnect"[^>]*data-tool-id="claude-code"/.test(r.text)
+      || /data-tool-id="claude-code"[^>]*data-tool-action="reconnect"/.test(r.text), "reconnect offered for the disconnected tool");
+    assert.ok(!r.text.includes(SECRET) && !r.text.includes(PLANTED), "no credential after disconnect");
+
+    // --- Reconnect recovers; exhausted codex stays held throughout.
+    const recon = await postTool("/tools/claude-code/reconnect", { leader: LEADER }, { "Idempotency-Key": "tools-recon-claude-1" });
+    console.log(`tools reconnect: status=${recon.status} ok=${recon.body?.ok} state=${recon.body?.tool?.state}`);
+    assert.equal(recon.status, 200, recon.text);
+    assert.equal(recon.body.ok, true);
+    const recordedRecon = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    const reconPuts = recordedRecon.body.requests.filter((x) => x.method === "PUT" && x.path === "/v1/signals/client-cap/claude-code");
+    assert.ok(reconPuts.some((x) => x.body?.body?.state === "ready"), "reconnect wrote the ready signal upstream");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState());
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=mara`);
+    assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="connected"/.test(r.text), "reconnected tool reads connected again");
+    assert.ok(/data-tool-id="codex"[^>]*data-tool-state="held"/.test(r.text), "exhausted plan stays held after reconnect");
+    assert.ok(!r.text.includes(SECRET) && !r.text.includes(PLANTED), "no credential after reconnect");
+
+    // --- Refused write: definitive, retryable after recovery;
+    // unauthorized leader refused with no upstream write.
+    const scripted = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+      method: "PUT", path: "/v1/signals/client-cap/claude-code",
+      respond: { status: 403, body: { code: "forbidden", message: "signals scope required", field: null } },
+    });
+    assert.equal(scripted.status, 200, scripted.text);
+    const refused = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-refused-1" });
+    console.log(`tools refused disconnect: status=${refused.status} definitive=${refused.body?.definitive} code=${refused.body?.code}`);
+    assert.equal(refused.body.ok, false, refused.text);
+    assert.equal(refused.body.definitive, true, "upstream 403 is a definitive refusal: explicit retry is safe");
+    assert.equal(refused.body.code, "forbidden", "upstream refusal code preserved");
+    const retried = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-refused-1" });
+    assert.equal(retried.body.ok, true, retried.text);
+    const foreign = await postTool("/tools/claude-code/disconnect", { leader: "nobody" }, { "Idempotency-Key": "tools-disc-foreign-1" });
+    assert.equal(foreign.body.ok, false);
+    assert.equal(foreign.body.definitive, true, "unconfigured leader is definitively refused");
+    const recordedForeign = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    assert.ok(!recordedForeign.body.requests.some((x) => x.body?.leader === "nobody"), "foreign disconnect wrote nothing upstream");
+
+    // --- Partial data: jin's grant revoked upstream degrades to an
+    // explicit unavailable section beside readable mara tools.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ jinRevoked: true }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=all`);
+    console.log(`tools partial: status=${r.status} unavailable=${/data-unavailable="true"/.test(r.text)}`);
+    assert.equal(r.status, 200, "one leader down degrades to a section, not a whole-page failure");
+    assert.ok(r.text.includes("Partial data:"), "partial data stated explicitly");
+    assert.ok(/data-leader="jin"[^>]*data-unavailable="true"/.test(r.text), "jin section marked unavailable");
+    assert.ok(r.text.includes("Claude Code"), "healthy leader's tools still readable");
+    assert.ok(!r.text.includes("Jin Claude Code"), "unavailable scope shows no jin tool data");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState());
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(!/data-unavailable="true"/.test(r.text), "restored grant recovers on refresh");
+    assert.ok(r.text.includes("Jin Claude Code"), "jin tools read again after restore");
+
+    // --- Client + style contract for the actions.
+    const js = await getPage(`${base}/assets/tack.js`);
+    assert.equal(js.status, 200);
+    assert.ok(js.text.includes("tack-tool-action"), "tool row actions wired in tack.js");
+    assert.ok(js.text.includes("/tools/"), "tool actions post to the board server");
+    assert.ok(js.text.includes("definitive"), "definitive verdict drives tool retry handling");
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.equal(css.status, 200);
+    assert.ok(css.text.includes(".tack-tools"), "tools styles scoped in tack.css");
+    assert.ok(css.text.includes('[data-state="held"]'), "held badge style");
+    assert.ok(css.text.includes('[data-state="disconnected"]'), "disconnected badge style");
+    assert.ok(css.text.includes('[data-state="unavailable"]'), "unavailable badge style");
+    assert.ok(css.text.includes('[data-state="reset"]'), "reset badge style");
+    console.log("tools client: disconnect/reconnect wiring present; held/disconnected/unavailable/reset styles present");
+
+    // --- Browser segment: real page at both widths, connect panel
+    // closed until invoked, no horizontal scrolling. Skips only
+    // when no browser binary exists; CI owns screenshot proof.
+    const browser = findBrowserBinary();
+    if (!browser) {
+      t.skip("no Chrome/Chromium binary available; CI owns browser proof");
+    } else {
+      const debugPort = await freePort();
+      const profile = mkdtempSync(path.join(tmpdir(), "tack-tools-browser-"));
+      const chrome = spawn(browser, [
+        "--headless=new", "--disable-gpu", "--no-sandbox",
+        `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
+        `--user-data-dir=${profile}`, "about:blank",
+      ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
+      children.push(chrome);
+      let cdp;
+      try {
+        let target = null;
+        const deadline = Date.now() + 20000;
+        while (Date.now() < deadline && !target) {
+          try {
+            const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+            if (res.ok) target = (await res.json()).find((x) => x.type === "page");
+          } catch { /* not up yet */ }
+          if (!target) await new Promise((res2) => setTimeout(res2, 250));
+        }
+        assert.ok(target, "browser did not expose a page target");
+        const ws = new WebSocket(target.webSocketDebuggerUrl);
+        await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+        cdp = new Cdp(ws);
+        await cdp.send("Page.enable");
+        await cdp.send("Runtime.enable");
+        const evaluate = async (expression) => {
+          const out = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+          if (out.exceptionDetails) throw new Error(out.exceptionDetails.exception?.description || "evaluate failed");
+          return out.result.value;
+        };
+        const waitFor2 = async (expression, label, timeoutMs = 10000) => {
+          const end = Date.now() + timeoutMs;
+          let last;
+          while (Date.now() < end) {
+            last = await evaluate(expression);
+            if (last) return last;
+            await new Promise((res2) => setTimeout(res2, 150));
+          }
+          throw new Error(`timed out waiting for ${label}; last=${JSON.stringify(last)}`);
+        };
+        for (const [w, h, mobile] of [[1440, 900, false], [390, 844, true]]) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile });
+          await cdp.send("Page.navigate", { url: `${base}/tools?leader=mara` });
+          await waitFor2(`!!document.querySelector('[data-route="tools"]') && document.readyState === 'complete'`, `tools page at ${w}px`);
+          const state = await evaluate(`({
+            innerWidth,
+            doc: document.documentElement.scrollWidth,
+            body: document.body.scrollWidth,
+            connectOpen: document.getElementById('tack-tools-connect')?.open,
+            held: !!document.querySelector('[data-tool-state="held"]'),
+          })`);
+          console.log(`tools browser ${w}x${h}: ${JSON.stringify(state)}`);
+          assert.equal(state.connectOpen, false, "connect panel starts closed");
+          assert.equal(state.held, true, "held state renders in the browser");
+          assert.ok(state.doc <= state.innerWidth && state.body <= state.innerWidth, `no horizontal scroll at ${w}px`);
+        }
+        await evaluate(`document.querySelector('#tack-tools-connect summary').click()`);
+        const opened = await evaluate(`document.getElementById('tack-tools-connect').open`);
+        assert.equal(opened, true, "connect panel opens when invoked");
+        console.log("tools browser: both widths render without clipping; connect panel closed until invoked");
+      } finally {
+        try { if (cdp) cdp.ws.close(); } catch { /* already gone */ }
+        chrome.kill("SIGTERM");
+      }
+    }
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
