@@ -205,6 +205,9 @@
 .tack-goal-quest-note{margin:12px 0 0;padding:8px 12px;border-radius:9px;background:#e3ecf6;font-size:13px;font-weight:650;overflow-wrap:anywhere}
 .tack-goal-quest-progress{margin:12px 0 0}
 .tack-goal-quest .tack-obj-table{margin-top:12px}
+/* A block caption (not table-caption) so the mobile stacked-table
+   display:block rules can never squeeze it to one letter per line. */
+.tack-obj-table caption{display:block;width:100%;white-space:normal}
 .tack-obj-table td small{display:block;font-size:12px;color:var(--tack-muted);font-weight:600;margin-top:2px}
 .tack-check-by{display:inline-block;font-weight:700}
 .tack-check-by small{display:inline!important;margin:0 0 0 6px}
@@ -258,4 +261,5 @@
   /* Goal objective rows stack label-over-value on phones so the
      multi-line Objective/Check cells never squeeze horizontally. */
   .tack-obj-table td{display:block}
+  .tack-obj-table td::before{display:block;margin-bottom:2px}
 }

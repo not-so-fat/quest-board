@@ -1626,6 +1626,7 @@ export function renderGoalPage(ctx = {}) {
   let heading = 'Goal';
   let pageTitle = 'Goal';
   let body = '';
+  let preHeading = '';
   let railExtra = '';
   let pageData = { contract: TACK_GOAL_CONTRACT, mode, leader: leader || null, scope };
 
@@ -1751,9 +1752,10 @@ export function renderGoalPage(ctx = {}) {
         + goalObjectiveTableHtml('Objectives directly under this goal', leader, direct, rawById)
         + '</section>'
       : '';
-    body = crumbs + notice + questNotice + summary
+    body = notice + questNotice + summary
       + (questSections || '<p class="tack-empty">No quests yet for this goal.</p>')
       + directSection;
+    preHeading = crumbs;
     railExtra = `<section class="tack-card" data-route-slot="goal-summary"><h2>Goal</h2>`
       + `<p><span class="tack-leader-chip" data-leader-chip="${esc(leader)}">${esc(leader)}</span></p>`
       + `<p>${done} of ${total} objectives done</p>`
@@ -1781,7 +1783,7 @@ export function renderGoalPage(ctx = {}) {
 <a class="tack-scope-link" href="${esc(journalHref)}" aria-current="page">Journal</a>
 </nav>
 <main class="tack-main" data-route="goal">
-<h1>${esc(heading)}</h1>
+${preHeading}<h1>${esc(heading)}</h1>
 ${body}
 </main>
 <aside class="tack-rail" aria-label="Contextual">
