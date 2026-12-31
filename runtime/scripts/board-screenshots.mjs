@@ -20,8 +20,13 @@
 // URL (new main-frame loaderId, then load, then a location.href +
 // route-selector check); a stale document, an unchanged loaderId, a
 // route mismatch or a timeout fails the run naming the URL and no
-// PNG is written for that capture. Sibling Tack views reuse this
-// script via --path / --mock-route (plus --selector /
+// PNG is written for that capture. The timeout bounds the WHOLE
+// navigation + verification operation — including pending CDP calls
+// (Page.getFrameTree / Page.navigate / Page.reload and the
+// route-check Runtime.evaluate) — so an unresponsive mock rejects
+// at the deadline naming the URL instead of hanging until the CI
+// job times out. Sibling Tack views reuse this script via
+// --path / --mock-route (plus --selector /
 // --mock-selector for their route-specific element).
 //
 // Usage:
@@ -119,6 +124,23 @@ export function frameDocumentUrl(frame) {
 export function routeCheckExpression(targetUrl, selector) {
   void targetUrl;
   return `({ href: location.href, ok: !!document.querySelector(${JSON.stringify(selector)}) })`;
+}
+
+// Race a promise against a deadline. The underlying CDP call may
+// never settle (unresponsive target); the race still rejects at the
+// deadline with the caller's URL-naming error. Promise.race keeps a
+// handler on the losing promise, so a late rejection stays handled.
+async function withTimeout(promise, ms, makeError) {
+  if (ms <= 0) throw makeError();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(makeError()), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const MARA = 'mara';
@@ -354,8 +376,17 @@ export async function verifyRoute({
   let lastHref = null;
   let lastError = null;
   while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
     try {
-      const res = await evalInPage(session, routeCheckExpression(targetUrl, selector));
+      // Bound each evaluate by the remaining budget: a hung
+      // Runtime.evaluate must reject naming the URL at the deadline,
+      // not wait out the CI job timeout.
+      const res = await withTimeout(
+        Promise.resolve().then(() => evalInPage(session, routeCheckExpression(targetUrl, selector))),
+        remaining,
+        () => new Error(`timed out waiting for route verification Runtime.evaluate for ${targetUrl}`),
+      );
       if (res?.href != null) lastHref = res.href;
       if (res && urlsMatch(res.href, targetUrl) && res.ok) return res.href;
     } catch (e) { lastError = e; }
@@ -381,6 +412,24 @@ export async function navigateAndWaitForDocument({
   session, cdp, sessionId, url, selector,
   timeoutMs = 30000, pollMs = 25, evalInPage = evalJs,
 }) {
+  // The deadline starts NOW, before any CDP call: it bounds the
+  // whole operation (getFrameTree, navigate, possible reload, the
+  // commit/load wait and route verification), so a pending CDP
+  // request that never resolves rejects naming the URL instead of
+  // hanging past the CI job timeout.
+  const deadline = Date.now() + timeoutMs;
+  const timeoutError = (method) => new Error(
+    `timed out waiting for new main-frame document for ${url} (${method} did not resolve within ${timeoutMs}ms)`,
+  );
+  const boundedSession = async (method, params = {}) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw timeoutError(method);
+    return withTimeout(
+      Promise.resolve().then(() => session(method, params)),
+      remaining,
+      () => timeoutError(method),
+    );
+  };
   const frames = []; // {frame, seq} for main-frame commits
   const loadSeqs = [];
   let seq = 0;
@@ -397,10 +446,15 @@ export async function navigateAndWaitForDocument({
   try {
     let previousLoaderId = null;
     try {
-      const tree = await session('Page.getFrameTree', {});
+      const tree = await boundedSession('Page.getFrameTree', {});
       previousLoaderId = tree?.frameTree?.frame?.loaderId ?? tree?.frame?.loaderId ?? null;
-    } catch { /* old document already gone; the navigate loaderId gate remains */ }
-    const nav = await session('Page.navigate', { url });
+    } catch (e) {
+      // A deadline expiry is fatal (it names the URL); any other
+      // getFrameTree failure just means the old document is gone and
+      // the navigate loaderId gate remains.
+      if (Date.now() >= deadline || /timed out waiting for new main-frame document/.test(e?.message ?? '')) throw e;
+    }
+    const nav = await boundedSession('Page.navigate', { url });
     if (nav?.errorText) {
       throw new Error(`navigation to ${url} failed: ${nav.errorText}`);
     }
@@ -416,12 +470,12 @@ export async function navigateAndWaitForDocument({
       // one, followed by load + route verification, so the stale
       // document still cannot satisfy this capture.
       try {
-        await session('Page.reload', { ignoreCache: true });
+        await boundedSession('Page.reload', { ignoreCache: true });
       } catch (e) {
+        if (/timed out waiting for new main-frame document/.test(e?.message ?? '')) throw e;
         throw new Error(`navigation to ${url} failed: same-document reload: ${e.message ?? e}`);
       }
     }
-    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const committed = frames.find(({ frame }) => {
         if (!frame.loaderId) return false;
@@ -458,14 +512,17 @@ export async function navigateAndWaitForDocument({
 // settle fonts, capture. On any failure this throws BEFORE writing
 // a PNG, so a failed capture never leaves a misleading file behind.
 async function capture({ session, cdp, sessionId, url, vp, fileName, selector, outDir }) {
-  await session('Emulation.setDeviceMetricsOverride', {
+  const bounded = (promise, label) => withTimeout(promise, 30000, () => new Error(
+    `timed out waiting for ${label} for ${url}`,
+  ));
+  await bounded(session('Emulation.setDeviceMetricsOverride', {
     width: vp.width, height: vp.height, deviceScaleFactor: 1,
     mobile: vp.width < 500,
-  });
+  }), 'Emulation.setDeviceMetricsOverride');
   await navigateAndWaitForDocument({ session, cdp, sessionId, url, selector });
-  await evalJs(session, `document.fonts.ready.then(() => true)`).catch(() => {});
+  await bounded(evalJs(session, `document.fonts.ready.then(() => true)`), 'document.fonts.ready').catch(() => {});
   await new Promise((r) => setTimeout(r, 350));
-  const shot = await session('Page.captureScreenshot', { format: 'png' });
+  const shot = await bounded(session('Page.captureScreenshot', { format: 'png' }), 'Page.captureScreenshot');
   const path = join(outDir, fileName);
   writeFileSync(path, Buffer.from(shot.data, 'base64'));
   console.log(`screenshot ${vp.width}x${vp.height}: ${path}`);

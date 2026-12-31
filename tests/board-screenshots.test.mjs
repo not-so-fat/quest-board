@@ -22,6 +22,7 @@ import {
   screenshotNames,
   slugForRoute,
   urlsMatch,
+  verifyRoute,
 } from '../runtime/scripts/board-screenshots.mjs';
 
 const REAL_URL = 'http://127.0.0.1:8765/tack?leader=all';
@@ -35,7 +36,7 @@ const tick = () => new Promise((r) => setTimeout(r, 10));
 // cdp.onEvent(fn) -> unsubscribe, cdp.emit(msg); session() answers
 // Page.getFrameTree / Page.navigate; evalInPage answers the real
 // route-check expression against a simulated document.
-function fakeBrowser({ navLoaderId = NEW_LOADER, navResult = null } = {}) {
+function fakeBrowser({ navLoaderId = NEW_LOADER, navResult = null, hangOn = null, hangEval = false } = {}) {
   const listeners = new Set();
   const state = {
     // Old document: the stale real Board, fully populated.
@@ -55,6 +56,7 @@ function fakeBrowser({ navLoaderId = NEW_LOADER, navResult = null } = {}) {
   };
   const sessionId = 'session-1';
   async function session(method) {
+    if (method === hangOn) return new Promise(() => {}); // never resolves
     if (method === 'Page.getFrameTree') {
       return {
         frameTree: {
@@ -73,6 +75,7 @@ function fakeBrowser({ navLoaderId = NEW_LOADER, navResult = null } = {}) {
     throw new Error(`unexpected ${method}`);
   }
   async function evalInPage(_session, expression) {
+    if (hangEval) return new Promise(() => {}); // never resolves
     if (expression.includes('location.href')) {
       return { href: state.href, ok: state.selectorPresent };
     }
@@ -341,3 +344,76 @@ test('screenshot names and target URLs follow the requested route', () => {
     'https://example.test/x',
   );
 });
+
+// --- Pending CDP calls must be bounded by the navigation deadline ---
+// The deadline previously started only AFTER Page.getFrameTree,
+// Page.navigate and Page.reload resolved, so an unresponsive mock
+// could leave Page.navigate pending forever and CI would time out
+// without the script ever naming the target URL. The whole
+// navigation + verification operation is now bounded by timeoutMs,
+// including every pending CDP request it awaits.
+
+test('Page.navigate that never resolves rejects at the deadline naming the target URL', { timeout: 3000 }, async () => {
+  const browser = fakeBrowser({ hangOn: 'Page.navigate' });
+  const started = Date.now();
+  await assert.rejects(waitFor(browser, { timeoutMs: 300 }), (err) => {
+    assert.match(err.message, /timed out/);
+    assert.ok(err.message.includes(MOCK_URL), `error must name the target URL: ${err.message}`);
+    assert.ok(err.message.includes('Page.navigate'), `error must name the pending call: ${err.message}`);
+    return true;
+  });
+  assert.ok(Date.now() - started < 2500, 'did not reject promptly at the deadline');
+});
+
+test('Page.getFrameTree that never resolves rejects at the deadline naming the target URL', { timeout: 3000 }, async () => {
+  const browser = fakeBrowser({ hangOn: 'Page.getFrameTree' });
+  await assert.rejects(waitFor(browser, { timeoutMs: 300 }), (err) => {
+    assert.match(err.message, /timed out/);
+    assert.ok(err.message.includes(MOCK_URL), `error must name the target URL: ${err.message}`);
+    assert.ok(err.message.includes('Page.getFrameTree'), `error must name the pending call: ${err.message}`);
+    return true;
+  });
+});
+
+test('Page.reload that never resolves rejects at the deadline naming the target URL', { timeout: 3000 }, async () => {
+  const browser = fakeBrowser({ navResult: { frameId: 'frame-1' }, hangOn: 'Page.reload' });
+  await assert.rejects(waitFor(browser, { timeoutMs: 300 }), (err) => {
+    assert.match(err.message, /timed out/);
+    assert.ok(err.message.includes(MOCK_URL), `error must name the target URL: ${err.message}`);
+    assert.ok(err.message.includes('Page.reload'), `error must name the pending call: ${err.message}`);
+    return true;
+  });
+});
+
+test('Runtime.evaluate that never resolves during route verification rejects naming the target URL', { timeout: 3000 }, async () => {
+  const browser = fakeBrowser({ hangEval: true });
+  const waiting = waitFor(browser, { timeoutMs: 400 });
+  const assertion = assert.rejects(waiting, (err) => {
+    assert.ok(err.message.includes(MOCK_URL), `error must name the target URL: ${err.message}`);
+    return true;
+  });
+  await tick();
+  // New document commits and loads, but the route-check evaluate hangs.
+  browser.commitNewDocument();
+  await assertion;
+});
+
+test('verifyRoute rejects when the route-check evaluate never resolves', { timeout: 3000 }, async () => {
+  const browser = fakeBrowser({ hangEval: true });
+  await assert.rejects(
+    verifyRoute({
+      session: browser.session,
+      targetUrl: MOCK_URL,
+      selector: '.boardgrid',
+      timeoutMs: 300,
+      pollMs: 5,
+      evalInPage: browser.evalInPage,
+    }),
+    (err) => {
+      assert.match(err.message, /route verification failed/);
+      assert.ok(err.message.includes(MOCK_URL), `error must name the target URL: ${err.message}`);
+      return true;
+    },
+  );
+});
+
