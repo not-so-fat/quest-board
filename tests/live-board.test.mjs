@@ -3935,7 +3935,12 @@ function runFirstState() {
         summary: "Fixture check passed on the jig",
         detail: "The fixture arm reached the mark.",
         evidence: ["Passed run jig reading"],
-        ledger: `${LEADER}/O1`,
+        // Bare ledger format: the service accepts and preserves a
+        // result ledger naming the objective without its leader
+        // prefix (session-label.mjs ledgerMatchesObjective) — the
+        // board must read it as this objective's result, exactly
+        // like the qualified `${LEADER}/O1` on the failed result.
+        ledger: "O1",
         verified: [{ claim: "the fixture arm reaches the mark", failed_first: "jig reading stayed red", passes_now: "jig reading turned green" }],
         unverified: [],
       },
@@ -3971,6 +3976,31 @@ function runFirstState() {
       kind: "evidence", body: "Unlinked objective note",
       at: "2026-01-15T09:30:00Z", extra: {},
     },
+    // Prose-only mentions: these bodies name runs/attempts in text
+    // but carry no recorded linkage fields. They belong to the
+    // objective history only — never to a selected run's evidence
+    // or timeline (a substring match would also conflate
+    // run-check-failed-<n>-style ids sharing a prefix).
+    {
+      id: `${LEADER}/O1/E4`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence",
+      body: "Prose-only note naming run-check-failed and run-check-passed",
+      at: "2026-01-15T09:45:00Z", extra: {},
+    },
+    {
+      id: `${LEADER}/O1/E5`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence",
+      body: `Prose-only note naming ${LEADER}/O1/A1 and ${LEADER}/O1/A2`,
+      at: "2026-01-15T09:50:00Z", extra: {},
+    },
+    // Recorded linkage at top level (the shape grade records
+    // carry): attempt_id names the passed attempt directly.
+    {
+      id: `${LEADER}/O1/E6`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence", body: "Passed top-level linked note",
+      at: "2026-01-15T11:03:00Z",
+      attempt_id: `${LEADER}/O1/A2`, extra: {},
+    },
   ];
   return state;
 }
@@ -3998,6 +4028,11 @@ test("live board: tack.run.v1 switch failed to passed attempt by deep link; evid
     const m = html.match(/<section[^>]*data-route-slot="objective-run"[^>]*>([\s\S]*?)<\/section>\s*<section[^>]*data-route-slot="objective-evidence"/);
     assert.ok(m, "selected-run section present");
     return m[0];
+  };
+  const historySection = (html) => {
+    const m = html.match(/<section[^>]*data-route-slot="objective-evidence"[^>]*>([\s\S]*?)<\/section>/);
+    assert.ok(m, "objective evidence history section present");
+    return m[1];
   };
   try {
     await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
@@ -4038,6 +4073,16 @@ test("live board: tack.run.v1 switch failed to passed attempt by deep link; evid
     assert.ok(failedSection.includes("Failed run jig reading"), "failed result evidence line renders");
     assert.ok(!failedSection.includes("Passed attempt source note"), "passed evidence does not leak into the failed run");
     assert.ok(!failedSection.includes("Passed run jig reading"), "passed result evidence does not leak into the failed run");
+    // Prose-only mentions carry no recorded linkage: never the
+    // selected run's evidence or timeline, on either run.
+    assert.ok(!failedSection.includes("Prose-only note naming run-check-failed"), "prose-only run mention is not failed-run evidence");
+    assert.ok(!failedSection.includes("Prose-only note naming"), "prose-only attempt mention is not failed-run evidence");
+    assert.ok(!failedSection.includes("2026-01-15T09:45:00Z"), "prose-only mention stays out of the failed run timeline");
+    assert.ok(!failedSection.includes("Passed top-level linked note"), "passed linked evidence does not leak into the failed run");
+    // ...but the prose-only events stay in objective history.
+    const failedHistory = historySection(r.text);
+    assert.ok(failedHistory.includes("Prose-only note naming run-check-failed"), "prose-only note remains in objective history");
+    assert.ok(failedHistory.includes("Unlinked objective note"), "unlinked note remains in objective history");
     assert.ok(r.text.includes("fixture-source-failed"), "cited source recorded ID renders");
     assert.ok(r.text.includes("1.2.0"), "recorded skill version for the failed attempt renders");
     // Execution details follow the failed attempt: account + duration.
@@ -4060,6 +4105,13 @@ test("live board: tack.run.v1 switch failed to passed attempt by deep link; evid
     assert.ok(passedSection.includes("Passed attempt source note"), "passed run evidence note renders");
     assert.ok(passedSection.includes("Passed run jig reading"), "passed result evidence line renders");
     assert.ok(!passedSection.includes("Failed attempt source note"), "failed evidence does not leak into the passed run");
+    // The passed result's bare ledger ("O1") is this objective's
+    // own under the service's comparison rule — its summary and
+    // check render above, never as another objective's result.
+    assert.ok(!r.text.includes("belongs to another objective"), "bare-ledger result is not refused as another objective's");
+    assert.ok(!passedSection.includes("Prose-only note naming"), "prose-only mentions are not passed-run evidence");
+    assert.ok(!passedSection.includes("2026-01-15T09:50:00Z"), "prose-only attempt mention stays out of the passed timeline");
+    assert.ok(passedSection.includes("Passed top-level linked note"), "top-level attempt_id linkage counts as recorded linkage");
     assert.ok(r.text.includes("https://example.invalid/fixture-passed"), "passed cited source link renders");
     assert.ok(r.text.includes("1.3.0"), "recorded skill version for the passed attempt renders");
     assert.ok(r.text.includes("claude:session-passed-2"), "passed attempt account/session renders");

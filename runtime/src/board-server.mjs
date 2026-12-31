@@ -47,6 +47,11 @@ import {
 // with, so the board never invents a cadence of its own.
 import { parseSchedule, latestDue, isValidTimeZone } from './routines.mjs';
 import { ptDateOfTimestamp } from './clock.mjs';
+// The service's settlement ledger comparison (session-label.mjs):
+// a stored result ledger may name its objective qualified
+// (`<leader>/<id>`) or bare (`<id>`); either names the same
+// objective. Anything else is another objective's result.
+import { ledgerMatchesObjective } from './session-label.mjs';
 
 import { RUNTIME_VERSION } from './version.mjs';
 
@@ -2207,19 +2212,20 @@ function gradeForAttempt(objective, grades, attempt) {
 }
 
 // Evidence recorded for one attempt: events whose own recorded
-// run/attempt IDs name it. Unlinked objective evidence is shown
-// separately as objective history — never assigned to a run.
+// linkage fields (attempt_id / run, at top level or in extra —
+// the same fields gradeForAttempt reads) name it, compared
+// exactly. Prose mentions in the body never link an event to a
+// run: a body naming another run (or a longer id sharing this
+// run's id as a prefix) stays in objective history instead.
+// Unlinked objective evidence is shown separately as objective
+// history — never assigned to a run.
 function evidenceLinkedToAttempt(ev, attempt) {
   if (!ev || !attempt) return false;
   const extra = ev.extra && typeof ev.extra === 'object' && !Array.isArray(ev.extra) ? ev.extra : {};
-  if (attempt.id && scalarText(extra.attempt_id || extra.attempt) === String(attempt.id)) return true;
-  if (attempt.run) {
-    if (scalarText(extra.run) === String(attempt.run)) return true;
-    if (scalarText(ev.run) === String(attempt.run)) return true;
-    const body = typeof ev.body === 'string' ? ev.body : '';
-    if (body.includes(String(attempt.run))) return true;
-  }
-  if (attempt.id && typeof ev.body === 'string' && ev.body.includes(String(attempt.id))) return true;
+  const linkedAttempt = scalarText(ev.attempt_id || extra.attempt_id || extra.attempt);
+  if (attempt.id && linkedAttempt === String(attempt.id)) return true;
+  const linkedRun = scalarText(ev.run || extra.run);
+  if (attempt.run && linkedRun === String(attempt.run)) return true;
   return false;
 }
 
@@ -3472,7 +3478,7 @@ export function createBoardServer({
           const rec = resResp.data;
           const recResult = rec.result && typeof rec.result === 'object' ? rec.result : null;
           const wrongScope = (rec.leader && String(rec.leader) !== String(targetLeader))
-            || (recResult?.ledger && String(recResult.ledger) !== realId)
+            || (recResult?.ledger && !ledgerMatchesObjective(String(recResult.ledger), realId))
             || (recResult?.run && String(recResult.run) !== String(selected.run));
           if (wrongScope || !recResult) {
             resultState = 'unavailable';
