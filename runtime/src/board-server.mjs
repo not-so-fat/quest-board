@@ -2183,6 +2183,21 @@ export function renderGoalPage(ctx = {}) {
   }
 
   const revisions = ctx.revision !== undefined && ctx.revision !== null ? String(ctx.revision) : '';
+  // NOT-1875: /goal is not itself a top-level nav destination, so no
+  // Tack nav item carries aria-current="page" on any goal mode
+  // (goal, chooser, unavailable, not-found) — in particular Journal
+  // must never read as the current page to assistive technology.
+  // Pages that are nav destinations (Board, Routines, …) mark their
+  // own item in their own templates.
+  const goalNav = [
+    [backHref, 'Board'],
+    [leadersHref, 'Leaders'],
+    [reviewHref, 'Review'],
+    [routinesHref, 'Routines'],
+    [toolsHref, 'Tools'],
+    [knowledgeHref, 'Knowledge'],
+    [journalHref, 'Journal'],
+  ].map(([href, label]) => `<a class="tack-scope-link" href="${esc(href)}">${label}</a>`).join('\n');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="tack-contract" content="${TACK_CONTRACT}">
 <meta name="tack-goal" content="${TACK_GOAL_CONTRACT}">
@@ -2197,13 +2212,7 @@ export function renderGoalPage(ctx = {}) {
 </header>
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
-<a class="tack-scope-link" href="${esc(backHref)}">Board</a>
-<a class="tack-scope-link" href="${esc(leadersHref)}">Leaders</a>
-<a class="tack-scope-link" href="${esc(reviewHref)}">Review</a>
-<a class="tack-scope-link" href="${esc(routinesHref)}">Routines</a>
-<a class="tack-scope-link" href="${esc(toolsHref)}">Tools</a>
-<a class="tack-scope-link" href="${esc(knowledgeHref)}">Knowledge</a>
-<a class="tack-scope-link" href="${esc(journalHref)}">Journal</a>
+${goalNav}
 </nav>
 <main class="tack-main" data-route="goal">
 ${preHeading}<h1>${esc(heading)}</h1>

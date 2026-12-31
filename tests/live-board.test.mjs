@@ -2572,6 +2572,21 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     assert.ok(m, `quest section ${questId} present`);
     return m[0];
   };
+  // NOT-1875: the goal page is not a top-level nav destination, so
+  // no Tack nav item may carry aria-current="page" on any /goal mode
+  // (goal, chooser, unavailable, not-found) — in particular Journal
+  // must never read as the current page to assistive technology.
+  const tackNav = (html) => {
+    const m = html.match(/<nav class="tack-nav"[\s\S]*?<\/nav>/);
+    assert.ok(m, "Tack nav present");
+    return m[0];
+  };
+  const assertNoCurrentNavItem = (html, label) => {
+    const nav = tackNav(html);
+    assert.equal(countOf(nav, 'aria-current="page"'), 0, `${label} marks no nav item as current`);
+    assert.ok(!nav.includes('aria-current="page">Journal'), `${label} does not mark Journal as the current nav item`);
+    assert.ok(!html.includes('aria-current="page">Journal'), `${label} does not mark Journal as current anywhere`);
+  };
   const postCreate = async (body, headers = {}) => {
     const res = await fetch(`${base}/actions/create`, {
       method: "POST",
@@ -2604,7 +2619,7 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     assert.ok(r.text.includes("Mara board goal"), "goal title renders");
     assert.ok(r.text.includes('data-leader-chip="mara"'), "goal page carries the leader chip without leaking jin rows");
     assert.ok(!r.text.includes("Jin planned objective"), "scoped goal read never leaks another leader's objectives");
-    assert.ok(!r.text.includes('aria-current="page">Journal'), "goal page does not mark Journal as the current nav item");
+    assertNoCurrentNavItem(r.text, "goal page");
     assert.ok(r.text.includes('href="/tools?leader='), "goal page nav carries the Tools link (merged tool connections surface)");
     // Summary cards: Owner / Measure / Why / Limits / Progress.
     for (const label of ["Owner", "Measure", "Why", "Limits", "Progress"]) {
@@ -2642,6 +2657,7 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     selection.searchParams.set("goal", `${LEADER}::${LEADER}/G999`);
     const stale = await getPage(selection.href);
     assert.ok(stale.text.includes('data-not-found="true"'), "a stale explicit goal must not open Q2's parent");
+    assertNoCurrentNavItem(stale.text, "goal not-found page");
     assert.ok(!stale.text.includes("data-focus-quest="), "no quest is focused for a missing goal");
     selection.searchParams.delete("goal");
     const questOnly = await getPage(selection.href);
@@ -2673,6 +2689,19 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     // Board quest rows open the goal page at that quest.
     const board = await getPage(`${base}/tack?leader=all`);
     assert.equal(board.status, 200);
+    // NOT-1875: pages that legitimately are the current nav item
+    // still mark exactly their own item — Board on the Board page,
+    // never Journal.
+    const boardNav = tackNav(board.text);
+    assert.equal(countOf(boardNav, 'aria-current="page"'), 1, "Board page marks exactly one nav item as current");
+    assert.ok(/aria-current="page">Board</.test(boardNav), "Board page marks Board as the current nav item");
+    assert.ok(!boardNav.includes('aria-current="page">Journal'), "Board page does not mark Journal as current");
+    // The Journal itself is the standalone journal shell (no Tack
+    // nav to mark); it must not carry a false page-current Journal
+    // marking either.
+    const journal = await getPage(`${base}/journal?leader=${LEADER}`);
+    assert.equal(journal.status, 200, "standalone Journal page renders");
+    assert.ok(!journal.text.includes('aria-current="page">Journal'), "Journal page does not mark Journal with aria-current=\"page\"");
     const maraCard = board.text.match(/<section class="tack-card tack-goal-card" data-leader="mara" data-goal="mara\/G1"[\s\S]*?<\/section>/);
     assert.ok(maraCard, "mara goal card present on Board");
     assert.ok(/href="\/goal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ2/.test(maraCard[0]), "Board second-quest row opens the goal page focused on Q2");
@@ -2740,6 +2769,7 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     r = await getPage(`${base}/goal?goal=${encodeURIComponent("nobody::nobody/G1")}`);
     assert.equal(r.status, 200, "unavailable goal page still renders explicitly");
     assert.ok(r.text.includes("Unavailable"), "unconfigured leader's goal is explicitly unavailable");
+    assertNoCurrentNavItem(r.text, "goal unavailable page");
     assert.ok(!r.text.includes("tack-new-objective-form"), "no New objective form without write scope");
     assert.ok(!r.text.includes("Mara board goal") && !r.text.includes("Second quest new objective"), "unavailable goal shows no other scope's data");
     const refused = await postCreate({
@@ -2764,6 +2794,7 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     r = await getPage(`${base}/goal?leader=all`);
     assert.equal(r.status, 200);
     assert.ok(r.text.includes("Mara board goal") && r.text.includes("Jin board goal"), "chooser lists every in-scope goal");
+    assertNoCurrentNavItem(r.text, "goal chooser page");
     assert.ok(/href="\/goal\?[^"]*goal=jin%3A%3Ajin%2FG1/.test(r.text), "chooser links open each leader's goal scoped");
     console.log("goal-first chooser observed: all leaders' goals listed with scoped links");
 
