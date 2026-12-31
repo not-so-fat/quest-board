@@ -45,7 +45,8 @@
       "idempotency_required",
       "store_unavailable",
       "scheduler_conflict",
-      "not_latest_attempt"
+      "not_latest_attempt",
+      "done_check_unmet"
     ],
     "x-scopes": [
       "read:<leader>",
@@ -121,7 +122,8 @@
               "idempotency_required",
               "store_unavailable",
               "scheduler_conflict",
-              "not_latest_attempt"
+              "not_latest_attempt",
+              "done_check_unmet"
             ]
           },
           "message": {

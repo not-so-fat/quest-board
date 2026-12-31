@@ -192,6 +192,7 @@ test('5 OpenAPI walk regression: scopes, error codes, success and 401/403 per op
     'done_when_missing', 'not_implemented',
     'unauthorized', 'forbidden', 'not_found', 'validation_failed',
     'version_conflict', 'idempotency_required', 'store_unavailable', 'scheduler_conflict',
+    'done_check_unmet',
   ];
   for (const code of requiredCodes) {
     assert.ok(doc.info['x-error-codes'].includes(code), `x-error-codes ${code}`);
