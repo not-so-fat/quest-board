@@ -24,6 +24,11 @@
 // account and evidence, an unknown run is explicit, a foreign
 // selection is refused, and the passed run recovers
 // (proveObjectiveCounterpart).
+// On a /knowledge capture path (NOT-1789) it proves the knowledge
+// slice: each seeded run's pack shows only its recorded citation,
+// an unknown run is explicit, a local-file ingest succeeds once
+// beside a definitive failed ingest, a foreign scope is refused,
+// and the pack recovers (proveKnowledgeCounterpart).
 //
 // Capture is gated on the NEW document committing for the target
 // URL (new main-frame loaderId, then load, then a location.href +
@@ -288,12 +293,42 @@ async function seedViaOwnerApi(serviceUrl) {
         detail: 'The fixture arm reached the jig mark.',
         evidence: ['Fixture jig record from the screenshot run'],
         ledger: checked.id,
+        // NOT-1789 (tack.knowledge.v1): the passed run's recorded
+        // citation, read back on the Knowledge pack for this run.
+        sources: ['fixture-timings.csv'],
         verified: [{
           claim: 'the fixture arm reaches the mark',
           failed_first: 'fixture reading stayed red',
           passes_now: 'fixture reading turned green',
         }],
         unverified: [],
+      });
+      // NOT-1789: a second, failed attempt on the same objective
+      // citing a different source, so the Knowledge capture can
+      // switch runs and only the citing run shows its reference.
+      const checkedNow = await api(serviceUrl, 'GET',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}`, secret);
+      const claimFailed = await api(serviceUrl, 'POST',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}/claim`, secret, {
+          run: 'run-check-failed', session: 'claude:screenshot-session-2',
+          session_override: 'claude:screenshot-session-2',
+        }, { ifMatch: checkedNow.version ?? 1 });
+      const failedAttempt = claimFailed.attempt;
+      await api(serviceUrl, 'POST',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}/attempts/${encodeURIComponent(failedAttempt.id)}/accept`,
+        secret, { run: 'run-check-failed' }, { ifMatch: failedAttempt.version ?? 1 });
+      await api(serviceUrl, 'POST',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}/attempts/${encodeURIComponent(failedAttempt.id)}/fail`,
+        secret, { run: 'run-check-failed' }, { ifMatch: 2 });
+      await api(serviceUrl, 'POST', '/v1/runs/run-check-failed/result', ADMIN_SECRET, {
+        schema: 'agent-result/1', run: 'run-check-failed', status: 'failed',
+        summary: 'Fixture run missed the mark',
+        detail: 'The fixture arm missed the jig mark.',
+        evidence: ['Failed fixture reading from the screenshot run'],
+        ledger: checked.id,
+        sources: ['fixture-failed-note.txt'],
+        verified: [],
+        unverified: [{ claim: 'the fixture arm reaches the mark', because: 'fixture reading stayed red' }],
       });
       const askObj = await objective({
         title: 'Ask fixture objective', goal_id: goal.id, quest: quest1.id,
@@ -553,6 +588,130 @@ export async function proveObjectiveCounterpart({ base, objectivePath, fetchFn =
     throw new Error(`objective counterpart passed-run readback did not recover: status=${recovered.status}`);
   }
   return { leader, objectiveId, run };
+}
+
+// tack.knowledge.v1 real-counterpart proof (NOT-1789): when the
+// capture path is a knowledge page, exercise THAT path against
+// the real serve counterpart seeded above — the passed run's
+// pack shows only its recorded citation, switching to the failed
+// run shows only that run's, an unknown run is an explicit
+// notice, a local-file ingest succeeds once (a failed ingest is
+// a definitive refusal and a duplicate replays, neither changing
+// the listed sources), a leader with no grant is refused without
+// leaking, and the pack recovers. Any mismatch throws, so CI can
+// never pass on a fabricated citation. Runs after the captures.
+// Exported for tests/board-screenshots.test.mjs.
+export async function proveKnowledgeCounterpart({
+  base, knowledgePath, objectiveId = 'mara/O2', fetchFn = fetch,
+}) {
+  const root = String(base).replace(/\/+$/, '');
+  const parsed = new URL(knowledgePath, `${root}/`);
+  const run = parsed.searchParams.get('run') || '';
+  const leaderParam = parsed.searchParams.get('leader') || '';
+  const leader = leaderParam && leaderParam !== 'all' ? leaderParam : MARA;
+  if (!run) {
+    throw new Error(`knowledge counterpart proof needs a run selection in ${knowledgePath}`);
+  }
+  const seededCited = 'fixture-timings.csv';
+  const otherCited = 'fixture-failed-note.txt';
+  const uploadedName = 'fixture-knowledge-upload.csv';
+  const getKnowledge = async (path) => {
+    const res = await fetchFn(`${root}${path.startsWith('/') ? path : `/${path}`}`);
+    return { status: res.status, headers: res.headers, text: await res.text() };
+  };
+  const packOf = (text) => sectionContainingMarker(text, 'data-route-slot="knowledge-pack"');
+  const passedPackPresent = (text) => {
+    const pack = packOf(text);
+    return pack != null
+      && pack.includes(`data-run="${leader}::${run}"`)
+      && pack.includes(seededCited)
+      && !pack.includes(otherCited);
+  };
+  const postIngest = async (body, key) => {
+    const res = await fetchFn(`${root}/knowledge/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsedBody = null;
+    try { parsedBody = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsedBody, text };
+  };
+
+  // Direct open of the seeded passed run's pack on the deep link:
+  // the pack section itself must carry this run's marker and its
+  // recorded citation, and must not carry the other run's.
+  const opened = await getKnowledge(parsed.pathname + parsed.search);
+  console.log(`real-counterpart knowledge open: GET ${knowledgePath} status=${opened.status} x-tack-knowledge=${opened.headers.get('x-tack-knowledge')} pack=${passedPackPresent(opened.text)}`);
+  if (opened.status !== 200 || opened.headers.get('x-tack-knowledge') !== 'tack.knowledge.v1'
+    || !passedPackPresent(opened.text)) {
+    throw new Error(`knowledge counterpart passed-run open failed: status=${opened.status} pack=${passedPackPresent(opened.text)}`);
+  }
+
+  // Switch runs: the failed run's pack shows only its citation.
+  const switched = await getKnowledge(`/knowledge?leader=${encodeURIComponent(leader)}&run=run-check-failed`);
+  const switchedPack = packOf(switched.text);
+  console.log(`real-counterpart knowledge switch: GET run=run-check-failed status=${switched.status} pack=${switchedPack != null && switchedPack.includes(otherCited) && !switchedPack.includes(seededCited)}`);
+  if (switched.status !== 200 || switchedPack == null
+    || !switchedPack.includes(otherCited) || switchedPack.includes(seededCited)) {
+    throw new Error('knowledge counterpart run switch failed: packs do not isolate per-run citations');
+  }
+
+  // Unknown run: explicit notice, never a fabricated selection.
+  const unknown = await getKnowledge(`/knowledge?leader=${encodeURIComponent(leader)}&run=run-counterpart-unknown`);
+  console.log(`real-counterpart knowledge unknown-run: status=${unknown.status} notice=${unknown.text.includes('was not found in this scope')}`);
+  if (unknown.status !== 200 || !unknown.text.includes('was not found in this scope')) {
+    throw new Error('knowledge counterpart unknown-run case failed: no explicit notice');
+  }
+
+  // Failed ingest: an empty file name is a definitive refusal.
+  const failedIngest = await postIngest(
+    { leader, objective_id: objectiveId, filename: '', size: 0 },
+    'knowledge-counterpart-empty-1',
+  );
+  console.log(`real-counterpart knowledge failed ingest: status=${failedIngest.status} definitive=${failedIngest.body?.definitive}`);
+  if (failedIngest.status !== 422 || failedIngest.body?.definitive !== true) {
+    throw new Error(`knowledge counterpart failed-ingest case failed: status=${failedIngest.status} body=${failedIngest.text.slice(0, 300)}`);
+  }
+
+  // Ingest succeeds once; a duplicate submission replays and the
+  // source is still listed exactly once (counts cannot inflate).
+  const ingestBody = { leader, objective_id: objectiveId, filename: uploadedName, size: 2048 };
+  const ingested = await postIngest(ingestBody, 'knowledge-counterpart-upload-1');
+  console.log(`real-counterpart knowledge ingest: status=${ingested.status} ok=${ingested.body?.ok} source=${ingested.body?.source?.name}`);
+  if (ingested.status !== 200 || ingested.body?.ok !== true || ingested.body?.source?.name !== uploadedName) {
+    throw new Error(`knowledge counterpart ingest failed: status=${ingested.status} body=${ingested.text.slice(0, 300)}`);
+  }
+  const duplicate = await postIngest(ingestBody, 'knowledge-counterpart-upload-1');
+  if (duplicate.status !== 200 || duplicate.body?.ok !== true) {
+    throw new Error(`knowledge counterpart duplicate ingest failed: status=${duplicate.status} body=${duplicate.text.slice(0, 300)}`);
+  }
+  const afterIngest = await getKnowledge(parsed.pathname + parsed.search);
+  const listed = (afterIngest.text.match(new RegExp(`data-source-name="${uploadedName}"`, 'g')) || []).length;
+  console.log(`real-counterpart knowledge ingest readback: listed=${listed}`);
+  if (afterIngest.status !== 200 || listed !== 1 || !passedPackPresent(afterIngest.text)) {
+    throw new Error(`knowledge counterpart ingest readback failed: listed=${listed} pack=${passedPackPresent(afterIngest.text)}`);
+  }
+
+  // Refusal without scope: an unconfigured leader is explicitly
+  // unavailable and leaks no other scope's citations or uploads.
+  const unavailable = await getKnowledge('/knowledge?leader=nobody&run=run-check-passed');
+  const leaked = unavailable.text.includes(seededCited)
+    || unavailable.text.includes(otherCited)
+    || unavailable.text.includes(uploadedName);
+  console.log(`real-counterpart knowledge refused: unavailable page=${unavailable.text.includes('Unavailable')} leaked=${leaked}`);
+  if (!unavailable.text.includes('Unavailable') || leaked) {
+    throw new Error('knowledge counterpart refusal case failed: foreign scope not explicitly unavailable');
+  }
+
+  // Recovery: the deep link still shows the passed run's pack.
+  const recovered = await getKnowledge(parsed.pathname + parsed.search);
+  console.log(`real-counterpart knowledge recovery: GET ${knowledgePath} status=${recovered.status}`);
+  if (recovered.status !== 200 || !passedPackPresent(recovered.text)) {
+    throw new Error('knowledge counterpart passed-run readback did not recover');
+  }
+  return { leader, run, objectiveId, uploaded: uploadedName };
 }
 
 // Minimal CDP client over the Node 22 global WebSocket (flatten
@@ -957,12 +1116,26 @@ async function main() {
         objectivePath: realPath,
       });
     }
+    // tack.knowledge.v1 counterpart proof, only on a knowledge
+    // capture path: per-run packs, unknown-run notice, ingest +
+    // failed-ingest retry, refusal without scope, and recovery —
+    // all on /knowledge against the real serve service (see
+    // proveKnowledgeCounterpart).
+    let knowledgeCounterpart = null;
+    if (new URL(pageUrl).pathname === '/knowledge') {
+      knowledgeCounterpart = await proveKnowledgeCounterpart({
+        base: `http://127.0.0.1:${boardPort}`,
+        knowledgePath: realPath,
+        objectiveId: seeded[MARA].checked?.objectiveId ?? 'mara/O2',
+      });
+    }
     console.log(JSON.stringify({
       pass: true, service: 'quest-service serve (real counterpart)',
       url: pageUrl, mockUrl: MOCK_URL, path: realPath, mockRoute,
       screenshots: written,
       goalCounterpart,
       objectiveCounterpart,
+      knowledgeCounterpart,
     }, null, 2));
   } finally {
     try { ws?.close(); } catch { /* gone */ }

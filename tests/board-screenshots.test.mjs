@@ -739,3 +739,104 @@ test('objective counterpart proof rejects passed values split across sections ou
   );
 });
 
+
+// NOT-1789: on a /knowledge capture the script must prove the
+// knowledge slice itself against its counterpart — each seeded
+// run's pack shows only its own recorded citation, an unknown
+// run is explicit, a local-file ingest succeeds once beside a
+// definitive failed ingest and a replayed duplicate, a foreign
+// scope is refused without leaking, and the passed pack recovers.
+// Driven here against a scripted local board (real HTTP), so a
+// proof that accepted fabricated citations would fail.
+test('knowledge counterpart proof isolates per-run citations, ingests once, refuses foreign scope and recovers', { timeout: 10000 }, async () => {
+  assert.equal(typeof boardShots.proveKnowledgeCounterpart, 'function', 'proveKnowledgeCounterpart exported by board-screenshots.mjs');
+  const seen = { gets: [], ingests: 0 };
+  const passedPack = '<section class="tack-card tack-knowledge-pack" data-route-slot="knowledge-pack" data-run="mara::run-check-passed"><h2>What a run cited</h2><code>fixture-timings.csv</code></section>';
+  const failedPack = '<section class="tack-card tack-knowledge-pack" data-route-slot="knowledge-pack" data-run="mara::run-check-failed"><h2>What a run cited</h2><code>fixture-failed-note.txt</code></section>';
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'POST' && url.pathname === '/knowledge/ingest') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        seen.ingests += 1;
+        let parsed = null;
+        try { parsed = JSON.parse(body); } catch { /* keep null */ }
+        if (!parsed || !parsed.filename) {
+          res.writeHead(422, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, definitive: true, error: 'choose a local file with a plain file name', code: 'validation_failed', field: 'filename' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, source: { name: parsed.filename, size: parsed.size, leader: 'mara', objective_id: 'mara/O2' } }));
+      });
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/knowledge') {
+      seen.gets.push(`${url.searchParams.get('leader') || ''}|${url.searchParams.get('run') || ''}`);
+      res.writeHead(200, { 'x-tack-knowledge': 'tack.knowledge.v1', 'content-type': 'text/html' });
+      if (url.searchParams.get('leader') === 'nobody') {
+        res.end('<p>Unavailable — this leader\'s sources could not be read</p>');
+        return;
+      }
+      if (url.searchParams.get('run') === 'run-counterpart-unknown') {
+        res.end(`<p>Run run-counterpart-unknown was not found in this scope — showing the latest run.</p>${passedPack}`);
+        return;
+      }
+      if (url.searchParams.get('run') === 'run-check-failed') {
+        res.end(failedPack);
+        return;
+      }
+      const uploaded = seen.ingests > 1
+        ? '<article data-source-name="fixture-knowledge-upload.csv"></article>' : '';
+      res.end(`${uploaded}${passedPack}`);
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const summary = await boardShots.proveKnowledgeCounterpart({
+      base,
+      knowledgePath: '/knowledge?leader=mara&run=run-check-passed',
+      objectiveId: 'mara/O2',
+    });
+    assert.equal(summary.leader, 'mara');
+    assert.equal(summary.run, 'run-check-passed');
+    assert.equal(summary.uploaded, 'fixture-knowledge-upload.csv');
+    assert.ok(seen.gets.includes('mara|run-check-failed'), 'run switch case exercised');
+    assert.ok(seen.gets.includes('mara|run-counterpart-unknown'), 'unknown run case exercised');
+    assert.ok(seen.gets.some((g) => g.startsWith('nobody|')), 'foreign scope case exercised');
+    assert.equal(seen.gets.filter((g) => g === 'mara|run-check-passed').length, 3, 'deep link opened, ingest readback, then recovered');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('knowledge counterpart proof rejects a pack carrying the other run citation', { timeout: 10000 }, async () => {
+  assert.equal(typeof boardShots.proveKnowledgeCounterpart, 'function', 'proveKnowledgeCounterpart exported by board-screenshots.mjs');
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/knowledge') {
+      res.writeHead(200, { 'x-tack-knowledge': 'tack.knowledge.v1', 'content-type': 'text/html' });
+      res.end('<section data-route-slot="knowledge-pack" data-run="mara::run-check-passed"><code>fixture-timings.csv</code><code>fixture-failed-note.txt</code></section>');
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    await assert.rejects(
+      boardShots.proveKnowledgeCounterpart({
+        base,
+        knowledgePath: '/knowledge?leader=mara&run=run-check-passed',
+        objectiveId: 'mara/O2',
+      }),
+      /knowledge counterpart passed-run open failed/,
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
