@@ -1923,6 +1923,9 @@ export function renderGoalPage(ctx = {}) {
       return `<section class="tack-scope-section" data-leader="${esc(entry.leader)}" data-available="true"><h2>${esc(entry.leader)}</h2>${goals || '<p class="tack-empty">No goals yet for this leader.</p>'}</section>`;
     }).join('');
     body = sections || '<p class="tack-empty">No goals yet.</p>';
+    if (ctx.ambiguousQuest) {
+      body = `<p class="tack-notice" role="status">Quest ${esc(ctx.ambiguousQuest)} matches multiple goals. Choose a goal below.</p>` + body;
+    }
   } else {
     // mode 'goal'
     const snapshot = ctx.snapshot;
@@ -2559,11 +2562,19 @@ export function createBoardServer({
       if (goalSel.id) p.set('goal', goalSel.leader ? scopedKey(goalSel.leader, goalSel.id) : goalSel.id);
       return `/goal?${p.toString()}`;
     })();
-    if (!goalSel.id && !questSel.id) {
+    // Quest numbers restart within each goal. Infer a parent only
+    // when the requested quest identifies one linked goal in this scope.
+    const candidates = !goalSel.id && questSel.id
+      ? (snapshot.goals || []).filter((g) => g && !g.unlinked && g.id
+        && (g.quests || []).some((q) => q && (String(q.id) === questSel.id
+          || String(q.id).endsWith(`/${questSel.id}`))))
+      : [];
+    const rawGoal = goalSel.id ? findGoalEntry(snapshot, goalSel.id) : candidates[0];
+    if ((!goalSel.id && !questSel.id) || candidates.length > 1) {
       // Single-leader chooser for this snapshot only.
       const m = journalModel(snapshot);
       const goals = [];
-      for (const rawGoal of snapshot.goals || []) {
+      for (const rawGoal of (questSel.id ? candidates : snapshot.goals || [])) {
         if (!rawGoal || rawGoal.unlinked || !rawGoal.id) continue;
         const gid = String(rawGoal.id);
         const hrefFor = (q) => {
@@ -2586,20 +2597,10 @@ export function createBoardServer({
       }
       return renderGoalPage({
         mode: 'chooser', leader, scope, grants,
+        ambiguousQuest: questSel.id,
         chooserLeaders: [{ leader, available: true, error: null, goals }],
         retryHref, backHref,
       });
-    }
-    let rawGoal = goalSel.id ? findGoalEntry(snapshot, goalSel.id) : null;
-    if (!goalSel.id && questSel.id) {
-      // Quest-only deep link: the quest's own goal is the goal page.
-      const qid = questSel.id;
-      for (const g of snapshot.goals || []) {
-        if (!g || g.unlinked) continue;
-        const hit = (g.quests || []).some((q) => q && (String(q.id) === qid
-          || String(q.id).endsWith(`/${qid}`)));
-        if (hit) { rawGoal = g; break; }
-      }
     }
     if (!rawGoal) {
       return renderGoalPage({

@@ -2842,6 +2842,19 @@ test("live board: tack.goal.v1 goal rows are complete for a done goal and a ques
   };
   try {
     await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const link = `${base}/goal?leader=${LEADER}&quest=`;
+    const unique = await getPage(link + "Q2");
+    assert.ok(unique.text.includes('data-focus-quest="mara::mara/G1/Q2"'));
+    const ambiguous = await getPage(link + "Q1");
+    assert.ok(!ambiguous.text.includes("data-focus-quest="), "shared Q1 must not focus the first goal");
+    assert.ok(ambiguous.text.includes("Q1 matches multiple goals"));
+    assert.ok(!ambiguous.text.includes('action="/actions/create"'));
+    for (const goal of ["G1", "G9"]) {
+      const key = `${LEADER}::${LEADER}/${goal}/Q1`;
+      assert.ok(ambiguous.text.includes(`quest=${encodeURIComponent(key)}`));
+      const full = await getPage(link + encodeURIComponent(key));
+      assert.ok(full.text.includes(`data-focus-quest="${key}"`));
+    }
     // A completed goal opened directly: progress and rows agree —
     // every completed objective shows, check-by included.
     let r = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G9`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G9/Q1`)}`);
