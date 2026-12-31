@@ -1599,8 +1599,12 @@ function goalNewObjectiveHtml({ leader, goalId, questId }) {
 // Board. ctx.mode is 'goal' (one scoped snapshot read), 'chooser'
 // (no goal requested: every in-scope goal/quest listed), or
 // 'unavailable' (explicit failure with retry, no other scope's
-// data, no write form). Only what the journal model plus the raw
-// snapshot's check/run fields carry reaches the page.
+// data, no write form). Goal rows come from the complete
+// goal-detail model over the full scoped snapshot — every quest
+// (done goals included) and every non-canceled objective — plus
+// the raw snapshot's check/run fields, so rows always agree with
+// the progress counts. The journal model would skip a done goal's
+// quests and cap completed objectives per quest.
 export function renderGoalPage(ctx = {}) {
   const mode = ctx.mode || 'unavailable';
   const leader = String(ctx.leader || '');
@@ -1666,7 +1670,7 @@ export function renderGoalPage(ctx = {}) {
     const snapshot = ctx.snapshot;
     const rawGoal = ctx.rawGoal;
     const goalId = String(rawGoal.id);
-    const model = ctx.model || journalModel(snapshot);
+    const model = ctx.model || journalModel(snapshot, { complete: true });
     const progress = ctx.progress || annotateBoardModel(model, snapshot);
     const rawById = new Map();
     for (const o of rawGoal.objectives || []) {
@@ -1733,13 +1737,14 @@ export function renderGoalPage(ctx = {}) {
       const doneWhen = rawQuest.done_when || mq.doneWhen || mq.summary || '';
       const hold = rawQuest.hold || (rawQuest.extra && rawQuest.extra.hold) || '';
       const shortId = qid.split('/').pop();
+      const questTitle = mq.title || String(rawQuest.title || qid);
       return `<section class="tack-card tack-goal-quest${focused ? ' tack-goal-quest-focus tack-selected' : ''}" id="q-${esc(qid)}" data-leader="${esc(leader)}" data-quest="${esc(qid)}" data-quest-key="${esc(scopedKey(leader, qid))}"${focused ? ` data-focus-quest="${esc(scopedKey(leader, qid))}" aria-current="true"` : ''}>`
-        + `<header class="tack-goal-quest-head"><div class="tack-goal-quest-titlewrap"><span class="tack-quest-qid">${esc(shortId)}</span><h2>${esc(mq.title)}</h2>`
+        + `<header class="tack-goal-quest-head"><div class="tack-goal-quest-titlewrap"><span class="tack-quest-qid">${esc(shortId)}</span><h2>${esc(questTitle)}</h2>`
         + `<p class="tack-quest-donewhen-line"><strong>Done when</strong> ${esc(doneWhen || 'No done-when recorded')}</p></div>`
         + `<div class="tack-goal-quest-meta"><span class="tack-badge" data-state="${esc(state)}">${BOARD_STATE_LABELS[state] || 'Open'}</span>${byLine ? `<small>${esc(byLine)}</small>` : ''}</div></header>`
         + (hold ? `<p class="tack-goal-quest-note">${esc(hold)}</p>` : '')
         + `<p class="tack-goal-quest-progress">${pipsHtml(tasks, p)}</p>`
-        + goalObjectiveTableHtml(`${mq.title} objectives`, leader, tasks, rawById)
+        + goalObjectiveTableHtml(`${questTitle} objectives`, leader, tasks, rawById)
         + (ctx.writable ? goalNewObjectiveHtml({ leader, goalId, questId: qid }) : '')
         + '</section>';
     }).join('');

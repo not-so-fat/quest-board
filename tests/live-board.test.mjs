@@ -2715,3 +2715,114 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+// NOT-1784 repair: goal detail rows come from the full scoped
+// snapshot, not the journal model. The journal model skips every
+// quest of a done goal and shows at most five done objectives per
+// quest, so a completed goal could read "No objectives yet" beside
+// a nonzero progress count, and an active quest with more than five
+// completed objectives lost checks. The goal page must show every
+// non-canceled objective of the snapshot goal instead.
+test("live board: tack.goal.v1 goal rows are complete for a done goal and a quest with more than five done objectives", { timeout: 90000 }, async () => {
+  const doneObjectives = Array.from({ length: 7 }, (_, i) => boardFirstObjective(LEADER, 20 + i, {
+    title: `Completed goal check ${i + 1}`, status: "done",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: `${LEADER}/G9`, quest: `${LEADER}/G9/Q1`,
+    check_by: "2026-03-01", done_check: `record ${i + 1}`,
+  }));
+  const manyDone = Array.from({ length: 6 }, (_, i) => boardFirstObjective(LEADER, 40 + i, {
+    title: `Active goal completed check ${i + 1}`, status: "done",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`,
+    check_by: "2026-03-02", done_check: `record ${i + 1}`,
+  }));
+  const activeOpen = boardFirstObjective(LEADER, 50, {
+    title: "Active goal open check", status: "active",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`,
+    check_by: "2026-03-03",
+  });
+  const doneQuest = {
+    ...boardFirstQuest(LEADER, 1, "Completed goal quest"),
+    id: `${LEADER}/G9/Q1`, goal_id: `${LEADER}/G9`,
+    state: "done", status: "done", group: "done",
+  };
+  const state = {
+    tokens: [TOKEN],
+    boards: {
+      [LEADER]: {
+        schema: "quest-board-snapshot/1",
+        generated_at: "2026-01-15T12:00:00Z",
+        title: "Goal-complete fixture board",
+        leader: LEADER,
+        goals: [
+          {
+            id: `${LEADER}/G9`, title: "Completed fixture goal", state: "done",
+            why: "Completed goal fixture", done_when: "Completed goal fixture done",
+            objectives: doneObjectives, quests: [doneQuest], done: [],
+          },
+          {
+            id: `${LEADER}/G1`, title: "Active fixture goal", state: "active",
+            why: "Active goal fixture", done_when: "Active goal fixture done",
+            objectives: [...manyDone, activeOpen],
+            quests: [
+              boardFirstQuest(LEADER, 1, "Active goal first quest"),
+              boardFirstQuest(LEADER, 2, "Active goal second quest"),
+            ],
+            done: [],
+          },
+        ],
+      },
+    },
+  };
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl, leader: LEADER, questToken: SECRET, tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const questSection = (html, questId) => {
+    const m = html.match(new RegExp(`<section[^>]*data-quest-key="${questId.replace(/\//g, "\\/")}"[^>]*>[\\s\\S]*?<\\/section>`));
+    assert.ok(m, `quest section ${questId} present`);
+    return m[0];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    // A completed goal opened directly: progress and rows agree —
+    // every completed objective shows, check-by included.
+    let r = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G9`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G9/Q1`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header");
+    assert.ok(r.text.includes("7 of 7 objectives done"), "completed goal progress counts all its objectives");
+    const doneSection = questSection(r.text, `${LEADER}::${LEADER}/G9/Q1`);
+    assert.ok(!doneSection.includes("No objectives yet"), "completed goal does not claim no objectives beside a nonzero count");
+    for (let i = 1; i <= 7; i += 1) {
+      assert.ok(doneSection.includes(`Completed goal check ${i}`), `completed objective ${i} row renders on the done goal`);
+    }
+    assert.ok(doneSection.includes("2026-03-01"), "completed objective check-by renders");
+    assert.ok(/<span class="tack-badge" data-state="done">Done<\/span>/.test(doneSection), "completed objective state badge renders Done");
+    console.log("goal-complete done-goal observed: 7 of 7 progress with all seven completed rows and check-by");
+    // An active quest with more than five done objectives keeps
+    // every check, beside its open objective.
+    r = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q2`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("6 of 7 objectives done"), "active goal progress counts every completed objective");
+    const q2 = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    for (let i = 1; i <= 6; i += 1) {
+      assert.ok(q2.includes(`Active goal completed check ${i}`), `completed objective ${i} row renders beyond the journal five`);
+    }
+    assert.ok(q2.includes("Active goal open check"), "open objective renders beside the completed checks");
+    assert.ok(q2.includes("2026-03-02") && q2.includes("2026-03-03"), "check-by dates render for completed and open rows");
+    console.log("goal-complete active observed: six completed checks plus open objective in Q2, 6 of 7 progress");
+    // The public goal contract is recorded in the architecture.
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.goal.v1"), "ARCHITECTURE.md records the tack.goal.v1 contract");
+    assert.ok(arch.includes("/goal"), "ARCHITECTURE.md records the public /goal route");
+    assert.ok(arch.includes("X-Tack-Goal"), "ARCHITECTURE.md records the goal response header");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
