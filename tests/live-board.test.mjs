@@ -4418,6 +4418,34 @@ test("live board: tack.knowledge.v1 upload a file, switch runs with per-run cita
     assert.ok(r.text.includes("1 run"), "citation counts unchanged by upload/replay");
     console.log("knowledge upload observed: retry succeeds once, duplicate replays, source listed once, counts uninflated");
 
+    // --- Concurrent uploads: two writers registering distinct files
+    // against the same objective at the same time must both succeed
+    // and both survive readback. Neither may receive success while
+    // its registration was overwritten by the other's replacement
+    // knowledge_uploads array.
+    const concurrent = await Promise.all([
+      postIngest(
+        { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-concurrent-a.csv", size: 111 },
+        { "Idempotency-Key": "knowledge-fixture-concurrent-a" },
+      ),
+      postIngest(
+        { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-concurrent-b.csv", size: 222 },
+        { "Idempotency-Key": "knowledge-fixture-concurrent-b" },
+      ),
+    ]);
+    for (const c of concurrent) {
+      assert.equal(c.status, 200, c.text);
+      assert.equal(c.body?.ok, true, c.text);
+    }
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    for (const name of ["fixture-concurrent-a.csv", "fixture-concurrent-b.csv"]) {
+      const n = (r.text.match(new RegExp(`data-source-name="${name.replace(/\./g, "\\.")}"`, "g")) || []).length;
+      assert.equal(n, 1, `${name} listed exactly once after concurrent uploads`);
+    }
+    assert.ok(r.text.includes("1 run"), "citation counts unchanged by concurrent uploads");
+    console.log("knowledge concurrent uploads observed: both registrations succeed and survive readback exactly once");
+
     // --- Scope: another leader's knowledge never leaks into this
     // scope, and an unconfigured leader is explicit unavailable.
     r = await getPage(knowledgeUrl(`leader=${JIN}&run=run-check-failed`));

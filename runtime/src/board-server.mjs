@@ -4584,7 +4584,9 @@ export function createBoardServer({
         // Idempotency-Key forwarded and the objective's current
         // version as If-Match, so a duplicate submission replays
         // upstream instead of registering twice and a lost race is
-        // a definitive 412 the owner can retry after a refresh.
+        // re-read and retried against the fresh version (the owner
+        // enforces If-Match inside its transaction, so the loser
+        // can never overwrite the winner's registration).
         // Only the file name and size are ever written — the file
         // content stays on the owner's machine. Failures are
         // structured like the other write routes: a board-side
@@ -4653,6 +4655,21 @@ export function createBoardServer({
           }
           const hit2 = findObjectiveInSnapshot(snapshot2, objectiveSel2.id);
           const wantedId = hit2 ? String(hit2.raw.id) : objectiveSel2.id;
+          const idempotencyKeyBase = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
+          // Registering uploads is a read-modify-write of the
+          // objective's knowledge_uploads array under If-Match, and
+          // the owner now enforces that expectation inside its
+          // transaction — so a lost race is a version_conflict, never
+          // a silent overwrite. On that conflict, re-read the
+          // objective and rebuild the merged array from the fresh
+          // state (a concurrent registration of the same name simply
+          // replays at the top of the next pass) under a fresh
+          // idempotency key for the changed body, bounded so a
+          // persistent conflict still surfaces as the definitive
+          // refusal below. Registrations are therefore effectively
+          // serialized per objective: each success carries every
+          // registration committed before it.
+          for (let attempt = 0; ; attempt += 1) {
           const ctxResp2 = await questScopedJson(
             grant2,
             `/v1/leaders/${quoteRoutineLeader(grant2.leader)}/objectives/${quoteRoutineLeader(wantedId)}/context`,
@@ -4691,14 +4708,16 @@ export function createBoardServer({
           const rawUploads = objective2.extra && Array.isArray(objective2.extra.knowledge_uploads)
             ? objective2.extra.knowledge_uploads : [];
           const mergedUploads = [...rawUploads, { name: filename, size: sizeRaw, at: new Date().toISOString() }];
-          const idempotencyKey2 = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
           let upstream2;
           try {
             upstream2 = await questRoutineWrite(
               grant2,
               `/objectives/${quoteRoutineLeader(realId2)}/update`,
               { knowledge_uploads: mergedUploads },
-              { idempotencyKey: idempotencyKey2, ifMatch: objective2.version },
+              {
+                idempotencyKey: attempt === 0 ? idempotencyKeyBase : `${idempotencyKeyBase}#retry-${attempt}`,
+                ifMatch: objective2.version,
+              },
             );
           } catch (exc) {
             sendKnowledgeError(502, `knowledge ingest failed: ${exc?.message ?? exc}`, false);
@@ -4711,6 +4730,9 @@ export function createBoardServer({
             }), 'application/json');
             return;
           }
+          const lostRace = (upstream2.status === 409 || upstream2.status === 412)
+            && upstream2.body && upstream2.body.code === 'version_conflict';
+          if (lostRace && attempt < 4) continue;
           if (upstream2.status >= 400 && upstream2.status < 500 && upstream2.body && typeof upstream2.body.message === 'string') {
             sendKnowledgeError(upstream2.status, upstream2.body.message, true, {
               code: upstream2.body.code || 'refused', field: upstream2.body.field ?? null,
@@ -4719,6 +4741,7 @@ export function createBoardServer({
           }
           sendKnowledgeError(502, `knowledge ingest failed with HTTP ${upstream2.status}`, false);
           return;
+          }
         }
         const toolAction = /^\/tools\/([^/]+)\/(disconnect|reconnect)$/.exec(path);
         if (tackEnabled && toolAction) {

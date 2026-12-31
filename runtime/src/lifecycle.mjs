@@ -778,7 +778,20 @@ export function createServeLifecycleHandlers(repo, clock) {
       return repo.atomic(() => {
         const obj = objectiveInLeader(ctx);
         // Compare inside the write transaction (BEGIN IMMEDIATE on SQLite).
-        if ('lead' in patch && parseIfMatchHeader(ctx.headers?.['if-match']) !== obj.version) {
+        // A lead-bearing patch always requires the expected version.
+        // Any other patch that presents an If-Match is likewise a
+        // conditional write: the HTTP boundary pre-check races with a
+        // concurrent commit, so the expectation must be re-checked
+        // against the row re-read here — otherwise two writers that
+        // read the same version both succeed and the later
+        // replacement patch (e.g. a knowledge_uploads array built from
+        // the stale read) silently overwrites the earlier writer's
+        // registration while its caller was told success. A patch
+        // presenting no If-Match keeps the unconditional behaviour.
+        const ifMatchHeader = ctx.headers?.['if-match'];
+        const ifMatchPresented = ifMatchHeader != null && String(ifMatchHeader).trim() !== '';
+        if (('lead' in patch || ifMatchPresented)
+          && parseIfMatchHeader(ifMatchHeader) !== obj.version) {
           throw err(409, 'version_conflict', 'Objective version changed', 'If-Match');
         }
         for (const bad of ['handed_over', 'evidence', 'answers', 'answer']) {
