@@ -62,12 +62,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Run runtime suite (Node 22, node:sqlite)
-        run: |
-          node --version
-          npm --prefix runtime test
-          node --test tests/live-board.test.mjs
-          node --test tests/board-screenshots.test.mjs
+      # Install the pinned Chrome BEFORE the runtime suite: the
+      # browser segments of tests/live-board.test.mjs honour
+      # CHROME_BIN, so they use this known-good headless binary
+      # instead of the runner's preinstalled Chrome, which hung
+      # looping dbus "Could not parse server address" errors and
+      # never exposed a DevTools page target (node-tests @f498f00).
       - name: Install headless Chrome (board screenshots)
         run: |
           npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/chrome"
@@ -75,6 +75,12 @@ jobs:
           test -n "$chrome_bin"
           echo "CHROME_BIN=$chrome_bin" >> "$GITHUB_ENV"
           "$chrome_bin" --version
+      - name: Run runtime suite (Node 22, node:sqlite)
+        run: |
+          node --version
+          npm --prefix runtime test
+          node --test tests/live-board.test.mjs
+          node --test tests/board-screenshots.test.mjs
       - name: Capture Tack board screenshots (1440x900, 390x844)
         run: |
           node runtime/scripts/board-screenshots.mjs --out-dir board-screenshots \

@@ -189,11 +189,21 @@ class Cdp {
 async function launchChrome(chrome) {
   const port = await freePort();
   const userDataDir = mkdtempSync(join(tmpdir(), 'quest-chrome-'));
+  // A headless launch must never inherit a (possibly malformed) dbus
+  // or display address from the environment: on CI that made Chrome
+  // loop "Could not parse server address" and never expose DevTools.
+  const env = { ...process.env };
+  delete env.DBUS_SESSION_BUS_ADDRESS;
+  delete env.DISPLAY;
+  delete env.WAYLAND_DISPLAY;
   const child = spawn(chrome, [
     '--headless=new', '--disable-gpu', '--no-sandbox',
+    '--no-first-run', '--no-default-browser-check',
+    '--disable-dev-shm-usage', '--disable-extensions',
+    '--disable-sync', '--disable-background-networking', '--mute-audio',
     '--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`,
     `--user-data-dir=${userDataDir}`, `--window-size=${winW},${winH}`, 'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { stdio: ['ignore', 'pipe', 'pipe'], env });
   child.stderr.on('data', () => {});
   const deadline = Date.now() + 30000;
   let version = null;

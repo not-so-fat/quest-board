@@ -502,6 +502,7 @@ test("live board: --tack shell contract, journal intact, unavailable route hidde
 function findBrowserBinary() {
   const candidates = [
     process.env.QUEST_BOARD_TEST_BROWSER,
+    process.env.CHROME_BIN,
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/usr/bin/chromium", "/usr/bin/chromium-browser",
@@ -542,7 +543,62 @@ class Cdp {
   }
 }
 
-test("live board: --tack menu keyboard/focus/resize/overflow and answer no-replay (real browser)", { timeout: 90000 }, async (t) => {
+// Launch a headless browser and wait for its DevTools page target.
+// CI repair for node-tests @f498f00: the runner's preinstalled Chrome
+// inherited a malformed DBUS_SESSION_BUS_ADDRESS from the environment
+// and looped "Failed to connect to the bus: Could not parse server
+// address" without ever exposing a page target, failing the first
+// browser test at the 20s poll. Hardening: strip the dbus/display
+// variables a headless launch must never inherit, add the standard
+// CI flags, and retry once with a fresh profile/port when an attempt
+// hangs or exits early (a cold first launch is exactly when this
+// happens). CHROME_BIN (the pinned puppeteer Chrome installed by CI
+// before this suite runs) is honoured by findBrowserBinary above.
+async function launchBrowser(browser, profilePrefix) {
+  let lastStderr = "";
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const debugPort = await freePort();
+    const profile = mkdtempSync(path.join(tmpdir(), profilePrefix));
+    const env = { ...process.env };
+    delete env.DBUS_SESSION_BUS_ADDRESS;
+    delete env.DISPLAY;
+    delete env.WAYLAND_DISPLAY;
+    const chrome = spawn(browser, [
+      "--headless=new", "--disable-gpu", "--no-sandbox",
+      "--no-first-run", "--no-default-browser-check",
+      "--disable-dev-shm-usage", "--disable-extensions",
+      "--disable-sync", "--disable-background-networking", "--mute-audio",
+      `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
+      `--user-data-dir=${profile}`, "about:blank",
+    ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], env });
+    children.push(chrome);
+    let stderrTail = "";
+    chrome.stderr.on("data", (d) => { stderrTail = (stderrTail + d).slice(-4000); });
+    let exited = false;
+    chrome.once("exit", () => { exited = true; });
+    let target = null;
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline && !target) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+        if (res.ok) target = (await res.json()).find((x) => x.type === "page");
+      } catch { /* not up yet */ }
+      if (!target) {
+        if (exited) break;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+    if (target) return { chrome, target };
+    lastStderr = stderrTail;
+    console.log(`browser launch attempt ${attempt} exposed no page target (exited=${exited}); stderr tail: ${lastStderr.slice(-500)}`);
+    try { chrome.kill("SIGTERM"); } catch { /* already gone */ }
+    await new Promise((r) => setTimeout(r, 500));
+    try { chrome.kill("SIGKILL"); } catch { /* already gone */ }
+  }
+  throw new Error(`browser did not expose a page target after 2 attempts; stderr: ${lastStderr}`);
+}
+
+test("live board: --tack menu keyboard/focus/resize/overflow and answer no-replay (real browser)", { timeout: 120000 }, async (t) => {
   const browser = findBrowserBinary();
   if (!browser) {
     t.skip("no Chrome/Chromium binary available; CI owns browser proof");
@@ -551,33 +607,10 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
   const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, tackState());
   assert.equal(put.status, 200, put.text);
 
-  const debugPort = await freePort();
-  const profile = mkdtempSync(path.join(tmpdir(), "tack-browser-"));
-  const chrome = spawn(browser, [
-    "--headless=new", "--disable-gpu", "--no-sandbox",
-    `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
-    `--user-data-dir=${profile}`, "about:blank",
-  ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
-  children.push(chrome);
-  let stderrTail = "";
-  chrome.stderr.on("data", (d) => { stderrTail = (stderrTail + d).slice(-2000); });
+  const { chrome, target } = await launchBrowser(browser, "tack-browser-");
 
   let cdp;
   try {
-    // Wait for the DevTools HTTP endpoint, then attach to the page.
-    let target = null;
-    const deadline = Date.now() + 20000;
-    while (Date.now() < deadline && !target) {
-      try {
-        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-        if (res.ok) {
-          const list = await res.json();
-          target = list.find((x) => x.type === "page");
-        }
-      } catch { /* not up yet */ }
-      if (!target) await new Promise((r) => setTimeout(r, 250));
-    }
-    assert.ok(target, `browser did not expose a page target; stderr: ${stderrTail}`);
     const ws = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => {
       ws.addEventListener("open", resolve, { once: true });
@@ -2072,7 +2105,7 @@ test("live board: new task creates through the owner API without an action comma
 // manual fire under one idempotency key yields exactly one firing;
 // a failed save answers definitive and (in the browser segment)
 // retains the draft for editing instead of losing it.
-test("live board: tack.routine.v1 preview writes nothing, one of each trigger saves, pause and single manual firing", { timeout: 90000 }, async (t) => {
+test("live board: tack.routine.v1 preview writes nothing, one of each trigger saves, pause and single manual firing", { timeout: 120000 }, async (t) => {
   assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
   const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara", "routine:mara"] };
   const JIN_RW = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin", "routine:jin"] };
@@ -2363,26 +2396,9 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
     if (!browser) {
       t.skip("no Chrome/Chromium binary available; CI owns browser proof");
     } else {
-      const debugPort = await freePort();
-      const profile = mkdtempSync(path.join(tmpdir(), "tack-routines-browser-"));
-      const chrome = spawn(browser, [
-        "--headless=new", "--disable-gpu", "--no-sandbox",
-        `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
-        `--user-data-dir=${profile}`, "about:blank",
-      ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
-      children.push(chrome);
+      const { chrome, target } = await launchBrowser(browser, "tack-routines-browser-");
       let cdp;
       try {
-        let target = null;
-        const deadline = Date.now() + 20000;
-        while (Date.now() < deadline && !target) {
-          try {
-            const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-            if (res.ok) target = (await res.json()).find((x) => x.type === "page");
-          } catch { /* not up yet */ }
-          if (!target) await new Promise((res2) => setTimeout(res2, 250));
-        }
-        assert.ok(target, "browser did not expose a page target");
         const ws = new WebSocket(target.webSocketDebuggerUrl);
         await new Promise((resolve, reject) => {
           ws.addEventListener("open", resolve, { once: true });
@@ -3248,7 +3264,7 @@ test("live board: tack.goal.v1 leaderless snapshot refuses explicit leader scope
 // exhausted (held actions), one window has reset, and local
 // agent / Orca / box health reads explicitly, with unavailable
 // distinct from disconnected. No credential ever reaches the page.
-test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect without leaking tokens", { timeout: 90000 }, async (t) => {
+test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect without leaking tokens", { timeout: 120000 }, async (t) => {
   assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
   const MARA_SIG = { ...TOKEN, scopes: ["read:mara", "write:mara", "signals"] };
   const JIN_SIG = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin", "signals"] };
@@ -3743,26 +3759,9 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
     if (!browser) {
       t.skip("no Chrome/Chromium binary available; CI owns browser proof");
     } else {
-      const debugPort = await freePort();
-      const profile = mkdtempSync(path.join(tmpdir(), "tack-tools-browser-"));
-      const chrome = spawn(browser, [
-        "--headless=new", "--disable-gpu", "--no-sandbox",
-        `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
-        `--user-data-dir=${profile}`, "about:blank",
-      ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
-      children.push(chrome);
+      const { chrome, target } = await launchBrowser(browser, "tack-tools-browser-");
       let cdp;
       try {
-        let target = null;
-        const deadline = Date.now() + 20000;
-        while (Date.now() < deadline && !target) {
-          try {
-            const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-            if (res.ok) target = (await res.json()).find((x) => x.type === "page");
-          } catch { /* not up yet */ }
-          if (!target) await new Promise((res2) => setTimeout(res2, 250));
-        }
-        assert.ok(target, "browser did not expose a page target");
         const ws = new WebSocket(target.webSocketDebuggerUrl);
         await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
         cdp = new Cdp(ws);
