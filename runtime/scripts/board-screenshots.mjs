@@ -16,15 +16,24 @@
 // WebSocket + fetch), same pattern as browser-perf.mjs. Mock files
 // are never vendored into the repo: they are fetched live here.
 //
+// Capture is gated on the NEW document committing for the target
+// URL (new main-frame loaderId, then load, then a location.href +
+// route-selector check); a stale document, an unchanged loaderId, a
+// route mismatch or a timeout fails the run naming the URL and no
+// PNG is written for that capture. Sibling Tack views reuse this
+// script via --path / --mock-route (plus --selector /
+// --mock-selector for their route-specific element).
+//
 // Usage:
 //   node runtime/scripts/board-screenshots.mjs [--out-dir DIR]
-//     [--chrome PATH] [--mock-url URL]
+//     [--chrome PATH] [--mock-url URL] [--path PATH]
+//     [--mock-route HASH_ROUTE] [--selector CSS] [--mock-selector CSS]
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createBoardServer } from '../src/board-server.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -35,16 +44,66 @@ const opt = (name, dflt) => {
   const i = args.indexOf(name);
   return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
 };
-const outDir = resolve(opt('--out-dir', 'board-screenshots'));
-const chromeOpt = opt('--chrome', process.env.CHROME_BIN ?? null);
-const MOCK_URL = opt(
-  '--mock-url',
-  process.env.TACK_MOCK_URL ?? 'https://tack-mock-notsofats-projects.vercel.app/app/#/board',
-);
-const VIEWPORTS = [
-  { width: 1440, height: 900, name: 'tack-board-1440x900.png', mockName: 'mock-board-1440x900.png' },
-  { width: 390, height: 844, name: 'tack-board-390x844.png', mockName: 'mock-board-390x844.png' },
+export const DEFAULT_PATH = '/tack?leader=all';
+export const DEFAULT_MOCK_ROUTE = '#/board';
+export const DEFAULT_MOCK_URL = 'https://tack-mock-notsofats-projects.vercel.app/app/';
+export const VIEWPORTS = [
+  { width: 1440, height: 900 },
+  { width: 390, height: 844 },
 ];
+
+// --- Route / URL helpers (exported for tests/board-screenshots.test.mjs)
+
+export function slugForRoute(route) {
+  const clean = String(route ?? '')
+    .split('?')[0]
+    .replace(/^#/, '')
+    .split('/')
+    .filter(Boolean)
+    .join('-')
+    .replace(/[^a-zA-Z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return clean || 'route';
+}
+
+export function screenshotNames(route, vp) {
+  const slug = slugForRoute(route);
+  return {
+    realName: `tack-${slug}-${vp.width}x${vp.height}.png`,
+    mockName: `mock-${slug}-${vp.width}x${vp.height}.png`,
+  };
+}
+
+export function buildMockUrl(mockUrl, mockRoute) {
+  const base = String(mockUrl ?? DEFAULT_MOCK_URL).split('#')[0];
+  if (!mockRoute) return base;
+  const route = mockRoute.startsWith('#')
+    ? mockRoute
+    : `#${mockRoute.startsWith('/') ? mockRoute : `/${mockRoute}`}`;
+  return `${base}${route}`;
+}
+
+export function buildTargetUrl(baseUrl, path) {
+  const p = String(path ?? DEFAULT_PATH);
+  if (/^https?:\/\//.test(p)) return p;
+  const base = String(baseUrl).replace(/\/+$/, '');
+  return `${base}${p.startsWith('/') ? p : `/${p}`}`;
+}
+
+export function urlsMatch(actual, target) {
+  if (actual == null || target == null) return false;
+  if (actual === target) return true;
+  try {
+    return new URL(actual).href === new URL(target).href;
+  } catch {
+    return false;
+  }
+}
+
+export function routeCheckExpression(targetUrl, selector) {
+  void targetUrl;
+  return `({ href: location.href, ok: !!document.querySelector(${JSON.stringify(selector)}) })`;
+}
 
 const MARA = 'mara';
 const JIN = 'jin';
@@ -192,8 +251,13 @@ class Cdp {
     this.ws = ws;
     this.nextId = 0;
     this.pending = new Map();
+    this.eventListeners = new Set();
     ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(ev.data);
+      if (msg.method) {
+        for (const fn of [...this.eventListeners]) fn(msg);
+        return;
+      }
       if (msg.id != null && this.pending.has(msg.id)) {
         const { resolvePromise, reject } = this.pending.get(msg.id);
         this.pending.delete(msg.id);
@@ -201,6 +265,12 @@ class Cdp {
         else resolvePromise(msg.result);
       }
     });
+  }
+  // Subscribe to CDP events (messages with a method and no id).
+  // Returns an unsubscribe function.
+  onEvent(fn) {
+    this.eventListeners.add(fn);
+    return () => this.eventListeners.delete(fn);
   }
   send(method, params = {}) {
     const id = ++this.nextId;
@@ -244,7 +314,7 @@ async function launchChrome(chrome) {
     ws.send(JSON.stringify({ id, sessionId, method, params }));
   });
   return {
-    child, ws, session,
+    child, ws, session, cdp, sessionId,
     cleanup: () => rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }),
   };
 }
@@ -257,26 +327,109 @@ async function evalJs(session, expression) {
   return res.result?.value;
 }
 
-// Navigate, wait for `populatedExpr` on the NEW document (per-
-// navigation nonce like browser-perf), settle fonts, capture.
-async function capture(session, url, vp, fileName, populatedExpr) {
+// Verify the committed document is actually at the target route:
+// location.href must match the target URL AND the route-specific
+// CSS selector must be present. Polls (SPA routes render after
+// load) until the deadline; every failure names the target URL.
+export async function verifyRoute({
+  session, targetUrl, selector, timeoutMs = 30000, pollMs = 250, evalInPage = evalJs,
+}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastHref = null;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const res = await evalInPage(session, routeCheckExpression(targetUrl, selector));
+      if (res?.href != null) lastHref = res.href;
+      if (res && urlsMatch(res.href, targetUrl) && res.ok) return res.href;
+    } catch (e) { lastError = e; }
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  throw new Error(
+    `route verification failed for ${targetUrl}: location.href=${lastHref} selector=${selector} not satisfied`
+    + (lastError ? ` (${lastError.message ?? lastError})` : ''),
+  );
+}
+
+// Navigate and wait ONLY for this navigation's new main-frame
+// document: a Page.frameNavigated whose loaderId is the one returned
+// by Page.navigate (or, when none is returned, any loaderId other
+// than the main frame's loaderId before navigating), whose URL
+// matches the target, followed by Page.loadEventFired. The listener
+// is registered before navigating so a racing commit is not lost.
+// A stale document, an unchanged loaderId, a navigation to a
+// different page, or a timeout rejects naming the target URL.
+// Exported for tests/board-screenshots.test.mjs (fake CDP stream).
+export async function navigateAndWaitForDocument({
+  session, cdp, sessionId, url, selector,
+  timeoutMs = 30000, pollMs = 25, evalInPage = evalJs,
+}) {
+  const frames = []; // {frame, seq} for main-frame commits
+  const loadSeqs = [];
+  let seq = 0;
+  const off = cdp.onEvent((msg) => {
+    if (msg.sessionId != null && sessionId != null && msg.sessionId !== sessionId) return;
+    seq += 1;
+    if (msg.method === 'Page.frameNavigated') {
+      const frame = msg.params?.frame;
+      if (frame && !frame.parentId) frames.push({ frame, seq });
+    } else if (msg.method === 'Page.loadEventFired') {
+      loadSeqs.push(seq);
+    }
+  });
+  try {
+    let previousLoaderId = null;
+    try {
+      const tree = await session('Page.getFrameTree', {});
+      previousLoaderId = tree?.frameTree?.frame?.loaderId ?? tree?.frame?.loaderId ?? null;
+    } catch { /* old document already gone; the navigate loaderId gate remains */ }
+    const nav = await session('Page.navigate', { url });
+    if (nav?.errorText) {
+      throw new Error(`navigation to ${url} failed: ${nav.errorText}`);
+    }
+    const navLoaderId = nav?.loaderId || null;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const committed = frames.find(({ frame }) => {
+        if (!frame.loaderId) return false;
+        if (navLoaderId) return frame.loaderId === navLoaderId;
+        return previousLoaderId == null || frame.loaderId !== previousLoaderId;
+      });
+      if (committed) {
+        if (!urlsMatch(committed.frame.url, url)) {
+          throw new Error(
+            `route mismatch for ${url}: new main-frame document committed at ${committed.frame.url} (loaderId ${committed.frame.loaderId})`,
+          );
+        }
+        if (loadSeqs.some((s) => s > committed.seq)) {
+          const remaining = Math.max(0, deadline - Date.now());
+          const href = await verifyRoute({
+            session, targetUrl: url, selector,
+            timeoutMs: remaining, pollMs: Math.min(250, Math.max(pollMs, 5)), evalInPage,
+          });
+          return { loaderId: committed.frame.loaderId, frameId: nav?.frameId ?? committed.frame.id, url: committed.frame.url, href };
+        }
+      }
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+    throw new Error(
+      `timed out waiting for new main-frame document for ${url} (loaderId=${navLoaderId ?? 'unknown'}, previousLoaderId=${previousLoaderId ?? 'unknown'})`,
+    );
+  } finally {
+    off?.();
+  }
+}
+
+// Navigate (gated on the new document, see above), verify the route,
+// settle fonts, capture. On any failure this throws BEFORE writing
+// a PNG, so a failed capture never leaves a misleading file behind.
+async function capture({ session, cdp, sessionId, url, vp, fileName, selector, outDir }) {
   await session('Emulation.setDeviceMetricsOverride', {
     width: vp.width, height: vp.height, deviceScaleFactor: 1,
     mobile: vp.width < 500,
   });
-  await evalJs(session, `try { window.__shotsNonce = undefined; } catch {}`).catch(() => {});
-  const nav = await session('Page.navigate', { url });
-  if (nav?.errorText) throw new Error(`navigation to ${url} failed: ${nav.errorText}`);
-  const deadline = Date.now() + 30000;
-  let populated = false;
-  while (Date.now() < deadline && !populated) {
-    try {
-      populated = await evalJs(session,
-        `document.readyState === 'complete' && window.__shotsNonce === undefined && (${populatedExpr})`);
-    } catch { populated = false; }
-    if (!populated) await new Promise((r) => setTimeout(r, 250));
-  }
-  if (!populated) throw new Error(`page never populated at ${vp.width}x${vp.height}: ${url}`);
+  await navigateAndWaitForDocument({ session, cdp, sessionId, url, selector });
   await evalJs(session, `document.fonts.ready.then(() => true)`).catch(() => {});
   await new Promise((r) => setTimeout(r, 350));
   const shot = await session('Page.captureScreenshot', { format: 'png' });
@@ -287,6 +440,16 @@ async function capture(session, url, vp, fileName, populatedExpr) {
 }
 
 async function main() {
+  const outDir = resolve(opt('--out-dir', 'board-screenshots'));
+  const chromeOpt = opt('--chrome', process.env.CHROME_BIN ?? null);
+  const realPath = opt('--path', DEFAULT_PATH);
+  const mockRoute = opt('--mock-route', DEFAULT_MOCK_ROUTE);
+  const realSelector = opt('--selector', '.tack-goal-card');
+  const mockSelector = opt('--mock-selector', '.boardgrid');
+  const MOCK_URL = buildMockUrl(
+    opt('--mock-url', process.env.TACK_MOCK_URL ?? `${DEFAULT_MOCK_URL}#/board`),
+    mockRoute,
+  );
   mkdirSync(outDir, { recursive: true });
   const scratch = mkdtempSync(join(tmpdir(), 'quest-board-shots-svc-'));
   const servicePort = await freePort();
@@ -356,7 +519,7 @@ async function main() {
       host: '127.0.0.1', port: boardPort,
     });
     await new Promise((resolvePromise) => board.listen(boardPort, '127.0.0.1', resolvePromise));
-    const pageUrl = `http://127.0.0.1:${boardPort}/tack?leader=all`;
+    const pageUrl = buildTargetUrl(`http://127.0.0.1:${boardPort}`, realPath);
     await waitFor(pageUrl);
 
     const chrome = findChrome(chromeOpt);
@@ -364,23 +527,30 @@ async function main() {
     chromeChild = launched.child;
     ws = launched.ws;
     cleanup = launched.cleanup;
-    const { session } = launched;
+    const { session, cdp, sessionId } = launched;
     await session('Page.enable');
     await session('Runtime.enable');
     const written = [];
     for (const vp of VIEWPORTS) {
-      written.push(await capture(session, pageUrl, vp, vp.name,
-        `!!document.querySelector('.tack-goal-card')`));
+      written.push(await capture({
+        session, cdp, sessionId, url: pageUrl, vp,
+        fileName: screenshotNames(mockRoute, vp).realName,
+        selector: realSelector, outDir,
+      }));
     }
     // Paired mock captures, fetched live (never vendored): the
     // public tack-mock app at the same two viewports.
     for (const vp of VIEWPORTS) {
-      written.push(await capture(session, MOCK_URL, vp, vp.mockName,
-        `(document.body?.innerText ?? '').trim().length > 200`));
+      written.push(await capture({
+        session, cdp, sessionId, url: MOCK_URL, vp,
+        fileName: screenshotNames(mockRoute, vp).mockName,
+        selector: mockSelector, outDir,
+      }));
     }
     console.log(JSON.stringify({
       pass: true, service: 'quest-service serve (real counterpart)',
-      url: pageUrl, mockUrl: MOCK_URL, screenshots: written,
+      url: pageUrl, mockUrl: MOCK_URL, path: realPath, mockRoute,
+      screenshots: written,
     }, null, 2));
   } finally {
     try { ws?.close(); } catch { /* gone */ }
@@ -392,4 +562,6 @@ async function main() {
   }
 }
 
-await main();
+const invokedDirectly = process.argv[1] != null
+  && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (invokedDirectly) await main();
