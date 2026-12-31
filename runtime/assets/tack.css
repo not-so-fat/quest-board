@@ -239,6 +239,29 @@
 .tack-tool-action{font:inherit;font-size:13px;font-weight:800;background:var(--tack-lemon);color:var(--tack-navy);border:2px solid var(--tack-navy);border-radius:8px;padding:4px 10px;cursor:pointer;margin-top:4px}
 .tack-tool-action:disabled{opacity:.55;cursor:default}
 .tack-tool-action-status{font-size:13px;font-weight:700}
+/* tack.review.v1: Review — Needs you decisions first beside Stuck
+   and Finished. Items are closed <details> (secondary choices
+   stay closed until invoked); the in-place decision form reuses
+   the answer form's row shape. */
+.tack-review-intro{font-size:15px;margin:0 0 16px;overflow-wrap:anywhere}
+.tack-review h3{font-size:17px;margin:0 0 8px;overflow-wrap:anywhere}
+.tack-review-list{margin:0;padding:0;list-style:none}
+.tack-review-item{padding:10px 0;border-top:1px solid var(--tack-line)}
+.tack-review-item:first-child{border-top:0}
+.tack-review-item summary{cursor:pointer;font-weight:600;font-size:15px;overflow-wrap:anywhere}
+.tack-review-meta{display:block;font-size:13px;color:var(--tack-muted);font-weight:600;margin-top:2px;overflow-wrap:anywhere}
+.tack-review-answer-form{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
+.tack-review-answer-form input{flex:1 1 160px;min-width:0;font:inherit;padding:8px 10px;border:1.5px solid var(--tack-navy-soft);border-radius:8px;color:var(--tack-ink)}
+.tack-review-answer-form button{font:inherit;font-weight:800;background:var(--tack-lemon);color:var(--tack-navy);border:2px solid var(--tack-navy);border-radius:8px;padding:7px 14px;cursor:pointer}
+.tack-review-answer-form button:disabled{opacity:.55;cursor:default}
+.tack-review-answer-status{font-size:14px;font-weight:700;overflow-wrap:anywhere}
+.tack-review-open{margin:10px 0 0}
+.tack-review-open a{font-weight:800;color:var(--tack-navy)}
+.tack-review-reason{margin:8px 0 0;overflow-wrap:anywhere}
+.tack-review-check{margin:8px 0 0;overflow-wrap:anywhere}
+.tack-review-evidence{margin:8px 0 0;padding-left:18px}
+.tack-review-evidence li{margin-bottom:4px;overflow-wrap:anywhere}
+.tack-unavailable-inline{color:#a12b27;font-size:14px;font-weight:700;overflow-wrap:anywhere}
 /* tack.run.v1: objective inspector — status/decision line, run
    tabs, brief/result/check/evidence sections, timeline and the
    execution-details grid. Decision colors reuse the board badge

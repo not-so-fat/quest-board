@@ -200,6 +200,7 @@
           leader: form.dataset.leader || '',
           goal_id: form.dataset.goal || '', quest_id: form.dataset.quest || '',
           objective_id: form.dataset.objective || '', answer: value,
+          ask: form.dataset.ask || '', ask_at: form.dataset.askAt || '', ask_version: form.dataset.askVersion || '',
           idempotency_key: pending.key,
         }),
       }).then(function (r) {
@@ -695,6 +696,94 @@
       if (status) status.textContent = "Couldn't confirm — check status before trying again";
       button.disabled = false;
       button.textContent = 'Check status';
+    }
+  });
+  // tack.review.v1: resolve an ask in place — answer, change or
+  // defer — with the same answer protection as the Board form:
+  // a confirmed decision shows its receipt and reloads (never
+  // replays), a definitive refusal keeps the form actionable for
+  // an explicit retry under the same idempotency key, and an
+  // ambiguous outcome locks into a read-only Check status reload.
+  // The form pins the ask it was rendered for (data-ask wording plus
+  // data-ask-at, the recorded instant that ask instance was raised,
+  // plus data-ask-version, the objective version at render time —
+  // the value that changes for every ask instance, even when a
+  // re-ask lands in the same wall-clock second as the old stamp);
+  // the server refuses a stale decision without writing — including
+  // a new ask that repeats the old wording.
+  document.querySelectorAll('.tack-review-answer-form').forEach(function (form) {
+    var pending = null; // { intent, key } for the in-flight/retried value
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (form.dataset.tackUnconfirmed === 'true') return;
+      var input = form.querySelector('input[name="answer"]');
+      var buttons = Array.prototype.slice.call(form.querySelectorAll('button[type="submit"]'));
+      var status = form.querySelector('.tack-review-answer-status');
+      var submitter = e.submitter;
+      var mode = submitter && submitter.getAttribute('name') === 'mode'
+        ? submitter.getAttribute('value') : 'answer';
+      if (['answer', 'change', 'defer'].indexOf(mode) < 0) mode = 'answer';
+      var value = input ? input.value.trim() : '';
+      if (!value && mode !== 'defer') {
+        if (status) status.textContent = mode === 'change' ? 'Write the changed ask first' : 'Write an answer first';
+        return;
+      }
+      var intent = mode + '|' + value;
+      if (!pending || pending.intent !== intent) {
+        pending = { intent: intent, key: newIdempotencyKey() };
+      }
+      buttons.forEach(function (b) { b.disabled = true; });
+      if (status) status.textContent = 'Sending…';
+      fetch('/review/answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key },
+        body: JSON.stringify({
+          leader: form.dataset.leader || '',
+          objective_id: form.dataset.objective || '',
+          mode: mode, answer: value,
+          ask: form.dataset.ask || '', ask_at: form.dataset.askAt || '', ask_version: form.dataset.askVersion || '',
+          idempotency_key: pending.key,
+        }),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok !== false) {
+            // Receipt only after confirmation; the reload is the
+            // server readback (the ask leaves Needs you, counts
+            // update). The form stays disabled meanwhile.
+            if (status) {
+              status.textContent = mode === 'defer' ? 'Deferred'
+                : mode === 'change' ? 'Ask changed' : 'Sent — answer recorded';
+            }
+            setTimeout(function () { location.reload(); }, 700);
+          } else if (!data || typeof data !== 'object' || data.definitive !== true) {
+            unconfirmed(buttons, input, status);
+          } else {
+            // Definitive refusal (upstream refusal or stale ask):
+            // nothing was written, so an explicit retry under the
+            // same key is safe and the text stays in the field.
+            if (status) status.textContent = 'Failed — not sent: ' + (data.error || 'refused') + '. Retry when ready';
+            buttons.forEach(function (b) { b.disabled = false; });
+          }
+          return null;
+        }, function () { unconfirmed(buttons, input, status); });
+      }).catch(function () { unconfirmed(buttons, input, status); });
+    });
+    function unconfirmed(buttons, input, status) {
+      form.dataset.tackUnconfirmed = 'true';
+      if (status) {
+        status.textContent = "Couldn't confirm whether that decision was sent — check status before deciding again";
+      }
+      if (input) input.disabled = true;
+      buttons.forEach(function (b, i) {
+        if (i === 0) {
+          b.disabled = false;
+          b.type = 'button';
+          b.textContent = 'Check status';
+          b.addEventListener('click', function () { location.reload(); });
+        } else {
+          b.disabled = true;
+        }
+      });
     }
   });
   // tack.tools.v1 row actions: disconnect and reconnect one tool.

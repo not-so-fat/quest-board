@@ -1,0 +1,50 @@
+{
+  "schema": "quest-board-snapshot/1",
+  "generated_at": "2026-01-15T12:00:00Z",
+  "leader": "mara",
+  "owner": {
+    "name": "mara"
+  },
+  "goals": [
+    {
+      "id": "G1",
+      "title": "Ship the demo robot",
+      "state": "active",
+      "objectives": [
+        {
+          "id": "G1/O1",
+          "title": "Snapshot ask fixture objective",
+          "status": "active",
+          "waiting_on": "owner",
+          "ask": "Snapshot fixture ask?",
+          "asked_at": "2026-01-02T03:04:05.000Z",
+          "version": 2,
+          "check_by": "2999-02-01",
+          "quest": "G1/Q1",
+          "goal_id": "G1"
+        },
+        {
+          "id": "G1/O2",
+          "title": "Snapshot done fixture objective",
+          "status": "done",
+          "done_check": "fixture snapshot record passes",
+          "check_by": "2999-02-01",
+          "quest": "G1/Q1",
+          "goal_id": "G1"
+        }
+      ],
+      "quests": [
+        {
+          "id": "G1/Q1",
+          "title": "Assemble the fixture chassis",
+          "status": "active",
+          "group": "left-to-do",
+          "waiting_on": "none",
+          "check_by": "2999-02-01",
+          "evidence": []
+        }
+      ],
+      "done": []
+    }
+  ]
+}
