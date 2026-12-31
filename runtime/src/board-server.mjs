@@ -3202,7 +3202,12 @@ ${sections}
 // first active goal's recorded `why` (else the first recorded
 // `why`): absent records read "No purpose recorded", never an
 // invented purpose. A failed routines read is explicit on the
-// card, never a fabricated zero. Chat stays in Orca.
+// card, never a fabricated zero. Snapshot diagnostics (unreadable
+// or invalid records in that leader's board read) likewise mark
+// the affected card partial — its Needs-you / running / goals
+// counts are built from the incomplete model and must never read
+// as definitive — with a refresh retry, mirroring the Board's
+// partial-data notice. Chat stays in Orca.
 export function renderLeadersPage(entries, { grants = [], scope = 'all', params = null, scoped = false } = {}) {
   const configured = grants.map((g) => String(g.leader || g));
   const baseParams = new URLSearchParams();
@@ -3258,6 +3263,15 @@ export function renderLeadersPage(entries, { grants = [], scope = 'all', params 
     const model = journalModel(snapshot);
     annotateBoardModel(model, snapshot);
     const counts = boardCounts(model);
+    // Snapshot diagnostics name records that could not be read in
+    // full: the counts below are built from that incomplete model,
+    // so the card is marked partial and the counts qualified —
+    // never presented as a complete-looking summary (mirrors the
+    // Board's partial-data notice for the same snapshot).
+    const diagnostics = Array.isArray(snapshot.diagnostics) ? snapshot.diagnostics : [];
+    const diagnosticsNote = diagnostics.length
+      ? `<p class="tack-unavailable-inline" role="status">Partial data: ${diagnostics.length} record${diagnostics.length === 1 ? '' : 's'} could not be read in full and ${diagnostics.length === 1 ? 'is' : 'are'} shown as unknown below — counts on this card may be incomplete. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}">Retry — refresh</a></p>`
+      : '';
     const listedGoals = (snapshot.goals || []).filter((g) => g && !g.unlinked && g.id && String(g.id) !== 'none'
       && String(g.state || '') !== 'done');
     const goalCount = Object.keys(model.goals).length;
@@ -3281,10 +3295,11 @@ export function renderLeadersPage(entries, { grants = [], scope = 'all', params 
         return `<a class="tack-leader-group-chip" data-goal-key="${esc(scopedKey(leader, gid))}" href="${esc(goalHrefFor(leader, gid))}">${esc(title)}</a>`;
       }).join('')}</p>`
       : '<p class="tack-leader-none">No goals yet for this leader.</p>';
-    summaries.push({ leader, available: true, goals: goalCount });
-    return `<section class="tack-card tack-leader-card" data-leader="${esc(leader)}" data-available="true">`
+    summaries.push({ leader, available: true, goals: goalCount, diagnostics: diagnostics.length });
+    return `<section class="tack-card tack-leader-card" data-leader="${esc(leader)}" data-available="true"${diagnostics.length ? ` data-partial="true" data-diagnostics="${diagnostics.length}"` : ''}>`
       + `<h2>${esc(leader)}</h2>`
       + purpose
+      + diagnosticsNote
       + `<ul class="tack-leader-stats">`
       + `<li>Needs you <strong>${counts.needs}</strong></li>`
       + `<li>Running <strong>${counts.running}</strong></li>`
@@ -3301,13 +3316,16 @@ export function renderLeadersPage(entries, { grants = [], scope = 'all', params 
     ? `<p class="tack-notice" role="status">Partial data: ${unavailable.length} of ${entries.length} leader${entries.length === 1 ? '' : 's'} unavailable — unavailable cards are shown explicitly below with no data from another scope. Reload to retry.</p>`
     : '';
   const leaderList = summaries.map((s) => (
-    s.available ? `<li>${esc(s.leader)} — available (${s.goals} goal${s.goals === 1 ? '' : 's'})</li>` : `<li>${esc(s.leader)} — unavailable</li>`
+    s.available
+      ? `<li>${esc(s.leader)} — available (${s.goals} goal${s.goals === 1 ? '' : 's'}${s.diagnostics ? `; partial data: ${s.diagnostics} record${s.diagnostics === 1 ? '' : 's'} could not be read in full` : ''})</li>`
+      : `<li>${esc(s.leader)} — unavailable</li>`
   )).join('');
   const pageData = {
     contract: TACK_LEADERS_CONTRACT,
     scope,
     leaders: entries.map((e) => ({
       leader: e.leader, available: Boolean(e.snapshot), error: e.error || null,
+      diagnostics: e.snapshot && Array.isArray(e.snapshot.diagnostics) ? e.snapshot.diagnostics.length : 0,
     })),
   };
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

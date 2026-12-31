@@ -4786,7 +4786,7 @@ test("live board: tack.review.v1 snapshot-command mode rejects a requested leade
 // grant or unconfigured name) is an explicit unavailable card with
 // retry and no other scope's data. State is seeded as scripted
 // boards + routine records on the real fake counterpart.
-function leadersState({ jinRevoked = false } = {}) {
+function leadersState({ jinRevoked = false, maraDiagnostics = false } = {}) {
   const maraRunning = boardFirstObjective(LEADER, 1, {
     title: "Mara leaders running objective", status: "active",
     waiting_on: "run", signal_state: "running",
@@ -4801,12 +4801,13 @@ function leadersState({ jinRevoked = false } = {}) {
     waiting_on: "owner", signal_state: "unknown",
     ask: "Jin leaders ask?", asked_at: "2026-01-15T12:00:00-08:00",
   });
-  const boardFor = (leader, goals) => ({
+  const boardFor = (leader, goals, diagnostics) => ({
     schema: "quest-board-snapshot/1",
     generated_at: "2026-01-15T12:00:00Z",
     title: `${leader} leaders board`,
     leader,
     goals,
+    ...(diagnostics ? { diagnostics } : {}),
   });
   return {
     tokens: [TOKEN, { ...JIN_TOKEN, revoked: jinRevoked }],
@@ -4824,7 +4825,9 @@ function leadersState({ jinRevoked = false } = {}) {
           done_when: "Mara second leaders fixture done",
           objectives: [], quests: [], done: [],
         },
-      ]),
+      ], maraDiagnostics
+        ? [{ code: "objective_events_unreadable", objective_id: `${LEADER}/O9` }]
+        : null),
       [JIN]: boardFor(JIN, [
         {
           id: `${JIN}/G1`, title: "Jin leaders goal", state: "active",
@@ -4896,6 +4899,7 @@ test("live board: tack.leaders.v1 two projects open distinct board and review fi
 
     const maraCard = cardOf(r.text, LEADER);
     assert.ok(/data-available="true"/.test(maraCard), "mara card marked available");
+    assert.ok(!maraCard.includes("Partial data") && !/data-partial="true"/.test(maraCard), "clean mara card carries no partial-data marker");
     assert.ok(maraCard.includes("Mara leaders fixture purpose"), "mara card carries its purpose");
     assert.ok(/Needs you[\s\S]*?<strong>1<\/strong>/.test(maraCard), "mara card Needs you count 1");
     assert.ok(/Running[\s\S]*?<strong>1<\/strong>/.test(maraCard), "mara card running count 1");
@@ -4992,6 +4996,34 @@ test("live board: tack.leaders.v1 two projects open distinct board and review fi
     assert.ok(!/data-unavailable="true"/.test(r.text), "restored grant no longer unavailable");
     assert.ok(cardOf(r.text, JIN).includes("Jin leaders fixture purpose"), "restored leader's card reads again after refresh");
     console.log("leaders restored observed: jin card available again after grant restore + refresh");
+
+    // --- Partial snapshot diagnostics surface ON the affected
+    // card: mara's board read carries an unreadable-record
+    // diagnostic, so her definitive-looking counts are qualified
+    // as partial on her card (with a refresh retry), while jin's
+    // clean card stays unmarked. Clearing the diagnostic and
+    // refreshing removes the marker.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState({ maraDiagnostics: true }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/leaders?leader=all`);
+    assert.equal(r.status, 200);
+    const maraPartial = cardOf(r.text, LEADER);
+    console.log(`leaders mara-diagnostics: partial=${/data-partial="true"/.test(maraPartial)} diagnostics=${(maraPartial.match(/data-diagnostics="(\d+)"/) || [])[1] || "none"}`);
+    assert.ok(/data-available="true"/.test(maraPartial), "partial mara card still renders its available data");
+    assert.ok(/data-partial="true"/.test(maraPartial), "diagnostic mara card is marked partial");
+    assert.ok(/data-diagnostics="1"/.test(maraPartial), "diagnostic mara card carries the unreadable-record count");
+    assert.ok(maraPartial.includes("Partial data: 1 record could not be read in full"), "partial-data diagnostic stated explicitly on the affected card");
+    assert.ok(maraPartial.includes("counts on this card may be incomplete"), "card counts are qualified as possibly incomplete, not definitive");
+    assert.ok(/href="\/leaders\?leader=all"[^>]*>Retry — refresh/.test(maraPartial), "partial card offers a refresh retry preserving scope");
+    assert.ok(/Needs you[\s\S]*?<strong>1<\/strong>/.test(maraPartial), "partial mara card still shows its readable counts, qualified");
+    const jinClean = cardOf(r.text, JIN);
+    assert.ok(!jinClean.includes("Partial data") && !/data-partial="true"/.test(jinClean), "clean jin card is not marked partial by mara's diagnostic");
+    console.log("leaders partial observed: mara card marked partial with qualified counts and retry; jin card clean");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState());
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/leaders?leader=all`);
+    assert.ok(!cardOf(r.text, LEADER).includes("Partial data"), "cleared diagnostic no longer marks mara's card partial after refresh");
+    console.log("leaders partial-recovery observed: diagnostic cleared, mara card clean again after refresh");
 
     // Without --tack the surface stays unavailable.
     const plainLeaders = await getPage(`${pageUrl}/leaders`);
