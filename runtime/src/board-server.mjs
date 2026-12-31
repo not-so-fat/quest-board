@@ -3193,7 +3193,7 @@ export function renderKnowledgePage(entries, {
     } else {
       rows += '<p class="tack-knowledge-empty">No recorded citations for this run yet — nothing it read was recorded as a cited source.</p>';
     }
-    packBody = `<p class="tack-knowledge-pack-line">Context pack handed to run ${esc(selected.tabId)} before it started · ${esc(selected.objectiveTitle || selected.objectiveId)} · `
+    packBody = `<p class="tack-knowledge-pack-line">Sources recorded for run ${esc(selected.tabId)} · ${esc(selected.objectiveTitle || selected.objectiveId)} · `
       + `<a href="${esc(objectiveHref)}">Open the objective at this run →</a></p>`
       + `<div class="tack-knowledge-pack-rows">${rows}</div>`;
   } else {

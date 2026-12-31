@@ -4343,6 +4343,12 @@ test("live board: tack.knowledge.v1 upload a file, switch runs with per-run cita
     assert.ok(!pack.includes("example.invalid/fixture-passed"), "failed run pack does not show the passed run's citation");
     assert.ok(pack.includes('data-run-tab="run-check-failed"'), "failed run tab present");
     assert.ok(pack.includes('data-run-tab="run-check-passed"'), "passed run tab present");
+    // The pack line must only claim what the records show: sources
+    // recorded for the run (from its stored result), never that a
+    // context pack was handed to the run before it started.
+    assert.ok(pack.includes("Sources recorded for run run-check-failed"), "pack line names the recorded sources for this run");
+    assert.ok(!pack.includes("handed to run"), "pack must not claim citations were handed to the run");
+    assert.ok(!pack.includes("before it started"), "pack must not claim pre-start delivery unsupported by the records");
     console.log("knowledge run switch (failed): pack shows fixture-source-failed only");
 
     r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-passed`));

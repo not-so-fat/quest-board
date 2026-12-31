@@ -29,6 +29,9 @@ import {
 // its behaviour assertion rather than at module link time.
 import * as boardShots from '../runtime/scripts/board-screenshots.mjs';
 import { createServer as createHttpServer } from 'node:http';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const REAL_URL = 'http://127.0.0.1:8765/tack?leader=all';
 const MOCK_URL = 'https://tack-mock.example/app/#/board';
@@ -839,4 +842,65 @@ test('knowledge counterpart proof rejects a pack carrying the other run citation
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+// NOT-1789 (repair): the Knowledge CI proof must exercise the
+// packed/installed candidate — its installed quest-service and
+// quest-board binaries — not the source tree. The screenshot
+// driver resolves both binaries from an install prefix
+// (--installed-prefix) and fails loudly when either is missing,
+// and the workflow's knowledge step packs runtime/, installs the
+// tarball offline, and passes that prefix.
+test('installed candidate: binaries resolve from the install prefix, board args target the installed counterpart, missing binaries fail', { timeout: 10000 }, () => {
+  assert.equal(typeof boardShots.resolveInstalledBinaries, 'function', 'resolveInstalledBinaries exported by board-screenshots.mjs');
+  assert.equal(typeof boardShots.buildInstalledBoardArgs, 'function', 'buildInstalledBoardArgs exported by board-screenshots.mjs');
+  const prefix = mkdtempSync(join(tmpdir(), 'quest-installed-prefix-'));
+  try {
+    const binDir = join(prefix, 'node_modules', '.bin');
+    assert.throws(
+      () => boardShots.resolveInstalledBinaries(prefix),
+      /installed candidate binary missing/,
+      'a prefix without installed binaries must fail, never fall back to the source tree',
+    );
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, 'quest-service'), '#!/usr/bin/env node\n');
+    writeFileSync(join(binDir, 'quest-board'), '#!/usr/bin/env node\n');
+    const resolved = boardShots.resolveInstalledBinaries(prefix);
+    assert.equal(resolved.questService, join(binDir, 'quest-service'));
+    assert.equal(resolved.questBoard, join(binDir, 'quest-board'));
+    // A bare .bin directory is also accepted as the prefix.
+    assert.equal(boardShots.resolveInstalledBinaries(binDir).questBoard, join(binDir, 'quest-board'));
+
+    const args = boardShots.buildInstalledBoardArgs({
+      serviceUrl: 'http://127.0.0.1:1234', boardPort: 8765,
+    });
+    assert.equal(args[0], 'serve');
+    assert.ok(args.includes('--tack'), 'installed board serves the Tack shell');
+    assert.ok(args.includes('--quest-url') && args[args.indexOf('--quest-url') + 1] === 'http://127.0.0.1:1234');
+    assert.ok(args.includes('--port') && args[args.indexOf('--port') + 1] === '8765');
+    assert.deepEqual(
+      args.filter((a, i) => args[i - 1] === '--leader'),
+      ['mara', 'jin'],
+      'both configured leaders are passed to the installed board',
+    );
+    assert.ok(args.some((a) => a.startsWith('mara=')), 'mara grant token passed server-side');
+    assert.ok(args.some((a) => a.startsWith('jin=')), 'jin grant token passed server-side');
+  } finally {
+    rmSync(prefix, { recursive: true, force: true });
+  }
+});
+
+test('knowledge CI step packs and installs the candidate before capturing against it', () => {
+  const workflow = readFileSync(
+    new URL('../.github/workflows/quest-runtime.yml', import.meta.url),
+    'utf8',
+  );
+  const start = workflow.indexOf('- name: Capture Tack knowledge screenshots');
+  const end = workflow.indexOf('- name: Upload knowledge screenshots');
+  assert.ok(start >= 0 && end > start, 'knowledge capture step present in quest-runtime.yml');
+  const step = workflow.slice(start, end);
+  assert.match(step, /npm pack/, 'knowledge step packs the runtime candidate');
+  assert.match(step, /npm install/, 'knowledge step installs the packed candidate');
+  assert.match(step, /--installed-prefix/, 'knowledge capture runs against the installed prefix');
+  assert.match(step, /quest-board/, 'knowledge step exercises the installed quest-board binary');
 });

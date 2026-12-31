@@ -43,17 +43,41 @@
 // --path / --mock-route (plus --selector /
 // --mock-selector for their route-specific element).
 //
+// With --installed-prefix DIR (NOT-1789 knowledge CI step) the real
+// counterpart AND the board are the installed candidate: both
+// quest-service and quest-board are spawned from
+// DIR/node_modules/.bin (a bare .bin dir also works) and the
+// source-tree board server is never imported or started. A prefix
+// whose binaries are missing fails the run naming the missing
+// binary — there is no fallback to the checkout. CI packs
+// runtime/, installs the tarball offline into the prefix, and
+// passes it for the knowledge capture so the proof exercises the
+// actual installed component, not the source tree.
+//
 // Usage:
 //   node runtime/scripts/board-screenshots.mjs [--out-dir DIR]
 //     [--chrome PATH] [--mock-url URL] [--path PATH]
 //     [--mock-route HASH_ROUTE] [--selector CSS] [--mock-selector CSS]
+//     [--installed-prefix DIR]
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createBoardServer, parseGoalSelection } from '../src/board-server.mjs';
+
+// NOTE: no static import of ../src/board-server.mjs. The default
+// (source-tree) mode dynamically imports createBoardServer in
+// main(); the installed-candidate mode never loads it, so an
+// --installed-prefix run cannot silently exercise the checkout.
+// The one helper the proofs need (scoped-selection parsing) is
+// defined locally below with the same semantics.
+function parseGoalSelection(value) {
+  const raw = String(value ?? '');
+  const sep = raw.indexOf('::');
+  if (sep > 0) return { leader: raw.slice(0, sep), id: raw.slice(sep + 2) };
+  return { leader: '', id: raw };
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUNTIME_ROOT = resolve(HERE, '..');
@@ -162,6 +186,45 @@ const JIN = 'jin';
 const ADMIN_SECRET = 'qs-shots-admin';
 const MARA_SECRET = 'qs-shots-mara-rw';
 const JIN_SECRET = 'qs-shots-jin-rw';
+
+// Resolve the installed candidate's binaries from an install
+// prefix (DIR/node_modules/.bin, or DIR itself when it is a .bin
+// directory). Both binaries must exist; a missing one fails naming
+// it — an installed-mode run never falls back to source-tree bins.
+// Exported for tests/board-screenshots.test.mjs.
+export function resolveInstalledBinaries(installedPrefix) {
+  if (!installedPrefix) {
+    throw new Error('installed candidate: --installed-prefix is required to resolve installed binaries');
+  }
+  const root = resolve(String(installedPrefix));
+  const binDir = basename(root) === '.bin' ? root : join(root, 'node_modules', '.bin');
+  const questService = join(binDir, 'quest-service');
+  const questBoard = join(binDir, 'quest-board');
+  for (const bin of [questService, questBoard]) {
+    if (!existsSync(bin)) {
+      throw new Error(
+        `installed candidate binary missing: ${bin} (install the packed @not-so-fat/quest-service candidate into ${root} first)`,
+      );
+    }
+  }
+  return { binDir, questService, questBoard };
+}
+
+// CLI args for the installed quest-board equivalent of the
+// in-process createBoardServer config used in source-tree mode:
+// Tack shell on, both configured leaders with their own grants,
+// pointing at the (installed) quest-service counterpart.
+// Exported for tests/board-screenshots.test.mjs.
+export function buildInstalledBoardArgs({ serviceUrl, boardPort }) {
+  return [
+    'serve', '--tack',
+    '--host', '127.0.0.1', '--port', String(boardPort),
+    '--quest-url', serviceUrl,
+    '--leader', MARA, '--leader', JIN,
+    '--leader-token', `${MARA}=${MARA_SECRET}`,
+    '--leader-token', `${JIN}=${JIN_SECRET}`,
+  ];
+}
 
 function freePort() {
   return new Promise((resolvePromise, reject) => {
@@ -997,6 +1060,17 @@ async function main() {
     mockRoute,
   );
   mkdirSync(outDir, { recursive: true });
+  // Installed-candidate mode (NOT-1789 knowledge CI step): resolve
+  // both product binaries from the install prefix up front so a
+  // missing install fails before any capture, naming the binary.
+  const installedPrefix = opt(
+    '--installed-prefix',
+    process.env.QUEST_BOARD_INSTALLED_PREFIX ?? null,
+  );
+  const installed = installedPrefix ? resolveInstalledBinaries(installedPrefix) : null;
+  if (installed) {
+    console.log(`installed candidate: quest-service=${installed.questService} quest-board=${installed.questBoard}`);
+  }
   const scratch = mkdtempSync(join(tmpdir(), 'quest-board-shots-svc-'));
   const servicePort = await freePort();
   const serviceUrl = `http://127.0.0.1:${servicePort}`;
@@ -1010,13 +1084,23 @@ async function main() {
     token('tok-mara-rw', MARA_SECRET, MARA, [`read:${MARA}`, `write:${MARA}`]),
     token('tok-jin-rw', JIN_SECRET, JIN, [`read:${JIN}`, `write:${JIN}`]),
   ]));
-  const service = spawn(process.execPath, [
-    join(RUNTIME_ROOT, 'bin', 'quest-service.mjs'), 'serve',
-    '--host', '127.0.0.1', '--port', String(servicePort),
-    '--db', join(scratch, 'board.db'), '--token-file', tokenFile,
-  ], { cwd: scratch, stdio: ['ignore', 'pipe', 'pipe'] });
+  // In installed mode the real counterpart is the installed
+  // quest-service binary from the candidate prefix; otherwise the
+  // checkout's bin/quest-service.mjs (source-tree mode).
+  const service = installed
+    ? spawn(installed.questService, [
+      'serve',
+      '--host', '127.0.0.1', '--port', String(servicePort),
+      '--db', join(scratch, 'board.db'), '--token-file', tokenFile,
+    ], { cwd: scratch, stdio: ['ignore', 'pipe', 'pipe'] })
+    : spawn(process.execPath, [
+      join(RUNTIME_ROOT, 'bin', 'quest-service.mjs'), 'serve',
+      '--host', '127.0.0.1', '--port', String(servicePort),
+      '--db', join(scratch, 'board.db'), '--token-file', tokenFile,
+    ], { cwd: scratch, stdio: ['ignore', 'pipe', 'pipe'] });
   service.stderr.on('data', (d) => process.stderr.write(`serve: ${d}`));
   let board = null;
+  let boardChild = null;
   let chromeChild = null;
   let ws = null;
   let cleanup = () => {};
@@ -1054,17 +1138,30 @@ async function main() {
     }
 
     const boardPort = await freePort();
-    board = createBoardServer({
-      questUrl: serviceUrl,
-      leader: MARA,
-      leaders: [
-        { leader: MARA, token: MARA_SECRET },
-        { leader: JIN, token: JIN_SECRET },
-      ],
-      tack: true,
-      host: '127.0.0.1', port: boardPort,
-    });
-    await new Promise((resolvePromise) => board.listen(boardPort, '127.0.0.1', resolvePromise));
+    if (installed) {
+      // Installed component under proof: spawn the candidate's
+      // quest-board binary against the candidate's quest-service.
+      // The source-tree board server is not imported on this path.
+      boardChild = spawn(
+        installed.questBoard,
+        buildInstalledBoardArgs({ serviceUrl, boardPort }),
+        { cwd: scratch, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      boardChild.stderr.on('data', (d) => process.stderr.write(`board: ${d}`));
+    } else {
+      const { createBoardServer } = await import('../src/board-server.mjs');
+      board = createBoardServer({
+        questUrl: serviceUrl,
+        leader: MARA,
+        leaders: [
+          { leader: MARA, token: MARA_SECRET },
+          { leader: JIN, token: JIN_SECRET },
+        ],
+        tack: true,
+        host: '127.0.0.1', port: boardPort,
+      });
+      await new Promise((resolvePromise) => board.listen(boardPort, '127.0.0.1', resolvePromise));
+    }
     const pageUrl = buildTargetUrl(`http://127.0.0.1:${boardPort}`, realPath);
     await waitFor(pageUrl);
 
@@ -1130,7 +1227,13 @@ async function main() {
       });
     }
     console.log(JSON.stringify({
-      pass: true, service: 'quest-service serve (real counterpart)',
+      pass: true,
+      service: installed
+        ? 'installed quest-service + installed quest-board (packed candidate, real counterpart)'
+        : 'quest-service serve (real counterpart)',
+      installedCandidate: installed
+        ? { questService: installed.questService, questBoard: installed.questBoard }
+        : null,
       url: pageUrl, mockUrl: MOCK_URL, path: realPath, mockRoute,
       screenshots: written,
       goalCounterpart,
@@ -1141,6 +1244,14 @@ async function main() {
     try { ws?.close(); } catch { /* gone */ }
     try { chromeChild?.kill('SIGKILL'); } catch { /* gone */ }
     if (board) await new Promise((resolvePromise) => board.close(resolvePromise));
+    if (boardChild) {
+      boardChild.kill('SIGTERM');
+      await Promise.race([
+        new Promise((resolvePromise) => boardChild.once('exit', resolvePromise)),
+        new Promise((resolvePromise) => setTimeout(resolvePromise, 5000)),
+      ]);
+      try { boardChild.kill('SIGKILL'); } catch { /* gone */ }
+    }
     service.kill('SIGTERM');
     try { cleanup(); } catch { /* best-effort */ }
     try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* best-effort */ }
