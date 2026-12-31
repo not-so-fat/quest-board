@@ -4257,6 +4257,262 @@ test("live board: tack.run.v1 switch failed to passed attempt by deep link; evid
   }
 });
 
+// NOT-1789: tack.knowledge.v1 — browse local sources and inspect
+// what each run cited. The Knowledge page reads, per configured
+// grant and with that leader's own token, the board snapshot plus
+// every objective context (attempts/evidence) and stored run
+// result in scope: Sources (uploaded local files plus recorded
+// cited sources), Items most cited (distinct runs per cited
+// source, so uploads and replays cannot inflate it), and What a
+// run cited with run tabs — only the citing run's pack shows its
+// recorded reference. Uploading a local file registers it under
+// the chosen objective through the owner's objective update with
+// the grant token, the client's Idempotency-Key and the current
+// version (If-Match): a failed ingest is a structured definitive
+// refusal the owner can retry, and a duplicate submission replays
+// without writing twice. Private sources stay scoped to their
+// leader; a foreign or unconfigured leader shows no other data.
+test("live board: tack.knowledge.v1 upload a file, switch runs with per-run citations, failed ingest retry without inflating counts", { timeout: 120000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara"] };
+  const JIN_RW = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin"] };
+  const state = runFirstState();
+  state.tokens = [MARA_RW, JIN_RW];
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const knowledgeUrl = (qs) => `${base}/knowledge?${qs}`;
+  // The "What a run cited" pack for the selected run: from its
+  // section marker to the end of the pack card. Citations are
+  // asserted inside this section only — the Items table above it
+  // legitimately lists every cited source at once.
+  const packSection = (html) => {
+    const m = html.match(/<section[^>]*data-route-slot="knowledge-pack"[^>]*>([\s\S]*?)<\/section>/);
+    assert.ok(m, "knowledge run pack section present");
+    return m[0];
+  };
+  const postIngest = async (body, headers = {}) => {
+    const res = await fetch(`${base}/knowledge/ingest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+
+    // --- Knowledge page: contract, Sources, Items most cited.
+    let r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    console.log(`knowledge page: status=${r.status} knowledgeHeader=${r.headers.get("x-tack-knowledge")}`);
+    assert.equal(r.status, 200, `knowledge page serves tack.knowledge.v1 (local-source upload, per-run citation packs, failed-ingest retry): ${r.text.slice(0, 300)}`);
+    assert.equal(r.headers.get("x-tack-knowledge"), "tack.knowledge.v1", "knowledge contract header");
+    assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1", "shell contract header");
+    assert.ok(r.text.includes('<meta name="tack-knowledge" content="tack.knowledge.v1">'), "knowledge contract meta");
+    assert.ok(r.text.includes('data-tack-knowledge="tack.knowledge.v1"'), "knowledge contract on shell");
+    assert.equal(boardServer.TACK_KNOWLEDGE_CONTRACT, "tack.knowledge.v1", "knowledge contract export");
+    assert.ok(r.text.includes('data-route="knowledge"'), "knowledge route landmark");
+    assert.ok(r.text.includes("<h1>Knowledge</h1>"), "knowledge heading");
+    assert.ok(r.text.includes("Sources"), "sources section renders");
+    assert.ok(r.text.includes("Items most cited"), "most-cited section renders");
+    assert.ok(r.text.includes("What a run cited"), "run pack heading renders");
+    // Secondary choices (the upload panel) stay closed until invoked.
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "no details starts open");
+    assert.ok(r.text.includes("tack-knowledge-upload"), "upload panel present but closed");
+    assert.ok(r.text.includes("fixture-source-failed"), "recorded cited source appears");
+    assert.ok(r.text.includes("1 run"), "most-cited count is one citing run");
+    console.log("knowledge observed: contract headers/meta, closed upload panel, recorded sources and counts");
+
+    // --- Switch runs: only the citing run shows its reference.
+    let pack = packSection(r.text);
+    assert.ok(pack.includes("fixture-source-failed"), "failed run pack shows its recorded citation");
+    assert.ok(!pack.includes("example.invalid/fixture-passed"), "failed run pack does not show the passed run's citation");
+    assert.ok(pack.includes('data-run-tab="run-check-failed"'), "failed run tab present");
+    assert.ok(pack.includes('data-run-tab="run-check-passed"'), "passed run tab present");
+    // The pack line must only claim what the records show: sources
+    // recorded for the run (from its stored result), never that a
+    // context pack was handed to the run before it started.
+    assert.ok(pack.includes("Sources recorded for run run-check-failed"), "pack line names the recorded sources for this run");
+    assert.ok(!pack.includes("handed to run"), "pack must not claim citations were handed to the run");
+    assert.ok(!pack.includes("before it started"), "pack must not claim pre-start delivery unsupported by the records");
+    console.log("knowledge run switch (failed): pack shows fixture-source-failed only");
+
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-passed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    pack = packSection(r.text);
+    assert.ok(pack.includes("example.invalid/fixture-passed"), "passed run pack shows its recorded citation");
+    assert.ok(!pack.includes("fixture-source-failed"), "passed run pack does not show the failed run's citation");
+    // The pack returns to the objective inspector at this exact run.
+    assert.ok(/href="\/objective\?[^"]*objective=mara%3A%3Amara%2FO1[^"]*run=run-check-passed/.test(pack)
+      || /href="\/objective\?[^"]*run=run-check-passed[^"]*objective=mara%3A%3Amara%2FO1/.test(pack),
+    "knowledge pack links back to the objective inspector at the exact run");
+    // Reload restores the same run (deep link is the state).
+    const reloaded = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-passed`));
+    assert.ok(packSection(reloaded.text).includes("example.invalid/fixture-passed"), "reload restores the passed run pack");
+    console.log("knowledge run switch (passed): pack shows its citation only, links to /objective at that run, reload-stable");
+
+    // The objective inspector links back to this run's knowledge pack.
+    const obj = await getPage(`${base}/objective?leader=${LEADER}&objective=${encodeURIComponent(`${LEADER}::${LEADER}/O1`)}&run=run-check-passed`);
+    assert.equal(obj.status, 200, obj.text.slice(0, 300));
+    assert.ok(/href="\/knowledge\?[^"]*run=run-check-passed/.test(obj.text), "objective inspector links to the knowledge pack for its run");
+    console.log("knowledge observed: objective inspector returns to the exact run pack");
+
+    // --- Failed ingest: empty file name is a definitive refusal,
+    // retryable, and it changes no counts.
+    let ingest = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "", size: 0 },
+      { "Idempotency-Key": "knowledge-fixture-empty-1" },
+    );
+    console.log(`knowledge failed ingest (empty): status=${ingest.status} body=${ingest.text.slice(0, 200)}`);
+    assert.equal(ingest.status, 422);
+    assert.equal(ingest.body?.ok, false);
+    assert.equal(ingest.body?.definitive, true, "empty ingest is definitive (nothing written, safe explicit retry)");
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.ok(r.text.includes("fixture-source-failed"), "recorded source still listed after failed ingest");
+    assert.ok(!r.text.includes("fixture-upload.csv"), "failed ingest registered no source");
+    console.log("knowledge failed ingest observed: 422 definitive, counts and sources unchanged");
+
+    // --- Oversize ingest fails definitively too; retrying the
+    // same idempotency key with a corrected size succeeds once.
+    ingest = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-upload.csv", size: 100 * 1024 * 1024 + 1 },
+      { "Idempotency-Key": "knowledge-fixture-upload-1" },
+    );
+    assert.equal(ingest.status, 422, ingest.text);
+    assert.equal(ingest.body?.definitive, true, "oversize ingest is definitive");
+    ingest = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-upload.csv", size: 1234 },
+      { "Idempotency-Key": "knowledge-fixture-upload-1" },
+    );
+    console.log(`knowledge ingest retry: status=${ingest.status} body=${ingest.text.slice(0, 200)}`);
+    assert.equal(ingest.status, 200, ingest.text);
+    assert.equal(ingest.body?.ok, true);
+    assert.equal(ingest.body?.source?.name, "fixture-upload.csv");
+    assert.equal(ingest.body?.source?.leader, LEADER);
+
+    // Duplicate submission (same key, same body) replays without a
+    // second write: the source is listed exactly once and the
+    // citation counts do not move.
+    const dup = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-upload.csv", size: 1234 },
+      { "Idempotency-Key": "knowledge-fixture-upload-1" },
+    );
+    assert.equal(dup.status, 200, dup.text);
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    const sourceCardCount = (r.text.match(/data-source-name="fixture-upload\.csv"/g) || []).length;
+    assert.equal(sourceCardCount, 1, "uploaded source listed exactly once after retry + duplicate");
+    assert.ok(r.text.includes("fixture-source-failed"), "recorded citation still listed");
+    // An upload is a source, not a citation: no run pack claims it
+    // and Items most cited still counts the failed source once.
+    pack = packSection(r.text);
+    assert.ok(!pack.includes("fixture-upload.csv"), "no run claims the upload as a citation");
+    assert.ok(r.text.includes("1 run"), "citation counts unchanged by upload/replay");
+    console.log("knowledge upload observed: retry succeeds once, duplicate replays, source listed once, counts uninflated");
+
+    // --- Concurrent uploads: two writers registering distinct files
+    // against the same objective at the same time must both succeed
+    // and both survive readback. Neither may receive success while
+    // its registration was overwritten by the other's replacement
+    // knowledge_uploads array.
+    const concurrent = await Promise.all([
+      postIngest(
+        { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-concurrent-a.csv", size: 111 },
+        { "Idempotency-Key": "knowledge-fixture-concurrent-a" },
+      ),
+      postIngest(
+        { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-concurrent-b.csv", size: 222 },
+        { "Idempotency-Key": "knowledge-fixture-concurrent-b" },
+      ),
+    ]);
+    for (const c of concurrent) {
+      assert.equal(c.status, 200, c.text);
+      assert.equal(c.body?.ok, true, c.text);
+    }
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    for (const name of ["fixture-concurrent-a.csv", "fixture-concurrent-b.csv"]) {
+      const n = (r.text.match(new RegExp(`data-source-name="${name.replace(/\./g, "\\.")}"`, "g")) || []).length;
+      assert.equal(n, 1, `${name} listed exactly once after concurrent uploads`);
+    }
+    assert.ok(r.text.includes("1 run"), "citation counts unchanged by concurrent uploads");
+    console.log("knowledge concurrent uploads observed: both registrations succeed and survive readback exactly once");
+
+    // --- Zero-byte upload: a known size of 0 renders as "0 bytes",
+    // never as unknown size.
+    const emptyFile = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-empty.csv", size: 0 },
+      { "Idempotency-Key": "knowledge-fixture-zero-byte-1" },
+    );
+    assert.equal(emptyFile.status, 200, emptyFile.text);
+    assert.equal(emptyFile.body?.source?.size, 0, emptyFile.text);
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    const emptyCard = r.text.match(/data-source-name="fixture-empty\.csv"[\s\S]*?<\/article>/)?.[0] || "";
+    assert.ok(emptyCard.includes("0 bytes"), "zero-byte upload renders its known size as 0 bytes");
+    assert.ok(!emptyCard.includes("size unknown"), "zero-byte upload is not rendered as unknown size");
+    assert.ok(!r.text.includes("size unknown"), "no uploaded source on the page has unknown size");
+    console.log("knowledge zero-byte observed: 0-byte upload renders 0 bytes, not size unknown");
+
+    // Filename uniqueness is local to the selected objective.
+    const second = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O5`, filename: "fixture-upload.csv", size: 5678 },
+      { "Idempotency-Key": "knowledge-fixture-upload-o5" },
+    );
+    assert.equal(second.status, 200, second.text);
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.equal(r.status, 200);
+    const cards = r.text.match(/<article [^>]*data-source-name="fixture-upload\.csv"[^>]*>.*?<\/article>/gs) || [];
+    assert.equal(cards.length, 2, "one registration per objective for the same filename");
+    assert.ok(cards.some((card) => card.includes("Checked fixture objective") && card.includes("1234 bytes")));
+    assert.ok(cards.some((card) => card.includes("No-runs fixture objective") && card.includes("5678 bytes")));
+    assert.ok(!packSection(r.text).includes("fixture-upload.csv"));
+    console.log("knowledge observed: same filename listed once each under O1 and O5");
+
+    // --- Scope: another leader's knowledge never leaks into this
+    // scope, and an unconfigured leader is explicit unavailable.
+    r = await getPage(knowledgeUrl(`leader=${JIN}&run=run-check-failed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(!r.text.includes("fixture-source-failed"), "jin scope shows no mara citations");
+    assert.ok(!r.text.includes("fixture-upload.csv"), "jin scope shows no mara uploads");
+    assert.ok(!packSection(r.text).includes("fixture-source-failed"), "jin pack shows no mara citation");
+    r = await getPage(knowledgeUrl("leader=nobody&run=run-check-failed"));
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Unavailable"), "unconfigured leader is unavailable");
+    assert.ok(!r.text.includes("fixture-source-failed"), "unconfigured leader leaks no mara citations");
+    assert.ok(!r.text.includes("fixture-upload.csv"), "unconfigured leader leaks no mara uploads");
+    console.log("knowledge scope observed: foreign/unconfigured leaders unavailable with no source leak");
+
+    // --- Assets carry the knowledge styles; architecture records it.
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.equal(css.status, 200);
+    assert.ok(css.text.includes(".tack-knowledge-upload-form"), "knowledge upload form styled");
+    assert.ok(css.text.includes(".tack-knowledge-pack"), "knowledge pack styled");
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.knowledge.v1"), "ARCHITECTURE.md records the tack.knowledge.v1 contract");
+    assert.ok(arch.includes("/knowledge"), "ARCHITECTURE.md records the public /knowledge route");
+    assert.ok(arch.includes("X-Tack-Knowledge"), "ARCHITECTURE.md records the knowledge response header");
+    console.log("knowledge observed: upload + per-run packs, failed ingest retryable without inflation, scope sealed");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
 // NOT-1786: tack.review.v1 — resolve Needs you beside Stuck and
 // Finished. The Review page reads scoped boards server-side per
 // grant: Needs-you decisions first (answer / change / defer an ask
@@ -5085,4 +5341,3 @@ test("live board: tack.leaders.v1 snapshot-command mode rejects a requested lead
     await new Promise((resolve) => srv.close(resolve));
   }
 });
-

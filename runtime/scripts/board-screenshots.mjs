@@ -24,6 +24,11 @@
 // account and evidence, an unknown run is explicit, a foreign
 // selection is refused, and the passed run recovers
 // (proveObjectiveCounterpart).
+// On a /knowledge capture path (NOT-1789) it proves the knowledge
+// slice: each seeded run's pack shows only its recorded citation,
+// an unknown run is explicit, a local-file ingest succeeds once
+// beside a definitive failed ingest, a foreign scope is refused,
+// and the pack recovers (proveKnowledgeCounterpart).
 //
 // Capture is gated on the NEW document committing for the target
 // URL (new main-frame loaderId, then load, then a location.href +
@@ -38,17 +43,41 @@
 // --path / --mock-route (plus --selector /
 // --mock-selector for their route-specific element).
 //
+// With --installed-prefix DIR (NOT-1789 knowledge CI step) the real
+// counterpart AND the board are the installed candidate: both
+// quest-service and quest-board are spawned from
+// DIR/node_modules/.bin (a bare .bin dir also works) and the
+// source-tree board server is never imported or started. A prefix
+// whose binaries are missing fails the run naming the missing
+// binary — there is no fallback to the checkout. CI packs
+// runtime/, installs the tarball offline into the prefix, and
+// passes it for the knowledge capture so the proof exercises the
+// actual installed component, not the source tree.
+//
 // Usage:
 //   node runtime/scripts/board-screenshots.mjs [--out-dir DIR]
 //     [--chrome PATH] [--mock-url URL] [--path PATH]
 //     [--mock-route HASH_ROUTE] [--selector CSS] [--mock-selector CSS]
+//     [--installed-prefix DIR]
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createBoardServer, parseGoalSelection } from '../src/board-server.mjs';
+
+// NOTE: no static import of ../src/board-server.mjs. The default
+// (source-tree) mode dynamically imports createBoardServer in
+// main(); the installed-candidate mode never loads it, so an
+// --installed-prefix run cannot silently exercise the checkout.
+// The one helper the proofs need (scoped-selection parsing) is
+// defined locally below with the same semantics.
+function parseGoalSelection(value) {
+  const raw = String(value ?? '');
+  const sep = raw.indexOf('::');
+  if (sep > 0) return { leader: raw.slice(0, sep), id: raw.slice(sep + 2) };
+  return { leader: '', id: raw };
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUNTIME_ROOT = resolve(HERE, '..');
@@ -157,6 +186,45 @@ const JIN = 'jin';
 const ADMIN_SECRET = 'qs-shots-admin';
 const MARA_SECRET = 'qs-shots-mara-rw';
 const JIN_SECRET = 'qs-shots-jin-rw';
+
+// Resolve the installed candidate's binaries from an install
+// prefix (DIR/node_modules/.bin, or DIR itself when it is a .bin
+// directory). Both binaries must exist; a missing one fails naming
+// it — an installed-mode run never falls back to source-tree bins.
+// Exported for tests/board-screenshots.test.mjs.
+export function resolveInstalledBinaries(installedPrefix) {
+  if (!installedPrefix) {
+    throw new Error('installed candidate: --installed-prefix is required to resolve installed binaries');
+  }
+  const root = resolve(String(installedPrefix));
+  const binDir = basename(root) === '.bin' ? root : join(root, 'node_modules', '.bin');
+  const questService = join(binDir, 'quest-service');
+  const questBoard = join(binDir, 'quest-board');
+  for (const bin of [questService, questBoard]) {
+    if (!existsSync(bin)) {
+      throw new Error(
+        `installed candidate binary missing: ${bin} (install the packed @not-so-fat/quest-service candidate into ${root} first)`,
+      );
+    }
+  }
+  return { binDir, questService, questBoard };
+}
+
+// CLI args for the installed quest-board equivalent of the
+// in-process createBoardServer config used in source-tree mode:
+// Tack shell on, both configured leaders with their own grants,
+// pointing at the (installed) quest-service counterpart.
+// Exported for tests/board-screenshots.test.mjs.
+export function buildInstalledBoardArgs({ serviceUrl, boardPort }) {
+  return [
+    'serve', '--tack',
+    '--host', '127.0.0.1', '--port', String(boardPort),
+    '--quest-url', serviceUrl,
+    '--leader', MARA, '--leader', JIN,
+    '--leader-token', `${MARA}=${MARA_SECRET}`,
+    '--leader-token', `${JIN}=${JIN_SECRET}`,
+  ];
+}
 
 function freePort() {
   return new Promise((resolvePromise, reject) => {
@@ -288,12 +356,42 @@ async function seedViaOwnerApi(serviceUrl) {
         detail: 'The fixture arm reached the jig mark.',
         evidence: ['Fixture jig record from the screenshot run'],
         ledger: checked.id,
+        // NOT-1789 (tack.knowledge.v1): the passed run's recorded
+        // citation, read back on the Knowledge pack for this run.
+        sources: ['fixture-timings.csv'],
         verified: [{
           claim: 'the fixture arm reaches the mark',
           failed_first: 'fixture reading stayed red',
           passes_now: 'fixture reading turned green',
         }],
         unverified: [],
+      });
+      // NOT-1789: a second, failed attempt on the same objective
+      // citing a different source, so the Knowledge capture can
+      // switch runs and only the citing run shows its reference.
+      const checkedNow = await api(serviceUrl, 'GET',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}`, secret);
+      const claimFailed = await api(serviceUrl, 'POST',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}/claim`, secret, {
+          run: 'run-check-failed', session: 'claude:screenshot-session-2',
+          session_override: 'claude:screenshot-session-2',
+        }, { ifMatch: checkedNow.version ?? 1 });
+      const failedAttempt = claimFailed.attempt;
+      await api(serviceUrl, 'POST',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}/attempts/${encodeURIComponent(failedAttempt.id)}/accept`,
+        secret, { run: 'run-check-failed' }, { ifMatch: failedAttempt.version ?? 1 });
+      await api(serviceUrl, 'POST',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}/attempts/${encodeURIComponent(failedAttempt.id)}/fail`,
+        secret, { run: 'run-check-failed' }, { ifMatch: 2 });
+      await api(serviceUrl, 'POST', '/v1/runs/run-check-failed/result', ADMIN_SECRET, {
+        schema: 'agent-result/1', run: 'run-check-failed', status: 'failed',
+        summary: 'Fixture run missed the mark',
+        detail: 'The fixture arm missed the jig mark.',
+        evidence: ['Failed fixture reading from the screenshot run'],
+        ledger: checked.id,
+        sources: ['fixture-failed-note.txt'],
+        verified: [],
+        unverified: [{ claim: 'the fixture arm reaches the mark', because: 'fixture reading stayed red' }],
       });
       const askObj = await objective({
         title: 'Ask fixture objective', goal_id: goal.id, quest: quest1.id,
@@ -553,6 +651,130 @@ export async function proveObjectiveCounterpart({ base, objectivePath, fetchFn =
     throw new Error(`objective counterpart passed-run readback did not recover: status=${recovered.status}`);
   }
   return { leader, objectiveId, run };
+}
+
+// tack.knowledge.v1 real-counterpart proof (NOT-1789): when the
+// capture path is a knowledge page, exercise THAT path against
+// the real serve counterpart seeded above — the passed run's
+// pack shows only its recorded citation, switching to the failed
+// run shows only that run's, an unknown run is an explicit
+// notice, a local-file ingest succeeds once (a failed ingest is
+// a definitive refusal and a duplicate replays, neither changing
+// the listed sources), a leader with no grant is refused without
+// leaking, and the pack recovers. Any mismatch throws, so CI can
+// never pass on a fabricated citation. Runs after the captures.
+// Exported for tests/board-screenshots.test.mjs.
+export async function proveKnowledgeCounterpart({
+  base, knowledgePath, objectiveId = 'mara/O2', fetchFn = fetch,
+}) {
+  const root = String(base).replace(/\/+$/, '');
+  const parsed = new URL(knowledgePath, `${root}/`);
+  const run = parsed.searchParams.get('run') || '';
+  const leaderParam = parsed.searchParams.get('leader') || '';
+  const leader = leaderParam && leaderParam !== 'all' ? leaderParam : MARA;
+  if (!run) {
+    throw new Error(`knowledge counterpart proof needs a run selection in ${knowledgePath}`);
+  }
+  const seededCited = 'fixture-timings.csv';
+  const otherCited = 'fixture-failed-note.txt';
+  const uploadedName = 'fixture-knowledge-upload.csv';
+  const getKnowledge = async (path) => {
+    const res = await fetchFn(`${root}${path.startsWith('/') ? path : `/${path}`}`);
+    return { status: res.status, headers: res.headers, text: await res.text() };
+  };
+  const packOf = (text) => sectionContainingMarker(text, 'data-route-slot="knowledge-pack"');
+  const passedPackPresent = (text) => {
+    const pack = packOf(text);
+    return pack != null
+      && pack.includes(`data-run="${leader}::${run}"`)
+      && pack.includes(seededCited)
+      && !pack.includes(otherCited);
+  };
+  const postIngest = async (body, key) => {
+    const res = await fetchFn(`${root}/knowledge/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsedBody = null;
+    try { parsedBody = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsedBody, text };
+  };
+
+  // Direct open of the seeded passed run's pack on the deep link:
+  // the pack section itself must carry this run's marker and its
+  // recorded citation, and must not carry the other run's.
+  const opened = await getKnowledge(parsed.pathname + parsed.search);
+  console.log(`real-counterpart knowledge open: GET ${knowledgePath} status=${opened.status} x-tack-knowledge=${opened.headers.get('x-tack-knowledge')} pack=${passedPackPresent(opened.text)}`);
+  if (opened.status !== 200 || opened.headers.get('x-tack-knowledge') !== 'tack.knowledge.v1'
+    || !passedPackPresent(opened.text)) {
+    throw new Error(`knowledge counterpart passed-run open failed: status=${opened.status} pack=${passedPackPresent(opened.text)}`);
+  }
+
+  // Switch runs: the failed run's pack shows only its citation.
+  const switched = await getKnowledge(`/knowledge?leader=${encodeURIComponent(leader)}&run=run-check-failed`);
+  const switchedPack = packOf(switched.text);
+  console.log(`real-counterpart knowledge switch: GET run=run-check-failed status=${switched.status} pack=${switchedPack != null && switchedPack.includes(otherCited) && !switchedPack.includes(seededCited)}`);
+  if (switched.status !== 200 || switchedPack == null
+    || !switchedPack.includes(otherCited) || switchedPack.includes(seededCited)) {
+    throw new Error('knowledge counterpart run switch failed: packs do not isolate per-run citations');
+  }
+
+  // Unknown run: explicit notice, never a fabricated selection.
+  const unknown = await getKnowledge(`/knowledge?leader=${encodeURIComponent(leader)}&run=run-counterpart-unknown`);
+  console.log(`real-counterpart knowledge unknown-run: status=${unknown.status} notice=${unknown.text.includes('was not found in this scope')}`);
+  if (unknown.status !== 200 || !unknown.text.includes('was not found in this scope')) {
+    throw new Error('knowledge counterpart unknown-run case failed: no explicit notice');
+  }
+
+  // Failed ingest: an empty file name is a definitive refusal.
+  const failedIngest = await postIngest(
+    { leader, objective_id: objectiveId, filename: '', size: 0 },
+    'knowledge-counterpart-empty-1',
+  );
+  console.log(`real-counterpart knowledge failed ingest: status=${failedIngest.status} definitive=${failedIngest.body?.definitive}`);
+  if (failedIngest.status !== 422 || failedIngest.body?.definitive !== true) {
+    throw new Error(`knowledge counterpart failed-ingest case failed: status=${failedIngest.status} body=${failedIngest.text.slice(0, 300)}`);
+  }
+
+  // Ingest succeeds once; a duplicate submission replays and the
+  // source is still listed exactly once (counts cannot inflate).
+  const ingestBody = { leader, objective_id: objectiveId, filename: uploadedName, size: 2048 };
+  const ingested = await postIngest(ingestBody, 'knowledge-counterpart-upload-1');
+  console.log(`real-counterpart knowledge ingest: status=${ingested.status} ok=${ingested.body?.ok} source=${ingested.body?.source?.name}`);
+  if (ingested.status !== 200 || ingested.body?.ok !== true || ingested.body?.source?.name !== uploadedName) {
+    throw new Error(`knowledge counterpart ingest failed: status=${ingested.status} body=${ingested.text.slice(0, 300)}`);
+  }
+  const duplicate = await postIngest(ingestBody, 'knowledge-counterpart-upload-1');
+  if (duplicate.status !== 200 || duplicate.body?.ok !== true) {
+    throw new Error(`knowledge counterpart duplicate ingest failed: status=${duplicate.status} body=${duplicate.text.slice(0, 300)}`);
+  }
+  const afterIngest = await getKnowledge(parsed.pathname + parsed.search);
+  const listed = (afterIngest.text.match(new RegExp(`data-source-name="${uploadedName}"`, 'g')) || []).length;
+  console.log(`real-counterpart knowledge ingest readback: listed=${listed}`);
+  if (afterIngest.status !== 200 || listed !== 1 || !passedPackPresent(afterIngest.text)) {
+    throw new Error(`knowledge counterpart ingest readback failed: listed=${listed} pack=${passedPackPresent(afterIngest.text)}`);
+  }
+
+  // Refusal without scope: an unconfigured leader is explicitly
+  // unavailable and leaks no other scope's citations or uploads.
+  const unavailable = await getKnowledge('/knowledge?leader=nobody&run=run-check-passed');
+  const leaked = unavailable.text.includes(seededCited)
+    || unavailable.text.includes(otherCited)
+    || unavailable.text.includes(uploadedName);
+  console.log(`real-counterpart knowledge refused: unavailable page=${unavailable.text.includes('Unavailable')} leaked=${leaked}`);
+  if (!unavailable.text.includes('Unavailable') || leaked) {
+    throw new Error('knowledge counterpart refusal case failed: foreign scope not explicitly unavailable');
+  }
+
+  // Recovery: the deep link still shows the passed run's pack.
+  const recovered = await getKnowledge(parsed.pathname + parsed.search);
+  console.log(`real-counterpart knowledge recovery: GET ${knowledgePath} status=${recovered.status}`);
+  if (recovered.status !== 200 || !passedPackPresent(recovered.text)) {
+    throw new Error('knowledge counterpart passed-run readback did not recover');
+  }
+  return { leader, run, objectiveId, uploaded: uploadedName };
 }
 
 // Minimal CDP client over the Node 22 global WebSocket (flatten
@@ -838,6 +1060,17 @@ async function main() {
     mockRoute,
   );
   mkdirSync(outDir, { recursive: true });
+  // Installed-candidate mode (NOT-1789 knowledge CI step): resolve
+  // both product binaries from the install prefix up front so a
+  // missing install fails before any capture, naming the binary.
+  const installedPrefix = opt(
+    '--installed-prefix',
+    process.env.QUEST_BOARD_INSTALLED_PREFIX ?? null,
+  );
+  const installed = installedPrefix ? resolveInstalledBinaries(installedPrefix) : null;
+  if (installed) {
+    console.log(`installed candidate: quest-service=${installed.questService} quest-board=${installed.questBoard}`);
+  }
   const scratch = mkdtempSync(join(tmpdir(), 'quest-board-shots-svc-'));
   const servicePort = await freePort();
   const serviceUrl = `http://127.0.0.1:${servicePort}`;
@@ -851,13 +1084,23 @@ async function main() {
     token('tok-mara-rw', MARA_SECRET, MARA, [`read:${MARA}`, `write:${MARA}`]),
     token('tok-jin-rw', JIN_SECRET, JIN, [`read:${JIN}`, `write:${JIN}`]),
   ]));
-  const service = spawn(process.execPath, [
-    join(RUNTIME_ROOT, 'bin', 'quest-service.mjs'), 'serve',
-    '--host', '127.0.0.1', '--port', String(servicePort),
-    '--db', join(scratch, 'board.db'), '--token-file', tokenFile,
-  ], { cwd: scratch, stdio: ['ignore', 'pipe', 'pipe'] });
+  // In installed mode the real counterpart is the installed
+  // quest-service binary from the candidate prefix; otherwise the
+  // checkout's bin/quest-service.mjs (source-tree mode).
+  const service = installed
+    ? spawn(installed.questService, [
+      'serve',
+      '--host', '127.0.0.1', '--port', String(servicePort),
+      '--db', join(scratch, 'board.db'), '--token-file', tokenFile,
+    ], { cwd: scratch, stdio: ['ignore', 'pipe', 'pipe'] })
+    : spawn(process.execPath, [
+      join(RUNTIME_ROOT, 'bin', 'quest-service.mjs'), 'serve',
+      '--host', '127.0.0.1', '--port', String(servicePort),
+      '--db', join(scratch, 'board.db'), '--token-file', tokenFile,
+    ], { cwd: scratch, stdio: ['ignore', 'pipe', 'pipe'] });
   service.stderr.on('data', (d) => process.stderr.write(`serve: ${d}`));
   let board = null;
+  let boardChild = null;
   let chromeChild = null;
   let ws = null;
   let cleanup = () => {};
@@ -895,17 +1138,30 @@ async function main() {
     }
 
     const boardPort = await freePort();
-    board = createBoardServer({
-      questUrl: serviceUrl,
-      leader: MARA,
-      leaders: [
-        { leader: MARA, token: MARA_SECRET },
-        { leader: JIN, token: JIN_SECRET },
-      ],
-      tack: true,
-      host: '127.0.0.1', port: boardPort,
-    });
-    await new Promise((resolvePromise) => board.listen(boardPort, '127.0.0.1', resolvePromise));
+    if (installed) {
+      // Installed component under proof: spawn the candidate's
+      // quest-board binary against the candidate's quest-service.
+      // The source-tree board server is not imported on this path.
+      boardChild = spawn(
+        installed.questBoard,
+        buildInstalledBoardArgs({ serviceUrl, boardPort }),
+        { cwd: scratch, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      boardChild.stderr.on('data', (d) => process.stderr.write(`board: ${d}`));
+    } else {
+      const { createBoardServer } = await import('../src/board-server.mjs');
+      board = createBoardServer({
+        questUrl: serviceUrl,
+        leader: MARA,
+        leaders: [
+          { leader: MARA, token: MARA_SECRET },
+          { leader: JIN, token: JIN_SECRET },
+        ],
+        tack: true,
+        host: '127.0.0.1', port: boardPort,
+      });
+      await new Promise((resolvePromise) => board.listen(boardPort, '127.0.0.1', resolvePromise));
+    }
     const pageUrl = buildTargetUrl(`http://127.0.0.1:${boardPort}`, realPath);
     await waitFor(pageUrl);
 
@@ -957,17 +1213,45 @@ async function main() {
         objectivePath: realPath,
       });
     }
+    // tack.knowledge.v1 counterpart proof, only on a knowledge
+    // capture path: per-run packs, unknown-run notice, ingest +
+    // failed-ingest retry, refusal without scope, and recovery —
+    // all on /knowledge against the real serve service (see
+    // proveKnowledgeCounterpart).
+    let knowledgeCounterpart = null;
+    if (new URL(pageUrl).pathname === '/knowledge') {
+      knowledgeCounterpart = await proveKnowledgeCounterpart({
+        base: `http://127.0.0.1:${boardPort}`,
+        knowledgePath: realPath,
+        objectiveId: seeded[MARA].checked?.objectiveId ?? 'mara/O2',
+      });
+    }
     console.log(JSON.stringify({
-      pass: true, service: 'quest-service serve (real counterpart)',
+      pass: true,
+      service: installed
+        ? 'installed quest-service + installed quest-board (packed candidate, real counterpart)'
+        : 'quest-service serve (real counterpart)',
+      installedCandidate: installed
+        ? { questService: installed.questService, questBoard: installed.questBoard }
+        : null,
       url: pageUrl, mockUrl: MOCK_URL, path: realPath, mockRoute,
       screenshots: written,
       goalCounterpart,
       objectiveCounterpart,
+      knowledgeCounterpart,
     }, null, 2));
   } finally {
     try { ws?.close(); } catch { /* gone */ }
     try { chromeChild?.kill('SIGKILL'); } catch { /* gone */ }
     if (board) await new Promise((resolvePromise) => board.close(resolvePromise));
+    if (boardChild) {
+      boardChild.kill('SIGTERM');
+      await Promise.race([
+        new Promise((resolvePromise) => boardChild.once('exit', resolvePromise)),
+        new Promise((resolvePromise) => setTimeout(resolvePromise, 5000)),
+      ]);
+      try { boardChild.kill('SIGKILL'); } catch { /* gone */ }
+    }
     service.kill('SIGTERM');
     try { cleanup(); } catch { /* best-effort */ }
     try { rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* best-effort */ }

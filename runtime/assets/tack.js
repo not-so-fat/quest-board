@@ -834,4 +834,83 @@
       button.textContent = 'Check status';
     }
   });
+  // tack.knowledge.v1: upload a local source. The picked file
+  // never leaves this machine: only its name and size register
+  // under the chosen objective through the board's audited ingest
+  // route. One idempotency key per intent (leader | objective |
+  // file name | size): a definitive refusal (the server answered
+  // that nothing was written) keeps the intent for an explicit
+  // retry under the same key; an ambiguous outcome locks the form
+  // into a read-only Check status reload instead of replaying the
+  // ingest; a confirmed upload reloads so the server's readback —
+  // the refreshed Sources list — is the recovered state.
+  document.querySelectorAll('.tack-knowledge-upload-form').forEach(function (form) {
+    var pending = null; // { intent, key } for the in-flight/retried upload
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (form.dataset.tackUnconfirmed === 'true') return;
+      var fileInput = form.querySelector('input[name="file"]');
+      var objectiveSelect = form.querySelector('select[name="objective"]');
+      var button = form.querySelector('button[type="submit"]');
+      var status = form.querySelector('.tack-knowledge-upload-status');
+      var file = fileInput && fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
+      var objectiveId = objectiveSelect ? objectiveSelect.value : '';
+      if (!file) {
+        if (status) status.textContent = 'Choose a local file first';
+        if (fileInput) fileInput.focus();
+        return;
+      }
+      if (!objectiveId) {
+        if (status) status.textContent = 'Choose the objective this source belongs to first';
+        if (objectiveSelect) objectiveSelect.focus();
+        return;
+      }
+      var intent = [form.dataset.leader || '', objectiveId, file.name, String(file.size)].join('|');
+      if (!pending || pending.intent !== intent) {
+        pending = { intent: intent, key: newIdempotencyKey() };
+      }
+      if (button) button.disabled = true;
+      if (status) status.textContent = 'Uploading…';
+      fetch('/knowledge/ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key },
+        body: JSON.stringify({
+          leader: form.dataset.leader || '',
+          objective_id: objectiveId,
+          filename: file.name,
+          size: file.size,
+          idempotency_key: pending.key,
+        }),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok) {
+            if (status) status.textContent = 'Added';
+            location.reload();
+          } else if (data && typeof data === 'object' && data.definitive === true) {
+            // Definitive refusal: nothing was registered, so the
+            // same intent retries explicitly under the same key.
+            if (status) status.textContent = 'Failed — not uploaded: ' + (data.error || 'refused') + '. Retry when ready';
+            if (button) { button.disabled = false; button.textContent = 'Retry upload'; }
+          } else {
+            unconfirmedUpload();
+          }
+          return null;
+        }, function () { unconfirmedUpload(); });
+      }).catch(function () { unconfirmedUpload(); });
+      function unconfirmedUpload() {
+        form.dataset.tackUnconfirmed = 'true';
+        if (status) {
+          status.textContent = "Couldn't confirm whether that source was registered — check status before uploading again";
+        }
+        if (fileInput) fileInput.disabled = true;
+        if (objectiveSelect) objectiveSelect.disabled = true;
+        if (button) {
+          button.disabled = false;
+          button.type = 'button';
+          button.textContent = 'Check status';
+          button.addEventListener('click', function () { location.reload(); });
+        }
+      }
+    });
+  });
 })();

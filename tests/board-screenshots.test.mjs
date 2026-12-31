@@ -29,6 +29,9 @@ import {
 // its behaviour assertion rather than at module link time.
 import * as boardShots from '../runtime/scripts/board-screenshots.mjs';
 import { createServer as createHttpServer } from 'node:http';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const REAL_URL = 'http://127.0.0.1:8765/tack?leader=all';
 const MOCK_URL = 'https://tack-mock.example/app/#/board';
@@ -739,3 +742,165 @@ test('objective counterpart proof rejects passed values split across sections ou
   );
 });
 
+
+// NOT-1789: on a /knowledge capture the script must prove the
+// knowledge slice itself against its counterpart — each seeded
+// run's pack shows only its own recorded citation, an unknown
+// run is explicit, a local-file ingest succeeds once beside a
+// definitive failed ingest and a replayed duplicate, a foreign
+// scope is refused without leaking, and the passed pack recovers.
+// Driven here against a scripted local board (real HTTP), so a
+// proof that accepted fabricated citations would fail.
+test('knowledge counterpart proof isolates per-run citations, ingests once, refuses foreign scope and recovers', { timeout: 10000 }, async () => {
+  assert.equal(typeof boardShots.proveKnowledgeCounterpart, 'function', 'proveKnowledgeCounterpart exported by board-screenshots.mjs');
+  const seen = { gets: [], ingests: 0 };
+  const passedPack = '<section class="tack-card tack-knowledge-pack" data-route-slot="knowledge-pack" data-run="mara::run-check-passed"><h2>What a run cited</h2><code>fixture-timings.csv</code></section>';
+  const failedPack = '<section class="tack-card tack-knowledge-pack" data-route-slot="knowledge-pack" data-run="mara::run-check-failed"><h2>What a run cited</h2><code>fixture-failed-note.txt</code></section>';
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'POST' && url.pathname === '/knowledge/ingest') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        seen.ingests += 1;
+        let parsed = null;
+        try { parsed = JSON.parse(body); } catch { /* keep null */ }
+        if (!parsed || !parsed.filename) {
+          res.writeHead(422, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, definitive: true, error: 'choose a local file with a plain file name', code: 'validation_failed', field: 'filename' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, source: { name: parsed.filename, size: parsed.size, leader: 'mara', objective_id: 'mara/O2' } }));
+      });
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/knowledge') {
+      seen.gets.push(`${url.searchParams.get('leader') || ''}|${url.searchParams.get('run') || ''}`);
+      res.writeHead(200, { 'x-tack-knowledge': 'tack.knowledge.v1', 'content-type': 'text/html' });
+      if (url.searchParams.get('leader') === 'nobody') {
+        res.end('<p>Unavailable — this leader\'s sources could not be read</p>');
+        return;
+      }
+      if (url.searchParams.get('run') === 'run-counterpart-unknown') {
+        res.end(`<p>Run run-counterpart-unknown was not found in this scope — showing the latest run.</p>${passedPack}`);
+        return;
+      }
+      if (url.searchParams.get('run') === 'run-check-failed') {
+        res.end(failedPack);
+        return;
+      }
+      const uploaded = seen.ingests > 1
+        ? '<article data-source-name="fixture-knowledge-upload.csv"></article>' : '';
+      res.end(`${uploaded}${passedPack}`);
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const summary = await boardShots.proveKnowledgeCounterpart({
+      base,
+      knowledgePath: '/knowledge?leader=mara&run=run-check-passed',
+      objectiveId: 'mara/O2',
+    });
+    assert.equal(summary.leader, 'mara');
+    assert.equal(summary.run, 'run-check-passed');
+    assert.equal(summary.uploaded, 'fixture-knowledge-upload.csv');
+    assert.ok(seen.gets.includes('mara|run-check-failed'), 'run switch case exercised');
+    assert.ok(seen.gets.includes('mara|run-counterpart-unknown'), 'unknown run case exercised');
+    assert.ok(seen.gets.some((g) => g.startsWith('nobody|')), 'foreign scope case exercised');
+    assert.equal(seen.gets.filter((g) => g === 'mara|run-check-passed').length, 3, 'deep link opened, ingest readback, then recovered');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('knowledge counterpart proof rejects a pack carrying the other run citation', { timeout: 10000 }, async () => {
+  assert.equal(typeof boardShots.proveKnowledgeCounterpart, 'function', 'proveKnowledgeCounterpart exported by board-screenshots.mjs');
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/knowledge') {
+      res.writeHead(200, { 'x-tack-knowledge': 'tack.knowledge.v1', 'content-type': 'text/html' });
+      res.end('<section data-route-slot="knowledge-pack" data-run="mara::run-check-passed"><code>fixture-timings.csv</code><code>fixture-failed-note.txt</code></section>');
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    await assert.rejects(
+      boardShots.proveKnowledgeCounterpart({
+        base,
+        knowledgePath: '/knowledge?leader=mara&run=run-check-passed',
+        objectiveId: 'mara/O2',
+      }),
+      /knowledge counterpart passed-run open failed/,
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+// NOT-1789 (repair): the Knowledge CI proof must exercise the
+// packed/installed candidate — its installed quest-service and
+// quest-board binaries — not the source tree. The screenshot
+// driver resolves both binaries from an install prefix
+// (--installed-prefix) and fails loudly when either is missing,
+// and the workflow's knowledge step packs runtime/, installs the
+// tarball offline, and passes that prefix.
+test('installed candidate: binaries resolve from the install prefix, board args target the installed counterpart, missing binaries fail', { timeout: 10000 }, () => {
+  assert.equal(typeof boardShots.resolveInstalledBinaries, 'function', 'resolveInstalledBinaries exported by board-screenshots.mjs');
+  assert.equal(typeof boardShots.buildInstalledBoardArgs, 'function', 'buildInstalledBoardArgs exported by board-screenshots.mjs');
+  const prefix = mkdtempSync(join(tmpdir(), 'quest-installed-prefix-'));
+  try {
+    const binDir = join(prefix, 'node_modules', '.bin');
+    assert.throws(
+      () => boardShots.resolveInstalledBinaries(prefix),
+      /installed candidate binary missing/,
+      'a prefix without installed binaries must fail, never fall back to the source tree',
+    );
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, 'quest-service'), '#!/usr/bin/env node\n');
+    writeFileSync(join(binDir, 'quest-board'), '#!/usr/bin/env node\n');
+    const resolved = boardShots.resolveInstalledBinaries(prefix);
+    assert.equal(resolved.questService, join(binDir, 'quest-service'));
+    assert.equal(resolved.questBoard, join(binDir, 'quest-board'));
+    // A bare .bin directory is also accepted as the prefix.
+    assert.equal(boardShots.resolveInstalledBinaries(binDir).questBoard, join(binDir, 'quest-board'));
+
+    const args = boardShots.buildInstalledBoardArgs({
+      serviceUrl: 'http://127.0.0.1:1234', boardPort: 8765,
+    });
+    assert.equal(args[0], 'serve');
+    assert.ok(args.includes('--tack'), 'installed board serves the Tack shell');
+    assert.ok(args.includes('--quest-url') && args[args.indexOf('--quest-url') + 1] === 'http://127.0.0.1:1234');
+    assert.ok(args.includes('--port') && args[args.indexOf('--port') + 1] === '8765');
+    assert.deepEqual(
+      args.filter((a, i) => args[i - 1] === '--leader'),
+      ['mara', 'jin'],
+      'both configured leaders are passed to the installed board',
+    );
+    assert.ok(args.some((a) => a.startsWith('mara=')), 'mara grant token passed server-side');
+    assert.ok(args.some((a) => a.startsWith('jin=')), 'jin grant token passed server-side');
+  } finally {
+    rmSync(prefix, { recursive: true, force: true });
+  }
+});
+
+test('knowledge CI step packs and installs the candidate before capturing against it', () => {
+  const workflow = readFileSync(
+    new URL('../.github/workflows/quest-runtime.yml', import.meta.url),
+    'utf8',
+  );
+  const start = workflow.indexOf('- name: Capture Tack knowledge screenshots');
+  const end = workflow.indexOf('- name: Upload knowledge screenshots');
+  assert.ok(start >= 0 && end > start, 'knowledge capture step present in quest-runtime.yml');
+  const step = workflow.slice(start, end);
+  assert.match(step, /npm pack/, 'knowledge step packs the runtime candidate');
+  assert.match(step, /npm install/, 'knowledge step installs the packed candidate');
+  assert.match(step, /--installed-prefix/, 'knowledge capture runs against the installed prefix');
+  assert.match(step, /quest-board/, 'knowledge step exercises the installed quest-board binary');
+});
