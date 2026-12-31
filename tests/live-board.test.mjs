@@ -2693,11 +2693,18 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
       "leader=jin&goal=mara::mara/G1",
       "scope=jin&quest=mara::mara/G1/Q2",
       "leader=jin&goal=jin::jin/G1&quest=mara::mara/G1/Q2",
+      "leader=jin&quest=mara::mara/G1/Q2",
+      "scope=mara&goal=jin::jin/G1",
+      // Goal and quest selections naming different leaders conflict
+      // even without a leader filter (or under leader=all): neither
+      // leader's goal may be picked silently.
+      "goal=mara::mara/G1&quest=jin::jin/G1/Q2",
+      "leader=all&goal=jin::jin/G1&quest=mara::mara/G1/Q2",
     ]) {
       const conflict = await getPage(`${base}/goal?${query}`);
       assert.equal(conflict.status, 200);
       assert.ok(conflict.text.includes("Unavailable"), query);
-      assert.doesNotMatch(conflict.text, /Mara board goal|Mara stuck quest|Second quest new objective|tack-new-objective-form/);
+      assert.doesNotMatch(conflict.text, /Mara board goal|Jin board goal|Mara stuck quest|Second quest new objective|Jin planned objective|tack-new-objective-form/);
     }
 
     // --- Refusal without write scope: an unconfigured leader has no

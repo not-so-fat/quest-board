@@ -2462,8 +2462,22 @@ export function createBoardServer({
       backHref: boardHrefFor(scopeVal || scopeParam2 || leaderName, ''),
     });
     const explicitLeader = scopeParam2 && scopeParam2 !== 'all' ? scopeParam2 : '';
-    if (explicitLeader && [goalSel, questSel].some(sel => sel.leader && sel.leader !== explicitLeader)) {
-      return renderUnavailable(explicitLeader, 'selection is outside the requested leader scope', explicitLeader);
+    // A scoped selection outside an explicit single-leader filter (via
+    // ?leader= or its ?scope= alias) is rejected before any read: a
+    // deep link must never render another leader's goal under this
+    // scope. Goal and quest selections naming different leaders
+    // conflict the same way, with or without a filter — otherwise
+    // target resolution would silently pick the goal's leader.
+    const conflictingSelections = Boolean(goalSel.leader && questSel.leader && goalSel.leader !== questSel.leader);
+    if (conflictingSelections
+      || (explicitLeader && [goalSel, questSel].some(sel => sel.leader && sel.leader !== explicitLeader))) {
+      return renderUnavailable(
+        explicitLeader || goalSel.leader || questSel.leader,
+        conflictingSelections
+          ? 'goal and quest selections belong to different leaders'
+          : 'selection is outside the requested leader scope',
+        explicitLeader || scopeParam2 || goalSel.leader || questSel.leader,
+      );
     }
     if (!questUrl) {
       // Snapshot-command mode: one board document, one leader.
