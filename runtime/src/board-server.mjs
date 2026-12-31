@@ -3248,7 +3248,7 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <main class="tack-main" data-route="knowledge">
 <h1>Knowledge</h1>
 ${notices.join('')}
-<p class="tack-knowledge-intro">Sources the runs read, and what each run cited. Upload a local file to register it under an objective for its leader, then switch runs above — only the citing run shows its reference.</p>
+<p class="tack-knowledge-intro">Sources the runs read, and what each run cited. Upload a local file to register it under an objective for its leader, then switch between runs — only the citing run shows its reference.</p>
 <div class="tack-knowledge-grid"><div class="tack-knowledge-left">${sections}</div>
 ${packHtml}
 </div>
