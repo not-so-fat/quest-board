@@ -1526,7 +1526,15 @@ function findGoalEntry(snapshot, goalId) {
 // Runs cell (tack.goal.v1): a run chip only for a run the snapshot
 // actually signals — live now, or waiting on a run whose signal is
 // gone. Anything else is honestly "None yet", never an invented run.
+// Done wins first, mirroring classifyBoardTask: a completed (or
+// canceled) objective's stored signal_state/waiting_on are inert
+// history (docs/status-invariants.md), so they must never surface as
+// a live Running or Waiting chip beside the Done badge.
 export function goalRunChipHtml(raw, task) {
+  if ((task && (task.done || task.board_state === 'done'))
+    || (raw && (raw.status === 'done' || raw.status === 'canceled'))) {
+    return '<small>None yet</small>';
+  }
   const signal = raw && raw.signal_state ? String(raw.signal_state).toLowerCase() : '';
   // Signal-first, matching the board classification: a live run
   // signal is Running; waiting on a run with no live signal is the

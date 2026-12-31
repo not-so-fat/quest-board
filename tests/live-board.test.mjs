@@ -2826,3 +2826,172 @@ test("live board: tack.goal.v1 goal rows are complete for a done goal and a ques
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+// NOT-1784 repair (red-first for the [agent] criterion): the direct
+// second-quest flow on its own — the FIRST goal request names Q2,
+// an objective is created there through the scoped write, and a
+// reload reads it back in Q2 (not Q1). This is the exit predicate
+// stated without any completed-goal fixture in between.
+test("live board: tack.goal.v1 direct second-quest open creates and reads back an objective there", { timeout: 90000 }, async () => {
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara"] };
+  const state = { ...goalFirstState(), tokens: [MARA_RW, JIN_TOKEN] };
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const questSection = (html, questId) => {
+    const m = html.match(new RegExp(`<section[^>]*data-quest-key="${questId.replace(/\//g, "\\/")}"[^>]*>[\\s\\S]*?<\\/section>`));
+    assert.ok(m, `quest section ${questId} present`);
+    return m[0];
+  };
+  const postCreate = async (body, headers = {}) => {
+    const res = await fetch(`${base}/actions/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    // Direct open: the first and only goal request names Q2.
+    const goalUrl = `${base}/goal?leader=all&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q2`)}`;
+    let r = await getPage(goalUrl);
+    console.log(`direct-q2 open observed: status=${r.status} x-tack-goal=${r.headers.get("x-tack-goal")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header on the direct Q2 open");
+    const focusCount = r.text.split("data-focus-quest=").length - 1;
+    assert.equal(focusCount, 1, "exactly one quest is focused on a direct Q2 open");
+    assert.ok(r.text.includes(`data-focus-quest="${LEADER}::${LEADER}/G1/Q2"`), "the focused quest is the requested second quest");
+    const q2Before = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    assert.ok(q2Before.includes("Stuck fixture objective"), "second quest's own objective renders on the direct open");
+    assert.ok(q2Before.includes("2026-02-11"), "second quest check-by renders on the direct open");
+    assert.ok(q2Before.includes('data-run-state="waiting"'), "waiting run chip renders for the open second-quest objective");
+    assert.ok(q2Before.includes(`data-quest="${LEADER}/G1/Q2"`), "in-context New objective form is scoped to Q2");
+    assert.ok(!q2Before.includes("Direct second quest objective"), "new objective absent before creation");
+
+    // Create there: one scoped write into Q2, replay-safe.
+    const created = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`, place: "quest",
+      title: "Direct second quest objective", idempotency_key: "goal-direct-q2-1",
+    }, { "Idempotency-Key": "goal-direct-q2-1" });
+    console.log(`direct-q2 create observed: status=${created.status} ok=${created.body?.ok} quest=${created.body?.objective?.quest}`);
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.body.ok, true, created.text);
+    assert.equal(created.body.objective.quest, `${LEADER}/G1/Q2`, "created objective lands in the directly-opened second quest");
+    const dupe = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`, place: "quest",
+      title: "Direct second quest objective", idempotency_key: "goal-direct-q2-1",
+    }, { "Idempotency-Key": "goal-direct-q2-1" });
+    assert.equal(dupe.body.objective.id, created.body.objective.id, "duplicate direct-Q2 create replays the same objective");
+
+    // Reload readback: the fake serves a stored snapshot, refreshed
+    // here with the created record exactly as a serve-mode readback
+    // would surface it.
+    const refreshedState = structuredClone(state);
+    refreshedState.boards[LEADER].goals[0].objectives.push(created.body.objective);
+    refreshedState.objectives = [created.body.objective];
+    const reput = await httpJson("PUT", `${fakeUrl}/__fake/state`, refreshedState);
+    assert.equal(reput.status, 200, reput.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    const q2After = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    const q1After = questSection(r.text, `${LEADER}::${LEADER}/G1/Q1`);
+    assert.ok(q2After.includes("Direct second quest objective"), "created objective reads back in Q2 after reload");
+    assert.ok(!q1After.includes("Direct second quest objective"), "created objective does not leak into the first quest");
+    assert.ok(q2After.includes("2026-02-11"), "check-by still renders after the direct-Q2 reload");
+    console.log("direct-q2 observed: opened Q2 directly, created there, reload reads it back in Q2 only");
+
+    // Refusal without write scope persists nothing.
+    const refused = await postCreate({
+      leader: "nobody", goal_id: "nobody/G1", quest: "nobody/G1/Q2", place: "quest",
+      title: "Direct foreign objective", idempotency_key: "goal-direct-foreign-1",
+    }, { "Idempotency-Key": "goal-direct-foreign-1" });
+    assert.equal(refused.body.ok, false, refused.text);
+    assert.equal(refused.body.definitive, true, "create without write scope is definitively refused");
+    assert.equal(refused.body.code, "forbidden", "refusal names the missing write scope");
+    const list = await httpJson("GET", `${fakeUrl}/v1/leaders/${LEADER}/objectives`, undefined, SECRET);
+    assert.equal(list.status, 200, list.text);
+    assert.ok(!(list.body.items || []).some((o) => o.title === "Foreign goal objective" || o.title === "Direct foreign objective"), "refused create persisted nothing");
+    console.log("direct-q2 refusal observed: no-write-scope create refused for nobody, nothing persisted");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1784 repair: a completed objective's stored wait fields are
+// inert history (docs/status-invariants.md). Its Runs cell must read
+// "None yet" beside the Done badge — never a live Running chip from
+// a stale signal_state, nor a Waiting chip from a stale waiting_on —
+// while open objectives keep their real chips.
+test("live board: tack.goal.v1 completed objectives never show a live or waiting run chip", { timeout: 90000 }, async () => {
+  const state = boardFirstState();
+  const objectives = state.boards[LEADER].goals[0].objectives;
+  const doneLive = objectives.find((o) => o.id === `${LEADER}/O3`);
+  assert.ok(doneLive && doneLive.status === "done", "fixture completed objective present");
+  doneLive.waiting_on = "run";
+  doneLive.signal_state = "running";
+  objectives.push(boardFirstObjective(LEADER, 30, {
+    title: "Done waiting fixture objective", status: "done",
+    waiting_on: "run", signal_state: "unknown",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`,
+    check_by: "2026-02-12", done_check: "fixture record",
+  }));
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const rowFor = (html, title) => {
+    const m = html.match(new RegExp(`<tr><td data-label="Objective"><strong>${title}</strong>[\\s\\S]*?</tr>`));
+    assert.ok(m, `objective row for ${title} present`);
+    return m[0];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const r = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header");
+    const doneLiveRow = rowFor(r.text, "Done fixture objective");
+    assert.ok(doneLiveRow.includes('data-state="done">Done'), "completed objective shows the Done state badge");
+    assert.ok(!doneLiveRow.includes("tack-run-chip"), "completed objective with a stale live signal shows no run chip");
+    assert.ok(!doneLiveRow.includes("Running"), "completed objective never reads Running beside Done");
+    assert.ok(doneLiveRow.includes("None yet"), "completed objective Runs cell is honestly None yet");
+    const doneWaitingRow = rowFor(r.text, "Done waiting fixture objective");
+    assert.ok(doneWaitingRow.includes('data-state="done">Done'), "completed waiting-field objective shows the Done state badge");
+    assert.ok(!doneWaitingRow.includes("tack-run-chip"), "completed objective with a stale waiting_on shows no run chip");
+    assert.ok(!doneWaitingRow.includes("Waiting on run"), "completed objective never reads Waiting on run beside Done");
+    assert.ok(doneWaitingRow.includes("None yet"), "completed waiting-field objective Runs cell is None yet");
+    // Open objectives keep their real chips (the fix is done-first,
+    // not chip-removal).
+    const runningRow = rowFor(r.text, "Running fixture objective");
+    assert.ok(runningRow.includes('data-run-state="running">Running'), "open objective with a live signal still shows Running");
+    const stuckRow = rowFor(r.text, "Stuck fixture objective");
+    assert.ok(stuckRow.includes('data-run-state="waiting">Waiting on run'), "open objective waiting on a run still shows the waiting chip");
+    console.log("goal-done-chip observed: Done rows read None yet with no chip; open rows keep Running/Waiting chips");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
