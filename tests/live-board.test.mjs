@@ -2583,14 +2583,30 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     assert.ok(r.text.includes("Mara board goal"), "goal title renders");
     assert.ok(r.text.includes('data-leader-chip="mara"'), "goal page carries the leader chip without leaking jin rows");
     assert.ok(!r.text.includes("Jin planned objective"), "scoped goal read never leaks another leader's objectives");
-    // Summary cards: Owner / Why / Limits / Progress.
-    for (const label of ["Owner", "Why", "Limits", "Progress"]) {
+    // Summary cards: Owner / Measure / Why / Limits / Progress.
+    for (const label of ["Owner", "Measure", "Why", "Limits", "Progress"]) {
       assert.ok(r.text.includes(`>${label}<`), `goal summary card ${label} present`);
     }
+    assert.ok(r.text.includes("Mara board goal is done and verified"), "Measure card shows the goal done_when");
     assert.ok(r.text.includes("Board-first fixture"), "Why card shows the goal why");
     assert.ok(r.text.includes("Priority 2"), "Limits card shows the recorded limit (priority)");
     assert.ok(r.text.includes("1 of 4 objectives done"), "Progress card counts objectives done across the goal's quests");
     assert.ok(r.text.includes("Partial data"), "partial-data diagnostic is explicit on the goal page");
+    // Measure with no stored done_when reads explicitly as missing.
+    const noMeasureState = structuredClone(state);
+    noMeasureState.boards[LEADER].goals[0].done_when = null;
+    const noMeasurePut = await httpJson("PUT", `${fakeUrl}/__fake/state`, noMeasureState);
+    assert.equal(noMeasurePut.status, 200, noMeasurePut.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes(">Measure<"), "Measure card present when no measure is recorded");
+    assert.ok(r.text.includes("No measure recorded"), "missing goal measure is explicit, not omitted");
+    assert.ok(!r.text.includes("Mara board goal is done and verified"), "missing measure does not fabricate a value");
+    const restorePut = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+    assert.equal(restorePut.status, 200, restorePut.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Mara board goal is done and verified"), "Measure card restored with the stored done_when");
     // Ordered quests with Done-when; focus only on the requested quest.
     const q1At = r.text.indexOf("Mara running quest");
     const q2At = r.text.indexOf("Mara stuck quest");

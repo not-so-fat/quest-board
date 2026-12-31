@@ -188,7 +188,7 @@
    in-context New objective form. Scoped under .tack-shell. */
 .tack-goal-crumbs{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--tack-muted);margin-bottom:12px;flex-wrap:wrap;overflow-wrap:anywhere}
 .tack-goal-crumbs a{color:var(--tack-navy);font-weight:700}
-.tack-goal-summary{display:grid;grid-template-columns:1fr 1.2fr 1.6fr 1.2fr;gap:12px;margin-bottom:20px}
+.tack-goal-summary{display:grid;grid-template-columns:1fr 1.2fr 1.4fr 1.2fr 1.2fr;gap:12px;margin-bottom:20px}
 .tack-goal-summary .tack-card{margin:0}
 .tack-goal-summary span{display:flex;align-items:center;flex-wrap:wrap;font-size:14px;overflow-wrap:anywhere}
 .tack-goal-summary .tack-progress.tack-progress-wide{margin:8px 0 0}

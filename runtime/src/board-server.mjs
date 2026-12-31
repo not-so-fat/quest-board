@@ -1701,9 +1701,10 @@ export function renderGoalPage(ctx = {}) {
     const questNotice = ctx.questNotice
       ? `<p class="tack-notice" role="status">${esc(ctx.questNotice)} <a href="${esc(ctx.questClearHref || retryHref)}">Show all quests</a></p>`
       : '';
-    // Summary cards (mock shape): Owner / Why / Limits / Progress.
-    // Every value comes from the stored goal record or the scoped
-    // snapshot counts; an unrecorded field reads as such, explicit.
+    // Summary cards (mock shape): Owner / Why / Measure / Limits /
+    // Progress. Every value comes from the stored goal record or the
+    // scoped snapshot counts; an unrecorded field reads as such,
+    // explicit. Measure is the goal's stored done_when.
     const limits = [];
     if (rawGoal.limits) limits.push(String(rawGoal.limits));
     else if (rawGoal.extra && rawGoal.extra.limits) limits.push(String(rawGoal.extra.limits));
@@ -1719,6 +1720,7 @@ export function renderGoalPage(ctx = {}) {
     const summary = `<div class="tack-goal-summary">`
       + `<div class="tack-card"><small class="tack-goal-card-lbl">Owner</small><span>${esc(model.owner || 'You')}</span></div>`
       + `<div class="tack-card"><small class="tack-goal-card-lbl">Why</small><span>${esc(rawGoal.why ? String(rawGoal.why) : 'No why recorded')}</span></div>`
+      + `<div class="tack-card"><small class="tack-goal-card-lbl">Measure</small><span>${esc(rawGoal.done_when ? String(rawGoal.done_when) : 'No measure recorded')}</span></div>`
       + `<div class="tack-card"><small class="tack-goal-card-lbl">Limits</small><span>${esc(limits.length ? limits.join(' · ') : 'No limits recorded')}</span></div>`
       + `<div class="tack-card"><small class="tack-goal-card-lbl">Progress</small><span><b>${done} of ${total} done</b></span>${goalProgressBarHtml(done, total)}</div>`
       + '</div>';
