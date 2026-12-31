@@ -144,6 +144,24 @@ export const TACK_REVIEW_CONTRACT = 'tack.review.v1';
 // reaches the page — a tool credential stored on a signal body is
 // dropped server-side and never rendered or returned.
 export const TACK_TOOLS_CONTRACT = 'tack.tools.v1';
+// Tack leaders contract (tack.leaders.v1): switch projects from
+// Leaders on the installed board. One scoped board read (plus its
+// routines read) per configured grant server-side
+// (GET /leaders?leader=<scope>); each available leader renders a
+// project card with its recorded purpose (its first active goal's
+// `why`, explicit when unrecorded), Needs-you / running / goals /
+// routines counts from that leader's own reads, and goal group
+// chips keyed by leader+goal. "Show on board" and Review carry
+// that leader's scope, so two projects open distinct board and
+// review filters and returning to All restores both. A missing
+// leader (expired/refused grant or unconfigured name) renders an
+// explicit unavailable card with a refresh retry — never another
+// scope's data, and no board switch into a missing project. Chat
+// stays in Orca: this page only switches projects. The shared
+// header selector (tack.js #tack-leader) drives the filter, so
+// returning to a project keeps its context exactly as on the
+// Board.
+export const TACK_LEADERS_CONTRACT = 'tack.leaders.v1';
 
 const ROUTINE_TRIGGER_KINDS = ['schedule', 'event', 'manual'];
 const ROUTINE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -1375,6 +1393,7 @@ ${newTaskHtml([{ leader, model }])}
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a href="/tack" aria-current="page">Board</a>
+<a class="tack-scope-link" href="/leaders?leader=${esc(leader)}">Leaders</a>
 <a class="tack-scope-link" href="/review?leader=${esc(leader)}">Review</a>
 <a class="tack-scope-link" href="/routines?leader=${esc(leader)}">Routines</a>
 <a class="tack-scope-link" href="/tools?leader=${esc(leader)}">Tools</a>
@@ -1583,6 +1602,7 @@ ${newTaskHtml(scoped.leaders)}
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(scopeHref(scope))}" aria-current="page">Board</a>
+<a class="tack-scope-link" href="${esc(scopeHref(scope, '/leaders'))}">Leaders</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/review'))}">Review</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/routines'))}">Routines</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/tools'))}">Tools</a>
@@ -1765,6 +1785,7 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}">Leaders</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Review</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines', filter === 'all' ? null : filter))}" aria-current="page">Routines</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Tools</a>
@@ -1970,6 +1991,7 @@ export function renderGoalPage(ctx = {}) {
   const journalHref = leader
     ? `/journal?leader=${encodeURIComponent(leader)}${ctx.questKey ? `&quest=${encodeURIComponent(ctx.questKey)}` : ''}${ctx.goalId ? `&goal=${encodeURIComponent(ctx.goalId)}` : ''}`
     : '/journal';
+  const leadersHref = `/leaders?leader=${encodeURIComponent(scope)}`;
   const reviewHref = `/review?leader=${encodeURIComponent(scope)}`;
   const routinesHref = `/routines?leader=${encodeURIComponent(scope)}`;
   const toolsHref = `/tools?leader=${encodeURIComponent(scope)}`;
@@ -2148,6 +2170,7 @@ export function renderGoalPage(ctx = {}) {
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(backHref)}">Board</a>
+<a class="tack-scope-link" href="${esc(leadersHref)}">Leaders</a>
 <a class="tack-scope-link" href="${esc(reviewHref)}">Review</a>
 <a class="tack-scope-link" href="${esc(routinesHref)}">Routines</a>
 <a class="tack-scope-link" href="${esc(toolsHref)}">Tools</a>
@@ -2426,6 +2449,7 @@ export function renderObjectivePage(ctx = {}) {
   const journalHref = leader
     ? `/journal?leader=${encodeURIComponent(leader)}${ctx.quest ? `&quest=${encodeURIComponent(goalSelectionKey(leader, ctx.quest.id))}` : ''}${ctx.goal ? `&goal=${encodeURIComponent(ctx.goal.id)}` : ''}`
     : '/journal';
+  const leadersHref = `/leaders?leader=${encodeURIComponent(scope)}`;
   const reviewHref = `/review?leader=${encodeURIComponent(scope)}`;
   const routinesHref = `/routines?leader=${encodeURIComponent(scope)}`;
   const toolsHref = `/tools?leader=${encodeURIComponent(scope)}`;
@@ -2778,6 +2802,7 @@ export function renderObjectivePage(ctx = {}) {
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(backHref)}">Board</a>
+<a class="tack-scope-link" href="${esc(leadersHref)}">Leaders</a>
 <a class="tack-scope-link" href="${esc(reviewHref)}">Review</a>
 <a class="tack-scope-link" href="${esc(routinesHref)}">Routines</a>
 <a class="tack-scope-link" href="${esc(toolsHref)}">Tools</a>
@@ -2936,6 +2961,7 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}">Leaders</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Review</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}" aria-current="page">Tools</a>
@@ -3140,6 +3166,7 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}">Leaders</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}" aria-current="page">Review</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Tools</a>
@@ -3162,6 +3189,183 @@ ${sections}
 `;
 }
 
+
+
+// Tack leaders page (tack.leaders.v1): switch projects from
+// Leaders. Each entry is one leader's scoped board read (already
+// performed server-side per grant, with its routines read); an
+// available leader renders a project card — purpose, Needs-you /
+// running / goals / routines counts, goal group chips — with
+// "Show on board" and a scoped Review link carrying that leader's
+// scope. A missing leader renders an explicit unavailable card
+// with a refresh retry and no other scope's data. Purpose is the
+// first active goal's recorded `why` (else the first recorded
+// `why`): absent records read "No purpose recorded", never an
+// invented purpose. A failed routines read is explicit on the
+// card, never a fabricated zero. Snapshot diagnostics (unreadable
+// or invalid records in that leader's board read) likewise mark
+// the affected card partial — its Needs-you / running / goals
+// counts are built from the incomplete model and must never read
+// as definitive — with a refresh retry, mirroring the Board's
+// partial-data notice. Chat stays in Orca.
+export function renderLeadersPage(entries, { grants = [], scope = 'all', params = null, scoped = false } = {}) {
+  const configured = grants.map((g) => String(g.leader || g));
+  const baseParams = new URLSearchParams();
+  if (params instanceof URLSearchParams) {
+    for (const [k, v] of params) baseParams.append(k, v);
+  } else if (typeof params === 'string') {
+    for (const [k, v] of new URLSearchParams(params.replace(/^\?/, ''))) baseParams.append(k, v);
+  } else if (params && typeof params === 'object') {
+    for (const [k, v] of Object.entries(params)) {
+      if (v === null || v === undefined) continue;
+      if (Array.isArray(v)) for (const item of v) baseParams.append(k, String(item));
+      else baseParams.append(k, String(v));
+    }
+  }
+  baseParams.delete('leader');
+  baseParams.delete('scope');
+  const hrefFor = (leader, path = '/leaders') => {
+    const p = new URLSearchParams();
+    p.set('leader', String(leader));
+    for (const [k, v] of baseParams) p.append(k, v);
+    return `${path}?${p.toString()}`;
+  };
+  const goalHrefFor = (leader, goalId) => {
+    const p = new URLSearchParams();
+    p.set('leader', String(leader));
+    for (const [k, v] of baseParams) {
+      if (k === 'goal' || k === 'quest') continue;
+      p.append(k, v);
+    }
+    p.set('goal', goalSelectionKey(leader, goalId));
+    return `/goal?${p.toString()}`;
+  };
+  const optionLeaders = [];
+  for (const name of [...configured, ...entries.map((e) => e.leader)]) {
+    if (name && !optionLeaders.includes(name)) optionLeaders.push(name);
+  }
+  const options = (configured.length > 1
+    ? [`<option value="all"${scope === 'all' ? ' selected' : ''}>All leaders</option>`]
+    : [])
+    .concat(optionLeaders.map((name) => `<option value="${esc(name)}"${scope === name ? ' selected' : ''}>${esc(name)}</option>`))
+    .join('');
+  const summaries = [];
+  const cards = entries.map((entry) => {
+    const leader = String(entry.leader || '');
+    if (!entry.snapshot) {
+      summaries.push({ leader, available: false, goals: 0 });
+      return `<section class="tack-card tack-leader-card" data-leader="${esc(leader)}" data-unavailable="true">`
+        + `<h2>${esc(leader)}</h2>`
+        + `<p class="tack-unavailable" role="status">Unavailable — this leader could not be read: ${esc(entry.error || 'unavailable')}. No data from another leader is shown here. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}">Retry — refresh</a></p>`
+        + `</section>`;
+    }
+    const snapshot = entry.snapshot;
+    const model = journalModel(snapshot);
+    annotateBoardModel(model, snapshot);
+    const counts = boardCounts(model);
+    // Snapshot diagnostics name records that could not be read in
+    // full: the counts below are built from that incomplete model,
+    // so the card is marked partial and the counts qualified —
+    // never presented as a complete-looking summary (mirrors the
+    // Board's partial-data notice for the same snapshot).
+    const diagnostics = Array.isArray(snapshot.diagnostics) ? snapshot.diagnostics : [];
+    const diagnosticsNote = diagnostics.length
+      ? `<p class="tack-unavailable-inline" role="status">Partial data: ${diagnostics.length} record${diagnostics.length === 1 ? '' : 's'} could not be read in full and ${diagnostics.length === 1 ? 'is' : 'are'} shown as unknown below — counts on this card may be incomplete. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}">Retry — refresh</a></p>`
+      : '';
+    const listedGoals = (snapshot.goals || []).filter((g) => g && !g.unlinked && g.id && String(g.id) !== 'none'
+      && String(g.state || '') !== 'done');
+    const goalCount = Object.keys(model.goals).length;
+    const withWhy = listedGoals.filter((g) => String(g.why || '').trim());
+    const purposeGoal = withWhy.find((g) => String(g.state || '') === 'active') || withWhy[0] || null;
+    const purpose = purposeGoal
+      ? `<p class="tack-leader-purpose">Purpose: ${esc(String(purposeGoal.why))}</p>`
+      : '<p class="tack-leader-purpose">No purpose recorded</p>';
+    const routines = sanitizeRoutines(entry.routines || [], leader);
+    const routinesError = entry.routinesError ? String(entry.routinesError) : null;
+    const routinesStat = routinesError
+      ? '<li>Routines <strong>unavailable</strong></li>'
+      : `<li>Routines <strong>${routines.length}</strong></li>`;
+    const routinesNote = routinesError
+      ? `<p class="tack-unavailable-inline" role="status">Routines unavailable: ${esc(routinesError)}. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}">Retry — refresh</a></p>`
+      : '';
+    const chips = listedGoals.length
+      ? `<p class="tack-leader-groups">${listedGoals.map((g) => {
+        const gid = String(g.id);
+        const title = String(g.title || gid);
+        return `<a class="tack-leader-group-chip" data-goal-key="${esc(scopedKey(leader, gid))}" href="${esc(goalHrefFor(leader, gid))}">${esc(title)}</a>`;
+      }).join('')}</p>`
+      : '<p class="tack-leader-none">No goals yet for this leader.</p>';
+    summaries.push({ leader, available: true, goals: goalCount, diagnostics: diagnostics.length });
+    return `<section class="tack-card tack-leader-card" data-leader="${esc(leader)}" data-available="true"${diagnostics.length ? ` data-partial="true" data-diagnostics="${diagnostics.length}"` : ''}>`
+      + `<h2>${esc(leader)}</h2>`
+      + purpose
+      + diagnosticsNote
+      + `<ul class="tack-leader-stats">`
+      + `<li>Needs you <strong>${counts.needs}</strong></li>`
+      + `<li>Running <strong>${counts.running}</strong></li>`
+      + `<li>Goals <strong>${goalCount}</strong></li>`
+      + routinesStat
+      + `</ul>`
+      + chips
+      + routinesNote
+      + `<p class="tack-leader-actions"><a class="tack-leader-show" href="${esc(hrefFor(leader, '/tack'))}">Show on board</a> <a href="${esc(hrefFor(leader, '/review'))}">Review</a></p>`
+      + `</section>`;
+  }).join('');
+  const unavailable = entries.filter((e) => !e.snapshot);
+  const notice = unavailable.length
+    ? `<p class="tack-notice" role="status">Partial data: ${unavailable.length} of ${entries.length} leader${entries.length === 1 ? '' : 's'} unavailable — unavailable cards are shown explicitly below with no data from another scope. Reload to retry.</p>`
+    : '';
+  const leaderList = summaries.map((s) => (
+    s.available
+      ? `<li>${esc(s.leader)} — available (${s.goals} goal${s.goals === 1 ? '' : 's'}${s.diagnostics ? `; partial data: ${s.diagnostics} record${s.diagnostics === 1 ? '' : 's'} could not be read in full` : ''})</li>`
+      : `<li>${esc(s.leader)} — unavailable</li>`
+  )).join('');
+  const pageData = {
+    contract: TACK_LEADERS_CONTRACT,
+    scope,
+    leaders: entries.map((e) => ({
+      leader: e.leader, available: Boolean(e.snapshot), error: e.error || null,
+      diagnostics: e.snapshot && Array.isArray(e.snapshot.diagnostics) ? e.snapshot.diagnostics.length : 0,
+    })),
+  };
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="tack-contract" content="${TACK_CONTRACT}">
+<meta name="tack-leaders" content="${TACK_LEADERS_CONTRACT}">
+${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<title>Leaders · Tack</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tack.css">
+</head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-leaders="${TACK_LEADERS_CONTRACT}" data-scope="${esc(scope)}">
+<header class="tack-header">
+<button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
+<p class="tack-brand">Tack</p><span class="tack-title">Leaders</span>
+<label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader">${options}</select></label>
+</header>
+<div class="tack-layout">
+<nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}" aria-current="page">Leaders</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Review</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Tools</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
+</nav>
+<main class="tack-main" data-route="leaders">
+<h1>Leaders</h1>
+${notice}
+<p class="tack-leaders-intro">Pick a project to show its board or open its scoped review. Chat stays in Orca — switching projects here never sends a message.</p>
+${cards}
+</main>
+<aside class="tack-rail" aria-label="Contextual">
+<section class="tack-card" data-route-slot="leaders-summary"><h2>Projects</h2>
+<p>Switching reads only that project's own board. Returning to All leaders restores every project.</p>
+<ul>${leaderList}</ul></section>
+</aside>
+</div>
+<script id="data" type="application/json">${scriptJson(pageData)}</script>
+<script src="/assets/tack.js"></script>
+</body></html>
+`;
+}
 
 export function validateBoardServerOptions({
   snapshotCmd = '',
@@ -3992,6 +4196,42 @@ export function createBoardServer({
     return { scope, scoped: grants.length > 1 || Boolean(scopeParam), entries: mapped };
   }
 
+  // Scoped leaders read (tack.leaders.v1): the same grant
+  // resolution as the board, one scoped board read per in-scope
+  // leader (plus its routines read) with that leader's own
+  // token. A failed leader degrades to an unavailable card —
+  // never another scope's project. Snapshot-command mode reads
+  // the one snapshot and carries no routines read, so the card's
+  // routines absence is explicit; a ?leader= filter naming
+  // anyone else degrades to the explicit unavailable card for
+  // the requested leader (mirrors tack.review.v1).
+  async function loadLeadersScoped(scopeParam) {
+    if (!questUrl) {
+      try {
+        const snapshot = await loadSnapshot();
+        const leaderName = String(snapshot.leader || primaryLeader || '');
+        if (scopeParam && scopeParam !== 'all' && scopeParam !== leaderName) {
+          return {
+            scope: scopeParam, scoped: true,
+            entries: [{ leader: scopeParam, snapshot: null, error: 'leader is not authorized on this board', routines: [], routinesError: null }],
+          };
+        }
+        return {
+          scope: leaderName, scoped: false,
+          entries: [{ leader: leaderName, snapshot, error: null, routines: [], routinesError: 'not read in snapshot mode' }],
+        };
+      } catch (err) {
+        if (!(err instanceof SnapshotError)) throw err;
+        return {
+          scope: scopeParam || 'all', scoped: false,
+          entries: [{ leader: scopeParam || primaryLeader || '', snapshot: null, error: err.message, routines: [], routinesError: null }],
+        };
+      }
+    }
+    const { scope, entries } = await loadScoped(scopeParam);
+    return { scope, scoped: grants.length > 1 || Boolean(scopeParam), entries };
+  }
+
   // One audited review decision (tack.review.v1): answer, change
   // or defer an ask through the owner's scoped objective
   // answer/ask operations with the grant's own token and the
@@ -4199,7 +4439,27 @@ export function createBoardServer({
           }
           return;
         }
-        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/goal' || path === '/objective' || path === '/tools' || path === '/review') {
+        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/goal' || path === '/objective' || path === '/tools' || path === '/review' || path === '/leaders') {
+          // Leaders (tack.leaders.v1) rides the Tack shell:
+          // switch projects from project cards, scoped reads per
+          // grant (see loadLeadersScoped).
+          if (path === '/leaders') {
+            if (!tackEnabled) {
+              send(404, 'not found');
+              return;
+            }
+            const leadersHeaders = {
+              'Cache-Control': 'no-store',
+              'X-Tack-Contract': TACK_CONTRACT,
+              'X-Tack-Leaders': TACK_LEADERS_CONTRACT,
+            };
+            const loaded = await loadLeadersScoped(scopeParam);
+            if (loaded.scoped) leadersHeaders['X-Tack-Scope'] = TACK_SCOPE_CONTRACT;
+            send(200, renderLeadersPage(loaded.entries, {
+              grants, scope: loaded.scope, params: searchParams, scoped: loaded.scoped,
+            }), 'text/html; charset=utf-8', leadersHeaders);
+            return;
+          }
           // Review (tack.review.v1) rides the Tack shell: Needs you
           // beside Stuck and Finished, scoped reads per grant (see
           // loadReviewScoped).
