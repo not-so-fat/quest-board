@@ -85,6 +85,34 @@ function checkItem(obj, where, needDetail = false) {
   requireStr(obj, 'id', where);
   requireStr(obj, 'title', where);
   if (needDetail) optionalStr(obj, 'detail', where);
+  validateCost(obj, where);
+}
+
+// NOT-1887: cost aggregate ({usd, known_runs, unknown_runs}) on
+// objective and quest entries. usd is a number >= 0 or null (null
+// when no run has a known cost); counts are integers >= 0.
+function validateCost(obj, where) {
+  const cost = obj.cost;
+  if (cost === null || cost === undefined) return;
+  if (!isObject(cost)) {
+    throw new SnapshotError(`${where}: cost must be an object`);
+  }
+  const num = (v) => (v instanceof Number ? v.valueOf() : v);
+  const usd = num(cost.usd);
+  const usdOk = usd === null
+    || (typeof usd === 'number' && Number.isFinite(usd) && usd >= 0)
+    || (typeof usd === 'bigint' && usd >= 0n);
+  if (!usdOk) {
+    throw new SnapshotError(`${where}: cost.usd must be a number >= 0 or null`);
+  }
+  for (const field of ['known_runs', 'unknown_runs']) {
+    const count = num(cost[field]);
+    const ok = (typeof count === 'number' && Number.isInteger(count) && count >= 0)
+      || (typeof count === 'bigint' && count >= 0n);
+    if (!ok) {
+      throw new SnapshotError(`${where}: cost.${field} must be an integer >= 0`);
+    }
+  }
 }
 
 export function validateSnapshot(data) {
@@ -187,6 +215,7 @@ function validateQuest(quest, where) {
       && (!Array.isArray(evidence) || !evidence.every((e) => typeof e === 'string'))) {
     throw new SnapshotError(`${where}: evidence must be an array of strings`);
   }
+  validateCost(quest, where);
 }
 
 // Translate a quest-service board document into snapshot shape.

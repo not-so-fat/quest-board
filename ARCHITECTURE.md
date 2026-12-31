@@ -64,7 +64,7 @@ Provides
 | --- | --- | --- | --- |
 | Quest service | HTTP | [OpenAPI](openapi/quest-service.openapi.json) | 1.0.0 |
 | agent-result/1 | JSON | [Run result](schema/agent-result-1.schema.json) | 1 |
-| quest-board-snapshot/1 | JSON | [Board snapshot](schema/quest-board-snapshot-1.schema.json) | 1 |
+| quest-board-snapshot/1 | JSON | [Board snapshot](schema/quest-board-snapshot-1.schema.json): objective and quest entries carry `cost` (`usd` null when no run has a known cost, plus known/unknown run counts) summed from attempt costs recorded at run-end | 1 |
 | quest | CLI | [Client commands](runtime/src/cli.mjs) | runtime 0.2.0 |
 | quest-service | CLI | [Server commands](runtime/bin/quest-service.mjs) | runtime 0.2.0 |
 | quest-board | CLI | [Node](runtime/src/board-cli.mjs), [Python](src/quest_board/cli.py) | runtime 0.2.0, npm renderer 0.1.1 |

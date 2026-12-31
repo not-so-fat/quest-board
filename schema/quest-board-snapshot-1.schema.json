@@ -38,7 +38,18 @@
               "properties": {
                 "id": {"type": "string"},
                 "title": {"type": "string"},
-                "detail": {"type": "string"}
+                "detail": {"type": "string"},
+                "cost": {
+                  "type": "object",
+                  "description": "Run cost aggregate over this objective's ended runs (NOT-1887). usd sums the runs with a known cost and is null when none is known (unknown runs are counted, never read as $0).",
+                  "required": ["usd", "known_runs", "unknown_runs"],
+                  "properties": {
+                    "usd": {"type": ["number", "null"], "minimum": 0},
+                    "known_runs": {"type": "integer", "minimum": 0},
+                    "unknown_runs": {"type": "integer", "minimum": 0}
+                  },
+                  "additionalProperties": false
+                }
               },
               "additionalProperties": true
             }
@@ -59,7 +70,18 @@
                 "check_by": {"type": "string"},
                 "ask": {"type": "string"},
                 "latest_answer": {"type": "string"},
-                "evidence": {"type": "array", "items": {"type": "string"}}
+                "evidence": {"type": "array", "items": {"type": "string"}},
+                "cost": {
+                  "type": "object",
+                  "description": "Run cost aggregate summed over this quest's objectives (NOT-1887), same shape as an objective cost: usd is null when no run has a known cost.",
+                  "required": ["usd", "known_runs", "unknown_runs"],
+                  "properties": {
+                    "usd": {"type": ["number", "null"], "minimum": 0},
+                    "known_runs": {"type": "integer", "minimum": 0},
+                    "unknown_runs": {"type": "integer", "minimum": 0}
+                  },
+                  "additionalProperties": false
+                }
               },
               "additionalProperties": true
             }

@@ -157,6 +157,44 @@ test('1 snapshot validation: fixture, schema file, and Python refusals', () => {
 });
 
 // ----------------------------------------------------------------
+// 1b. Snapshot cost shape (NOT-1887): objective and quest entries
+// carry `cost: {usd, known_runs, unknown_runs}`; usd is a number
+// >= 0 or null (null = no known-cost run, never a fabricated 0).
+// ----------------------------------------------------------------
+test('1b snapshot schema: cost on objectives and quests, validated when present', () => {
+  const schema = JSON.parse(readFileSync(
+    path.join(REPO_ROOT, 'schema', 'quest-board-snapshot-1.schema.json'), 'utf8'));
+  const goalProps = schema.properties.goals.items.properties;
+  for (const section of ['objectives', 'quests']) {
+    const cost = goalProps[section].items.properties.cost;
+    assert.ok(cost, `schema types ${section}[].cost`);
+    assert.deepEqual([...cost.required].sort(), ['known_runs', 'unknown_runs', 'usd']);
+    assert.deepEqual([...cost.properties.usd.type].sort(), ['null', 'number']);
+    assert.equal(cost.properties.usd.minimum, 0);
+    assert.equal(cost.properties.known_runs.type, 'integer');
+    assert.equal(cost.properties.unknown_runs.type, 'integer');
+  }
+
+  const data = loadFixture();
+  const known = structuredClone(data);
+  known.goals[0].objectives[0].cost = { usd: 0.42, known_runs: 1, unknown_runs: 0 };
+  known.goals[0].quests[0].cost = { usd: null, known_runs: 0, unknown_runs: 2 };
+  validateSnapshot(known);
+
+  for (const bad of [
+    { usd: '0.42', known_runs: 1, unknown_runs: 0 },
+    { usd: -1, known_runs: 1, unknown_runs: 0 },
+    { usd: 0.42, known_runs: 1.5, unknown_runs: 0 },
+    '0.42',
+  ]) {
+    const wrong = structuredClone(known);
+    wrong.goals[0].objectives[0].cost = bad;
+    assert.throws(() => validateSnapshot(wrong), /cost/,
+      `cost ${JSON.stringify(bad)} must be refused`);
+  }
+});
+
+// ----------------------------------------------------------------
 // 2. Rendering (ported RenderTest) + escaping and asset URLs
 // ----------------------------------------------------------------
 test('2 render: journal goals, quests, owner, escaping, asset URLs', () => {

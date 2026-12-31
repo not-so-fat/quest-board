@@ -27,7 +27,7 @@ import {
 // NOT-1752: the work view shares admission's terminal run-state set
 // (including 'lost') and its attempt-evidence check, so the work
 // view and claim agree that ended runs leave no in-flight blocker.
-import { TERMINAL_RUN_STATES, runEndedByAttemptEvidence } from './attempt.mjs';
+import { RESOLVED_ATTEMPT_STATES, TERMINAL_RUN_STATES, runEndedByAttemptEvidence } from './attempt.mjs';
 // NOT-1768: status predicates (owner request, due check, dependency
 // traversal, status reviews) live in one invariant table; this
 // module only scopes rows and renders them.
@@ -1236,6 +1236,60 @@ export function projectBoardSignal(sig, state) {
 // ----- GET /board (serve) -----
 // Port of ServiceHandlers.getBoard: one read transaction over
 // committed state plus stored signals at one revision.
+
+// NOT-1887: per-objective run cost from its attempts' stored
+// `cost_usd` (settle run-end). A run counts once it has ended
+// (resolved attempt state) or carries stored cost fields — a
+// still-running attempt is not yet a cost datapoint. Known runs
+// carry a finite number >= 0 (any JSON number spelling); every
+// other counted run is unknown, so `usd` stays null — never a
+// fabricated 0 — until a run reports a cost.
+function finiteCost(value) {
+  const v = value instanceof Number ? value.valueOf() : value;
+  if (typeof v === 'bigint') {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : NaN;
+  }
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : NaN;
+}
+
+export function costOfAttempts(attempts) {
+  let usd = 0;
+  let known = 0;
+  let unknown = 0;
+  for (const att of attempts ?? []) {
+    if (!att || !att.run) continue;
+    const counted = RESOLVED_ATTEMPT_STATES.has(att.state)
+      || 'cost_usd' in att || 'usage' in att;
+    if (!counted) continue;
+    const value = finiteCost(att.cost_usd);
+    if (Number.isNaN(value)) unknown += 1;
+    else { usd += value; known += 1; }
+  }
+  return { usd: known ? usd : null, known_runs: known, unknown_runs: unknown };
+}
+
+function runCount(value) {
+  const v = value instanceof Number ? value.valueOf() : value;
+  if (typeof v === 'bigint') return v >= 0n ? Number(v) : 0;
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : 0;
+}
+
+// Sum objective-shaped costs (quest totals): usd sums the known
+// amounts (null only when no objective has a known run).
+export function sumObjectiveCosts(costs) {
+  let usd = 0;
+  let known = 0;
+  let unknown = 0;
+  for (const cost of costs ?? []) {
+    if (!cost || typeof cost !== 'object') continue;
+    const value = finiteCost(cost.usd);
+    if (!Number.isNaN(value)) usd += value;
+    known += runCount(cost.known_runs);
+    unknown += runCount(cost.unknown_runs);
+  }
+  return { usd: known ? usd : null, known_runs: known, unknown_runs: unknown };
+}
 export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   const snap = captureReadSnapshot(repo, leader, true);
   const revision = snap.revision;
@@ -1253,6 +1307,21 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   const objParts = partitionStoredRows(
     'objective', snap.objectives.filter((o) => o.leader === leader));
   const objectives = objParts.valid;
+  // NOT-1887: cost per objective from the captured attempts, and
+  // per quest as the sum over its objectives (same shape).
+  const attemptsByObjective = new Map();
+  for (const att of snap.attempts ?? []) {
+    if (!att?.objective_id) continue;
+    const list = attemptsByObjective.get(att.objective_id) ?? [];
+    list.push(att);
+    attemptsByObjective.set(att.objective_id, list);
+  }
+  const costByObjective = new Map(
+    objectives.map((o) => [o.id, costOfAttempts(attemptsByObjective.get(o.id) ?? [])]),
+  );
+  const questCost = (questId) => sumObjectiveCosts(
+    objectives.filter((o) => o.quest === questId).map((o) => costByObjective.get(o.id)),
+  );
   const diagnostics = [...objParts.diagnostics, ...eventErrorDiagnostics(snap.eventErrors)];
   // NOT-1768: each board objective entry carries its status review
   // codes (optional; absent when clean) from the shared invariant
@@ -1333,15 +1402,20 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
     // ask_unverifiable indication so snapshot-only readers (the
     // journal) do not present the ask as an owner request.
     const unverifiable = isAskUnverifiable(obj, boardStatusSnap);
+    const cost = costByObjective.get(obj.id) ?? { usd: null, known_runs: 0, unknown_runs: 0 };
+    const sameCost = (c) => c && c.usd === cost.usd
+      && c.known_runs === cost.known_runs && c.unknown_runs === cost.unknown_runs;
     const cached = boardRows.get(obj);
     const cachedCodes = cached?.status_reviews ?? [];
     if (cached && cached.signal_state === state
       && (cached.ask_unverifiable === true) === unverifiable
+      && sameCost(cached.cost)
       && cachedCodes.length === codes.length
       && cachedCodes.every((c, i) => c === codes[i])) return cached;
     const oe = { ...cleanRecord(obj) };
     if (oe.detail == null) delete oe.detail;
     oe.signal_state = state;
+    oe.cost = cost;
     delete oe.status_reviews;
     delete oe.ask_unverifiable;
     if (codes.length) oe.status_reviews = [...codes];
@@ -1436,6 +1510,7 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
       qe.evidence = evBodies.slice(0, 20);
       const updated = questUpdated(quest);
       if (updated) qe.updated = updated;
+      qe.cost = questCost(quest.id);
       const storedQuestErrors = storedRowErrors('quest', quest);
       const questErrors = storedQuestErrors.length
         ? storedQuestErrors : renderedEntryErrors('Quest', qe);
