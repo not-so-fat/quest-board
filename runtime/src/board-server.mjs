@@ -2690,7 +2690,7 @@ export function renderObjectivePage(ctx = {}) {
 
     // Runs card (mock shape): tabs, then the run grid — record,
     // result and evidence on the left, timeline on the right.
-    const runSection = `<section class="tack-card tack-objective-run" data-route-slot="objective-run" data-leader="${esc(leader)}" data-objective="${esc(objectiveId)}"${selected ? ` data-run="${esc(attemptTabId(selected))}"` : ''}>`
+    const runSection = `<section class="tack-card tack-objective-run" data-route-slot="objective-run" data-leader="${esc(leader)}" data-objective="${esc(objectiveId)}"${selected ? ` data-run="${esc(attemptTabId(selected))}" data-decision="${esc(decision.state)}"` : ''}>`
       + `<h2>Runs <span class="tack-count-badge">${attempts.length}</span></h2>`
       + tabsHtml
       + (selected

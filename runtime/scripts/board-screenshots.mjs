@@ -429,6 +429,41 @@ export async function proveGoalCounterpart({ base, goalPath, fetchFn = fetch }) 
   };
 }
 
+// Slice out the <section> element whose opening tag carries the
+// marker attribute, honouring nested sections. Returns null when
+// no such section (or no matching close) exists — callers must
+// treat null as absent, never fall back to whole-page substrings.
+// Exported for tests/board-screenshots.test.mjs.
+export function sectionContainingMarker(text, marker) {
+  const idx = String(text).indexOf(marker);
+  if (idx < 0) return null;
+  const start = text.lastIndexOf('<section', idx);
+  if (start < 0) return null;
+  const tagEnd = text.indexOf('>', start);
+  if (tagEnd < 0 || tagEnd < idx) return null;
+  let depth = 0;
+  const re = /<section\b[^>]*>|<\/section\s*>/g;
+  re.lastIndex = start;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m[0].startsWith('</')) {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, re.lastIndex);
+    } else if (!m[0].endsWith('/>')) {
+      depth += 1;
+    }
+  }
+  return null;
+}
+
+export function selectedRunSection(text, run) {
+  return sectionContainingMarker(text, `data-run="${run}"`);
+}
+
+export function objectiveEvidenceSection(text) {
+  return sectionContainingMarker(text, 'data-route-slot="objective-evidence"');
+}
+
 // tack.run.v1 real-counterpart proof (NOT-1785): when the capture
 // path is an objective page, exercise THAT path against the real
 // serve counterpart seeded above — the passed run opens with its
@@ -454,23 +489,31 @@ export async function proveObjectiveCounterpart({ base, objectivePath, fetchFn =
   };
 
   // Direct open of the seeded passed run on the deep link. The
-  // readback must name THIS selected run (its data-run marker on
-  // the run section) and carry the seeded evidence (the result
-  // evidence line and the objective evidence record) beside the
-  // Passed decision, summary and account — a Passed badge, summary
-  // or account anywhere in the HTML is not the selected run and
-  // must never pass this proof.
+  // readback is parsed, not substring-scanned as a whole page: the
+  // selected-run section (the <section> carrying
+  // data-run="<run>", which also carries its data-decision) must
+  // itself contain the Passed decision, the seeded summary, the
+  // account/session and the run's result evidence — those values
+  // appearing in another run's section or in the objective history
+  // must never pass this proof. The seeded objective evidence is
+  // unlinked to a run, so it is asserted in the separate
+  // objective-evidence history section where it is recorded.
   const seededAccount = 'claude:screenshot-session-1';
   const seededSummary = 'Fixture run reached the mark';
   const seededResultEvidence = 'Fixture jig record from the screenshot run';
   const seededEvidence = 'Fixture check evidence from the screenshot run';
   const runMarker = `data-run="${run}"`;
-  const passedRunPresent = (text) => text.includes(runMarker)
-    && text.includes('data-decision="passed"')
-    && text.includes(seededSummary)
-    && text.includes(seededAccount)
-    && text.includes(seededResultEvidence)
-    && text.includes(seededEvidence);
+  const passedRunPresent = (text) => {
+    const runSection = selectedRunSection(text, run);
+    const historySection = objectiveEvidenceSection(text);
+    return runSection != null
+      && historySection != null
+      && runSection.includes('data-decision="passed"')
+      && runSection.includes(seededSummary)
+      && runSection.includes(seededAccount)
+      && runSection.includes(seededResultEvidence)
+      && historySection.includes(seededEvidence);
+  };
   const opened = await getObjective(parsed.pathname + parsed.search);
   console.log(`real-counterpart objective open: GET ${objectivePath} status=${opened.status} x-tack-run=${opened.headers.get('x-tack-run')} selectedRun=${opened.text.includes(runMarker)} evidence=${opened.text.includes(seededResultEvidence)}`);
   if (opened.status !== 200 || opened.headers.get('x-tack-run') !== 'tack.run.v1'

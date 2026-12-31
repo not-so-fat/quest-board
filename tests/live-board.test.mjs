@@ -4082,6 +4082,8 @@ test("live board: tack.run.v1 switch failed to passed attempt by deep link; evid
     assert.ok(r.text.includes("fixture jig record passes"), "done-check brief renders");
     // Evidence follows the failed attempt only (run section).
     const failedSection = runSection(r.text);
+    assert.ok(failedSection.includes('data-decision="failed"'), "selected failed run section carries its own decision");
+    assert.ok(!failedSection.includes('data-decision="passed"'), "failed run section carries no passed decision");
     assert.ok(failedSection.includes("Failed attempt source note"), "failed run evidence note renders");
     assert.ok(failedSection.includes("Failed run jig reading"), "failed result evidence line renders");
     assert.ok(!failedSection.includes("Passed attempt source note"), "passed evidence does not leak into the failed run");
@@ -4125,6 +4127,8 @@ test("live board: tack.run.v1 switch failed to passed attempt by deep link; evid
     assert.ok(r.text.includes("Fixture check passed on the jig"), "passed run result summary renders");
     assert.ok(r.text.includes("jig reading turned green"), "passed check detail renders");
     const passedSection = runSection(r.text);
+    assert.ok(passedSection.includes('data-decision="passed"'), "selected passed run section carries its own decision");
+    assert.ok(!passedSection.includes('data-decision="failed"'), "passed run section carries no failed decision");
     assert.ok(passedSection.includes("Passed attempt source note"), "passed run evidence note renders");
     assert.ok(passedSection.includes("Passed run jig reading"), "passed result evidence line renders");
     assert.ok(!passedSection.includes("Failed attempt source note"), "failed evidence does not leak into the passed run");

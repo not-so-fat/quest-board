@@ -565,7 +565,7 @@ test('objective counterpart proof opens the passed run by deep link, with unknow
         res.end('<p>Run run-counterpart-unknown was not found for this objective — showing the latest run.</p>');
         return;
       }
-      res.end('<section data-run="run-check-passed"><span data-decision="passed">Passed</span><p>Fixture run reached the mark</p><p>claude:screenshot-session-1</p><ul><li>Fixture jig record from the screenshot run</li><li>Fixture check evidence from the screenshot run</li></ul></section>');
+      res.end('<section data-run="run-check-passed"><span data-decision="passed">Passed</span><p>Fixture run reached the mark</p><p>claude:screenshot-session-1</p><ul><li>Fixture jig record from the screenshot run</li></ul></section><section data-route-slot="objective-evidence"><ul><li>Fixture check evidence from the screenshot run</li></ul></section>');
       return;
     }
     res.writeHead(404); res.end('not found');
@@ -656,7 +656,7 @@ test('objective counterpart proof rejects a passed page missing the selected run
   // Correct open, but the foreign-selection page leaks the seeded
   // account and evidence beside its Unavailable notice: must reject
   // at the refusal step, never pass as a clean refusal.
-  const passedPage = '<section data-run="run-check-passed"><span data-decision="passed">Passed</span><p>Fixture run reached the mark</p><p>claude:screenshot-session-1</p><ul><li>Fixture jig record from the screenshot run</li><li>Fixture check evidence from the screenshot run</li></ul></section>';
+  const passedPage = '<section data-run="run-check-passed"><span data-decision="passed">Passed</span><p>Fixture run reached the mark</p><p>claude:screenshot-session-1</p><ul><li>Fixture jig record from the screenshot run</li></ul></section><section data-route-slot="objective-evidence"><ul><li>Fixture check evidence from the screenshot run</li></ul></section>';
   await withServer(
     (url) => {
       if ((url.searchParams.get('objective') || '').startsWith('nobody::')) {
@@ -673,6 +673,69 @@ test('objective counterpart proof rejects a passed page missing the selected run
         /objective counterpart refusal case failed/,
       );
     },
+  );
+});
+
+// Values split across sections are not the selected run: the proof
+// must bind decision, summary, account and run evidence to the
+// selected-run section itself, and the unlinked seeded objective
+// evidence to the separate objective-evidence history. A page whose
+// selected-run section carries only its marker (or only its
+// decision) while the passed values live in another section or in
+// history must reject at the open step, never pass on whole-page
+// substrings.
+test('objective counterpart proof rejects passed values split across sections outside the selected run', { timeout: 10000 }, async () => {
+  assert.equal(typeof boardShots.proveObjectiveCounterpart, 'function', 'proveObjectiveCounterpart exported by board-screenshots.mjs');
+  const objectivePath = '/objective?leader=all&objective=mara%3A%3Amara%2FO2&run=run-check-passed';
+  const rejectsWithPage = async (page) => {
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/objective') {
+        res.writeHead(200, { 'x-tack-run': 'tack.run.v1', 'content-type': 'text/html' });
+        res.end(page);
+        return;
+      }
+      res.writeHead(404); res.end('not found');
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      await assert.rejects(
+        boardShots.proveObjectiveCounterpart({ base, objectivePath }),
+        /objective counterpart passed-run open failed/,
+      );
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  };
+
+  // Selected-run section carries only its marker; every passed
+  // value sits in a different section afterwards.
+  await rejectsWithPage(
+    '<section data-run="run-check-passed"><h2>Runs</h2></section>'
+    + '<section><span data-decision="passed">Passed</span><p>Fixture run reached the mark</p>'
+    + '<p>claude:screenshot-session-1</p><ul><li>Fixture jig record from the screenshot run</li>'
+    + '<li>Fixture check evidence from the screenshot run</li></ul></section>',
+  );
+
+  // Selected-run section carries marker + decision; summary,
+  // account and run evidence sit in the objective-evidence history.
+  await rejectsWithPage(
+    '<section data-run="run-check-passed"><span data-decision="passed">Passed</span></section>'
+    + '<section data-route-slot="objective-evidence"><p>Fixture run reached the mark</p>'
+    + '<p>claude:screenshot-session-1</p><ul><li>Fixture jig record from the screenshot run</li>'
+    + '<li>Fixture check evidence from the screenshot run</li></ul></section>',
+  );
+
+  // Selected-run section is complete, but the unlinked seeded
+  // objective evidence appears only there, never in the separate
+  // objective-evidence history where it belongs.
+  await rejectsWithPage(
+    '<section data-run="run-check-passed"><span data-decision="passed">Passed</span>'
+    + '<p>Fixture run reached the mark</p><p>claude:screenshot-session-1</p>'
+    + '<ul><li>Fixture jig record from the screenshot run</li>'
+    + '<li>Fixture check evidence from the screenshot run</li></ul></section>'
+    + '<section data-route-slot="objective-evidence"><ul><li>An unrelated history note</li></ul></section>',
   );
 });
 
