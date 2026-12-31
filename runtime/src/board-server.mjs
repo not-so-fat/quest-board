@@ -127,6 +127,30 @@ export const TACK_RUN_CONTRACT = 'tack.run.v1';
 // dropped server-side and never rendered or returned.
 export const TACK_TOOLS_CONTRACT = 'tack.tools.v1';
 
+// Tack knowledge contract (tack.knowledge.v1): browse local sources
+// and inspect what each run cited. Reads are scoped server-side per
+// grant through the owner's own APIs — the board snapshot plus
+// every in-scope objective context (attempts and evidence) and the
+// stored run results, each with that leader's own grant token — so
+// a private source only ever renders under its own leader. A run's
+// citations are the sources its attempt, linked evidence and
+// stored result record (the same recorded fields the run inspector
+// reads); prose mentions never link a source to a run. Uploading a
+// local file registers its name and size under the chosen objective
+// through the owner's objective update with the grant token, the
+// client's Idempotency-Key and the current version (If-Match) —
+// the file content itself never leaves this machine or reaches the
+// snapshot. Counts derive from committed reads only (distinct
+// citing runs per source), so a refused ingest and a replayed
+// duplicate cannot inflate them.
+export const TACK_KNOWLEDGE_CONTRACT = 'tack.knowledge.v1';
+
+// Upload registration limits: a local source larger than this is
+// refused definitively before any write, and one objective carries
+// at most this many registered uploads.
+export const KNOWLEDGE_UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
+const KNOWLEDGE_UPLOADS_MAX = 200;
+
 const ROUTINE_TRIGGER_KINDS = ['schedule', 'event', 'manual'];
 const ROUTINE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const ROUTINE_WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
@@ -1327,6 +1351,7 @@ ${newTaskHtml([{ leader, model }])}
 <a href="/tack" aria-current="page">Board</a>
 <a class="tack-scope-link" href="/routines?leader=${esc(leader)}">Routines</a>
 <a class="tack-scope-link" href="/tools?leader=${esc(leader)}">Tools</a>
+<a class="tack-scope-link" href="/knowledge?leader=${esc(leader)}">Knowledge</a>
 <a href="/journal">Journal</a>
 </nav>
 <main class="tack-main" data-route="board">
@@ -1534,6 +1559,7 @@ ${newTaskHtml(scoped.leaders)}
 <a class="tack-scope-link" href="${esc(scopeHref(scope))}" aria-current="page">Board</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/routines'))}">Routines</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/tools'))}">Tools</a>
+<a class="tack-scope-link" href="${esc(scopeHref(scope, '/knowledge'))}">Knowledge</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/journal'))}">Journal</a>
 </nav>
 <main class="tack-main" data-route="board">
@@ -1715,6 +1741,7 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines', filter === 'all' ? null : filter))}" aria-current="page">Routines</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Tools</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/knowledge'))}">Knowledge</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
 </nav>
 <main class="tack-main" data-route="routines">
@@ -1919,6 +1946,7 @@ export function renderGoalPage(ctx = {}) {
     : '/journal';
   const routinesHref = `/routines?leader=${encodeURIComponent(scope)}`;
   const toolsHref = `/tools?leader=${encodeURIComponent(scope)}`;
+  const knowledgeHref = `/knowledge?leader=${encodeURIComponent(scope)}`;
 
   let heading = 'Goal';
   let pageTitle = 'Goal';
@@ -2096,6 +2124,7 @@ export function renderGoalPage(ctx = {}) {
 <a class="tack-scope-link" href="${esc(backHref)}">Board</a>
 <a class="tack-scope-link" href="${esc(routinesHref)}">Routines</a>
 <a class="tack-scope-link" href="${esc(toolsHref)}">Tools</a>
+<a class="tack-scope-link" href="${esc(knowledgeHref)}">Knowledge</a>
 <a class="tack-scope-link" href="${esc(journalHref)}">Journal</a>
 </nav>
 <main class="tack-main" data-route="goal">
@@ -2373,6 +2402,7 @@ export function renderObjectivePage(ctx = {}) {
     : '/journal';
   const routinesHref = `/routines?leader=${encodeURIComponent(scope)}`;
   const toolsHref = `/tools?leader=${encodeURIComponent(scope)}`;
+  const knowledgeHref = `/knowledge?leader=${encodeURIComponent(scope)}`;
 
   let heading = 'Objective';
   let pageTitle = 'Objective';
@@ -2685,6 +2715,7 @@ export function renderObjectivePage(ctx = {}) {
         + `<dl class="tack-kv-rows">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`
         + (skillRec ? `<p>Skill: <a class="tack-skill-link" href="#run-record" data-skill="${esc(skillRec.name)}"${skillRec.version ? ` data-skill-version="${esc(skillRec.version)}"` : ''}><code>${esc(skillRec.label)}</code></a></p>` : '')
         + (sources.length ? `<p>Cited sources: ${sources.map(sourceChipFor).join(' · ')}</p>` : '')
+        + `<p><a class="tack-knowledge-pack-link" href="/knowledge?leader=${esc(encodeURIComponent(scope))}&run=${esc(encodeURIComponent(attemptTabId(selected)))}">What this run cited — Knowledge pack →</a></p>`
         + '</div>';
     }
 
@@ -2724,6 +2755,7 @@ export function renderObjectivePage(ctx = {}) {
 <a class="tack-scope-link" href="${esc(backHref)}">Board</a>
 <a class="tack-scope-link" href="${esc(routinesHref)}">Routines</a>
 <a class="tack-scope-link" href="${esc(toolsHref)}">Tools</a>
+<a class="tack-scope-link" href="${esc(knowledgeHref)}">Knowledge</a>
 <a class="tack-scope-link" href="${esc(journalHref)}">Journal</a>
 </nav>
 <main class="tack-main" data-route="objective">
@@ -2881,6 +2913,7 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}" aria-current="page">Tools</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/knowledge'))}">Knowledge</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
 </nav>
 <main class="tack-main" data-route="tools">
@@ -2896,6 +2929,334 @@ ${sections}
 <section class="tack-card" data-route-slot="tools-summary"><h2>Readiness</h2>
 <p>Connected ${counts.connected} · Held ${counts.held} · Disconnected ${counts.disconnected} · Unavailable ${counts.unavailable} · Reset ${counts.reset}</p>
 <p>A held tool's actions stay held until its plan resets. Disconnecting a tool also holds its actions at the service; reconnecting clears that hold.</p></section>
+<section class="tack-card" data-route-slot="leader"><h2>Leader</h2><ul>${leaderList}</ul></section>
+</aside>
+</div>
+<script id="data" type="application/json">${scriptJson(pageData)}</script>
+<script src="/assets/tack.js"></script>
+</body></html>
+`;
+}
+
+// ---- tack.knowledge.v1: Knowledge sources and run citations ----
+// The loader (loadKnowledgeScoped) has already read every record
+// with its own leader's grant token and filtered out anything
+// naming another leader; rendering only ever shows what those
+// scoped reads recorded. Uploaded local sources are the
+// name/size registrations an objective's extra carries
+// (knowledge_uploads) — deduplicated by name per leader, so a
+// replayed ingest cannot list (or count) a source twice.
+export function sanitizeKnowledgeUploads(extra) {
+  const list = extra && typeof extra === 'object' ? extra.knowledge_uploads : null;
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const name = scalarText(item && typeof item === 'object' ? item.name : item);
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const size = item && typeof item === 'object'
+      && typeof item.size === 'number' && Number.isFinite(item.size) && item.size >= 0
+      ? Math.trunc(item.size) : 0;
+    out.push({
+      name, size,
+      at: item && typeof item === 'object' ? scalarText(item.at) : '',
+    });
+    if (out.length >= KNOWLEDGE_UPLOADS_MAX) break;
+  }
+  return out;
+}
+
+// What kind of recorded source this id is, from the id alone —
+// the label never invents a container the record does not name.
+function knowledgeCitedKind(id) {
+  if (/^https?:\/\/\S+$/.test(id)) return 'Link';
+  if (/^[\w./-]+$/.test(id) && /\.[A-Za-z0-9]{1,8}$/.test(id)) return 'File';
+  return 'Recorded source';
+}
+
+// Items most cited over one leader's runs: distinct citing runs
+// per source id (a run citing the same source twice counts once,
+// and an uploaded-but-never-cited file counts zero), latest citing
+// run last. Sorted by count desc, then id — the page's order.
+function knowledgeItemsForRuns(runs) {
+  const byId = new Map();
+  for (const run of runs || []) {
+    for (const id of run.sources || []) {
+      let item = byId.get(id);
+      if (!item) {
+        item = { id, runKeys: new Set(), lastRun: null, lastAt: '' };
+        byId.set(id, item);
+      }
+      item.runKeys.add(run.key);
+      if (!item.lastRun || String(run.at || '') >= String(item.lastAt || '')) {
+        item.lastRun = run;
+        item.lastAt = run.at || '';
+      }
+    }
+  }
+  return [...byId.values()]
+    .map((i) => ({ id: i.id, cited: i.runKeys.size, lastRun: i.lastRun }))
+    .sort((a, b) => (b.cited - a.cited) || String(a.id).localeCompare(String(b.id)));
+}
+
+// Every snapshot objective with its placement, for the upload
+// form's local source selection and the pack's Target row.
+function snapshotKnowledgeObjectives(snapshot) {
+  const out = [];
+  const seen = new Set();
+  for (const goal of (snapshot && snapshot.goals) || []) {
+    if (!goal) continue;
+    const questById = new Map((goal.quests || []).filter(Boolean).map((q) => [String(q.id), q]));
+    for (const raw of goal.objectives || []) {
+      if (!raw || !raw.id || seen.has(String(raw.id))) continue;
+      seen.add(String(raw.id));
+      const quest = questById.get(String(raw.quest));
+      out.push({
+        id: String(raw.id),
+        title: scalarText(raw.title || raw.label) || String(raw.id),
+        goalTitle: goal.unlinked ? '' : (scalarText(goal.title) || String(goal.id || '')),
+        questTitle: quest ? (scalarText(quest.title || quest.id) || String(quest.id)) : '',
+        raw,
+      });
+    }
+  }
+  return out;
+}
+
+export function renderKnowledgePage(entries, {
+  grants = [], scope = 'all', params = null, scoped = false,
+  runParam = '', snapshotMode = false,
+} = {}) {
+  const configured = grants.map((g) => String(g.leader || g));
+  const baseParams = new URLSearchParams();
+  if (params instanceof URLSearchParams) {
+    for (const [k, v] of params) baseParams.append(k, v);
+  } else if (typeof params === 'string') {
+    for (const [k, v] of new URLSearchParams(params.replace(/^\?/, ''))) baseParams.append(k, v);
+  } else if (params && typeof params === 'object') {
+    for (const [k, v] of Object.entries(params)) {
+      if (v === null || v === undefined) continue;
+      if (Array.isArray(v)) for (const item of v) baseParams.append(k, String(item));
+      else baseParams.append(k, String(v));
+    }
+  }
+  baseParams.delete('leader');
+  baseParams.delete('scope');
+  baseParams.delete('run');
+  const hrefFor = (leader, path = '/knowledge', extraParams = null) => {
+    const p = new URLSearchParams();
+    p.set('leader', String(leader));
+    for (const [k, v] of baseParams) p.append(k, v);
+    if (extraParams) {
+      for (const [k, v] of extraParams) p.set(k, v);
+    }
+    return `${path}?${p.toString()}`;
+  };
+  const optionLeaders = [];
+  for (const name of [...configured, ...entries.map((e) => e.leader)]) {
+    if (name && !optionLeaders.includes(name)) optionLeaders.push(name);
+  }
+  const options = (configured.length > 1
+    ? [`<option value="all"${scope === 'all' ? ' selected' : ''}>All leaders</option>`]
+    : [])
+    .concat(optionLeaders.map((name) => `<option value="${esc(name)}"${scope === name ? ' selected' : ''}>${esc(name)}</option>`))
+    .join('');
+  const slugRecordId = (v) => String(v ?? '').replace(/[^A-Za-z0-9_-]+/g, '-');
+
+  // Run selection over every available entry in scope: a scoped
+  // key (<leader>::<run>) always wins; a bare run id must resolve
+  // uniquely or the latest run shows with an explicit notice.
+  const allRuns = entries
+    .flatMap((e) => (e.available ? e.runs || [] : []))
+    .sort((a, b) => (String(a.at || '').localeCompare(String(b.at || '')))
+      || String(a.key).localeCompare(String(b.key)));
+  let selected = null;
+  let runNotice = '';
+  if (runParam) {
+    const sel = parseGoalSelection(runParam);
+    const matches = allRuns.filter((r) => r.key === runParam
+      || ((!sel.leader || r.leader === sel.leader)
+        && (r.tabId === sel.id || r.runId === sel.id)));
+    if (matches.length === 1) selected = matches[0];
+    else if (matches.length > 1) {
+      runNotice = `Run ${runParam} matches more than one leader in this scope — showing the latest run.`;
+    } else {
+      runNotice = `Run ${runParam} was not found in this scope — showing the latest run.`;
+    }
+  }
+  if (!selected && allRuns.length) selected = allRuns[allRuns.length - 1];
+
+  const partialMessages = entries.flatMap((e) => (e.partial || []).map((m) => `${e.leader}: ${m}`));
+  const notices = [];
+  if (snapshotMode) {
+    notices.push('<p class="tack-notice" role="status">Partial data: run citations are not carried by a snapshot, so what a run cited is unavailable here. Open the board against the quest service to inspect run packs; uploaded sources recorded on objectives still show.</p>');
+  }
+  if (partialMessages.length) {
+    const shown = partialMessages.slice(0, 5).join('; ');
+    const more = partialMessages.length > 5 ? ` (+${partialMessages.length - 5} more)` : '';
+    notices.push(`<p class="tack-notice" role="status">Partial data: ${esc(partialMessages.length)} read${partialMessages.length === 1 ? '' : 's'} failed and ${partialMessages.length === 1 ? 'is' : 'are'} missing below (${esc(shown)}${esc(more)}). <a class="tack-scope-link" href="${esc(hrefFor(scope, '/knowledge', new URLSearchParams(runParam ? { run: runParam } : {})))}">Retry — refresh</a></p>`);
+  }
+  if (runNotice) {
+    notices.push(`<p class="tack-notice" role="status">${esc(runNotice)} <a class="tack-scope-link" href="${esc(hrefFor(scope, '/knowledge'))}">Open Knowledge</a></p>`);
+  }
+
+  const sections = entries.map((entry) => {
+    const leader = entry.leader;
+    if (!entry.available) {
+      return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-unavailable="true">`
+        + `<h2>${esc(leader)}</h2>`
+        + `<p class="tack-unavailable" role="status">Unavailable — this leader's sources could not be read: ${esc(entry.error || 'unavailable')}. No sources from another leader are shown here. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/knowledge'))}">Retry — refresh</a></p>`
+        + `</section>`;
+    }
+    const objectiveOptions = (entry.objectives || []).map((o) => (
+      `<option value="${esc(o.id)}">${esc(o.title)} (${esc(o.id)})</option>`
+    )).join('');
+    const uploadPanel = (entry.objectives || []).length
+      ? `<details class="tack-card tack-details tack-knowledge-upload" id="tack-knowledge-upload-${esc(leader)}"><summary>Upload a local source</summary>`
+        + `<form class="tack-knowledge-upload-form" data-leader="${esc(leader)}" autocomplete="off">`
+        + `<label>Local file <input type="file" name="file" aria-label="Local file" required></label>`
+        + `<label>File under <select name="objective" aria-label="File under objective" required>${objectiveOptions}</select></label>`
+        + '<button type="submit">Upload</button><span class="tack-knowledge-upload-status" role="status"></span></form>'
+        + '<p class="tack-knowledge-note">Choose a file on this machine and the objective it belongs to. Only the file name and size are recorded, under this leader only — the file content stays here and never reaches the board snapshot. A failed upload writes nothing and can be retried.</p></details>'
+      : '<p class="tack-knowledge-note">No objectives for this leader yet, so there is nothing to file a local source under.</p>';
+    const items = knowledgeItemsForRuns(entry.runs || []);
+    const uploadNames = new Set((entry.uploads || []).map((u) => u.name));
+    const uploadCards = (entry.uploads || []).map((u) => (
+      `<article class="tack-card tack-knowledge-source" data-source-name="${esc(u.name)}" data-source-kind="upload">`
+      + `<div><b>${esc(u.name)}</b><small>Upload · filed under ${esc(u.objectiveTitle || u.objectiveId || 'an objective')}</small>`
+      + `<small>1 file · ${esc(u.size ? `${u.size} bytes` : 'size unknown')}${u.at ? ` · recorded ${esc(u.at)}` : ''}</small></div>`
+      + `<span class="tack-leader-chip" data-leader-chip="${esc(leader)}">${esc(leader)}</span></article>`
+    )).join('');
+    const citedCards = items.filter((i) => !uploadNames.has(i.id)).map((i) => (
+      `<article class="tack-card tack-knowledge-source" data-source-name="${esc(i.id)}" data-source-kind="cited">`
+      + `<div><b>${esc(i.id)}</b><small>${esc(knowledgeCitedKind(i.id))} · cited by runs</small>`
+      + `<small>${i.cited} citing run${i.cited === 1 ? '' : 's'}</small></div>`
+      + `<span class="tack-leader-chip" data-leader-chip="${esc(leader)}">${esc(leader)}</span></article>`
+    )).join('');
+    const sourcesHtml = (uploadCards || citedCards)
+      ? `<div class="tack-knowledge-sources">${uploadCards}${citedCards}</div>`
+      : '<p class="tack-empty">No sources recorded for this leader yet. Upload a local file above, or run work that cites a source.</p>';
+    const itemRows = items.map((i) => (
+      `<tr data-cited-source="${esc(i.id)}">`
+      + `<td data-label="Item"><code>${esc(i.id)}</code></td>`
+      + `<td data-label="Source">${esc(uploadNames.has(i.id) ? 'Upload' : knowledgeCitedKind(i.id))}</td>`
+      + `<td data-label="Cited"><b>${i.cited} run${i.cited === 1 ? '' : 's'}</b>${i.lastRun ? `<br>last ${esc(i.lastRun.tabId)}` : ''}</td></tr>`
+    )).join('');
+    const itemsHtml = items.length
+      ? `<table class="tack-table tack-knowledge-items"><thead><tr><th scope="col">Item</th><th scope="col">Source</th><th scope="col">Cited</th></tr></thead><tbody>${itemRows}</tbody></table>`
+      : '<p class="tack-empty">Nothing cited by a run yet for this leader.</p>';
+    return `<section class="tack-scope-section tack-knowledge" data-leader="${esc(leader)}" data-available="true"><h2><span class="tack-leader-chip" data-leader-chip="${esc(leader)}">${esc(leader)}</span></h2>`
+      + uploadPanel
+      + `<h3>Sources</h3>${sourcesHtml}`
+      + `<h3>Items most cited</h3>${itemsHtml}`
+      + `</section>`;
+  }).join('');
+
+  // What a run cited: run tabs over every in-scope run, then the
+  // selected run's exact pack — Target, Skill when recorded, and
+  // its cited items (recorded fields only, the same sources the
+  // objective inspector shows for that run).
+  const runTabHref = (run) => hrefFor(scope, '/knowledge', new URLSearchParams({ run: run.key }));
+  const tabsHtml = allRuns.length
+    ? `<nav class="tack-run-tabs" aria-label="Runs">${allRuns.map((run) => (
+      `<a class="tack-run-tab" data-run-tab="${esc(run.tabId)}" data-run-key="${esc(run.key)}" href="${esc(runTabHref(run))}"${selected && run.key === selected.key ? ' aria-current="true"' : ''}>Run ${esc(run.tabId)} <span>${esc(run.leader)}</span></a>`
+    )).join('')}</nav>`
+    : '';
+  let packBody = '';
+  if (selected) {
+    const objectiveKey = goalSelectionKey(selected.leader, selected.objectiveId);
+    const objectiveHref = `/objective?leader=${encodeURIComponent(scope)}&objective=${encodeURIComponent(objectiveKey)}&run=${encodeURIComponent(selected.tabId)}`;
+    const targetPath = [selected.goalTitle, selected.questTitle, selected.objectiveTitle || selected.objectiveId]
+      .filter(Boolean).join(' → ');
+    const row = (label, titleHtml, detail) => (
+      `<div class="tack-knowledge-pack-row"><span class="tack-knowledge-pack-kind">${esc(label)}</span>`
+      + `<span><b>${titleHtml}</b>${detail ? `<small>${esc(detail)}</small>` : ''}</span></div>`
+    );
+    let rows = row('Target', esc(selected.objectiveTitle || selected.objectiveId), targetPath);
+    if (selected.skill) rows += row('Skill', esc(selected.skill), '');
+    if (selected.citationsAvailable === false) {
+      rows += `<p class="tack-knowledge-empty" role="status">Citations unavailable in snapshot mode — open this board against the quest service to read what this run cited. <a href="${esc(objectiveHref)}">Open the objective at this run →</a></p>`;
+    } else if (selected.sources && selected.sources.length) {
+      rows += selected.sources.map((id) => {
+        let chip;
+        if (/^https?:\/\/\S+$/.test(id)) {
+          chip = `<a href="${esc(id)}">${esc(id)}</a>`;
+        } else if (selected.evidenceBySource && selected.evidenceBySource[id]) {
+          chip = `<a href="${esc(objectiveHref)}#evidence-${esc(slugRecordId(selected.evidenceBySource[id]))}" data-source-id="${esc(id)}"><code>${esc(id)}</code></a>`;
+        } else {
+          chip = `<code>${esc(id)}</code>`;
+        }
+        return `<div class="tack-knowledge-pack-row"><span class="tack-knowledge-pack-kind">Source</span>`
+          + `<span>${chip}</span><span class="tack-badge" data-state="active">Cited</span></div>`;
+      }).join('');
+    } else {
+      rows += '<p class="tack-knowledge-empty">No recorded citations for this run yet — nothing it read was recorded as a cited source.</p>';
+    }
+    packBody = `<p class="tack-knowledge-pack-line">Context pack handed to run ${esc(selected.tabId)} before it started · ${esc(selected.objectiveTitle || selected.objectiveId)} · `
+      + `<a href="${esc(objectiveHref)}">Open the objective at this run →</a></p>`
+      + `<div class="tack-knowledge-pack-rows">${rows}</div>`;
+  } else {
+    packBody = '<p class="tack-knowledge-empty">No runs recorded in this scope yet — when a run records what it cited, its pack appears here.</p>';
+  }
+  const packHtml = `<section class="tack-card tack-knowledge-pack" data-route-slot="knowledge-pack" data-run="${esc(selected ? selected.key : '')}">`
+    + `<h2>What a run cited</h2>${tabsHtml}${packBody}`
+    + '<p class="tack-knowledge-note">Runs get knowledge filtered for the leader they act for: a private source never appears in another leader\'s scope, and only the citing run shows its reference.</p>'
+    + '</section>';
+
+  const totalUploads = entries.reduce((n, e) => n + (e.available ? (e.uploads || []).length : 0), 0);
+  const totalRuns = allRuns.length;
+  const leaderList = entries.map((e) => (
+    e.available
+      ? `<li>${esc(e.leader)} — available (${(e.uploads || []).length} uploads · ${(e.runs || []).length} runs)</li>`
+      : `<li>${esc(e.leader)} — unavailable</li>`
+  )).join('');
+  const pageData = {
+    contract: TACK_KNOWLEDGE_CONTRACT,
+    scope,
+    leaders: entries.map((e) => ({
+      leader: e.leader,
+      available: Boolean(e.available),
+      error: e.error || null,
+      uploads: e.available ? (e.uploads || []).map((u) => ({ name: u.name, size: u.size, objective: u.objectiveId })) : [],
+      runs: e.available ? (e.runs || []).map((r) => ({
+        run: r.tabId, leader: r.leader, objective: r.objectiveId, sources: r.citationsAvailable === false ? [] : r.sources,
+      })) : [],
+    })),
+    selectedRun: selected ? selected.key : null,
+  };
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="tack-contract" content="${TACK_CONTRACT}">
+<meta name="tack-knowledge" content="${TACK_KNOWLEDGE_CONTRACT}">
+${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<title>Knowledge · Tack</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tack.css">
+</head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-knowledge="${TACK_KNOWLEDGE_CONTRACT}" data-scope="${esc(scope)}">
+<header class="tack-header">
+<button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
+<p class="tack-brand">Tack</p><span class="tack-title">Knowledge</span>
+<label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader">${options}</select></label>
+</header>
+<div class="tack-layout">
+<nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/knowledge'))}" aria-current="page">Knowledge</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Tools</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
+</nav>
+<main class="tack-main" data-route="knowledge">
+<h1>Knowledge</h1>
+${notices.join('')}
+<p class="tack-knowledge-intro">Sources the runs read, and what each run cited. Upload a local file to register it under an objective for its leader, then switch runs above — only the citing run shows its reference.</p>
+<div class="tack-knowledge-grid"><div class="tack-knowledge-left">${sections}</div>
+${packHtml}
+</div>
+</main>
+<aside class="tack-rail" aria-label="Contextual">
+<section class="tack-card" data-route-slot="knowledge-summary"><h2>Knowledge</h2>
+<p>${totalUploads} uploaded source${totalUploads === 1 ? '' : 's'} · ${totalRuns} run${totalRuns === 1 ? '' : 's'} with recorded packs</p>
+<p>Sources stay with the leader who owns them: switching the Leader filter never shows another leader's uploads or citations.</p></section>
 <section class="tack-card" data-route-slot="leader"><h2>Leader</h2><ul>${leaderList}</ul></section>
 </aside>
 </div>
@@ -3628,6 +3989,218 @@ export function createBoardServer({
     return { scope, scoped: fallback.length > 1 || Boolean(scopeParam), entries };
   }
 
+  // Knowledge reads (tack.knowledge.v1): one scoped board read
+  // plus one objective-context read per snapshot objective and one
+  // stored-result read per run, each with that leader's own grant
+  // token. A run's citations are its recorded sources (attempt,
+  // linked evidence, stored result — recordedSources, the same
+  // fields the objective inspector reads); records naming another
+  // leader, or a result ledgered to another objective, never
+  // contribute. A failed context/result read degrades only that
+  // objective/run to a named partial entry — the rest of the
+  // leader's knowledge still renders, explicitly partial.
+  async function loadKnowledgeForGrant(grant) {
+    const snapshot = await loadSnapshotFor(grant);
+    const objectives = snapshotKnowledgeObjectives(snapshot);
+    const partial = [];
+    const uploads = [];
+    const runs = [];
+    const contexts = await Promise.all(objectives.map(async (o) => {
+      const resp = await questScopedJson(
+        grant,
+        `/v1/leaders/${quoteRoutineLeader(grant.leader)}/objectives/${quoteRoutineLeader(o.id)}/context`,
+      );
+      if (resp.status === 200 && resp.data && typeof resp.data === 'object' && resp.data.objective) {
+        return { o, data: resp.data, error: null };
+      }
+      const detail = resp.error
+        || (resp.data && typeof resp.data.message === 'string' ? resp.data.message : '')
+        || `quest service objective request failed with HTTP ${resp.status}`;
+      return { o, data: null, error: detail };
+    }));
+    for (const { o, data, error } of contexts) {
+      if (!data) {
+        partial.push(`${o.id}: ${error}`);
+        for (const u of sanitizeKnowledgeUploads(o.raw && o.raw.extra)) {
+          uploads.push({ ...u, objectiveId: o.id, objectiveTitle: o.title });
+        }
+        continue;
+      }
+      const objective = data.objective;
+      if (objective.leader && String(objective.leader) !== String(grant.leader)) {
+        partial.push(`${o.id}: objective belongs to another leader`);
+        continue;
+      }
+      const realId = String(objective.id || o.id);
+      const title = scalarText(objective.title || objective.label) || o.title;
+      for (const u of sanitizeKnowledgeUploads(objective.extra)) {
+        uploads.push({ ...u, objectiveId: realId, objectiveTitle: title });
+      }
+      const inScope = (rec) => rec && typeof rec === 'object'
+        && (!rec.leader || String(rec.leader) === String(grant.leader));
+      const evidence = (Array.isArray(data.evidence) ? data.evidence : [])
+        .filter((ev) => inScope(ev) && (!ev.objective_id || String(ev.objective_id) === realId));
+      const attempts = sortAttempts((Array.isArray(data.attempts) ? data.attempts : [])
+        .filter((a) => inScope(a) && (!a.objective_id || String(a.objective_id) === realId)));
+      for (const attempt of attempts) {
+        const linked = evidence.filter((ev) => evidenceLinkedToAttempt(ev, attempt));
+        let result = null;
+        if (scalarText(attempt.run)) {
+          const rr = await questScopedJson(
+            grant, `/v1/runs/${quoteRoutineLeader(String(attempt.run))}/result`,
+          );
+          if (rr.status === 200 && rr.data && typeof rr.data === 'object') {
+            const rec = rr.data;
+            const res = rec.result && typeof rec.result === 'object' ? rec.result : null;
+            const wrongScope = (rec.leader && String(rec.leader) !== String(grant.leader))
+              || (res?.ledger && !ledgerMatchesObjective(String(res.ledger), realId))
+              || (res?.run && String(res.run) !== String(attempt.run));
+            if (res && !wrongScope) result = res;
+            else partial.push(`run ${attempt.run}: stored result belongs to another objective or leader`);
+          } else if (rr.status !== 404) {
+            const detail = rr.error
+              || (rr.data && typeof rr.data.message === 'string' ? rr.data.message : '')
+              || `quest service run result request failed with HTTP ${rr.status}`;
+            partial.push(`run ${attempt.run}: ${detail}`);
+          }
+        }
+        const evidenceBySource = {};
+        for (const ev of linked) {
+          if (!ev.id) continue;
+          for (const s of recordedSources(null, null, [ev])) {
+            if (!(s in evidenceBySource)) evidenceBySource[s] = String(ev.id);
+          }
+        }
+        const tabId = attemptTabId(attempt);
+        runs.push({
+          leader: grant.leader,
+          runId: scalarText(attempt.run),
+          tabId,
+          key: scopedKey(grant.leader, tabId),
+          attemptId: String(attempt.id || ''),
+          state: scalarText(attempt.state),
+          objectiveId: realId,
+          objectiveTitle: title,
+          goalTitle: o.goalTitle,
+          questTitle: o.questTitle,
+          skill: recordedSkill(attempt, result),
+          sources: recordedSources(attempt, result, linked),
+          evidenceBySource,
+          at: scalarText(attempt.updated_at || attempt.created_at),
+          citationsAvailable: true,
+        });
+      }
+    }
+    const seenUploads = new Set();
+    const dedupedUploads = uploads.filter((u) => {
+      if (seenUploads.has(u.name)) return false;
+      seenUploads.add(u.name);
+      return true;
+    });
+    return {
+      leader: grant.leader, available: true, error: null,
+      objectives: objectives.map((o) => ({ id: o.id, title: o.title })),
+      uploads: dedupedUploads, runs, partial,
+    };
+  }
+
+  async function loadKnowledgeScoped(scopeParam) {
+    const fallback = grants.length ? grants : [{ leader: primaryLeader, token: questToken }];
+    if (scopeParam && scopeParam !== 'all' && !fallback.some((g) => g.leader === scopeParam)) {
+      return {
+        scope: scopeParam, scoped: Boolean(scopeParam),
+        entries: [{
+          leader: scopeParam, available: false, error: 'leader is not authorized on this board',
+          objectives: [], uploads: [], runs: [], partial: [],
+        }],
+      };
+    }
+    const scope = scopeParam || (fallback.length > 1 ? 'all' : fallback[0].leader);
+    const targets = scope === 'all' ? fallback : fallback.filter((g) => g.leader === scope);
+    const entries = [];
+    for (const grant of targets) {
+      try {
+        entries.push(await loadKnowledgeForGrant(grant));
+      } catch (err) {
+        if (!(err instanceof SnapshotError)) throw err;
+        entries.push({
+          leader: grant.leader, available: false, error: err.message,
+          objectives: [], uploads: [], runs: [], partial: [],
+        });
+      }
+    }
+    return { scope, scoped: fallback.length > 1 || Boolean(scopeParam), entries };
+  }
+
+  // Snapshot-command mode carries no objective contexts or stored
+  // results, so run citations are explicitly unavailable there;
+  // uploaded sources recorded on snapshot objectives still show.
+  async function loadKnowledgeSnapshotMode(searchParams) {
+    const runParam = String(searchParams.get('run') || '');
+    const scopeParam4 = searchParams.get('leader') ?? searchParams.get('scope') ?? null;
+    let snapshot;
+    try {
+      snapshot = await loadSnapshot();
+    } catch (err) {
+      if (!(err instanceof SnapshotError)) throw err;
+      return renderKnowledgePage([{
+        leader: '', available: false, error: err.message,
+        objectives: [], uploads: [], runs: [], partial: [],
+      }], {
+        grants, scope: scopeParam4 || 'all', params: searchParams,
+        scoped: false, runParam, snapshotMode: true,
+      });
+    }
+    const snapLeader = String(snapshot.leader || primaryLeader || '');
+    const explicitLeader4 = scopeParam4 && scopeParam4 !== 'all' ? scopeParam4 : '';
+    if (explicitLeader4 && explicitLeader4 !== snapLeader) {
+      return renderKnowledgePage([{
+        leader: explicitLeader4, available: false,
+        error: 'leader is not authorized on this board',
+        objectives: [], uploads: [], runs: [], partial: [],
+      }], {
+        grants, scope: explicitLeader4, params: searchParams,
+        scoped: false, runParam, snapshotMode: true,
+      });
+    }
+    const objectives = snapshotKnowledgeObjectives(snapshot);
+    const uploads = [];
+    const runs = [];
+    for (const o of objectives) {
+      const title = scalarText(o.raw.title || o.raw.label) || o.title;
+      for (const u of sanitizeKnowledgeUploads(o.raw.extra)) {
+        uploads.push({ ...u, objectiveId: o.id, objectiveTitle: title });
+      }
+      const runId = scalarText(o.raw.run || o.raw.extra?.run);
+      if (runId) {
+        runs.push({
+          leader: snapLeader, runId, tabId: runId,
+          key: scopedKey(snapLeader, runId),
+          attemptId: '', state: scalarText(o.raw.signal_state),
+          objectiveId: o.id, objectiveTitle: title,
+          goalTitle: o.goalTitle, questTitle: o.questTitle,
+          skill: '', sources: [], evidenceBySource: {},
+          at: scalarText(o.raw.updated || o.raw.asked_at),
+          citationsAvailable: false,
+        });
+      }
+    }
+    const seenUploads = new Set();
+    return renderKnowledgePage([{
+      leader: snapLeader, available: true, error: null,
+      objectives: objectives.map((o) => ({ id: o.id, title: o.title })),
+      uploads: uploads.filter((u) => {
+        if (seenUploads.has(u.name)) return false;
+        seenUploads.add(u.name);
+        return true;
+      }),
+      runs, partial: [],
+    }], {
+      grants, scope: scopeParam4 || snapLeader, params: searchParams,
+      scoped: false, runParam, snapshotMode: true,
+    });
+  }
+
   // One audited tools write through the owner's signals API
   // (PUT /v1/signals/{kind}/{key}). Resolves {status, body};
   // rejects on transport failure so the caller can answer
@@ -3723,7 +4296,35 @@ export function createBoardServer({
           }
           return;
         }
-        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/goal' || path === '/objective' || path === '/tools') {
+        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/goal' || path === '/objective' || path === '/tools' || path === '/knowledge') {
+          // Knowledge (tack.knowledge.v1) rides the Tack shell:
+          // scoped per-grant reads only (see loadKnowledgeScoped).
+          // Snapshot-command mode renders uploaded sources with
+          // run citations explicitly unavailable.
+          if (path === '/knowledge') {
+            if (!tackEnabled) {
+              send(404, 'not found');
+              return;
+            }
+            const knowledgeHeaders = {
+              'Cache-Control': 'no-store',
+              'X-Tack-Contract': TACK_CONTRACT,
+              'X-Tack-Knowledge': TACK_KNOWLEDGE_CONTRACT,
+            };
+            const runParam2 = String(searchParams.get('run') || '');
+            if (!questUrl) {
+              if (grants.length > 1) knowledgeHeaders['X-Tack-Scope'] = TACK_SCOPE_CONTRACT;
+              send(200, await loadKnowledgeSnapshotMode(searchParams), 'text/html; charset=utf-8', knowledgeHeaders);
+              return;
+            }
+            const loaded2 = await loadKnowledgeScoped(scopeParam);
+            if (loaded2.scoped) knowledgeHeaders['X-Tack-Scope'] = TACK_SCOPE_CONTRACT;
+            send(200, renderKnowledgePage(loaded2.entries, {
+              grants, scope: loaded2.scope, params: searchParams,
+              scoped: loaded2.scoped, runParam: runParam2,
+            }), 'text/html; charset=utf-8', knowledgeHeaders);
+            return;
+          }
           // Tools & connections (tack.tools.v1) rides the Tack
           // shell like Routines: only with --tack and a live quest
           // service to read scoped readiness from.
@@ -3976,6 +4577,149 @@ export function createBoardServer({
         // definitive:false (check status first, never replay).
         // The response carries only the tool id and resulting
         // state — never the upstream signal body or a credential.
+        // Knowledge ingest (tack.knowledge.v1), Tack only:
+        // registering a local file under a chosen objective is an
+        // audited write through the owner's objective update with
+        // the scoped grant's own token, the client's
+        // Idempotency-Key forwarded and the objective's current
+        // version as If-Match, so a duplicate submission replays
+        // upstream instead of registering twice and a lost race is
+        // a definitive 412 the owner can retry after a refresh.
+        // Only the file name and size are ever written — the file
+        // content stays on the owner's machine. Failures are
+        // structured like the other write routes: a board-side
+        // validation refusal or an upstream 4xx is definitive (the
+        // write certainly did not commit, safe explicit retry,
+        // draft kept client-side); a transport/5xx outcome during
+        // the write itself is definitive:false (check status
+        // first, never blind-replay). A name already registered
+        // for this leader replies replayed without writing, so
+        // counts (derived from committed reads) cannot inflate.
+        if (tackEnabled && path === '/knowledge/ingest') {
+          const sendKnowledgeError = (status, error, definitive, extra = {}) => {
+            send(status, pyJsonDumps({ ok: false, definitive, error, ...extra }), 'application/json');
+          };
+          let payload;
+          try {
+            payload = await readJsonObject(req);
+          } catch (exc) {
+            sendKnowledgeError(400, `bad knowledge body: ${exc?.message ?? exc}`, true);
+            return;
+          }
+          if (!questUrl) {
+            sendKnowledgeError(501, 'no quest service configured', true);
+            return;
+          }
+          const leaderName2 = String(payload.leader || '');
+          const grant2 = grants.find((g) => g.leader === leaderName2);
+          if (!grant2) {
+            sendKnowledgeError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
+            return;
+          }
+          const filename = String(payload.filename ?? '').trim();
+          if (!filename || filename.length > 255 || /[\/\\\u0000-\u001f\u007f]/.test(filename)
+            || filename === '.' || filename === '..') {
+            sendKnowledgeError(422, 'choose a local file with a plain file name', true, { code: 'validation_failed', field: 'filename' });
+            return;
+          }
+          const sizeRaw = payload.size === undefined || payload.size === null ? 0 : Number(payload.size);
+          if (!Number.isFinite(sizeRaw) || sizeRaw < 0 || !Number.isInteger(sizeRaw)) {
+            sendKnowledgeError(422, 'file size must be a non-negative whole number', true, { code: 'validation_failed', field: 'size' });
+            return;
+          }
+          if (sizeRaw > KNOWLEDGE_UPLOAD_MAX_BYTES) {
+            sendKnowledgeError(422, `file is too large to register (over ${KNOWLEDGE_UPLOAD_MAX_BYTES} bytes)`, true, { code: 'validation_failed', field: 'size' });
+            return;
+          }
+          const objectiveSel2 = parseGoalSelection(String(payload.objective_id || payload.objective || ''));
+          if (!objectiveSel2.id) {
+            sendKnowledgeError(422, 'choose the objective this source belongs to', true, { code: 'validation_failed', field: 'objective_id' });
+            return;
+          }
+          if (objectiveSel2.leader && objectiveSel2.leader !== grant2.leader) {
+            sendKnowledgeError(422, 'objective belongs to another leader', true, { code: 'validation_failed', field: 'objective_id' });
+            return;
+          }
+          // Resolve and read the objective with this grant before
+          // any write: a read failure here has written nothing, so
+          // it is definitive (safe explicit retry after refresh).
+          let snapshot2;
+          try {
+            snapshot2 = await loadSnapshotFor(grant2);
+          } catch (err) {
+            if (!(err instanceof SnapshotError)) throw err;
+            sendKnowledgeError(502, `knowledge ingest failed: could not read the leader's board: ${err.message}`, true);
+            return;
+          }
+          const hit2 = findObjectiveInSnapshot(snapshot2, objectiveSel2.id);
+          const wantedId = hit2 ? String(hit2.raw.id) : objectiveSel2.id;
+          const ctxResp2 = await questScopedJson(
+            grant2,
+            `/v1/leaders/${quoteRoutineLeader(grant2.leader)}/objectives/${quoteRoutineLeader(wantedId)}/context`,
+          );
+          if (ctxResp2.status === 404) {
+            sendKnowledgeError(404, `objective ${wantedId} was not found for this leader`, true, { code: 'not_found', field: 'objective_id' });
+            return;
+          }
+          if (ctxResp2.status !== 200 || !ctxResp2.data || typeof ctxResp2.data !== 'object'
+            || !ctxResp2.data.objective || typeof ctxResp2.data.objective !== 'object') {
+            const detail2 = ctxResp2.error
+              || (ctxResp2.data && typeof ctxResp2.data.message === 'string' ? ctxResp2.data.message : '')
+              || `quest service objective request failed with HTTP ${ctxResp2.status}`;
+            sendKnowledgeError(502, `knowledge ingest failed: ${detail2}`, true);
+            return;
+          }
+          const objective2 = ctxResp2.data.objective;
+          if (objective2.leader && String(objective2.leader) !== String(grant2.leader)) {
+            sendKnowledgeError(422, 'objective belongs to another leader', true, { code: 'validation_failed', field: 'objective_id' });
+            return;
+          }
+          const realId2 = String(objective2.id || wantedId);
+          const existingUploads = sanitizeKnowledgeUploads(objective2.extra);
+          const already = existingUploads.find((u) => u.name === filename);
+          if (already) {
+            send(200, pyJsonDumps({
+              ok: true, replayed: true,
+              source: { name: already.name, size: already.size, leader: grant2.leader, objective_id: realId2 },
+            }), 'application/json');
+            return;
+          }
+          if (existingUploads.length >= KNOWLEDGE_UPLOADS_MAX) {
+            sendKnowledgeError(422, 'this objective already has the maximum number of registered sources', true, { code: 'validation_failed', field: 'filename' });
+            return;
+          }
+          const rawUploads = objective2.extra && Array.isArray(objective2.extra.knowledge_uploads)
+            ? objective2.extra.knowledge_uploads : [];
+          const mergedUploads = [...rawUploads, { name: filename, size: sizeRaw, at: new Date().toISOString() }];
+          const idempotencyKey2 = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
+          let upstream2;
+          try {
+            upstream2 = await questRoutineWrite(
+              grant2,
+              `/objectives/${quoteRoutineLeader(realId2)}/update`,
+              { knowledge_uploads: mergedUploads },
+              { idempotencyKey: idempotencyKey2, ifMatch: objective2.version },
+            );
+          } catch (exc) {
+            sendKnowledgeError(502, `knowledge ingest failed: ${exc?.message ?? exc}`, false);
+            return;
+          }
+          if ((upstream2.status === 200 || upstream2.status === 201) && upstream2.body && typeof upstream2.body === 'object') {
+            send(200, pyJsonDumps({
+              ok: true,
+              source: { name: filename, size: sizeRaw, leader: grant2.leader, objective_id: realId2 },
+            }), 'application/json');
+            return;
+          }
+          if (upstream2.status >= 400 && upstream2.status < 500 && upstream2.body && typeof upstream2.body.message === 'string') {
+            sendKnowledgeError(upstream2.status, upstream2.body.message, true, {
+              code: upstream2.body.code || 'refused', field: upstream2.body.field ?? null,
+            });
+            return;
+          }
+          sendKnowledgeError(502, `knowledge ingest failed with HTTP ${upstream2.status}`, false);
+          return;
+        }
         const toolAction = /^\/tools\/([^/]+)\/(disconnect|reconnect)$/.exec(path);
         if (tackEnabled && toolAction) {
           const sendToolError = (status, error, definitive, extra = {}) => {
@@ -4378,6 +5122,7 @@ export function createBoardServer({
     goalContract: TACK_GOAL_CONTRACT,
     runContract: TACK_RUN_CONTRACT,
     toolsContract: TACK_TOOLS_CONTRACT,
+    knowledgeContract: TACK_KNOWLEDGE_CONTRACT,
   };
   return server;
 }

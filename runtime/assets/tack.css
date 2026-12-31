@@ -328,3 +328,38 @@
   .tack-objective-ogrid{grid-template-columns:1fr}
   .tack-rungrid{grid-template-columns:1fr}
 }
+/* tack.knowledge.v1: Knowledge — Sources cards and Items most
+   cited on the left, the selected run's pack on the right (the
+   mock kgrid); one column on phones. The upload form stays in a
+   closed details panel; run tabs reuse the run inspector's. */
+.tack-knowledge-intro{font-size:15px;margin:0 0 16px;overflow-wrap:anywhere}
+.tack-knowledge-grid{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:20px;align-items:start;min-width:0}
+.tack-knowledge-grid .tack-knowledge-pack{margin:0}
+.tack-knowledge h3{font-size:17px;margin:18px 0 8px;overflow-wrap:anywhere}
+.tack-knowledge-sources{display:flex;flex-direction:column;gap:10px}
+.tack-knowledge-source{display:flex;gap:12px;align-items:flex-start;margin:0;padding:12px 14px}
+.tack-knowledge-source div{flex:1;min-width:0}
+.tack-knowledge-source small{display:block;font-size:12px;color:var(--tack-muted);overflow-wrap:anywhere}
+.tack-knowledge-items{margin-bottom:18px}
+.tack-knowledge-upload-form{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:end}
+.tack-knowledge-upload-form label{display:flex;flex-direction:column;gap:4px;font-weight:700;font-size:14px}
+.tack-knowledge-upload-form select,.tack-knowledge-upload-form input{font:inherit;font-weight:600;padding:8px 10px;border:1.5px solid var(--tack-navy-soft);border-radius:8px;color:var(--tack-ink);background:#fff;max-width:100%;min-width:0}
+.tack-knowledge-upload-form button{font:inherit;font-weight:800;background:var(--tack-lemon);color:var(--tack-navy);border:2px solid var(--tack-navy);border-radius:8px;padding:7px 14px;cursor:pointer}
+.tack-knowledge-upload-form button:disabled{opacity:.55;cursor:default}
+.tack-knowledge-upload-status{font-weight:700;font-size:14px}
+.tack-knowledge-note{margin:10px 0 0;font-size:13px;color:var(--tack-muted);overflow-wrap:anywhere}
+.tack-knowledge-pack-line{font-size:13px;color:var(--tack-muted);overflow-wrap:anywhere}
+.tack-knowledge-pack-line a{font-weight:700;color:var(--tack-navy)}
+.tack-knowledge-pack-rows{display:flex;flex-direction:column}
+.tack-knowledge-pack-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;padding:10px 0;border-top:1px solid var(--tack-line)}
+.tack-knowledge-pack-row:first-child{border-top:0}
+.tack-knowledge-pack-row small{display:block;font-size:12px;color:var(--tack-muted);overflow-wrap:anywhere}
+.tack-knowledge-pack-kind{flex:0 0 64px;font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;color:var(--tack-muted)}
+.tack-knowledge-empty{font-size:14px;color:var(--tack-muted);overflow-wrap:anywhere}
+@media (max-width:1100px){.tack-knowledge-grid{grid-template-columns:1fr}}
+@media (max-width:760px){
+  .tack-knowledge-grid{grid-template-columns:1fr}
+  .tack-knowledge-upload-form{flex-direction:column;align-items:stretch}
+  .tack-knowledge-upload-form input,.tack-knowledge-upload-form select{width:100%}
+  .tack-knowledge-pack-row{flex-direction:column;gap:2px}
+}
