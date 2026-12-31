@@ -3175,6 +3175,66 @@ test("live board: tack.goal.v1 leaderless snapshot refuses explicit leader scope
     assert.equal(chooser.status, 200);
     assert.ok(chooser.text.includes("Ship the demo robot"), "leader=all without a scoped ID still lists the leaderless snapshot goal");
     console.log("goal leaderless observed: unscoped bare and leader=all recovery render the snapshot goal");
+    // Generated navigation round trip (round 10): the links the
+    // Board and the leader=all chooser actually emit must resolve.
+    // Hand-built bare URLs above prove the reader; these prove the
+    // producer — extract the real G1/Q2 hrefs, decode them, follow
+    // each one, reload the quest link, and return via the goal
+    // page's own Board back-link.
+    const decodeHref = (raw) => raw.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+    const hrefBeforeText = (html, text) => {
+      const m = html.match(new RegExp(`<a[^>]*href="([^"]+)"[^>]*>${text}</a>`));
+      assert.ok(m, `generated link for "${text}"`);
+      return decodeHref(m[1]);
+    };
+    const assertQuestFocus = (html, label) => {
+      assert.equal((html.match(/data-focus-quest=/g) || []).length, 1, `${label}: exactly one focused quest`);
+      const q2 = html.match(/<section[^>]*id="q-G1\/Q2"[^>]*>/);
+      assert.ok(q2, `${label}: Q2 section present`);
+      assert.ok(q2[0].includes("tack-goal-quest-focus") && q2[0].includes("data-focus-quest="), `${label}: Q2 section carries the focus`);
+      const q1 = html.match(/<section[^>]*id="q-G1\/Q1"[^>]*>/);
+      assert.ok(q1 && !q1[0].includes("data-focus-quest="), `${label}: Q1 section is not focused`);
+    };
+    const board = await getPage(`${base}/`);
+    assert.equal(board.status, 200);
+    const generated = [
+      ["board goal", hrefBeforeText(board.text, "Ship the demo robot"), null],
+      ["board Q2", hrefBeforeText(board.text, "Choose the fixture paint colour"), "G1/Q2"],
+      ["chooser goal", hrefBeforeText(chooser.text, "Ship the demo robot"), null],
+      ["chooser Q2", hrefBeforeText(chooser.text, "Choose the fixture paint colour"), "G1/Q2"],
+    ];
+    let questGoalPage = null;
+    for (const [label, href, expectQuest] of generated) {
+      const u = new URL(href, base);
+      assert.equal(u.pathname, "/goal", `${label}: generated href targets /goal (${href})`);
+      assert.equal(u.searchParams.get("goal"), "G1", `${label}: goal selection is the bare ID on a leaderless snapshot (${href})`);
+      assert.equal(u.searchParams.get("quest"), expectQuest, `${label}: quest selection (${href})`);
+      const leaderParam = u.searchParams.get("leader");
+      assert.ok(leaderParam === null || leaderParam === "all", `${label}: no empty/foreign leader param (${href})`);
+      const r = await getPage(href.startsWith("http") ? href : `${base}${href}`);
+      assert.equal(r.status, 200, `${label}: followed generated href`);
+      assert.ok(r.text.includes("Ship the demo robot"), `${label}: followed href renders the goal`);
+      assert.ok(!r.text.includes("Goal not found"), `${label}: followed href is not Goal not found`);
+      assert.ok(!r.text.includes("Goal unavailable"), `${label}: followed href is not unavailable`);
+      if (expectQuest) {
+        assertQuestFocus(r.text, label);
+        questGoalPage = r.text;
+      }
+      console.log(`goal leaderless observed: ${label} href ${href} renders the goal${expectQuest ? " with Q2-only focus" : ""}`);
+    }
+    // Reload the Board Q2 link and return to the Board.
+    const boardQuestHref = generated[1][1];
+    const reloaded = await getPage(`${base}${boardQuestHref}`);
+    assert.ok(reloaded.text.includes("Ship the demo robot"), "reload: Board Q2 href still renders the goal");
+    assertQuestFocus(reloaded.text, "reload");
+    const backHref = hrefBeforeText(questGoalPage, "Board");
+    const backUrl = new URL(backHref, base);
+    assert.equal(backUrl.searchParams.get("goal"), "G1", `back link carries the bare goal selection (${backHref})`);
+    const returned = await getPage(backHref.startsWith("http") ? backHref : `${base}${backHref}`);
+    assert.equal(returned.status, 200, "return: Board back-link loads");
+    assert.ok(returned.text.includes("Ship the demo robot"), "return: Board back-link renders the goal card");
+    assert.ok(returned.text.includes("tack-goal-title"), "return: Board shows the goal title link again");
+    console.log("goal leaderless observed: Board and chooser G1/Q2 hrefs follow to the goal with Q2-only focus, reload holds, back-link returns to the Board");
   } finally {
     await new Promise((resolve) => srv.close(resolve));
   }

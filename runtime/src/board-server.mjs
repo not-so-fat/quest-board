@@ -576,6 +576,15 @@ export function scopedKey(leader, id) {
   return `${leader}::${id}`;
 }
 
+// The one serializer for goal/quest URL selection values: a scoped
+// `<leader>::<id>` key only when a leader is actually established,
+// otherwise the bare ID. A leaderless snapshot (leader '') must
+// never emit `::<id>` — parseGoalSelection treats a separator at
+// index 0 as part of the bare ID, so such a link can never resolve.
+export function goalSelectionKey(leader, id) {
+  return leader ? scopedKey(leader, id) : String(id ?? '');
+}
+
 // Normalize configured grants from the legacy single
 // leader+token pair and/or an explicit leaders list. Entries may
 // be bare leader names or {leader|id|name, token|questToken}
@@ -1215,7 +1224,7 @@ function newTaskHtml(leaderEntries) {
   const goalOptions = [];
   for (const e of available) {
     for (const [id, g] of Object.entries(e.model.goals)) {
-      goalOptions.push(`<option value="${esc(scopedKey(e.leader, id))}">${esc(g[0])}${available.length > 1 ? ` (${esc(e.leader)})` : ''}</option>`);
+      goalOptions.push(`<option value="${esc(goalSelectionKey(e.leader, id))}">${esc(g[0])}${available.length > 1 ? ` (${esc(e.leader)})` : ''}</option>`);
     }
   }
   // Goal-first even on All leaders: the form starts with the Goal
@@ -1251,18 +1260,20 @@ export function renderTackPage(snapshot, { routines = [], routinesError = null }
   const journalQuestHref = (_leader, q, goalId) => {
     const p = new URLSearchParams();
     if (leader) p.set('leader', leader);
-    p.set('quest', scopedKey(leader, q.id));
+    p.set('quest', goalSelectionKey(leader, q.id));
     if (goalId) p.set('goal', String(goalId));
     return `/journal?${p.toString()}#${encodeURIComponent(q.id)}`;
   };
   const journalMiscHref = () => `/journal${leader ? `?leader=${encodeURIComponent(leader)}` : ''}#misc`;
   // tack.goal.v1: quest rows and goal titles open the goal page
-  // (scoped keys, scope preserved) instead of the Journal.
+  // (scoped keys, scope preserved) instead of the Journal. On a
+  // leaderless snapshot no leader is established: omit the leader
+  // param and emit bare goal/quest IDs so the link resolves.
   const goalHref = (_leader, q, goalId) => {
     const p = new URLSearchParams();
-    p.set('leader', leader);
-    p.set('goal', scopedKey(leader, goalId));
-    if (q) p.set('quest', scopedKey(leader, q.id));
+    if (leader) p.set('leader', leader);
+    p.set('goal', goalSelectionKey(leader, goalId));
+    if (q) p.set('quest', goalSelectionKey(leader, q.id));
     return `/goal?${p.toString()}`;
   };
   const diagnostics = Array.isArray(snapshot.diagnostics) ? snapshot.diagnostics : [];
@@ -1377,7 +1388,7 @@ export function renderScopedTackPage(scoped, { grants = [], params = null, searc
     const p = new URLSearchParams();
     p.set('leader', String(leader));
     for (const [k, v] of baseParams) p.append(k, v);
-    p.set('quest', scopedKey(leader, q.id));
+    p.set('quest', goalSelectionKey(leader, q.id));
     if (goalId) p.set('goal', String(goalId));
     return `/journal?${p.toString()}#${encodeURIComponent(q.id)}`;
   };
@@ -1397,8 +1408,8 @@ export function renderScopedTackPage(scoped, { grants = [], params = null, searc
       if (k === 'goal' || k === 'quest') continue;
       p.append(k, v);
     }
-    p.set('goal', scopedKey(leader, goalId));
-    if (q) p.set('quest', scopedKey(leader, q.id));
+    p.set('goal', goalSelectionKey(leader, goalId));
+    if (q) p.set('quest', goalSelectionKey(leader, q.id));
     return `/goal?${p.toString()}`;
   };
   const configured = grants.map((g) => String(g.leader || g));
@@ -1944,8 +1955,8 @@ export function renderGoalPage(ctx = {}) {
     pageData = {
       contract: TACK_GOAL_CONTRACT, mode,
       leader, scope,
-      goal: scopedKey(leader, goalId),
-      quest: ctx.focusedQuestId ? scopedKey(leader, ctx.focusedQuestId) : null,
+      goal: goalSelectionKey(leader, goalId),
+      quest: ctx.focusedQuestId ? goalSelectionKey(leader, ctx.focusedQuestId) : null,
     };
     const diagnostics = Array.isArray(snapshot.diagnostics) ? snapshot.diagnostics : [];
     const notice = diagnostics.length
@@ -2517,7 +2528,7 @@ export function createBoardServer({
       return renderGoalFromSnapshot({
         snapshot, leader: snapLeader, scope: scopeParam2 || snapLeader,
         goalSel, questSel, writable: Boolean(actionCmd), grants,
-        backHref: boardHrefFor(scopeParam2 || snapLeader, goalSel.id ? scopedKey(snapLeader, goalSel.id) : ''),
+        backHref: boardHrefFor(scopeParam2 || snapLeader, goalSel.id ? goalSelectionKey(snapLeader, goalSel.id) : ''),
         retryHref,
       });
     }
@@ -2537,8 +2548,8 @@ export function createBoardServer({
           const hrefFor = (q) => {
             const p = new URLSearchParams();
             p.set('leader', 'all');
-            p.set('goal', scopedKey(e.leader, gid));
-            if (q) p.set('quest', scopedKey(e.leader, q.id));
+            p.set('goal', goalSelectionKey(e.leader, gid));
+            if (q) p.set('quest', goalSelectionKey(e.leader, q.id));
             return `/goal?${p.toString()}`;
           };
           goals.push({
@@ -2572,7 +2583,7 @@ export function createBoardServer({
     return renderGoalFromSnapshot({
       snapshot, leader: targetLeader, scope: linkScope,
       goalSel, questSel, writable: true, grants,
-      backHref: boardHrefFor(linkScope, scopedKey(targetLeader, goalSel.id || '')),
+      backHref: boardHrefFor(linkScope, goalSelectionKey(targetLeader, goalSel.id || '')),
       retryHref,
     });
   }
@@ -2580,8 +2591,8 @@ export function createBoardServer({
   function renderGoalFromSnapshot({ snapshot, leader, scope, goalSel, questSel, writable, grants, backHref, retryHref }) {
     const clearQuestHref = (() => {
       const p = new URLSearchParams();
-      p.set('leader', String(scope));
-      if (goalSel.id) p.set('goal', goalSel.leader ? scopedKey(goalSel.leader, goalSel.id) : goalSel.id);
+      if (scope) p.set('leader', String(scope));
+      if (goalSel.id) p.set('goal', goalSelectionKey(leader, goalSel.id));
       return `/goal?${p.toString()}`;
     })();
     // Quest numbers restart within each goal. Infer a parent only
@@ -2601,9 +2612,13 @@ export function createBoardServer({
         const gid = String(rawGoal.id);
         const hrefFor = (q) => {
           const p = new URLSearchParams();
-          p.set('leader', String(scope));
-          p.set('goal', scopedKey(leader, gid));
-          if (q) p.set('quest', scopedKey(leader, q.id));
+          // `scope` rides along as the view scope only (e.g. `all`
+          // on a leaderless snapshot); the selection itself is
+          // scoped by the snapshot's actual leader when one exists
+          // and bare otherwise, or it can never resolve.
+          if (scope) p.set('leader', String(scope));
+          p.set('goal', goalSelectionKey(leader, gid));
+          if (q) p.set('quest', goalSelectionKey(leader, q.id));
           return `/goal?${p.toString()}`;
         };
         goals.push({
@@ -2652,7 +2667,7 @@ export function createBoardServer({
       snapshot, rawGoal, writable,
       focusedQuestId, questNotice, questClearHref: clearQuestHref,
       goalId,
-      questKey: focusedQuestId ? scopedKey(leader, focusedQuestId) : null,
+      questKey: focusedQuestId ? goalSelectionKey(leader, focusedQuestId) : null,
       backHref, retryHref,
       revision: snapshot.revision ?? null,
     });
