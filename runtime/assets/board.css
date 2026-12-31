@@ -109,3 +109,10 @@ header{padding:0 12px 9px;grid-template-columns:1fr auto;margin:0 1% 10px}
 @media(max-width:760px){.sessions{width:94%;margin:0 auto 20px}}
 .tack-journal-nav{display:block;width:min(1280px,94vw);margin:10px auto 0;min-height:0;border:0;padding:0;overflow:visible}
 .tack-journal-nav a{color:#ecece8;font-size:15px;letter-spacing:.6px}
+/* NOT-1887: per-objective cost at the end of each task row and the
+   quest total under the summary. */
+.task{grid-template-columns:20px minmax(0,1fr) auto auto}
+.cost{font-size:15px;color:#a7adae;letter-spacing:.65px;white-space:nowrap}
+.done .cost{color:#828889}
+.quest-cost{font-size:16px;color:#a7adae;letter-spacing:.65px;margin:-14px 0 22px;text-align:center}
+@media(max-width:760px){.task{grid-template-columns:16px minmax(0,1fr) auto auto}.cost{font-size:12px}}
