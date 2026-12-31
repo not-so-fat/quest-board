@@ -321,6 +321,29 @@ test('2d run-end cost/usage wrong types are refused with a named code and store 
   } finally { await h.svc.close(); }
 });
 
+test('2e fake-mode board projects run-end cost per objective and quest (NOT-1887)', async () => {
+  const h = await setup(new MemoryRepository(), 'fake');
+  try {
+    const st = await h.postObj('run-end', {
+      run: 'run-1', state: 'complete', cost_usd: 0.42, usage: { input_tokens: 10 },
+    });
+    assert.equal(st.status, 200, JSON.stringify(st.body));
+    assert.equal(h.repo.getAttempt('mara/O1/A1').cost_usd, 0.42);
+    const board = await h.svc.request('GET', '/v1/leaders/mara/board', { token: READ });
+    assert.equal(board.status, 200, JSON.stringify(board.body));
+    const goal = board.body.goals.find((g) => g.id === 'mara/G1');
+    assert.ok(goal, 'fake board carries the goal');
+    assert.deepEqual(
+      goal.objectives.find((o) => o.id === 'mara/O1')?.cost,
+      { usd: 0.42, known_runs: 1, unknown_runs: 0 },
+    );
+    assert.deepEqual(
+      goal.quests.find((q) => q.id === 'mara/G1/Q1')?.cost,
+      { usd: 0.42, known_runs: 1, unknown_runs: 0 },
+    );
+  } finally { await h.svc.close(); }
+});
+
 test('3 submitResult: run token submits and replaces its own; wrong run is 403, signals allowed', async () => {
   const h = await setup();
   try {

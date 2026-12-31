@@ -1253,18 +1253,35 @@ function finiteCost(value) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : NaN;
 }
 
+// Each run counts once, however many attempts name it: run-end
+// stores the run's cost on every attempt linked to that run, and
+// nothing enforces a unique run id across resolved attempts, so
+// summing per attempt would show one run's dollars (and run
+// counts) twice. Attempts naming one run collapse to that run:
+// a known cost on any of them is the run's cost (the first known
+// one wins), otherwise the run is unknown.
 export function costOfAttempts(attempts) {
-  let usd = 0;
-  let known = 0;
-  let unknown = 0;
+  const byRun = new Map();
   for (const att of attempts ?? []) {
     if (!att || !att.run) continue;
     const counted = RESOLVED_ATTEMPT_STATES.has(att.state)
       || 'cost_usd' in att || 'usage' in att;
     if (!counted) continue;
     const value = finiteCost(att.cost_usd);
-    if (Number.isNaN(value)) unknown += 1;
-    else { usd += value; known += 1; }
+    const existing = byRun.get(att.run);
+    if (!existing) {
+      byRun.set(att.run, { known: !Number.isNaN(value), value });
+    } else if (!existing.known && !Number.isNaN(value)) {
+      existing.known = true;
+      existing.value = value;
+    }
+  }
+  let usd = 0;
+  let known = 0;
+  let unknown = 0;
+  for (const run of byRun.values()) {
+    if (run.known) { usd += run.value; known += 1; }
+    else unknown += 1;
   }
   return { usd: known ? usd : null, known_runs: known, unknown_runs: unknown };
 }
@@ -1319,8 +1336,13 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   const costByObjective = new Map(
     objectives.map((o) => [o.id, costOfAttempts(attemptsByObjective.get(o.id) ?? [])]),
   );
-  const questCost = (questId) => sumObjectiveCosts(
-    objectives.filter((o) => o.quest === questId).map((o) => costByObjective.get(o.id)),
+  // A quest total aggregates the attempts of its objectives
+  // directly (not the per-objective aggregates), so a run named by
+  // attempts on more than one of the quest's objectives still
+  // counts once in the quest total.
+  const questCost = (questId) => costOfAttempts(
+    objectives.filter((o) => o.quest === questId)
+      .flatMap((o) => attemptsByObjective.get(o.id) ?? []),
   );
   const diagnostics = [...objParts.diagnostics, ...eventErrorDiagnostics(snap.eventErrors)];
   // NOT-1768: each board objective entry carries its status review
