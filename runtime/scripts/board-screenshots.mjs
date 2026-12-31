@@ -453,14 +453,29 @@ export async function proveObjectiveCounterpart({ base, objectivePath, fetchFn =
     return { status: res.status, headers: res.headers, text: await res.text() };
   };
 
-  // Direct open of the seeded passed run on the deep link.
+  // Direct open of the seeded passed run on the deep link. The
+  // readback must name THIS selected run (its data-run marker on
+  // the run section) and carry the seeded evidence (the result
+  // evidence line and the objective evidence record) beside the
+  // Passed decision, summary and account — a Passed badge, summary
+  // or account anywhere in the HTML is not the selected run and
+  // must never pass this proof.
+  const seededAccount = 'claude:screenshot-session-1';
+  const seededSummary = 'Fixture run reached the mark';
+  const seededResultEvidence = 'Fixture jig record from the screenshot run';
+  const seededEvidence = 'Fixture check evidence from the screenshot run';
+  const runMarker = `data-run="${run}"`;
+  const passedRunPresent = (text) => text.includes(runMarker)
+    && text.includes('data-decision="passed"')
+    && text.includes(seededSummary)
+    && text.includes(seededAccount)
+    && text.includes(seededResultEvidence)
+    && text.includes(seededEvidence);
   const opened = await getObjective(parsed.pathname + parsed.search);
-  console.log(`real-counterpart objective open: GET ${objectivePath} status=${opened.status} x-tack-run=${opened.headers.get('x-tack-run')}`);
+  console.log(`real-counterpart objective open: GET ${objectivePath} status=${opened.status} x-tack-run=${opened.headers.get('x-tack-run')} selectedRun=${opened.text.includes(runMarker)} evidence=${opened.text.includes(seededResultEvidence)}`);
   if (opened.status !== 200 || opened.headers.get('x-tack-run') !== 'tack.run.v1'
-    || !opened.text.includes('data-decision="passed"')
-    || !opened.text.includes('Fixture run reached the mark')
-    || !opened.text.includes('claude:screenshot-session-1')) {
-    throw new Error(`objective counterpart passed-run open failed: status=${opened.status} passed=${opened.text.includes('data-decision="passed"')}`);
+    || !passedRunPresent(opened.text)) {
+    throw new Error(`objective counterpart passed-run open failed: status=${opened.status} passed=${opened.text.includes('data-decision="passed"')} selectedRun=${opened.text.includes(runMarker)} evidence=${opened.text.includes(seededResultEvidence)}`);
   }
 
   // Unknown run: explicit notice, never a fabricated selection.
@@ -473,18 +488,25 @@ export async function proveObjectiveCounterpart({ base, objectivePath, fetchFn =
   }
 
   // Refusal without scope: an unconfigured leader's objective is an
-  // explicit unavailable page and leaks no other scope's result.
+  // explicit unavailable page and leaks no other scope's result —
+  // neither its summary, its account/session, its seeded evidence,
+  // nor the selected-run marker may appear there.
   const unavailable = await getObjective(`/objective?objective=${encodeURIComponent('nobody::nobody/O1')}`);
-  console.log(`real-counterpart objective refused: unavailable page=${unavailable.text.includes('Unavailable')} leaked=${unavailable.text.includes('Fixture run reached the mark')}`);
-  if (!unavailable.text.includes('Unavailable')
-    || unavailable.text.includes('Fixture run reached the mark')) {
+  const leaked = unavailable.text.includes(seededSummary)
+    || unavailable.text.includes(seededAccount)
+    || unavailable.text.includes(seededResultEvidence)
+    || unavailable.text.includes(seededEvidence)
+    || unavailable.text.includes(runMarker);
+  console.log(`real-counterpart objective refused: unavailable page=${unavailable.text.includes('Unavailable')} leaked=${leaked}`);
+  if (!unavailable.text.includes('Unavailable') || leaked) {
     throw new Error('objective counterpart refusal case failed: foreign selection not explicitly unavailable');
   }
 
-  // Recovery: the deep link still shows the passed run after that.
+  // Recovery: the deep link still shows the passed run — selected
+  // marker, decision, account and seeded evidence — after that.
   const recovered = await getObjective(parsed.pathname + parsed.search);
   console.log(`real-counterpart objective recovery: GET ${objectivePath} status=${recovered.status}`);
-  if (recovered.status !== 200 || !recovered.text.includes('data-decision="passed"')) {
+  if (recovered.status !== 200 || !passedRunPresent(recovered.text)) {
     throw new Error(`objective counterpart passed-run readback did not recover: status=${recovered.status}`);
   }
   return { leader, objectiveId, run };

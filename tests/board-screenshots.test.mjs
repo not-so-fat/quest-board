@@ -565,7 +565,7 @@ test('objective counterpart proof opens the passed run by deep link, with unknow
         res.end('<p>Run run-counterpart-unknown was not found for this objective — showing the latest run.</p>');
         return;
       }
-      res.end('<span data-decision="passed">Passed</span><p>Fixture run reached the mark</p><p>claude:screenshot-session-1</p>');
+      res.end('<section data-run="run-check-passed"><span data-decision="passed">Passed</span><p>Fixture run reached the mark</p><p>claude:screenshot-session-1</p><ul><li>Fixture jig record from the screenshot run</li><li>Fixture check evidence from the screenshot run</li></ul></section>');
       return;
     }
     res.writeHead(404); res.end('not found');
@@ -612,5 +612,67 @@ test('objective counterpart proof rejects when the passed run does not read back
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+// A Passed badge, summary and account somewhere in the HTML are not
+// the selected run: without the selected-run marker and the seeded
+// evidence the proof must reject, even when every other marker is
+// present. Likewise a refused (foreign) page leaking the seeded
+// account or evidence must reject instead of passing as unavailable.
+test('objective counterpart proof rejects a passed page missing the selected run or its evidence, and a refused page leaking account/evidence', { timeout: 10000 }, async () => {
+  assert.equal(typeof boardShots.proveObjectiveCounterpart, 'function', 'proveObjectiveCounterpart exported by board-screenshots.mjs');
+  const objectivePath = '/objective?leader=all&objective=mara%3A%3Amara%2FO2&run=run-check-passed';
+  const withServer = async (pageFor, check) => {
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/objective') {
+        res.writeHead(200, { 'x-tack-run': 'tack.run.v1', 'content-type': 'text/html' });
+        res.end(pageFor(url));
+        return;
+      }
+      res.writeHead(404); res.end('not found');
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      await check(base);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  };
+
+  // Passed + summary + account present, but no selected-run marker
+  // and no seeded evidence: must reject at the open step.
+  await withServer(
+    () => '<span data-decision="passed">Passed</span><p>Fixture run reached the mark</p><p>claude:screenshot-session-1</p>',
+    async (base) => {
+      await assert.rejects(
+        boardShots.proveObjectiveCounterpart({ base, objectivePath }),
+        /objective counterpart passed-run open failed/,
+      );
+    },
+  );
+
+  // Correct open, but the foreign-selection page leaks the seeded
+  // account and evidence beside its Unavailable notice: must reject
+  // at the refusal step, never pass as a clean refusal.
+  const passedPage = '<section data-run="run-check-passed"><span data-decision="passed">Passed</span><p>Fixture run reached the mark</p><p>claude:screenshot-session-1</p><ul><li>Fixture jig record from the screenshot run</li><li>Fixture check evidence from the screenshot run</li></ul></section>';
+  await withServer(
+    (url) => {
+      if ((url.searchParams.get('objective') || '').startsWith('nobody::')) {
+        return '<p>Unavailable — this objective could not be read for nobody</p><p>claude:screenshot-session-1</p><ul><li>Fixture jig record from the screenshot run</li></ul>';
+      }
+      if (url.searchParams.get('run') === 'run-counterpart-unknown') {
+        return '<p>Run run-counterpart-unknown was not found for this objective — showing the latest run.</p>';
+      }
+      return passedPage;
+    },
+    async (base) => {
+      await assert.rejects(
+        boardShots.proveObjectiveCounterpart({ base, objectivePath }),
+        /objective counterpart refusal case failed/,
+      );
+    },
+  );
 });
 
