@@ -89,7 +89,6 @@ export const TACK_BOARD_CONTRACT = 'tack.board.v1';
 // quest service, so it writes nothing.
 export const TACK_ROUTINE_CONTRACT = 'tack.routine.v1';
 
-<<<<<<< HEAD
 // Tack skills contract (tack.skills.v1): inspect skill groups and
 // adopt a version for future runs through the live Node board.
 // Reads are scoped server-side per grant via the quest service's
@@ -105,7 +104,7 @@ export const TACK_ROUTINE_CONTRACT = 'tack.routine.v1';
 // version future runs start with; a run already in flight keeps
 // the version it pinned when it started.
 export const TACK_SKILLS_CONTRACT = 'tack.skills.v1';
-=======
+
 // Tack goal contract (tack.goal.v1): open a goal with its focused
 // quest and objective checks. One scoped grant reads server-side
 // (GET /goal?leader=&goal=<leader>::<id>&quest=<leader>::<id>); the
@@ -203,7 +202,6 @@ export const TACK_KNOWLEDGE_CONTRACT = 'tack.knowledge.v1';
 // at most this many registered uploads.
 export const KNOWLEDGE_UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
 const KNOWLEDGE_UPLOADS_MAX = 200;
->>>>>>> origin/main
 
 const ROUTINE_TRIGGER_KINDS = ['schedule', 'event', 'manual'];
 const ROUTINE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -438,7 +436,6 @@ export function buildRoutineCreateBody(preview) {
   return body;
 }
 
-<<<<<<< HEAD
 // ---- tack.skills.v1: skill groups, versions and adoption ----
 // The owner API's skill records are reduced server-side to the
 // fields this surface shows — never raw records. Field spellings
@@ -488,151 +485,10 @@ function skillStatOf(stats, record, keys) {
       const num = Number(value);
       return Number.isFinite(num) ? num : null;
     }
-=======
-// ---- tack.tools.v1 derivation ----
-// Local health rows are the session signals a local producer
-// keys for the machine's own pieces: the local agent, Orca and
-// the box. A session signal naming one of these as its tool (in
-// the key or the body's tool/client) is that piece's health.
-const TOOL_HEALTH_ORDER = ['local-agent', 'orca', 'box'];
-const TOOL_HEALTH_LABELS = {
-  'local-agent': 'Local agent',
-  orca: 'Orca',
-  box: 'Box',
-};
-const TOOL_HELD_STATES = new Set(['capped', 'full', 'blocked', 'exhausted']);
-const TOOL_DISCONNECTED_STATES = new Set(['disconnected', 'offline', 'off', 'gone']);
-const TOOL_UNAVAILABLE_STATES = new Set(['unknown', 'unavailable', 'error', 'stale']);
-
-// Reduce one snapshot signal to the only tool fields the page may
-// ever show. Everything else on the signal (extra body fields in
-// particular — a credential a producer recorded there) is
-// dropped here, server-side, so it cannot reach HTML, the page
-// JSON, or any response. A signal naming another leader is
-// another scope's row and is rejected outright.
-export function sanitizeToolSignal(entry, leader = '') {
-  if (!entry || typeof entry !== 'object') return null;
-  if (leader && entry.leader !== undefined && entry.leader !== null
-    && String(entry.leader) !== String(leader)) {
-    return null;
-  }
-  const key = String(entry.key || '');
-  if (!key) return null;
-  const body = entry.body && typeof entry.body === 'object' && !Array.isArray(entry.body)
-    ? entry.body : {};
-  const pickStr = (...names) => {
-    for (const name of names) {
-      const value = body[name] ?? entry[name];
-      if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 120);
-    }
-    return null;
-  };
-  const pickNum = (...names) => {
-    for (const name of names) {
-      const value = body[name] ?? entry[name];
-      if (typeof value === 'number' && Number.isFinite(value)) return value;
-      if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value);
-    }
-    return null;
-  };
-  const resetRaw = pickStr('reset_at', 'resets_at', 'resetAt', 'until', 'capped_until', 'blocked_until');
-  const resetMs = resetRaw ? Date.parse(resetRaw) : null;
-  // The hold-until is a different clock from the display reset:
-  // only the fields the service's cap rule recognizes
-  // (until/capped_until/until_at/blocked_until) can release a
-  // held client. reset_at is informational (when the plan window
-  // resets) and never by itself makes a capped tool spendable —
-  // the service keeps holding it until the producer clears the
-  // cap or writes a recognized until in the past.
-  const holdRaw = pickStr('until', 'capped_until', 'until_at', 'blocked_until');
-  const holdMs = holdRaw ? Date.parse(holdRaw) : null;
-  // The service's cap rule also reads facts this projection used
-  // to drop: a non-null `cap`, zero `slots`, and the mere
-  // presence of a recognized hold-until field (a future until
-  // holds the client by itself, whatever the flags say). Carry
-  // only booleans/numbers for those — never the raw cap value,
-  // which must not reach the page.
-  const hasFact = (...names) => names.some((name) => {
-    const value = body[name] ?? entry[name];
-    return value !== null && value !== undefined
-      && !(typeof value === 'string' && !value.trim());
-  });
-  const slots = pickNum('slots');
-  // The service holds a client whenever body.cap is non-null —
-  // an empty string counts too (hasFact would treat it as
-  // absent), as do object/array values on an entry that bypassed
-  // the snapshot projection. Presence only; never the raw value.
-  const capValue = body.cap ?? entry.cap;
-  const capPresent = capValue !== null && capValue !== undefined;
-  // A numeric hold-until is epoch seconds (the service's parseDt
-  // convention); pickStr drops numbers, so read it directly.
-  let holdEpochMs = Number.isFinite(holdMs) ? holdMs : null;
-  if (holdEpochMs === null) {
-    for (const name of ['until', 'capped_until', 'until_at', 'blocked_until']) {
-      const value = body[name] ?? entry[name];
-      if (typeof value === 'number' && Number.isFinite(value)) {
-        holdEpochMs = value * 1000;
-        break;
-      }
-    }
-  }
-  const stateRaw = String(pickStr('state', 'status', 'phase') || entry.state || '').toLowerCase() || null;
-  return {
-    kind: String(entry.kind || ''),
-    id: key,
-    tool: pickStr('tool', 'client'),
-    label: pickStr('label', 'name', 'tool', 'client') || key,
-    plan: pickStr('plan', 'subscription', 'plan_name'),
-    used: pickNum('used', 'usage_used', 'used_units'),
-    limit: pickNum('limit', 'usage_limit', 'limit_units'),
-    resetAtRaw: resetRaw,
-    resetAtMs: Number.isFinite(resetMs) ? resetMs : null,
-    holdUntilRaw: holdRaw,
-    holdUntilMs: holdEpochMs,
-    holdPresent: hasFact('until', 'capped_until', 'until_at', 'blocked_until'),
-    capPresent,
-    slots,
-    slotsZero: slots === 0 || body.slots === 0 || entry.slots === 0,
-    stateRaw,
-    capped: body.capped === true || entry.capped === true
-      || body.disabled === true || entry.disabled === true,
-    disconnected: body.connected === false || entry.connected === false
-      || body.disconnected === true || entry.disconnected === true,
-    observedAt: typeof entry.observed_at === 'string' ? entry.observed_at.slice(0, 40) : null,
-  };
-}
-
-// One tool's readiness state, mirroring the service's cap rule
-// (work.mjs/attempt.mjs cappedClients) exactly, so the page never
-// calls a tool spendable while the service still holds it:
-// - disconnected wins first (the owner turned it off, whatever
-//   the cap says);
-// - when a service-recognized hold-until field is present, it
-//   alone decides: a future instant holds, and a date-only until
-//   holds through that whole PT calendar day (equal to PT today
-//   is still held — never reset — even though Date.parse puts a
-//   date-only value at midnight). An expired/unparseable hold
-//   releases at the service, so a cap fact beside it reads reset;
-// - with no hold-until, any cap fact holds: capped/disabled, a
-//   held state, used >= limit, a non-null `cap`, or zero `slots`;
-// - an unknown/unavailable reading is unavailable, distinct from
-//   both; anything else is connected.
-const TOOL_HOLD_FIELDS = ['until', 'capped_until', 'until_at', 'blocked_until'];
-const TOOL_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-function toolHoldRawOf(tool) {
-  if (typeof tool.holdUntilRaw === 'string' && tool.holdUntilRaw) return tool.holdUntilRaw;
-  if (typeof tool.holdRaw === 'string' && tool.holdRaw) return tool.holdRaw;
-  for (const name of TOOL_HOLD_FIELDS) {
-    const value = tool[name];
-    if (typeof value === 'string' && value.trim()) return value.trim();
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
->>>>>>> origin/main
   }
   return null;
 }
 
-<<<<<<< HEAD
 // Validate and describe a skill import draft without touching the
 // quest service (preview writes nothing). An import stages a new
 // proposed version for the skill; nothing becomes the version
@@ -846,7 +702,149 @@ function skillStatLabel(value) {
   return value === null || value === undefined ? 'Unknown' : String(value);
 }
 
-=======
+
+// ---- tack.tools.v1 derivation ----
+// Local health rows are the session signals a local producer
+// keys for the machine's own pieces: the local agent, Orca and
+// the box. A session signal naming one of these as its tool (in
+// the key or the body's tool/client) is that piece's health.
+const TOOL_HEALTH_ORDER = ['local-agent', 'orca', 'box'];
+const TOOL_HEALTH_LABELS = {
+  'local-agent': 'Local agent',
+  orca: 'Orca',
+  box: 'Box',
+};
+const TOOL_HELD_STATES = new Set(['capped', 'full', 'blocked', 'exhausted']);
+const TOOL_DISCONNECTED_STATES = new Set(['disconnected', 'offline', 'off', 'gone']);
+const TOOL_UNAVAILABLE_STATES = new Set(['unknown', 'unavailable', 'error', 'stale']);
+
+// Reduce one snapshot signal to the only tool fields the page may
+// ever show. Everything else on the signal (extra body fields in
+// particular — a credential a producer recorded there) is
+// dropped here, server-side, so it cannot reach HTML, the page
+// JSON, or any response. A signal naming another leader is
+// another scope's row and is rejected outright.
+export function sanitizeToolSignal(entry, leader = '') {
+  if (!entry || typeof entry !== 'object') return null;
+  if (leader && entry.leader !== undefined && entry.leader !== null
+    && String(entry.leader) !== String(leader)) {
+    return null;
+  }
+  const key = String(entry.key || '');
+  if (!key) return null;
+  const body = entry.body && typeof entry.body === 'object' && !Array.isArray(entry.body)
+    ? entry.body : {};
+  const pickStr = (...names) => {
+    for (const name of names) {
+      const value = body[name] ?? entry[name];
+      if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 120);
+    }
+    return null;
+  };
+  const pickNum = (...names) => {
+    for (const name of names) {
+      const value = body[name] ?? entry[name];
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+      if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value);
+    }
+    return null;
+  };
+  const resetRaw = pickStr('reset_at', 'resets_at', 'resetAt', 'until', 'capped_until', 'blocked_until');
+  const resetMs = resetRaw ? Date.parse(resetRaw) : null;
+  // The hold-until is a different clock from the display reset:
+  // only the fields the service's cap rule recognizes
+  // (until/capped_until/until_at/blocked_until) can release a
+  // held client. reset_at is informational (when the plan window
+  // resets) and never by itself makes a capped tool spendable —
+  // the service keeps holding it until the producer clears the
+  // cap or writes a recognized until in the past.
+  const holdRaw = pickStr('until', 'capped_until', 'until_at', 'blocked_until');
+  const holdMs = holdRaw ? Date.parse(holdRaw) : null;
+  // The service's cap rule also reads facts this projection used
+  // to drop: a non-null `cap`, zero `slots`, and the mere
+  // presence of a recognized hold-until field (a future until
+  // holds the client by itself, whatever the flags say). Carry
+  // only booleans/numbers for those — never the raw cap value,
+  // which must not reach the page.
+  const hasFact = (...names) => names.some((name) => {
+    const value = body[name] ?? entry[name];
+    return value !== null && value !== undefined
+      && !(typeof value === 'string' && !value.trim());
+  });
+  const slots = pickNum('slots');
+  // The service holds a client whenever body.cap is non-null —
+  // an empty string counts too (hasFact would treat it as
+  // absent), as do object/array values on an entry that bypassed
+  // the snapshot projection. Presence only; never the raw value.
+  const capValue = body.cap ?? entry.cap;
+  const capPresent = capValue !== null && capValue !== undefined;
+  // A numeric hold-until is epoch seconds (the service's parseDt
+  // convention); pickStr drops numbers, so read it directly.
+  let holdEpochMs = Number.isFinite(holdMs) ? holdMs : null;
+  if (holdEpochMs === null) {
+    for (const name of ['until', 'capped_until', 'until_at', 'blocked_until']) {
+      const value = body[name] ?? entry[name];
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        holdEpochMs = value * 1000;
+        break;
+      }
+    }
+  }
+  const stateRaw = String(pickStr('state', 'status', 'phase') || entry.state || '').toLowerCase() || null;
+  return {
+    kind: String(entry.kind || ''),
+    id: key,
+    tool: pickStr('tool', 'client'),
+    label: pickStr('label', 'name', 'tool', 'client') || key,
+    plan: pickStr('plan', 'subscription', 'plan_name'),
+    used: pickNum('used', 'usage_used', 'used_units'),
+    limit: pickNum('limit', 'usage_limit', 'limit_units'),
+    resetAtRaw: resetRaw,
+    resetAtMs: Number.isFinite(resetMs) ? resetMs : null,
+    holdUntilRaw: holdRaw,
+    holdUntilMs: holdEpochMs,
+    holdPresent: hasFact('until', 'capped_until', 'until_at', 'blocked_until'),
+    capPresent,
+    slots,
+    slotsZero: slots === 0 || body.slots === 0 || entry.slots === 0,
+    stateRaw,
+    capped: body.capped === true || entry.capped === true
+      || body.disabled === true || entry.disabled === true,
+    disconnected: body.connected === false || entry.connected === false
+      || body.disconnected === true || entry.disconnected === true,
+    observedAt: typeof entry.observed_at === 'string' ? entry.observed_at.slice(0, 40) : null,
+  };
+}
+
+// One tool's readiness state, mirroring the service's cap rule
+// (work.mjs/attempt.mjs cappedClients) exactly, so the page never
+// calls a tool spendable while the service still holds it:
+// - disconnected wins first (the owner turned it off, whatever
+//   the cap says);
+// - when a service-recognized hold-until field is present, it
+//   alone decides: a future instant holds, and a date-only until
+//   holds through that whole PT calendar day (equal to PT today
+//   is still held — never reset — even though Date.parse puts a
+//   date-only value at midnight). An expired/unparseable hold
+//   releases at the service, so a cap fact beside it reads reset;
+// - with no hold-until, any cap fact holds: capped/disabled, a
+//   held state, used >= limit, a non-null `cap`, or zero `slots`;
+// - an unknown/unavailable reading is unavailable, distinct from
+//   both; anything else is connected.
+const TOOL_HOLD_FIELDS = ['until', 'capped_until', 'until_at', 'blocked_until'];
+const TOOL_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function toolHoldRawOf(tool) {
+  if (typeof tool.holdUntilRaw === 'string' && tool.holdUntilRaw) return tool.holdUntilRaw;
+  if (typeof tool.holdRaw === 'string' && tool.holdRaw) return tool.holdRaw;
+  for (const name of TOOL_HOLD_FIELDS) {
+    const value = tool[name];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
 export function toolStateOf(tool, nowMs = Date.now()) {
   if (!tool || typeof tool !== 'object') return 'unavailable';
   if (tool.disconnected || TOOL_DISCONNECTED_STATES.has(tool.stateRaw)
@@ -933,7 +931,6 @@ export const TOOL_STATE_LABELS = {
   unavailable: 'Unavailable',
   reset: 'Reset — ready again',
 };
->>>>>>> origin/main
 
 export function scopedKey(leader, id) {
   return `${leader}::${id}`;
@@ -1706,12 +1703,9 @@ ${newTaskHtml([{ leader, model }])}
 <a class="tack-scope-link" href="/leaders?leader=${esc(leader)}">Leaders</a>
 <a class="tack-scope-link" href="/review?leader=${esc(leader)}">Review</a>
 <a class="tack-scope-link" href="/routines?leader=${esc(leader)}">Routines</a>
-<<<<<<< HEAD
 <a class="tack-scope-link" href="/skills?leader=${esc(leader)}">Skills</a>
-=======
 <a class="tack-scope-link" href="/tools?leader=${esc(leader)}">Tools</a>
 <a class="tack-scope-link" href="/knowledge?leader=${esc(leader)}">Knowledge</a>
->>>>>>> origin/main
 <a href="/journal">Journal</a>
 </nav>
 <main class="tack-main" data-route="board">
@@ -1920,12 +1914,9 @@ ${newTaskHtml(scoped.leaders)}
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/leaders'))}">Leaders</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/review'))}">Review</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/routines'))}">Routines</a>
-<<<<<<< HEAD
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/skills'))}">Skills</a>
-=======
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/tools'))}">Tools</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/knowledge'))}">Knowledge</a>
->>>>>>> origin/main
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/journal'))}">Journal</a>
 </nav>
 <main class="tack-main" data-route="board">
@@ -2108,12 +2099,9 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}">Leaders</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Review</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines', filter === 'all' ? null : filter))}" aria-current="page">Routines</a>
-<<<<<<< HEAD
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/skills'))}">Skills</a>
-=======
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Tools</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/knowledge'))}">Knowledge</a>
->>>>>>> origin/main
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
 </nav>
 <main class="tack-main" data-route="routines">
@@ -2177,19 +2165,6 @@ ${sections}
 `;
 }
 
-<<<<<<< HEAD
-// Skills surface (tack.skills.v1): groups with their tools and
-// assigned leaders, one inspectable card per skill — uses /
-// worked / misfired (unknown stays "Unknown"), the in-flight pin
-// adoption never moves, the next-run selection, a proposed-vs-
-// current compare, closed version history, and adopt/undo — plus
-// a closed local-import form: paste a skill from your agent,
-// preview it (which writes nothing), import it as a proposed
-// version, compare, then adopt. Reads already happened
-// server-side per grant; an unavailable leader renders an
-// explicit section with a retry link and no other scope's skills.
-export function renderSkillsPage(entries, { grants = [], scope = 'all', params = null, scoped = false } = {}) {
-=======
 // ---- tack.goal.v1: goal page ----
 // Split a `goal`/`quest` selection param into its scoped leader
 // (when written <leader>::<id>) and the bare object ID. Bare IDs
@@ -3187,7 +3162,6 @@ ${railExtra || `<section class="tack-card" data-route-slot="leader"><h2>Leader</
 // until invoked, and scope/filter context rides every link so
 // returning to the same project loses nothing.
 export function renderToolsPage(entries, { grants = [], scope = 'all', params = null, scoped = false, nowMs = Date.now() } = {}) {
->>>>>>> origin/main
   const configured = grants.map((g) => String(g.leader || g));
   const baseParams = new URLSearchParams();
   if (params instanceof URLSearchParams) {
@@ -3203,11 +3177,7 @@ export function renderToolsPage(entries, { grants = [], scope = 'all', params = 
   }
   baseParams.delete('leader');
   baseParams.delete('scope');
-<<<<<<< HEAD
-  const hrefFor = (leader, path = '/skills') => {
-=======
   const hrefFor = (leader, path = '/tools') => {
->>>>>>> origin/main
     const p = new URLSearchParams();
     p.set('leader', String(leader));
     for (const [k, v] of baseParams) p.append(k, v);
@@ -3222,65 +3192,6 @@ export function renderToolsPage(entries, { grants = [], scope = 'all', params = 
     : [])
     .concat(optionLeaders.map((name) => `<option value="${esc(name)}"${scope === name ? ' selected' : ''}>${esc(name)}</option>`))
     .join('');
-<<<<<<< HEAD
-  const composerLeader = scope !== 'all' && configured.includes(scope) ? scope : (configured[0] || entries[0]?.leader || '');
-  const composerLeaderOptions = configured.map((name) => (
-    `<option value="${esc(name)}"${name === composerLeader ? ' selected' : ''}>${esc(name)}</option>`
-  )).join('');
-  const unavailable = entries.filter((e) => !e.available);
-  const notice = unavailable.length
-    ? `<p class="tack-notice" role="status">Partial data: ${unavailable.length} of ${entries.length} leader${entries.length === 1 ? '' : 's'} unavailable — unavailable sections are shown explicitly below with no skills from another scope. Reload to retry.</p>`
-    : '';
-  const statLine = (s) => `Uses: ${skillStatLabel(s.uses)} · Worked: ${skillStatLabel(s.worked)} · Misfired: ${skillStatLabel(s.misfired)}`;
-  const chipList = (label, values, cls) => (values && values.length
-    ? `<p class="tack-skill-group-meta">${esc(label)}: ${values.map((v) => `<span class="${cls}">${esc(v)}</span>`).join(' ')}</p>` : '');
-  const skillCard = (s) => {
-    const currentLabel = s.currentVersion === null || s.currentVersion === undefined
-      ? 'Current: none adopted yet' : `Current v${s.currentVersion}`;
-    const proposedBadge = (s.proposedVersion === null || s.proposedVersion === undefined)
-      ? '' : ` <span class="tack-badge" data-state="needs-you">Proposed v${esc(s.proposedVersion)}</span>`;
-    const pinned = (s.pinnedVersion === null || s.pinnedVersion === undefined)
-      ? '<p class="tack-skill-pin">No in-flight run is pinned for this skill.</p>'
-      : `<p class="tack-skill-pin">In-flight run pinned to v${esc(s.pinnedVersion)}${s.pinnedRun ? ` (${esc(s.pinnedRun)})` : ''} — unchanged by adopting a new version.</p>`;
-    const nextRuns = `<p class="tack-skill-next">Next runs use v${esc(s.currentVersion ?? '—')}</p>`;
-    let compare = '<p class="tack-skill-note">No proposed version — import a new version to compare it against the current one before adopting.</p>';
-    if (s.proposedVersion !== null && s.proposedVersion !== undefined) {
-      const diff = skillDiffLines(s.currentBody, s.proposedBody)
-        .map((line) => {
-          const mark = line.type === 'add' ? '+' : line.type === 'del' ? '−' : ' ';
-          return `<li class="tack-skill-diff-${line.type}">${esc(mark)} ${esc(line.text)}</li>`;
-        }).join('');
-      compare = `<div class="tack-skill-compare" data-skill-compare="true">`
-        + `<div class="tack-skill-compare-pane"><h4>${esc(currentLabel)}</h4><pre>${esc(s.currentBody || '(no current version)')}</pre></div>`
-        + `<div class="tack-skill-compare-pane"><h4>Proposed v${esc(s.proposedVersion)}</h4><pre>${esc(s.proposedBody || '')}</pre></div>`
-        + `</div><ul class="tack-skill-diff" aria-label="Line changes from current to proposed">${diff}</ul>`
-        + (s.proposedNote ? `<p class="tack-skill-note">${esc(s.proposedNote)}</p>` : '');
-    }
-    const history = (s.versions || []).length
-      ? `<ul class="tack-skill-history-list">${s.versions.map((v) => (
-        `<li><strong>Version ${esc(v.version)}</strong>${v.at ? ` — ${esc(v.at)}` : ''}${v.note ? ` — ${esc(v.note)}` : ''}<pre>${esc(v.body || '')}</pre></li>`
-      )).join('')}</ul>`
-      : '<p>No version history yet.</p>';
-    const adoptBtn = (s.proposedVersion === null || s.proposedVersion === undefined) ? ''
-      : `<button type="button" class="tack-skill-action" data-skill-action="adopt" data-leader="${esc(s.leader)}" data-skill-id="${esc(s.id)}" data-version="${esc(s.proposedVersion)}">Adopt proposed v${esc(s.proposedVersion)} for future runs</button>`;
-    const undoBtn = s.canUndo
-      ? `<button type="button" class="tack-skill-action tack-skill-action-undo" data-skill-action="undo" data-leader="${esc(s.leader)}" data-skill-id="${esc(s.id)}">Undo adoption</button>` : '';
-    return `<article class="tack-card tack-skill-card" data-skill-key="${esc(s.key)}" data-leader="${esc(s.leader)}" data-skill-id="${esc(s.id)}">`
-      + `<div class="tack-skill-head"><h3>${esc(s.title)}</h3><span class="tack-badge" data-state="active">${esc(currentLabel)}</span>${proposedBadge}</div>`
-      + `<p class="tack-skill-id">${esc(s.id)} · ${esc(s.group)}</p>`
-      + `<details class="tack-skill-detail"><summary>Inspect ${esc(s.title)}</summary>`
-      + `<p class="tack-skill-stats">${esc(statLine(s))}</p>`
-      + pinned + nextRuns
-      + compare
-      + `<details class="tack-skill-history"><summary>Version history</summary>${history}</details>`
-      + `<p class="tack-skill-note">Adopting changes the version future runs start with. Runs already in flight stay pinned to the version they started with.</p>`
-      + `<div class="tack-skill-actions">${adoptBtn}${undoBtn}<span class="tack-skill-action-status" role="status"></span></div>`
-      + '</details></article>';
-  };
-  let totalSkills = 0;
-  let totalGroups = 0;
-  let totalProposed = 0;
-=======
   const policyText = {
     connected: 'May send and spend within plan',
     held: 'May not send or spend until reset',
@@ -3328,64 +3239,11 @@ export function renderToolsPage(entries, { grants = [], scope = 'all', params = 
   const notice = unavailable.length
     ? `<p class="tack-notice" role="status">Partial data: ${unavailable.length} of ${entries.length} leader${entries.length === 1 ? '' : 's'} unavailable — unavailable sections are shown explicitly below with no tools from another scope. Reload to retry.</p>`
     : '';
->>>>>>> origin/main
   const sections = entries.map((entry) => {
     const leader = entry.leader;
     if (!entry.available) {
       return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-unavailable="true">`
         + `<h2>${esc(leader)}</h2>`
-<<<<<<< HEAD
-        + `<p class="tack-unavailable" role="status">Unavailable — this leader's skills could not be read: ${esc(entry.error || 'unavailable')}. No skills from another leader are shown here. <a class="tack-scope-link" href="${esc(hrefFor(scope))}">Retry — refresh</a></p>`
-        + '</section>';
-    }
-    const skills = Array.isArray(entry.skills) ? entry.skills : [];
-    totalSkills += skills.length;
-    for (const s of skills) {
-      if (s.proposedVersion !== null && s.proposedVersion !== undefined) totalProposed += 1;
-    }
-    const groupOrder = [];
-    const byGroup = new Map();
-    for (const g of entry.groups || []) {
-      if (!byGroup.has(g.name)) { byGroup.set(g.name, { meta: g, skills: [] }); groupOrder.push(g.name); }
-    }
-    for (const s of skills) {
-      if (!byGroup.has(s.group)) {
-        byGroup.set(s.group, {
-          meta: { name: s.group, tools: s.tools || [], leaders: s.assignedLeaders || [] },
-          skills: [],
-        });
-        groupOrder.push(s.group);
-      }
-      byGroup.get(s.group).skills.push(s);
-    }
-    totalGroups += groupOrder.length;
-    if (!skills.length) {
-      return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-available="true"><h2>${esc(leader)}</h2>`
-        + '<p class="tack-empty">No skills imported yet for this leader. Import one from your agent above to stage a proposed version.</p></section>';
-    }
-    const groupsHtml = groupOrder.map((name) => {
-      const { meta, skills: mine } = byGroup.get(name);
-      const tools = meta.tools && meta.tools.length ? meta.tools : [...new Set(mine.flatMap((s) => s.tools || []))];
-      const leaders = meta.leaders && meta.leaders.length ? meta.leaders : [...new Set(mine.flatMap((s) => s.assignedLeaders || []))];
-      return `<section class="tack-skill-group" data-skill-group="${esc(name)}"><h3>${esc(name)} (${mine.length})</h3>`
-        + chipList('Tools', tools, 'tack-skill-tool')
-        + chipList('Assigned leaders', leaders, 'tack-leader-chip')
-        + mine.map(skillCard).join('')
-        + '</section>';
-    }).join('');
-    return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-available="true"><h2>${esc(leader)}</h2>${groupsHtml}</section>`;
-  }).join('');
-  const leaderList = entries.map((e) => (
-    e.available ? `<li>${esc(e.leader)} — available (${(e.skills || []).length} skills)</li>` : `<li>${esc(e.leader)} — unavailable</li>`
-  )).join('');
-  const pageData = {
-    contract: TACK_SKILLS_CONTRACT,
-    scope,
-    leaders: entries.map((e) => ({
-      leader: e.leader, available: Boolean(e.available), error: e.error || null,
-      groups: e.available ? (e.groups || []) : [],
-      skills: e.available ? (e.skills || []) : [],
-=======
         + `<p class="tack-unavailable" role="status">Unavailable — this leader's tools could not be read: ${esc(entry.error || 'unavailable')}. No tools from another leader are shown here. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Retry — refresh</a></p>`
         + `</section>`;
     }
@@ -3413,21 +3271,10 @@ export function renderToolsPage(entries, { grants = [], scope = 'all', params = 
       leader: e.leader, available: Boolean(e.available), error: e.error || null,
       tools: e.available ? (e.tools || []) : [],
       health: e.available ? (e.health || []) : [],
->>>>>>> origin/main
     })),
   };
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="tack-contract" content="${TACK_CONTRACT}">
-<<<<<<< HEAD
-<meta name="tack-skills" content="${TACK_SKILLS_CONTRACT}">
-${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<title>Skills · Tack</title>
-<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/assets/tack.css">
-</head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-skills="${TACK_SKILLS_CONTRACT}" data-scope="${esc(scope)}">
-<header class="tack-header">
-<button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
-<p class="tack-brand">Tack</p><span class="tack-title">Skills</span>
-=======
 <meta name="tack-tools" content="${TACK_TOOLS_CONTRACT}">
 ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<title>Tools &amp; connections · Tack</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
@@ -3436,37 +3283,11 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <header class="tack-header">
 <button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
 <p class="tack-brand">Tack</p><span class="tack-title">Tools &amp; connections</span>
->>>>>>> origin/main
 <label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader">${options}</select></label>
 </header>
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
-<<<<<<< HEAD
-<a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
-<a class="tack-scope-link" href="${esc(hrefFor(scope, '/skills'))}" aria-current="page">Skills</a>
-<a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
-</nav>
-<main class="tack-main" data-route="skills">
-<h1>Skills</h1>
-${notice}
-<details class="tack-card tack-details" id="tack-skill-import"><summary>Import a skill from your agent</summary>
-<p>Paste a skill your agent uses. Importing stages it as a proposed version — nothing future runs use changes until you compare it with the current version and adopt it. Previewing writes nothing.</p>
-<form id="tack-skill-import-form" class="tack-skill-import-form" autocomplete="off">
-<label>Owner leader <select name="leader" aria-label="Owner leader">${composerLeaderOptions}</select></label>
-<label>Skill name <input name="title" placeholder="e.g. Fixture review" required></label>
-<label>Skill ID <input name="id" placeholder="fixture-review"></label>
-<label>Group <input name="group" placeholder="e.g. Review"></label>
-<label>Tools (comma-separated) <input name="tools" placeholder="grep, diff"></label>
-<label>Skill instructions <textarea name="body" rows="6" placeholder="Paste the skill instructions from your agent" required></textarea></label>
-<div class="tack-skill-buttons">
-<button type="button" id="tack-skill-preview-btn">Preview import</button>
-<button type="submit" id="tack-skill-import-btn" disabled>Import skill</button>
-<span class="tack-skill-import-status" id="tack-skill-import-status" role="status"></span>
-</div>
-<div id="tack-skill-preview" class="tack-skill-preview" hidden></div>
-</form>
-=======
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}">Leaders</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Review</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
@@ -3480,20 +3301,13 @@ ${notice}
 <p class="tack-tools-intro">Users bring their own subscriptions: login lives inside each tool on this machine, and this board only reads readiness — it never asks for, stores, or shows a tool password or token.</p>
 <details class="tack-card tack-details" id="tack-tools-connect"><summary>Connect a tool</summary>
 <p>New tools connect through the existing Deck flow on this machine: pair the tool there, log in inside the tool itself, then return here — its readiness appears in the table. Reconnecting a disconnected tool below writes that pairing state through your leader's grant; no credential passes through this page.</p>
->>>>>>> origin/main
 </details>
 ${sections}
 </main>
 <aside class="tack-rail" aria-label="Contextual">
-<<<<<<< HEAD
-<section class="tack-card" data-route-slot="skills-summary"><h2>Skills</h2>
-<p>${totalGroups} group${totalGroups === 1 ? '' : 's'} · ${totalSkills} skill${totalSkills === 1 ? '' : 's'} · ${totalProposed} proposed awaiting your decision</p>
-<p>Adopting a proposed version changes what future runs start with. A run already in flight keeps the version it pinned when it started.</p></section>
-=======
 <section class="tack-card" data-route-slot="tools-summary"><h2>Readiness</h2>
 <p>Connected ${counts.connected} · Held ${counts.held} · Disconnected ${counts.disconnected} · Unavailable ${counts.unavailable} · Reset ${counts.reset}</p>
 <p>A held tool's actions stay held until its plan resets. Disconnecting a tool also holds its actions at the service; reconnecting clears that hold.</p></section>
->>>>>>> origin/main
 <section class="tack-card" data-route-slot="leader"><h2>Leader</h2><ul>${leaderList}</ul></section>
 </aside>
 </div>
@@ -3503,8 +3317,6 @@ ${sections}
 `;
 }
 
-<<<<<<< HEAD
-=======
 // ---- tack.knowledge.v1: Knowledge sources and run citations ----
 // The loader (loadKnowledgeScoped) has already read every record
 // with its own leader's grant token and filtered out anything
@@ -4214,7 +4026,219 @@ ${cards}
 `;
 }
 
->>>>>>> origin/main
+// Skills surface (tack.skills.v1): groups with their tools and
+// assigned leaders, one inspectable card per skill — uses /
+// worked / misfired (unknown stays "Unknown"), the in-flight pin
+// adoption never moves, the next-run selection, a proposed-vs-
+// current compare, closed version history, and adopt/undo — plus
+// a closed local-import form: paste a skill from your agent,
+// preview it (which writes nothing), import it as a proposed
+// version, compare, then adopt. Reads already happened
+// server-side per grant; an unavailable leader renders an
+// explicit section with a retry link and no other scope's skills.
+export function renderSkillsPage(entries, { grants = [], scope = 'all', params = null, scoped = false } = {}) {
+  const configured = grants.map((g) => String(g.leader || g));
+  const baseParams = new URLSearchParams();
+  if (params instanceof URLSearchParams) {
+    for (const [k, v] of params) baseParams.append(k, v);
+  } else if (typeof params === 'string') {
+    for (const [k, v] of new URLSearchParams(params.replace(/^\?/, ''))) baseParams.append(k, v);
+  } else if (params && typeof params === 'object') {
+    for (const [k, v] of Object.entries(params)) {
+      if (v === null || v === undefined) continue;
+      if (Array.isArray(v)) for (const item of v) baseParams.append(k, String(item));
+      else baseParams.append(k, String(v));
+    }
+  }
+  baseParams.delete('leader');
+  baseParams.delete('scope');
+  const hrefFor = (leader, path = '/skills') => {
+    const p = new URLSearchParams();
+    p.set('leader', String(leader));
+    for (const [k, v] of baseParams) p.append(k, v);
+    return `${path}?${p.toString()}`;
+  };
+  const optionLeaders = [];
+  for (const name of [...configured, ...entries.map((e) => e.leader)]) {
+    if (name && !optionLeaders.includes(name)) optionLeaders.push(name);
+  }
+  const options = (configured.length > 1
+    ? [`<option value="all"${scope === 'all' ? ' selected' : ''}>All leaders</option>`]
+    : [])
+    .concat(optionLeaders.map((name) => `<option value="${esc(name)}"${scope === name ? ' selected' : ''}>${esc(name)}</option>`))
+    .join('');
+  const composerLeader = scope !== 'all' && configured.includes(scope) ? scope : (configured[0] || entries[0]?.leader || '');
+  const composerLeaderOptions = configured.map((name) => (
+    `<option value="${esc(name)}"${name === composerLeader ? ' selected' : ''}>${esc(name)}</option>`
+  )).join('');
+  const unavailable = entries.filter((e) => !e.available);
+  const notice = unavailable.length
+    ? `<p class="tack-notice" role="status">Partial data: ${unavailable.length} of ${entries.length} leader${entries.length === 1 ? '' : 's'} unavailable — unavailable sections are shown explicitly below with no skills from another scope. Reload to retry.</p>`
+    : '';
+  const statLine = (s) => `Uses: ${skillStatLabel(s.uses)} · Worked: ${skillStatLabel(s.worked)} · Misfired: ${skillStatLabel(s.misfired)}`;
+  const chipList = (label, values, cls) => (values && values.length
+    ? `<p class="tack-skill-group-meta">${esc(label)}: ${values.map((v) => `<span class="${cls}">${esc(v)}</span>`).join(' ')}</p>` : '');
+  const skillCard = (s) => {
+    const currentLabel = s.currentVersion === null || s.currentVersion === undefined
+      ? 'Current: none adopted yet' : `Current v${s.currentVersion}`;
+    const proposedBadge = (s.proposedVersion === null || s.proposedVersion === undefined)
+      ? '' : ` <span class="tack-badge" data-state="needs-you">Proposed v${esc(s.proposedVersion)}</span>`;
+    const pinned = (s.pinnedVersion === null || s.pinnedVersion === undefined)
+      ? '<p class="tack-skill-pin">No in-flight run is pinned for this skill.</p>'
+      : `<p class="tack-skill-pin">In-flight run pinned to v${esc(s.pinnedVersion)}${s.pinnedRun ? ` (${esc(s.pinnedRun)})` : ''} — unchanged by adopting a new version.</p>`;
+    const nextRuns = `<p class="tack-skill-next">Next runs use v${esc(s.currentVersion ?? '—')}</p>`;
+    let compare = '<p class="tack-skill-note">No proposed version — import a new version to compare it against the current one before adopting.</p>';
+    if (s.proposedVersion !== null && s.proposedVersion !== undefined) {
+      const diff = skillDiffLines(s.currentBody, s.proposedBody)
+        .map((line) => {
+          const mark = line.type === 'add' ? '+' : line.type === 'del' ? '−' : ' ';
+          return `<li class="tack-skill-diff-${line.type}">${esc(mark)} ${esc(line.text)}</li>`;
+        }).join('');
+      compare = `<div class="tack-skill-compare" data-skill-compare="true">`
+        + `<div class="tack-skill-compare-pane"><h4>${esc(currentLabel)}</h4><pre>${esc(s.currentBody || '(no current version)')}</pre></div>`
+        + `<div class="tack-skill-compare-pane"><h4>Proposed v${esc(s.proposedVersion)}</h4><pre>${esc(s.proposedBody || '')}</pre></div>`
+        + `</div><ul class="tack-skill-diff" aria-label="Line changes from current to proposed">${diff}</ul>`
+        + (s.proposedNote ? `<p class="tack-skill-note">${esc(s.proposedNote)}</p>` : '');
+    }
+    const history = (s.versions || []).length
+      ? `<ul class="tack-skill-history-list">${s.versions.map((v) => (
+        `<li><strong>Version ${esc(v.version)}</strong>${v.at ? ` — ${esc(v.at)}` : ''}${v.note ? ` — ${esc(v.note)}` : ''}<pre>${esc(v.body || '')}</pre></li>`
+      )).join('')}</ul>`
+      : '<p>No version history yet.</p>';
+    const adoptBtn = (s.proposedVersion === null || s.proposedVersion === undefined) ? ''
+      : `<button type="button" class="tack-skill-action" data-skill-action="adopt" data-leader="${esc(s.leader)}" data-skill-id="${esc(s.id)}" data-version="${esc(s.proposedVersion)}">Adopt proposed v${esc(s.proposedVersion)} for future runs</button>`;
+    const undoBtn = s.canUndo
+      ? `<button type="button" class="tack-skill-action tack-skill-action-undo" data-skill-action="undo" data-leader="${esc(s.leader)}" data-skill-id="${esc(s.id)}">Undo adoption</button>` : '';
+    return `<article class="tack-card tack-skill-card" data-skill-key="${esc(s.key)}" data-leader="${esc(s.leader)}" data-skill-id="${esc(s.id)}">`
+      + `<div class="tack-skill-head"><h3>${esc(s.title)}</h3><span class="tack-badge" data-state="active">${esc(currentLabel)}</span>${proposedBadge}</div>`
+      + `<p class="tack-skill-id">${esc(s.id)} · ${esc(s.group)}</p>`
+      + `<details class="tack-skill-detail"><summary>Inspect ${esc(s.title)}</summary>`
+      + `<p class="tack-skill-stats">${esc(statLine(s))}</p>`
+      + pinned + nextRuns
+      + compare
+      + `<details class="tack-skill-history"><summary>Version history</summary>${history}</details>`
+      + `<p class="tack-skill-note">Adopting changes the version future runs start with. Runs already in flight stay pinned to the version they started with.</p>`
+      + `<div class="tack-skill-actions">${adoptBtn}${undoBtn}<span class="tack-skill-action-status" role="status"></span></div>`
+      + '</details></article>';
+  };
+  let totalSkills = 0;
+  let totalGroups = 0;
+  let totalProposed = 0;
+  const sections = entries.map((entry) => {
+    const leader = entry.leader;
+    if (!entry.available) {
+      return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-unavailable="true">`
+        + `<h2>${esc(leader)}</h2>`
+        + `<p class="tack-unavailable" role="status">Unavailable — this leader's skills could not be read: ${esc(entry.error || 'unavailable')}. No skills from another leader are shown here. <a class="tack-scope-link" href="${esc(hrefFor(scope))}">Retry — refresh</a></p>`
+        + '</section>';
+    }
+    const skills = Array.isArray(entry.skills) ? entry.skills : [];
+    totalSkills += skills.length;
+    for (const s of skills) {
+      if (s.proposedVersion !== null && s.proposedVersion !== undefined) totalProposed += 1;
+    }
+    const groupOrder = [];
+    const byGroup = new Map();
+    for (const g of entry.groups || []) {
+      if (!byGroup.has(g.name)) { byGroup.set(g.name, { meta: g, skills: [] }); groupOrder.push(g.name); }
+    }
+    for (const s of skills) {
+      if (!byGroup.has(s.group)) {
+        byGroup.set(s.group, {
+          meta: { name: s.group, tools: s.tools || [], leaders: s.assignedLeaders || [] },
+          skills: [],
+        });
+        groupOrder.push(s.group);
+      }
+      byGroup.get(s.group).skills.push(s);
+    }
+    totalGroups += groupOrder.length;
+    if (!skills.length) {
+      return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-available="true"><h2>${esc(leader)}</h2>`
+        + '<p class="tack-empty">No skills imported yet for this leader. Import one from your agent above to stage a proposed version.</p></section>';
+    }
+    const groupsHtml = groupOrder.map((name) => {
+      const { meta, skills: mine } = byGroup.get(name);
+      const tools = meta.tools && meta.tools.length ? meta.tools : [...new Set(mine.flatMap((s) => s.tools || []))];
+      const leaders = meta.leaders && meta.leaders.length ? meta.leaders : [...new Set(mine.flatMap((s) => s.assignedLeaders || []))];
+      return `<section class="tack-skill-group" data-skill-group="${esc(name)}"><h3>${esc(name)} (${mine.length})</h3>`
+        + chipList('Tools', tools, 'tack-skill-tool')
+        + chipList('Assigned leaders', leaders, 'tack-leader-chip')
+        + mine.map(skillCard).join('')
+        + '</section>';
+    }).join('');
+    return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-available="true"><h2>${esc(leader)}</h2>${groupsHtml}</section>`;
+  }).join('');
+  const leaderList = entries.map((e) => (
+    e.available ? `<li>${esc(e.leader)} — available (${(e.skills || []).length} skills)</li>` : `<li>${esc(e.leader)} — unavailable</li>`
+  )).join('');
+  const pageData = {
+    contract: TACK_SKILLS_CONTRACT,
+    scope,
+    leaders: entries.map((e) => ({
+      leader: e.leader, available: Boolean(e.available), error: e.error || null,
+      groups: e.available ? (e.groups || []) : [],
+      skills: e.available ? (e.skills || []) : [],
+    })),
+  };
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="tack-contract" content="${TACK_CONTRACT}">
+<meta name="tack-skills" content="${TACK_SKILLS_CONTRACT}">
+${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<title>Skills · Tack</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tack.css">
+</head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-skills="${TACK_SKILLS_CONTRACT}" data-scope="${esc(scope)}">
+<header class="tack-header">
+<button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
+<p class="tack-brand">Tack</p><span class="tack-title">Skills</span>
+<label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader">${options}</select></label>
+</header>
+<div class="tack-layout">
+<nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/leaders'))}">Leaders</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Review</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/skills'))}" aria-current="page">Skills</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Tools</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/knowledge'))}">Knowledge</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
+</nav>
+<main class="tack-main" data-route="skills">
+<h1>Skills</h1>
+${notice}
+<details class="tack-card tack-details" id="tack-skill-import"><summary>Import a skill from your agent</summary>
+<p>Paste a skill your agent uses. Importing stages it as a proposed version — nothing future runs use changes until you compare it with the current version and adopt it. Previewing writes nothing.</p>
+<form id="tack-skill-import-form" class="tack-skill-import-form" autocomplete="off">
+<label>Owner leader <select name="leader" aria-label="Owner leader">${composerLeaderOptions}</select></label>
+<label>Skill name <input name="title" placeholder="e.g. Fixture review" required></label>
+<label>Skill ID <input name="id" placeholder="fixture-review"></label>
+<label>Group <input name="group" placeholder="e.g. Review"></label>
+<label>Tools (comma-separated) <input name="tools" placeholder="grep, diff"></label>
+<label>Skill instructions <textarea name="body" rows="6" placeholder="Paste the skill instructions from your agent" required></textarea></label>
+<div class="tack-skill-buttons">
+<button type="button" id="tack-skill-preview-btn">Preview import</button>
+<button type="submit" id="tack-skill-import-btn" disabled>Import skill</button>
+<span class="tack-skill-import-status" id="tack-skill-import-status" role="status"></span>
+</div>
+<div id="tack-skill-preview" class="tack-skill-preview" hidden></div>
+</form>
+</details>
+${sections}
+</main>
+<aside class="tack-rail" aria-label="Contextual">
+<section class="tack-card" data-route-slot="skills-summary"><h2>Skills</h2>
+<p>${totalGroups} group${totalGroups === 1 ? '' : 's'} · ${totalSkills} skill${totalSkills === 1 ? '' : 's'} · ${totalProposed} proposed awaiting your decision</p>
+<p>Adopting a proposed version changes what future runs start with. A run already in flight keeps the version it pinned when it started.</p></section>
+<section class="tack-card" data-route-slot="leader"><h2>Leader</h2><ul>${leaderList}</ul></section>
+</aside>
+</div>
+<script id="data" type="application/json">${scriptJson(pageData)}</script>
+<script src="/assets/tack.js"></script>
+</body></html>
+`;
+}
+
 export function validateBoardServerOptions({
   snapshotCmd = '',
   questUrl = '',
@@ -4430,14 +4454,6 @@ export function createBoardServer({
     return { scope, scoped: fallback.length > 1 || Boolean(scopeParam), entries };
   }
 
-<<<<<<< HEAD
-  // Scoped skills read (tack.skills.v1): the same grant
-  // resolution as the board, one GET
-  // /v1/leaders/{l}/skills per in-scope leader with that
-  // leader's own token. A failed read degrades that leader to
-  // an unavailable entry — never another scope's skills.
-  async function loadSkillsScoped(scopeParam) {
-=======
   // Goal page data (tack.goal.v1): resolve ?goal=/?quest= (scoped
   // <leader>::<id> keys preferred, bare IDs on a single-leader
   // board) to ONE configured grant and read only that leader's
@@ -4928,29 +4944,17 @@ export function createBoardServer({
   // degrades that leader to an unavailable entry — never another
   // scope's tools.
   async function loadToolsScoped(scopeParam, nowMs = Date.now()) {
->>>>>>> origin/main
     const fallback = grants.length ? grants : [{ leader: primaryLeader, token: questToken }];
     if (scopeParam && scopeParam !== 'all' && !fallback.some((g) => g.leader === scopeParam)) {
       return {
         scope: scopeParam, scoped: Boolean(scopeParam),
-<<<<<<< HEAD
-        entries: [{ leader: scopeParam, available: false, error: 'leader is not authorized on this board', groups: [], skills: [] }],
-=======
         entries: [{ leader: scopeParam, available: false, error: 'leader is not authorized on this board', tools: [], health: [] }],
->>>>>>> origin/main
       };
     }
     const scope = scopeParam || (fallback.length > 1 ? 'all' : fallback[0].leader);
     const targets = scope === 'all' ? fallback : fallback.filter((g) => g.leader === scope);
     const entries = [];
     for (const grant of targets) {
-<<<<<<< HEAD
-      const { groups, skills, error } = await fetchQuestSkills(questUrl, grant, questTimeout);
-      if (error) {
-        entries.push({ leader: grant.leader, available: false, error, groups: [], skills: [] });
-      } else {
-        entries.push({ leader: grant.leader, available: true, error: null, groups, skills });
-=======
       try {
         const snapshot = await loadSnapshotFor(grant);
         const { tools, health } = deriveTools(snapshot?.signals || [], grant.leader, nowMs);
@@ -4958,14 +4962,11 @@ export function createBoardServer({
       } catch (err) {
         if (!(err instanceof SnapshotError)) throw err;
         entries.push({ leader: grant.leader, available: false, error: err.message, tools: [], health: [] });
->>>>>>> origin/main
       }
     }
     return { scope, scoped: fallback.length > 1 || Boolean(scopeParam), entries };
   }
 
-<<<<<<< HEAD
-=======
   // Knowledge reads (tack.knowledge.v1): one scoped board read
   // plus one objective-context read per snapshot objective and one
   // stored-result read per run, each with that leader's own grant
@@ -5435,7 +5436,34 @@ export function createBoardServer({
     return { status: resp.status, body: parsed };
   }
 
->>>>>>> origin/main
+  // Scoped skills read (tack.skills.v1): the same grant
+  // resolution as the board, one GET
+  // /v1/leaders/{l}/skills per in-scope leader with that
+  // leader's own token. A failed read degrades that leader to
+  // an unavailable entry — never another scope's skills.
+  async function loadSkillsScoped(scopeParam) {
+    const fallback = grants.length ? grants : [{ leader: primaryLeader, token: questToken }];
+    if (scopeParam && scopeParam !== 'all' && !fallback.some((g) => g.leader === scopeParam)) {
+      return {
+        scope: scopeParam, scoped: Boolean(scopeParam),
+        entries: [{ leader: scopeParam, available: false, error: 'leader is not authorized on this board', groups: [], skills: [] }],
+      };
+    }
+    const scope = scopeParam || (fallback.length > 1 ? 'all' : fallback[0].leader);
+    const targets = scope === 'all' ? fallback : fallback.filter((g) => g.leader === scope);
+    const entries = [];
+    for (const grant of targets) {
+      const { groups, skills, error } = await fetchQuestSkills(questUrl, grant, questTimeout);
+      if (error) {
+        entries.push({ leader: grant.leader, available: false, error, groups: [], skills: [] });
+      } else {
+        entries.push({ leader: grant.leader, available: true, error: null, groups, skills });
+      }
+    }
+    return { scope, scoped: fallback.length > 1 || Boolean(scopeParam), entries };
+  }
+
+
   // One audited routines write through the owner's operations.
   // Resolves {status, body}; rejects on transport failure so the
   // caller can answer definitive:false (the write may have
@@ -5512,14 +5540,7 @@ export function createBoardServer({
           }
           return;
         }
-<<<<<<< HEAD
-        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/skills') {
-          // Skills (tack.skills.v1) rides the Tack shell like
-          // Routines: it exists only with --tack and a live quest
-          // service to read scoped skills from.
-          if (path === '/skills') {
-=======
-        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/goal' || path === '/objective' || path === '/tools' || path === '/knowledge' || path === '/review' || path === '/leaders') {
+        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/goal' || path === '/objective' || path === '/tools' || path === '/knowledge' || path === '/review' || path === '/leaders' || path === '/skills') {
           // Knowledge (tack.knowledge.v1) rides the Tack shell:
           // scoped per-grant reads only (see loadKnowledgeScoped).
           // Snapshot-command mode renders uploaded sources with
@@ -5530,27 +5551,10 @@ export function createBoardServer({
           // the Tack shell: switch projects from project cards,
           // scoped reads per grant (see loadLeadersScoped).
           if (path === '/knowledge') {
->>>>>>> origin/main
             if (!tackEnabled) {
               send(404, 'not found');
               return;
             }
-<<<<<<< HEAD
-            const skillHeaders = {
-              'Cache-Control': 'no-store',
-              'X-Tack-Contract': TACK_CONTRACT,
-              'X-Tack-Skills': TACK_SKILLS_CONTRACT,
-            };
-            if (!questUrl) {
-              send(502, 'quest board unavailable: skills need the quest service', 'text/plain; charset=utf-8', skillHeaders);
-              return;
-            }
-            const loaded = await loadSkillsScoped(scopeParam);
-            if (loaded.scoped) skillHeaders['X-Tack-Scope'] = TACK_SCOPE_CONTRACT;
-            send(200, renderSkillsPage(loaded.entries, {
-              grants, scope: loaded.scope, params: searchParams, scoped: loaded.scoped,
-            }), 'text/html; charset=utf-8', skillHeaders);
-=======
             const knowledgeHeaders = {
               'Cache-Control': 'no-store',
               'X-Tack-Contract': TACK_CONTRACT,
@@ -5629,7 +5633,30 @@ export function createBoardServer({
             send(200, renderToolsPage(loaded.entries, {
               grants, scope: loaded.scope, params: searchParams, scoped: loaded.scoped,
             }), 'text/html; charset=utf-8', toolsHeaders);
->>>>>>> origin/main
+            return;
+          }
+          // Skills (tack.skills.v1) rides the Tack shell like
+          // Routines: it exists only with --tack and a live quest
+          // service to read scoped skills from.
+          if (path === '/skills') {
+            if (!tackEnabled) {
+              send(404, 'not found');
+              return;
+            }
+            const skillHeaders = {
+              'Cache-Control': 'no-store',
+              'X-Tack-Contract': TACK_CONTRACT,
+              'X-Tack-Skills': TACK_SKILLS_CONTRACT,
+            };
+            if (!questUrl) {
+              send(502, 'quest board unavailable: skills need the quest service', 'text/plain; charset=utf-8', skillHeaders);
+              return;
+            }
+            const loaded = await loadSkillsScoped(scopeParam);
+            if (loaded.scoped) skillHeaders['X-Tack-Scope'] = TACK_SCOPE_CONTRACT;
+            send(200, renderSkillsPage(loaded.entries, {
+              grants, scope: loaded.scope, params: searchParams, scoped: loaded.scoped,
+            }), 'text/html; charset=utf-8', skillHeaders);
             return;
           }
           // Routines (tack.routine.v1) rides the Tack shell: it
@@ -5846,11 +5873,80 @@ export function createBoardServer({
         // definitive (safe explicit retry, draft kept); a
         // transport/5xx outcome is definitive:false (check
         // status first, never blind-replay).
-<<<<<<< HEAD
         const skillAction = /^\/skills\/([^/]+)\/(adopt|undo)$/.exec(path);
         if (tackEnabled && (path === '/skills/preview' || path === '/skills/import' || skillAction)) {
           const sendSkillError = (status, error, definitive, extra = {}) => {
-=======
+            send(status, pyJsonDumps({ ok: false, definitive, error, ...extra }), 'application/json');
+          };
+          let payload;
+          try {
+            payload = await readJsonObject(req);
+          } catch (exc) {
+            sendSkillError(400, `bad skills body: ${exc?.message ?? exc}`, true);
+            return;
+          }
+          if (path === '/skills/preview') {
+            const { errors, preview } = previewSkillImport(payload, { grants });
+            if (errors.length) {
+              sendSkillError(422, errors[0].message, true, { code: 'validation_failed', errors });
+            } else {
+              send(200, pyJsonDumps({ ok: true, preview }), 'application/json');
+            }
+            return;
+          }
+          if (!questUrl) {
+            sendSkillError(501, 'no quest service configured', true);
+            return;
+          }
+          const leaderName = String(payload.leader || '');
+          const grant = grants.find((g) => g.leader === leaderName);
+          if (!grant) {
+            sendSkillError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
+            return;
+          }
+          const idempotencyKey = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
+          const writeSkillAndMap = async (skillPath, body, { ifMatch = null } = {}) => {
+            let upstream;
+            try {
+              upstream = await questRoutineWrite(grant, skillPath, body, { idempotencyKey, ifMatch });
+            } catch (exc) {
+              sendSkillError(502, `skill request failed: ${exc?.message ?? exc}`, false);
+              return;
+            }
+            if ((upstream.status === 200 || upstream.status === 201) && upstream.body && typeof upstream.body === 'object') {
+              send(upstream.status, pyJsonDumps({ ok: true, skill: upstream.body.skill ?? upstream.body }), 'application/json');
+              return;
+            }
+            if (upstream.status >= 400 && upstream.status < 500 && upstream.body && typeof upstream.body.message === 'string') {
+              sendSkillError(upstream.status, upstream.body.message, true, {
+                code: upstream.body.code || 'refused', field: upstream.body.field ?? null,
+              });
+              return;
+            }
+            sendSkillError(502, `skill request failed with HTTP ${upstream.status}`, false);
+          };
+          if (path === '/skills/import') {
+            const { errors, preview } = previewSkillImport(payload, { grants: [grant] });
+            if (errors.length) {
+              sendSkillError(422, errors[0].message, true, { code: 'validation_failed', errors });
+              return;
+            }
+            await writeSkillAndMap('/skills/import', buildSkillImportBody(preview));
+            return;
+          }
+          const skillId = decodeURIComponent(skillAction[1]);
+          const verb = skillAction[2];
+          if (!ROUTINE_ID_RE.test(skillId)) {
+            sendSkillError(422, `invalid skill id ${JSON.stringify(skillId)}`, true, { code: 'validation_failed', field: 'id' });
+            return;
+          }
+          const writeBody = verb === 'adopt' ? { version: payload.version } : {};
+          await writeSkillAndMap(
+            `/skills/${quoteRoutineLeader(skillId)}/${verb}`, writeBody,
+            { ifMatch: payload.version },
+          );
+          return;
+        }
         // Tools writes (tack.tools.v1), Tack only: disconnect and
         // reconnect proxy server-side through the owner's
         // PUT /v1/signals/client-cap/{tool} with the scoped
@@ -5887,29 +5983,12 @@ export function createBoardServer({
         // counts (derived from committed reads) cannot inflate.
         if (tackEnabled && path === '/knowledge/ingest') {
           const sendKnowledgeError = (status, error, definitive, extra = {}) => {
->>>>>>> origin/main
             send(status, pyJsonDumps({ ok: false, definitive, error, ...extra }), 'application/json');
           };
           let payload;
           try {
             payload = await readJsonObject(req);
           } catch (exc) {
-<<<<<<< HEAD
-            sendSkillError(400, `bad skills body: ${exc?.message ?? exc}`, true);
-            return;
-          }
-          if (path === '/skills/preview') {
-            const { errors, preview } = previewSkillImport(payload, { grants });
-            if (errors.length) {
-              sendSkillError(422, errors[0].message, true, { code: 'validation_failed', errors });
-            } else {
-              send(200, pyJsonDumps({ ok: true, preview }), 'application/json');
-            }
-            return;
-          }
-          if (!questUrl) {
-            sendSkillError(501, 'no quest service configured', true);
-=======
             sendKnowledgeError(400, `bad knowledge body: ${exc?.message ?? exc}`, true);
             return;
           }
@@ -6067,58 +6146,11 @@ export function createBoardServer({
           }
           if (!questUrl) {
             sendReviewError(501, 'no quest service configured', true);
->>>>>>> origin/main
             return;
           }
           const leaderName = String(payload.leader || '');
           const grant = grants.find((g) => g.leader === leaderName);
           if (!grant) {
-<<<<<<< HEAD
-            sendSkillError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
-            return;
-          }
-          const idempotencyKey = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
-          const writeSkillAndMap = async (skillPath, body, { ifMatch = null } = {}) => {
-            let upstream;
-            try {
-              upstream = await questRoutineWrite(grant, skillPath, body, { idempotencyKey, ifMatch });
-            } catch (exc) {
-              sendSkillError(502, `skill request failed: ${exc?.message ?? exc}`, false);
-              return;
-            }
-            if ((upstream.status === 200 || upstream.status === 201) && upstream.body && typeof upstream.body === 'object') {
-              send(upstream.status, pyJsonDumps({ ok: true, skill: upstream.body.skill ?? upstream.body }), 'application/json');
-              return;
-            }
-            if (upstream.status >= 400 && upstream.status < 500 && upstream.body && typeof upstream.body.message === 'string') {
-              sendSkillError(upstream.status, upstream.body.message, true, {
-                code: upstream.body.code || 'refused', field: upstream.body.field ?? null,
-              });
-              return;
-            }
-            sendSkillError(502, `skill request failed with HTTP ${upstream.status}`, false);
-          };
-          if (path === '/skills/import') {
-            const { errors, preview } = previewSkillImport(payload, { grants: [grant] });
-            if (errors.length) {
-              sendSkillError(422, errors[0].message, true, { code: 'validation_failed', errors });
-              return;
-            }
-            await writeSkillAndMap('/skills/import', buildSkillImportBody(preview));
-            return;
-          }
-          const skillId = decodeURIComponent(skillAction[1]);
-          const verb = skillAction[2];
-          if (!ROUTINE_ID_RE.test(skillId)) {
-            sendSkillError(422, `invalid skill id ${JSON.stringify(skillId)}`, true, { code: 'validation_failed', field: 'id' });
-            return;
-          }
-          const writeBody = verb === 'adopt' ? { version: payload.version } : {};
-          await writeSkillAndMap(
-            `/skills/${quoteRoutineLeader(skillId)}/${verb}`, writeBody,
-            { ifMatch: payload.version },
-          );
-=======
             sendReviewError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
             return;
           }
@@ -6287,7 +6319,6 @@ export function createBoardServer({
             return;
           }
           sendToolError(502, `tool request failed with HTTP ${upstream.status}`, false);
->>>>>>> origin/main
           return;
         }
         const routineAction = /^\/routines\/([^/]+)\/(pause|resume|fire)$/.exec(path);
@@ -6587,15 +6618,12 @@ export function createBoardServer({
     scopeContract: TACK_SCOPE_CONTRACT,
     boardContract: TACK_BOARD_CONTRACT,
     routineContract: TACK_ROUTINE_CONTRACT,
-<<<<<<< HEAD
     skillsContract: TACK_SKILLS_CONTRACT,
-=======
     goalContract: TACK_GOAL_CONTRACT,
     runContract: TACK_RUN_CONTRACT,
     reviewContract: TACK_REVIEW_CONTRACT,
     toolsContract: TACK_TOOLS_CONTRACT,
     knowledgeContract: TACK_KNOWLEDGE_CONTRACT,
->>>>>>> origin/main
   };
   return server;
 }

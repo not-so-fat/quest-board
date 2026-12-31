@@ -698,7 +698,221 @@
       button.textContent = 'Check status';
     }
   });
-<<<<<<< HEAD
+  // tack.review.v1: resolve an ask in place — answer, change or
+  // defer — with the same answer protection as the Board form:
+  // a confirmed decision shows its receipt and reloads (never
+  // replays), a definitive refusal keeps the form actionable for
+  // an explicit retry under the same idempotency key, and an
+  // ambiguous outcome locks into a read-only Check status reload.
+  // The form pins the ask it was rendered for (data-ask wording plus
+  // data-ask-at, the recorded instant that ask instance was raised,
+  // plus data-ask-version, the objective version at render time —
+  // the value that changes for every ask instance, even when a
+  // re-ask lands in the same wall-clock second as the old stamp);
+  // the server refuses a stale decision without writing — including
+  // a new ask that repeats the old wording.
+  document.querySelectorAll('.tack-review-answer-form').forEach(function (form) {
+    var pending = null; // { intent, key } for the in-flight/retried value
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (form.dataset.tackUnconfirmed === 'true') return;
+      var input = form.querySelector('input[name="answer"]');
+      var buttons = Array.prototype.slice.call(form.querySelectorAll('button[type="submit"]'));
+      var status = form.querySelector('.tack-review-answer-status');
+      var submitter = e.submitter;
+      var mode = submitter && submitter.getAttribute('name') === 'mode'
+        ? submitter.getAttribute('value') : 'answer';
+      if (['answer', 'change', 'defer'].indexOf(mode) < 0) mode = 'answer';
+      var value = input ? input.value.trim() : '';
+      if (!value && mode !== 'defer') {
+        if (status) status.textContent = mode === 'change' ? 'Write the changed ask first' : 'Write an answer first';
+        return;
+      }
+      var intent = mode + '|' + value;
+      if (!pending || pending.intent !== intent) {
+        pending = { intent: intent, key: newIdempotencyKey() };
+      }
+      buttons.forEach(function (b) { b.disabled = true; });
+      if (status) status.textContent = 'Sending…';
+      fetch('/review/answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key },
+        body: JSON.stringify({
+          leader: form.dataset.leader || '',
+          objective_id: form.dataset.objective || '',
+          mode: mode, answer: value,
+          ask: form.dataset.ask || '', ask_at: form.dataset.askAt || '', ask_version: form.dataset.askVersion || '',
+          idempotency_key: pending.key,
+        }),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok !== false) {
+            // Receipt only after confirmation; the reload is the
+            // server readback (the ask leaves Needs you, counts
+            // update). The form stays disabled meanwhile.
+            if (status) {
+              status.textContent = mode === 'defer' ? 'Deferred'
+                : mode === 'change' ? 'Ask changed' : 'Sent — answer recorded';
+            }
+            setTimeout(function () { location.reload(); }, 700);
+          } else if (!data || typeof data !== 'object' || data.definitive !== true) {
+            unconfirmed(buttons, input, status);
+          } else {
+            // Definitive refusal (upstream refusal or stale ask):
+            // nothing was written, so an explicit retry under the
+            // same key is safe and the text stays in the field.
+            if (status) status.textContent = 'Failed — not sent: ' + (data.error || 'refused') + '. Retry when ready';
+            buttons.forEach(function (b) { b.disabled = false; });
+          }
+          return null;
+        }, function () { unconfirmed(buttons, input, status); });
+      }).catch(function () { unconfirmed(buttons, input, status); });
+    });
+    function unconfirmed(buttons, input, status) {
+      form.dataset.tackUnconfirmed = 'true';
+      if (status) {
+        status.textContent = "Couldn't confirm whether that decision was sent — check status before deciding again";
+      }
+      if (input) input.disabled = true;
+      buttons.forEach(function (b, i) {
+        if (i === 0) {
+          b.disabled = false;
+          b.type = 'button';
+          b.textContent = 'Check status';
+          b.addEventListener('click', function () { location.reload(); });
+        } else {
+          b.disabled = true;
+        }
+      });
+    }
+  });
+  // tack.tools.v1 row actions: disconnect and reconnect one tool.
+  // One idempotency key per button intent: a double-click or an
+  // explicit retry after a definitive refusal reuses it (the
+  // quest service replays the first write instead of writing
+  // again); an ambiguous outcome locks the button into a
+  // read-only Check status reload instead of a blind replay. A
+  // confirmed write reloads so the server's readback — the
+  // refreshed readiness table — is the recovered state.
+  document.querySelectorAll('.tack-tool-action').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      if (btn.dataset.tackUnconfirmed === 'true') { location.reload(); return; }
+      var status = null;
+      var td = btn.closest('td');
+      if (td) status = td.querySelector('.tack-tool-action-status');
+      if (!btn.dataset.idemKey) btn.dataset.idemKey = newIdempotencyKey();
+      btn.disabled = true;
+      if (status) status.textContent = 'Working…';
+      fetch('/tools/' + encodeURIComponent(btn.getAttribute('data-tool-id') || '') + '/' + btn.getAttribute('data-tool-action'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': btn.dataset.idemKey },
+        body: JSON.stringify({
+          leader: btn.getAttribute('data-leader') || '',
+          idempotency_key: btn.dataset.idemKey,
+        }),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok) {
+            if (status) status.textContent = 'Done';
+            location.reload();
+          } else if (data && typeof data === 'object' && data.definitive === true) {
+            // Definitive refusal: nothing was written, so an
+            // explicit retry under the same key is safe.
+            if (status) status.textContent = 'Failed — ' + (data.error || 'refused');
+            btn.disabled = false;
+          } else {
+            unconfirmedTool(btn, status);
+          }
+          return null;
+        }, function () { unconfirmedTool(btn, status); });
+      }).catch(function () { unconfirmedTool(btn, status); });
+    });
+    function unconfirmedTool(button, status) {
+      button.dataset.tackUnconfirmed = 'true';
+      if (status) status.textContent = "Couldn't confirm — check status before trying again";
+      button.disabled = false;
+      button.textContent = 'Check status';
+    }
+  });
+  // tack.knowledge.v1: upload a local source. The picked file
+  // never leaves this machine: only its name and size register
+  // under the chosen objective through the board's audited ingest
+  // route. One idempotency key per intent (leader | objective |
+  // file name | size): a definitive refusal (the server answered
+  // that nothing was written) keeps the intent for an explicit
+  // retry under the same key; an ambiguous outcome locks the form
+  // into a read-only Check status reload instead of replaying the
+  // ingest; a confirmed upload reloads so the server's readback —
+  // the refreshed Sources list — is the recovered state.
+  document.querySelectorAll('.tack-knowledge-upload-form').forEach(function (form) {
+    var pending = null; // { intent, key } for the in-flight/retried upload
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (form.dataset.tackUnconfirmed === 'true') return;
+      var fileInput = form.querySelector('input[name="file"]');
+      var objectiveSelect = form.querySelector('select[name="objective"]');
+      var button = form.querySelector('button[type="submit"]');
+      var status = form.querySelector('.tack-knowledge-upload-status');
+      var file = fileInput && fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
+      var objectiveId = objectiveSelect ? objectiveSelect.value : '';
+      if (!file) {
+        if (status) status.textContent = 'Choose a local file first';
+        if (fileInput) fileInput.focus();
+        return;
+      }
+      if (!objectiveId) {
+        if (status) status.textContent = 'Choose the objective this source belongs to first';
+        if (objectiveSelect) objectiveSelect.focus();
+        return;
+      }
+      var intent = [form.dataset.leader || '', objectiveId, file.name, String(file.size)].join('|');
+      if (!pending || pending.intent !== intent) {
+        pending = { intent: intent, key: newIdempotencyKey() };
+      }
+      if (button) button.disabled = true;
+      if (status) status.textContent = 'Uploading…';
+      fetch('/knowledge/ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key },
+        body: JSON.stringify({
+          leader: form.dataset.leader || '',
+          objective_id: objectiveId,
+          filename: file.name,
+          size: file.size,
+          idempotency_key: pending.key,
+        }),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok) {
+            if (status) status.textContent = 'Added';
+            location.reload();
+          } else if (data && typeof data === 'object' && data.definitive === true) {
+            // Definitive refusal: nothing was registered, so the
+            // same intent retries explicitly under the same key.
+            if (status) status.textContent = 'Failed — not uploaded: ' + (data.error || 'refused') + '. Retry when ready';
+            if (button) { button.disabled = false; button.textContent = 'Retry upload'; }
+          } else {
+            unconfirmedUpload();
+          }
+          return null;
+        }, function () { unconfirmedUpload(); });
+      }).catch(function () { unconfirmedUpload(); });
+      function unconfirmedUpload() {
+        form.dataset.tackUnconfirmed = 'true';
+        if (status) {
+          status.textContent = "Couldn't confirm whether that source was registered — check status before uploading again";
+        }
+        if (fileInput) fileInput.disabled = true;
+        if (objectiveSelect) objectiveSelect.disabled = true;
+        if (button) {
+          button.disabled = false;
+          button.type = 'button';
+          button.textContent = 'Check status';
+          button.addEventListener('click', function () { location.reload(); });
+        }
+      }
+    });
+  });
   // tack.skills.v1: local skill import. Paste a skill from your
   // agent, preview it (the preview endpoint writes nothing), then
   // import the exact previewed words as a proposed version. Edits
@@ -872,122 +1086,11 @@
       btn.disabled = true;
       if (status) status.textContent = 'Working…';
       fetch('/skills/' + encodeURIComponent(btn.getAttribute('data-skill-id') || '') + '/' + btn.getAttribute('data-skill-action'), {
-=======
-  // tack.review.v1: resolve an ask in place — answer, change or
-  // defer — with the same answer protection as the Board form:
-  // a confirmed decision shows its receipt and reloads (never
-  // replays), a definitive refusal keeps the form actionable for
-  // an explicit retry under the same idempotency key, and an
-  // ambiguous outcome locks into a read-only Check status reload.
-  // The form pins the ask it was rendered for (data-ask wording plus
-  // data-ask-at, the recorded instant that ask instance was raised,
-  // plus data-ask-version, the objective version at render time —
-  // the value that changes for every ask instance, even when a
-  // re-ask lands in the same wall-clock second as the old stamp);
-  // the server refuses a stale decision without writing — including
-  // a new ask that repeats the old wording.
-  document.querySelectorAll('.tack-review-answer-form').forEach(function (form) {
-    var pending = null; // { intent, key } for the in-flight/retried value
-    form.addEventListener('submit', function (e) {
-      e.preventDefault();
-      if (form.dataset.tackUnconfirmed === 'true') return;
-      var input = form.querySelector('input[name="answer"]');
-      var buttons = Array.prototype.slice.call(form.querySelectorAll('button[type="submit"]'));
-      var status = form.querySelector('.tack-review-answer-status');
-      var submitter = e.submitter;
-      var mode = submitter && submitter.getAttribute('name') === 'mode'
-        ? submitter.getAttribute('value') : 'answer';
-      if (['answer', 'change', 'defer'].indexOf(mode) < 0) mode = 'answer';
-      var value = input ? input.value.trim() : '';
-      if (!value && mode !== 'defer') {
-        if (status) status.textContent = mode === 'change' ? 'Write the changed ask first' : 'Write an answer first';
-        return;
-      }
-      var intent = mode + '|' + value;
-      if (!pending || pending.intent !== intent) {
-        pending = { intent: intent, key: newIdempotencyKey() };
-      }
-      buttons.forEach(function (b) { b.disabled = true; });
-      if (status) status.textContent = 'Sending…';
-      fetch('/review/answer', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key },
-        body: JSON.stringify({
-          leader: form.dataset.leader || '',
-          objective_id: form.dataset.objective || '',
-          mode: mode, answer: value,
-          ask: form.dataset.ask || '', ask_at: form.dataset.askAt || '', ask_version: form.dataset.askVersion || '',
-          idempotency_key: pending.key,
-        }),
-      }).then(function (r) {
-        return r.json().then(function (data) {
-          if (r.ok && data && data.ok !== false) {
-            // Receipt only after confirmation; the reload is the
-            // server readback (the ask leaves Needs you, counts
-            // update). The form stays disabled meanwhile.
-            if (status) {
-              status.textContent = mode === 'defer' ? 'Deferred'
-                : mode === 'change' ? 'Ask changed' : 'Sent — answer recorded';
-            }
-            setTimeout(function () { location.reload(); }, 700);
-          } else if (!data || typeof data !== 'object' || data.definitive !== true) {
-            unconfirmed(buttons, input, status);
-          } else {
-            // Definitive refusal (upstream refusal or stale ask):
-            // nothing was written, so an explicit retry under the
-            // same key is safe and the text stays in the field.
-            if (status) status.textContent = 'Failed — not sent: ' + (data.error || 'refused') + '. Retry when ready';
-            buttons.forEach(function (b) { b.disabled = false; });
-          }
-          return null;
-        }, function () { unconfirmed(buttons, input, status); });
-      }).catch(function () { unconfirmed(buttons, input, status); });
-    });
-    function unconfirmed(buttons, input, status) {
-      form.dataset.tackUnconfirmed = 'true';
-      if (status) {
-        status.textContent = "Couldn't confirm whether that decision was sent — check status before deciding again";
-      }
-      if (input) input.disabled = true;
-      buttons.forEach(function (b, i) {
-        if (i === 0) {
-          b.disabled = false;
-          b.type = 'button';
-          b.textContent = 'Check status';
-          b.addEventListener('click', function () { location.reload(); });
-        } else {
-          b.disabled = true;
-        }
-      });
-    }
-  });
-  // tack.tools.v1 row actions: disconnect and reconnect one tool.
-  // One idempotency key per button intent: a double-click or an
-  // explicit retry after a definitive refusal reuses it (the
-  // quest service replays the first write instead of writing
-  // again); an ambiguous outcome locks the button into a
-  // read-only Check status reload instead of a blind replay. A
-  // confirmed write reloads so the server's readback — the
-  // refreshed readiness table — is the recovered state.
-  document.querySelectorAll('.tack-tool-action').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      if (btn.dataset.tackUnconfirmed === 'true') { location.reload(); return; }
-      var status = null;
-      var td = btn.closest('td');
-      if (td) status = td.querySelector('.tack-tool-action-status');
-      if (!btn.dataset.idemKey) btn.dataset.idemKey = newIdempotencyKey();
-      btn.disabled = true;
-      if (status) status.textContent = 'Working…';
-      fetch('/tools/' + encodeURIComponent(btn.getAttribute('data-tool-id') || '') + '/' + btn.getAttribute('data-tool-action'), {
->>>>>>> origin/main
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': btn.dataset.idemKey },
         body: JSON.stringify({
           leader: btn.getAttribute('data-leader') || '',
-<<<<<<< HEAD
           version: version ? Number(version) : undefined,
-=======
->>>>>>> origin/main
           idempotency_key: btn.dataset.idemKey,
         }),
       }).then(function (r) {
@@ -996,7 +1099,6 @@
             if (status) status.textContent = 'Done';
             location.reload();
           } else if (data && typeof data === 'object' && data.definitive === true) {
-<<<<<<< HEAD
             if (status) status.textContent = 'Failed — ' + (data.error || 'refused') + '. Reload to compare the current proposal again.';
             btn.disabled = false;
           } else {
@@ -1007,106 +1109,10 @@
       }).catch(function () { unconfirmedSkillAction(btn, status); });
     });
     function unconfirmedSkillAction(button, status) {
-=======
-            // Definitive refusal: nothing was written, so an
-            // explicit retry under the same key is safe.
-            if (status) status.textContent = 'Failed — ' + (data.error || 'refused');
-            btn.disabled = false;
-          } else {
-            unconfirmedTool(btn, status);
-          }
-          return null;
-        }, function () { unconfirmedTool(btn, status); });
-      }).catch(function () { unconfirmedTool(btn, status); });
-    });
-    function unconfirmedTool(button, status) {
->>>>>>> origin/main
       button.dataset.tackUnconfirmed = 'true';
       if (status) status.textContent = "Couldn't confirm — check status before trying again";
       button.disabled = false;
       button.textContent = 'Check status';
     }
   });
-<<<<<<< HEAD
-=======
-  // tack.knowledge.v1: upload a local source. The picked file
-  // never leaves this machine: only its name and size register
-  // under the chosen objective through the board's audited ingest
-  // route. One idempotency key per intent (leader | objective |
-  // file name | size): a definitive refusal (the server answered
-  // that nothing was written) keeps the intent for an explicit
-  // retry under the same key; an ambiguous outcome locks the form
-  // into a read-only Check status reload instead of replaying the
-  // ingest; a confirmed upload reloads so the server's readback —
-  // the refreshed Sources list — is the recovered state.
-  document.querySelectorAll('.tack-knowledge-upload-form').forEach(function (form) {
-    var pending = null; // { intent, key } for the in-flight/retried upload
-    form.addEventListener('submit', function (e) {
-      e.preventDefault();
-      if (form.dataset.tackUnconfirmed === 'true') return;
-      var fileInput = form.querySelector('input[name="file"]');
-      var objectiveSelect = form.querySelector('select[name="objective"]');
-      var button = form.querySelector('button[type="submit"]');
-      var status = form.querySelector('.tack-knowledge-upload-status');
-      var file = fileInput && fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
-      var objectiveId = objectiveSelect ? objectiveSelect.value : '';
-      if (!file) {
-        if (status) status.textContent = 'Choose a local file first';
-        if (fileInput) fileInput.focus();
-        return;
-      }
-      if (!objectiveId) {
-        if (status) status.textContent = 'Choose the objective this source belongs to first';
-        if (objectiveSelect) objectiveSelect.focus();
-        return;
-      }
-      var intent = [form.dataset.leader || '', objectiveId, file.name, String(file.size)].join('|');
-      if (!pending || pending.intent !== intent) {
-        pending = { intent: intent, key: newIdempotencyKey() };
-      }
-      if (button) button.disabled = true;
-      if (status) status.textContent = 'Uploading…';
-      fetch('/knowledge/ingest', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key },
-        body: JSON.stringify({
-          leader: form.dataset.leader || '',
-          objective_id: objectiveId,
-          filename: file.name,
-          size: file.size,
-          idempotency_key: pending.key,
-        }),
-      }).then(function (r) {
-        return r.json().then(function (data) {
-          if (r.ok && data && data.ok) {
-            if (status) status.textContent = 'Added';
-            location.reload();
-          } else if (data && typeof data === 'object' && data.definitive === true) {
-            // Definitive refusal: nothing was registered, so the
-            // same intent retries explicitly under the same key.
-            if (status) status.textContent = 'Failed — not uploaded: ' + (data.error || 'refused') + '. Retry when ready';
-            if (button) { button.disabled = false; button.textContent = 'Retry upload'; }
-          } else {
-            unconfirmedUpload();
-          }
-          return null;
-        }, function () { unconfirmedUpload(); });
-      }).catch(function () { unconfirmedUpload(); });
-      function unconfirmedUpload() {
-        form.dataset.tackUnconfirmed = 'true';
-        if (status) {
-          status.textContent = "Couldn't confirm whether that source was registered — check status before uploading again";
-        }
-        if (fileInput) fileInput.disabled = true;
-        if (objectiveSelect) objectiveSelect.disabled = true;
-        if (button) {
-          button.disabled = false;
-          button.type = 'button';
-          button.textContent = 'Check status';
-          button.addEventListener('click', function () { location.reload(); });
-        }
-      }
-    });
-  });
->>>>>>> origin/main
 })();

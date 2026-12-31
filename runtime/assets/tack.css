@@ -182,7 +182,6 @@
 .tack-routine-preview p{margin:6px 0}
 .tack-routine-preview ol{margin:4px 0;padding-left:22px}
 .tack-routine-preview-stale{opacity:.65;border-style:dashed}
-<<<<<<< HEAD
 /* tack.skills.v1: Skills surface — groups with tools and assigned
    leaders, skill cards with stats/pin/next-run, proposed-vs-
    current compare, closed version history, and the closed local
@@ -228,7 +227,6 @@
 .tack-skill-preview-title{font-weight:800;margin-top:0}
 .tack-skill-preview pre{background:#fff;border:1px solid var(--tack-line);border-radius:10px;padding:10px 12px;font:inherit;font-size:13px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
 .tack-skill-preview-stale{opacity:.65;border-style:dashed}
-=======
 /* tack.goal.v1: goal page — crumbs, Owner/Why/Measure/Limits/Progress
    summary cards, ordered quest sections with Done-when lines, the
    Objective/Check/State/Runs table, run chips, and the closed
@@ -370,7 +368,6 @@
 .tack-kv-rows>div{display:flex;gap:12px;padding:5px 0}
 .tack-kv-rows dt{flex:0 0 34%;color:var(--tack-muted);font-weight:600}
 .tack-kv-rows dd{margin:0;min-width:0;overflow-wrap:anywhere}
->>>>>>> origin/main
 @media (max-width:1100px){.tack-layout{grid-template-columns:200px minmax(0,1fr)}.tack-rail{grid-column:1/-1;padding:0 24px 24px}}
 @media (max-width:760px){
   .tack-menu{display:inline-block}
@@ -398,11 +395,9 @@
   .tack-new-task-details{position:static}
   .tack-new-task-panel{left:16px;right:16px;width:auto}
   .tack-goal-count{white-space:normal}
-<<<<<<< HEAD
   .tack-skill-compare{grid-template-columns:minmax(0,1fr)}
   .tack-skill-actions{flex-direction:column;align-items:stretch}
   .tack-skill-action{width:100%;text-align:center}
-=======
   .tack-goal-summary{grid-template-columns:1fr}
   .tack-goal-quest-head{flex-direction:column;gap:8px}
   .tack-goal-quest-meta{text-align:left;align-items:flex-start}
@@ -458,5 +453,4 @@
   .tack-knowledge-upload-form{flex-direction:column;align-items:stretch}
   .tack-knowledge-upload-form input,.tack-knowledge-upload-form select{width:100%}
   .tack-knowledge-pack-row{flex-direction:column;gap:2px}
->>>>>>> origin/main
 }
