@@ -2,8 +2,8 @@
 
 Reviewed: 2026-12-30 at 0191ad0
 
-Changes to **Owns** or **Does not own** require Yusuke’s approval.
-The leader decides changes to every other section.
+Changes to **Owns** or **Does not own** require the repository owner’s
+approval. The leader decides changes to every other section.
 
 ## Purpose
 
