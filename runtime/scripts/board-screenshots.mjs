@@ -16,15 +16,29 @@
 // WebSocket + fetch), same pattern as browser-perf.mjs. Mock files
 // are never vendored into the repo: they are fetched live here.
 //
+// Capture is gated on the NEW document committing for the target
+// URL (new main-frame loaderId, then load, then a location.href +
+// route-selector check); a stale document, an unchanged loaderId, a
+// route mismatch or a timeout fails the run naming the URL and no
+// PNG is written for that capture. The timeout bounds the WHOLE
+// navigation + verification operation — including pending CDP calls
+// (Page.getFrameTree / Page.navigate / Page.reload and the
+// route-check Runtime.evaluate) — so an unresponsive mock rejects
+// at the deadline naming the URL instead of hanging until the CI
+// job times out. Sibling Tack views reuse this script via
+// --path / --mock-route (plus --selector /
+// --mock-selector for their route-specific element).
+//
 // Usage:
 //   node runtime/scripts/board-screenshots.mjs [--out-dir DIR]
-//     [--chrome PATH] [--mock-url URL]
+//     [--chrome PATH] [--mock-url URL] [--path PATH]
+//     [--mock-route HASH_ROUTE] [--selector CSS] [--mock-selector CSS]
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createBoardServer } from '../src/board-server.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -35,16 +49,99 @@ const opt = (name, dflt) => {
   const i = args.indexOf(name);
   return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
 };
-const outDir = resolve(opt('--out-dir', 'board-screenshots'));
-const chromeOpt = opt('--chrome', process.env.CHROME_BIN ?? null);
-const MOCK_URL = opt(
-  '--mock-url',
-  process.env.TACK_MOCK_URL ?? 'https://tack-mock-notsofats-projects.vercel.app/app/#/board',
-);
-const VIEWPORTS = [
-  { width: 1440, height: 900, name: 'tack-board-1440x900.png', mockName: 'mock-board-1440x900.png' },
-  { width: 390, height: 844, name: 'tack-board-390x844.png', mockName: 'mock-board-390x844.png' },
+export const DEFAULT_PATH = '/tack?leader=all';
+export const DEFAULT_MOCK_ROUTE = '#/board';
+export const DEFAULT_MOCK_URL = 'https://tack-mock-notsofats-projects.vercel.app/app/';
+export const VIEWPORTS = [
+  { width: 1440, height: 900 },
+  { width: 390, height: 844 },
 ];
+
+// --- Route / URL helpers (exported for tests/board-screenshots.test.mjs)
+
+export function slugForRoute(route) {
+  const clean = String(route ?? '')
+    .split('?')[0]
+    .replace(/^#/, '')
+    .split('/')
+    .filter(Boolean)
+    .join('-')
+    .replace(/[^a-zA-Z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return clean || 'route';
+}
+
+export function screenshotNames(route, vp) {
+  const slug = slugForRoute(route);
+  return {
+    realName: `tack-${slug}-${vp.width}x${vp.height}.png`,
+    mockName: `mock-${slug}-${vp.width}x${vp.height}.png`,
+  };
+}
+
+export function buildMockUrl(mockUrl, mockRoute) {
+  const base = String(mockUrl ?? DEFAULT_MOCK_URL).split('#')[0];
+  if (!mockRoute) return base;
+  const route = mockRoute.startsWith('#')
+    ? mockRoute
+    : `#${mockRoute.startsWith('/') ? mockRoute : `/${mockRoute}`}`;
+  return `${base}${route}`;
+}
+
+export function buildTargetUrl(baseUrl, path) {
+  const p = String(path ?? DEFAULT_PATH);
+  if (/^https?:\/\//.test(p)) return p;
+  const base = String(baseUrl).replace(/\/+$/, '');
+  return `${base}${p.startsWith('/') ? p : `/${p}`}`;
+}
+
+export function urlsMatch(actual, target) {
+  if (actual == null || target == null) return false;
+  if (actual === target) return true;
+  try {
+    return new URL(actual).href === new URL(target).href;
+  } catch {
+    return false;
+  }
+}
+
+// Current Chrome CDP splits the fragment out of a frame's URL:
+// Page.frameNavigated reports `"url":"https://…/app/"` plus a
+// separate `"urlFragment":"#/board"`, so frame.url alone never
+// equals a hash-route target (this falsely route-mismatched the
+// mock capture in CI, PR #66 @ 936865f, while the hash-less real
+// captures passed). Reconstruct the committed document URL before
+// comparing. Older Chrome folds the fragment into url and sends no
+// urlFragment, in which case url is used unchanged (never doubled).
+export function frameDocumentUrl(frame) {
+  const url = frame?.url;
+  if (!url) return url ?? null;
+  const fragment = frame?.urlFragment;
+  if (!fragment || url.includes('#')) return url;
+  return `${url}${fragment.startsWith('#') ? fragment : `#${fragment}`}`;
+}
+
+export function routeCheckExpression(targetUrl, selector) {
+  void targetUrl;
+  return `({ href: location.href, ok: !!document.querySelector(${JSON.stringify(selector)}) })`;
+}
+
+// Race a promise against a deadline. The underlying CDP call may
+// never settle (unresponsive target); the race still rejects at the
+// deadline with the caller's URL-naming error. Promise.race keeps a
+// handler on the losing promise, so a late rejection stays handled.
+async function withTimeout(promise, ms, makeError) {
+  if (ms <= 0) throw makeError();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(makeError()), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const MARA = 'mara';
 const JIN = 'jin';
@@ -192,8 +289,13 @@ class Cdp {
     this.ws = ws;
     this.nextId = 0;
     this.pending = new Map();
+    this.eventListeners = new Set();
     ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(ev.data);
+      if (msg.method) {
+        for (const fn of [...this.eventListeners]) fn(msg);
+        return;
+      }
       if (msg.id != null && this.pending.has(msg.id)) {
         const { resolvePromise, reject } = this.pending.get(msg.id);
         this.pending.delete(msg.id);
@@ -201,6 +303,12 @@ class Cdp {
         else resolvePromise(msg.result);
       }
     });
+  }
+  // Subscribe to CDP events (messages with a method and no id).
+  // Returns an unsubscribe function.
+  onEvent(fn) {
+    this.eventListeners.add(fn);
+    return () => this.eventListeners.delete(fn);
   }
   send(method, params = {}) {
     const id = ++this.nextId;
@@ -244,7 +352,7 @@ async function launchChrome(chrome) {
     ws.send(JSON.stringify({ id, sessionId, method, params }));
   });
   return {
-    child, ws, session,
+    child, ws, session, cdp, sessionId,
     cleanup: () => rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }),
   };
 }
@@ -257,29 +365,178 @@ async function evalJs(session, expression) {
   return res.result?.value;
 }
 
-// Navigate, wait for `populatedExpr` on the NEW document (per-
-// navigation nonce like browser-perf), settle fonts, capture.
-async function capture(session, url, vp, fileName, populatedExpr) {
-  await session('Emulation.setDeviceMetricsOverride', {
+// Verify the committed document is actually at the target route:
+// location.href must match the target URL AND the route-specific
+// CSS selector must be present. Polls (SPA routes render after
+// load) until the deadline; every failure names the target URL.
+export async function verifyRoute({
+  session, targetUrl, selector, timeoutMs = 30000, pollMs = 250, evalInPage = evalJs,
+}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastHref = null;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      // Bound each evaluate by the remaining budget: a hung
+      // Runtime.evaluate must reject naming the URL at the deadline,
+      // not wait out the CI job timeout.
+      const res = await withTimeout(
+        Promise.resolve().then(() => evalInPage(session, routeCheckExpression(targetUrl, selector))),
+        remaining,
+        () => new Error(`timed out waiting for route verification Runtime.evaluate for ${targetUrl}`),
+      );
+      if (res?.href != null) lastHref = res.href;
+      if (res && urlsMatch(res.href, targetUrl) && res.ok) return res.href;
+    } catch (e) { lastError = e; }
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  throw new Error(
+    `route verification failed for ${targetUrl}: location.href=${lastHref} selector=${selector} not satisfied`
+    + (lastError ? ` (${lastError.message ?? lastError})` : ''),
+  );
+}
+
+// Navigate and wait ONLY for this navigation's new main-frame
+// document: a Page.frameNavigated whose loaderId is the one returned
+// by Page.navigate (or, when none is returned, any loaderId other
+// than the main frame's loaderId before navigating), whose URL
+// matches the target, followed by Page.loadEventFired. The listener
+// is registered before navigating so a racing commit is not lost.
+// A stale document, an unchanged loaderId, a navigation to a
+// different page, or a timeout rejects naming the target URL.
+// Exported for tests/board-screenshots.test.mjs (fake CDP stream).
+export async function navigateAndWaitForDocument({
+  session, cdp, sessionId, url, selector,
+  timeoutMs = 30000, pollMs = 25, evalInPage = evalJs,
+}) {
+  // The deadline starts NOW, before any CDP call: it bounds the
+  // whole operation (getFrameTree, navigate, possible reload, the
+  // commit/load wait and route verification), so a pending CDP
+  // request that never resolves rejects naming the URL instead of
+  // hanging past the CI job timeout.
+  const deadline = Date.now() + timeoutMs;
+  const timeoutError = (method) => new Error(
+    `timed out waiting for new main-frame document for ${url} (${method} did not resolve within ${timeoutMs}ms)`,
+  );
+  const boundedSession = async (method, params = {}) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw timeoutError(method);
+    return withTimeout(
+      Promise.resolve().then(() => session(method, params)),
+      remaining,
+      () => timeoutError(method),
+    );
+  };
+  const frames = []; // {frame, seq} for main-frame commits
+  const loadSeqs = [];
+  let seq = 0;
+  const off = cdp.onEvent((msg) => {
+    if (msg.sessionId != null && sessionId != null && msg.sessionId !== sessionId) return;
+    seq += 1;
+    if (msg.method === 'Page.frameNavigated') {
+      const frame = msg.params?.frame;
+      if (frame && !frame.parentId) frames.push({ frame, seq });
+    } else if (msg.method === 'Page.loadEventFired') {
+      loadSeqs.push(seq);
+    }
+  });
+  try {
+    let previousLoaderId = null;
+    try {
+      const tree = await boundedSession('Page.getFrameTree', {});
+      previousLoaderId = tree?.frameTree?.frame?.loaderId ?? tree?.frame?.loaderId ?? null;
+    } catch (e) {
+      // A deadline expiry is fatal (it names the URL); any other
+      // getFrameTree failure just means the old document is gone and
+      // the navigate loaderId gate remains.
+      if (Date.now() >= deadline || /timed out waiting for new main-frame document/.test(e?.message ?? '')) throw e;
+    }
+    const nav = await boundedSession('Page.navigate', { url });
+    if (nav?.errorText) {
+      throw new Error(`navigation to ${url} failed: ${nav.errorText}`);
+    }
+    const navLoaderId = nav?.loaderId || null;
+    if (navLoaderId && previousLoaderId != null && navLoaderId === previousLoaderId) {
+      // Page.navigate handed back the CURRENT document's loaderId:
+      // no new main-frame document committed for this navigation, so
+      // a frameNavigated/load pair carrying that loaderId would be
+      // the stale document. Reject naming the URL instead of letting
+      // the predicate below match frame.loaderId === navLoaderId.
+      throw new Error(
+        `unchanged loaderId ${navLoaderId} for ${url}: Page.navigate returned the loaderId of the previous main-frame document; no new document committed`,
+      );
+    }
+    if (!navLoaderId) {
+      // No loaderId means Chrome treated this as a same-document
+      // navigation — the identical URL including its fragment (the
+      // second-viewport mock capture) or a hash-only change. No new
+      // document commits and no frameNavigated/load will ever
+      // arrive, so waiting would only time out (verified against
+      // real Chrome). Force a fresh commit via reload; the gate
+      // below then requires a loaderId other than the pre-navigation
+      // one, followed by load + route verification, so the stale
+      // document still cannot satisfy this capture.
+      try {
+        await boundedSession('Page.reload', { ignoreCache: true });
+      } catch (e) {
+        if (/timed out waiting for new main-frame document/.test(e?.message ?? '')) throw e;
+        throw new Error(`navigation to ${url} failed: same-document reload: ${e.message ?? e}`);
+      }
+    }
+    while (Date.now() < deadline) {
+      const committed = frames.find(({ frame }) => {
+        if (!frame.loaderId) return false;
+        // Never the previous document, even when Page.navigate
+        // returned a loaderId: an unchanged loaderId (== the
+        // pre-navigation one) is the stale document, not a commit.
+        if (previousLoaderId != null && frame.loaderId === previousLoaderId) return false;
+        if (navLoaderId) return frame.loaderId === navLoaderId;
+        return true;
+      });
+      if (committed) {
+        const committedUrl = frameDocumentUrl(committed.frame);
+        if (!urlsMatch(committedUrl, url)) {
+          throw new Error(
+            `route mismatch for ${url}: new main-frame document committed at ${committedUrl} (loaderId ${committed.frame.loaderId})`,
+          );
+        }
+        if (loadSeqs.some((s) => s > committed.seq)) {
+          const remaining = Math.max(0, deadline - Date.now());
+          const href = await verifyRoute({
+            session, targetUrl: url, selector,
+            timeoutMs: remaining, pollMs: Math.min(250, Math.max(pollMs, 5)), evalInPage,
+          });
+          return { loaderId: committed.frame.loaderId, frameId: nav?.frameId ?? committed.frame.id, url: committedUrl, href };
+        }
+      }
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+    throw new Error(
+      `timed out waiting for new main-frame document for ${url} (loaderId=${navLoaderId ?? 'unknown'}, previousLoaderId=${previousLoaderId ?? 'unknown'})`,
+    );
+  } finally {
+    off?.();
+  }
+}
+
+// Navigate (gated on the new document, see above), verify the route,
+// settle fonts, capture. On any failure this throws BEFORE writing
+// a PNG, so a failed capture never leaves a misleading file behind.
+async function capture({ session, cdp, sessionId, url, vp, fileName, selector, outDir }) {
+  const bounded = (promise, label) => withTimeout(promise, 30000, () => new Error(
+    `timed out waiting for ${label} for ${url}`,
+  ));
+  await bounded(session('Emulation.setDeviceMetricsOverride', {
     width: vp.width, height: vp.height, deviceScaleFactor: 1,
     mobile: vp.width < 500,
-  });
-  await evalJs(session, `try { window.__shotsNonce = undefined; } catch {}`).catch(() => {});
-  const nav = await session('Page.navigate', { url });
-  if (nav?.errorText) throw new Error(`navigation to ${url} failed: ${nav.errorText}`);
-  const deadline = Date.now() + 30000;
-  let populated = false;
-  while (Date.now() < deadline && !populated) {
-    try {
-      populated = await evalJs(session,
-        `document.readyState === 'complete' && window.__shotsNonce === undefined && (${populatedExpr})`);
-    } catch { populated = false; }
-    if (!populated) await new Promise((r) => setTimeout(r, 250));
-  }
-  if (!populated) throw new Error(`page never populated at ${vp.width}x${vp.height}: ${url}`);
-  await evalJs(session, `document.fonts.ready.then(() => true)`).catch(() => {});
+  }), 'Emulation.setDeviceMetricsOverride');
+  await navigateAndWaitForDocument({ session, cdp, sessionId, url, selector });
+  await bounded(evalJs(session, `document.fonts.ready.then(() => true)`), 'document.fonts.ready').catch(() => {});
   await new Promise((r) => setTimeout(r, 350));
-  const shot = await session('Page.captureScreenshot', { format: 'png' });
+  const shot = await bounded(session('Page.captureScreenshot', { format: 'png' }), 'Page.captureScreenshot');
   const path = join(outDir, fileName);
   writeFileSync(path, Buffer.from(shot.data, 'base64'));
   console.log(`screenshot ${vp.width}x${vp.height}: ${path}`);
@@ -287,6 +544,16 @@ async function capture(session, url, vp, fileName, populatedExpr) {
 }
 
 async function main() {
+  const outDir = resolve(opt('--out-dir', 'board-screenshots'));
+  const chromeOpt = opt('--chrome', process.env.CHROME_BIN ?? null);
+  const realPath = opt('--path', DEFAULT_PATH);
+  const mockRoute = opt('--mock-route', DEFAULT_MOCK_ROUTE);
+  const realSelector = opt('--selector', '.tack-goal-card');
+  const mockSelector = opt('--mock-selector', '.boardgrid');
+  const MOCK_URL = buildMockUrl(
+    opt('--mock-url', process.env.TACK_MOCK_URL ?? `${DEFAULT_MOCK_URL}#/board`),
+    mockRoute,
+  );
   mkdirSync(outDir, { recursive: true });
   const scratch = mkdtempSync(join(tmpdir(), 'quest-board-shots-svc-'));
   const servicePort = await freePort();
@@ -356,7 +623,7 @@ async function main() {
       host: '127.0.0.1', port: boardPort,
     });
     await new Promise((resolvePromise) => board.listen(boardPort, '127.0.0.1', resolvePromise));
-    const pageUrl = `http://127.0.0.1:${boardPort}/tack?leader=all`;
+    const pageUrl = buildTargetUrl(`http://127.0.0.1:${boardPort}`, realPath);
     await waitFor(pageUrl);
 
     const chrome = findChrome(chromeOpt);
@@ -364,23 +631,30 @@ async function main() {
     chromeChild = launched.child;
     ws = launched.ws;
     cleanup = launched.cleanup;
-    const { session } = launched;
+    const { session, cdp, sessionId } = launched;
     await session('Page.enable');
     await session('Runtime.enable');
     const written = [];
     for (const vp of VIEWPORTS) {
-      written.push(await capture(session, pageUrl, vp, vp.name,
-        `!!document.querySelector('.tack-goal-card')`));
+      written.push(await capture({
+        session, cdp, sessionId, url: pageUrl, vp,
+        fileName: screenshotNames(mockRoute, vp).realName,
+        selector: realSelector, outDir,
+      }));
     }
     // Paired mock captures, fetched live (never vendored): the
     // public tack-mock app at the same two viewports.
     for (const vp of VIEWPORTS) {
-      written.push(await capture(session, MOCK_URL, vp, vp.mockName,
-        `(document.body?.innerText ?? '').trim().length > 200`));
+      written.push(await capture({
+        session, cdp, sessionId, url: MOCK_URL, vp,
+        fileName: screenshotNames(mockRoute, vp).mockName,
+        selector: mockSelector, outDir,
+      }));
     }
     console.log(JSON.stringify({
       pass: true, service: 'quest-service serve (real counterpart)',
-      url: pageUrl, mockUrl: MOCK_URL, screenshots: written,
+      url: pageUrl, mockUrl: MOCK_URL, path: realPath, mockRoute,
+      screenshots: written,
     }, null, 2));
   } finally {
     try { ws?.close(); } catch { /* gone */ }
@@ -392,4 +666,6 @@ async function main() {
   }
 }
 
-await main();
+const invokedDirectly = process.argv[1] != null
+  && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (invokedDirectly) await main();
