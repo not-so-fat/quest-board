@@ -2461,6 +2461,10 @@ export function createBoardServer({
       grants, error, retryHref,
       backHref: boardHrefFor(scopeVal || scopeParam2 || leaderName, ''),
     });
+    const explicitLeader = scopeParam2 && scopeParam2 !== 'all' ? scopeParam2 : '';
+    if (explicitLeader && [goalSel, questSel].some(sel => sel.leader && sel.leader !== explicitLeader)) {
+      return renderUnavailable(explicitLeader, 'selection is outside the requested leader scope', explicitLeader);
+    }
     if (!questUrl) {
       // Snapshot-command mode: one board document, one leader.
       let snapshot;
@@ -2478,8 +2482,7 @@ export function createBoardServer({
         retryHref,
       });
     }
-    const targetLeader = goalSel.leader || questSel.leader
-      || (scopeParam2 && scopeParam2 !== 'all' ? scopeParam2 : '')
+    const targetLeader = explicitLeader || goalSel.leader || questSel.leader
       || (grants.length === 1 ? grants[0].leader : '');
     if (!targetLeader) {
       // Chooser across every configured grant.

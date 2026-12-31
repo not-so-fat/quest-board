@@ -2688,6 +2688,18 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     assert.ok(q2After.includes("2026-02-11"), "check-by still renders after reload");
     console.log("goal-first reload observed: new Q2 objective present after refresh, check-by intact");
 
+    // Both grants exist, but a deep link cannot override a single-leader filter.
+    for (const query of [
+      "leader=jin&goal=mara::mara/G1",
+      "scope=jin&quest=mara::mara/G1/Q2",
+      "leader=jin&goal=jin::jin/G1&quest=mara::mara/G1/Q2",
+    ]) {
+      const conflict = await getPage(`${base}/goal?${query}`);
+      assert.equal(conflict.status, 200);
+      assert.ok(conflict.text.includes("Unavailable"), query);
+      assert.doesNotMatch(conflict.text, /Mara board goal|Mara stuck quest|Second quest new objective|tack-new-objective-form/);
+    }
+
     // --- Refusal without write scope: an unconfigured leader has no
     // grant here — its goal page is an explicit unavailable page with
     // no form and no other scope's data, and creates are refused
