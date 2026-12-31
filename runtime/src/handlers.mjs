@@ -77,6 +77,7 @@ function wirePayload(ctx, body) {
 }
 import {
   cleanRecord, costOfAttempts, serveGetAsks, serveGetBoard, serveGetObjectiveContext, serveGetWork, serveListClaims,
+  sumObjectiveCosts,
 } from './work.mjs';
 
 export { insertRoutineObjective, baseObjective } from './lifecycle.mjs';
@@ -349,8 +350,9 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       const diagnostics = [...objParts.diagnostics];
       // NOT-1887: fake mode shares the settle runEnd handler, so it
       // stores cost on attempts too; project the same per-objective
-      // and per-quest cost aggregates serve mode computes, counting
-      // each run once however many attempts name it.
+      // and per-quest cost aggregates serve mode computes: within an
+      // objective a run counts once, and the quest total sums its
+      // objectives' aggregates (one rule, as journalModel renders).
       const attemptsByObjective = new Map();
       for (const att of repo.listAttempts()) {
         if (!att?.objective_id) continue;
@@ -361,9 +363,8 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       const costByObjective = new Map(
         objParts.valid.map((o) => [o.id, costOfAttempts(attemptsByObjective.get(o.id) ?? [])]),
       );
-      const questCostOf = (questId) => costOfAttempts(
-        objParts.valid.filter((o) => o.quest === questId)
-          .flatMap((o) => attemptsByObjective.get(o.id) ?? []),
+      const questCostOf = (questId) => sumObjectiveCosts(
+        objParts.valid.filter((o) => o.quest === questId).map((o) => costByObjective.get(o.id)),
       );
       const goals = [];
       for (const g of repo.listGoals(leader)) {

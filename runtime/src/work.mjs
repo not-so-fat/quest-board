@@ -1253,7 +1253,8 @@ function finiteCost(value) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : NaN;
 }
 
-// Each run counts once, however many attempts name it: run-end
+// Within one objective, each run counts once, however many of its
+// attempts name it: run-end
 // stores the run's cost on every attempt linked to that run, and
 // nothing enforces a unique run id across resolved attempts, so
 // summing per attempt would show one run's dollars (and run
@@ -1336,13 +1337,14 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   const costByObjective = new Map(
     objectives.map((o) => [o.id, costOfAttempts(attemptsByObjective.get(o.id) ?? [])]),
   );
-  // A quest total aggregates the attempts of its objectives
-  // directly (not the per-objective aggregates), so a run named by
-  // attempts on more than one of the quest's objectives still
-  // counts once in the quest total.
-  const questCost = (questId) => costOfAttempts(
-    objectives.filter((o) => o.quest === questId)
-      .flatMap((o) => attemptsByObjective.get(o.id) ?? []),
+  // One consistent sum rule (NOT-1887): within an objective a run
+  // counts once (costOfAttempts dedupes by run id), and the quest
+  // total is the sum over its objectives' aggregates — exactly what
+  // journalModel renders from those same per-objective costs, so
+  // the snapshot quest cost and the page quest total always agree,
+  // even when one run is named by attempts on two objectives.
+  const questCost = (questId) => sumObjectiveCosts(
+    objectives.filter((o) => o.quest === questId).map((o) => costByObjective.get(o.id)),
   );
   const diagnostics = [...objParts.diagnostics, ...eventErrorDiagnostics(snap.eventErrors)];
   // NOT-1768: each board objective entry carries its status review

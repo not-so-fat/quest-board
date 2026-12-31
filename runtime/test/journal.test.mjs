@@ -397,6 +397,62 @@ test('journal: two attempts for one run count its cost once per objective and qu
   assert.equal(quest.tasks.find((t) => t.id === 'mara/O1').cost, 'Cost $0.42 (1 run) + 1 unknown');
 });
 
+test('journal: same run named on two objectives sums per-objective costs into the quest total (NOT-1887)', () => {
+  const repo = new MemoryRepository();
+  const NOW = '2026-01-20T12:00:00-08:00';
+  repo.upsertGoal({
+    id: 'mara/G1', leader: 'mara', title: 'Ship the fixture robot', why: null,
+    priority: 1, review_date: null, state: 'active', banner: null,
+    color: null, version: 1, extra: {},
+  });
+  repo.upsertQuest({
+    id: 'mara/G1/Q1', leader: 'mara', goal_id: 'mara/G1', title: 'Costed quest work',
+    summary: null, state: 'active', done_when: null, by: null, done: null,
+    version: 1, extra: {},
+  });
+  const objective = (id) => ({
+    id, leader: 'mara', title: id, label: null, owner: 'leader:mara',
+    session: 'claude:s1', raised_in: 'claude:s1', status: 'active',
+    waiting_on: 'none', check_by: null, goal_id: 'mara/G1', quest: 'mara/G1/Q1',
+    no_goal_reason: null, parent: null, depends_on: [], keys: [], skip: false,
+    action_class: 'internal', done_tier: null, done_check: null, client: null,
+    wake: false, handed_over: false, reported: false, ask: null, asked_at: null,
+    proposal_ids: [], recommendations: null, dealer_issue: null,
+    routine_id: null, routine_firing_id: null, form: 'new', version: 1,
+    extra: {},
+  });
+  const attempt = (id, run, over = {}) => ({
+    id, objective_id: id.slice(0, id.lastIndexOf('/')), leader: 'mara', kind: 'automatic',
+    state: 'complete', run, version: 1, created_at: NOW, updated_at: NOW,
+    extra: {}, ...over,
+  });
+  repo.upsertObjective(objective('mara/O1'));
+  repo.upsertObjective(objective('mara/O2'));
+  // One known run (run-1, $0.42) and one unknown run (run-2) are each
+  // named by an attempt on both objectives. The frozen rule is one
+  // consistent sum: within an objective a run counts once, and the
+  // quest total is the sum over its objectives — in the snapshot API
+  // and in the rendered page alike. Deduping the run again across
+  // objectives would make the API quest total ($0.42) disagree with
+  // the page, which sums the objective lines ($0.84).
+  repo.upsertAttempt(attempt('mara/O1/A1', 'run-1', { cost_usd: 0.42 }));
+  repo.upsertAttempt(attempt('mara/O1/A2', 'run-2'));
+  repo.upsertAttempt(attempt('mara/O2/A1', 'run-1', { cost_usd: 0.42 }));
+  repo.upsertAttempt(attempt('mara/O2/A2', 'run-2'));
+
+  const [, board] = serveGetBoard(repo, new FixedClock(NOW), 'mara', undefined);
+  const goal = board.goals.find((g) => g.id === 'mara/G1');
+  const costs = Object.fromEntries(goal.objectives.map((o) => [o.id, o.cost]));
+  assert.deepEqual(costs['mara/O1'], { usd: 0.42, known_runs: 1, unknown_runs: 1 });
+  assert.deepEqual(costs['mara/O2'], { usd: 0.42, known_runs: 1, unknown_runs: 1 });
+  assert.deepEqual(goal.quests[0].cost, { usd: 0.84, known_runs: 2, unknown_runs: 2 });
+  const data = JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(renderPage(board))[1]);
+  const quest = data.quests.find((q) => q.title === 'Costed quest work');
+  assert.equal(quest.cost, 'Cost $0.84 (2 runs) + 2 unknown');
+  assert.equal(quest.tasks.find((t) => t.id === 'mara/O1').cost, 'Cost $0.42 (1 run) + 1 unknown');
+  assert.equal(quest.tasks.find((t) => t.id === 'mara/O2').cost, 'Cost $0.42 (1 run) + 1 unknown');
+});
+
 test('journal server: answer envelope intact, write on next load, If-None-Match reuse', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'quest-journal-'));
   const boardFile = path.join(dir, 'board.json');
