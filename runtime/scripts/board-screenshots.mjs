@@ -459,6 +459,16 @@ export async function navigateAndWaitForDocument({
       throw new Error(`navigation to ${url} failed: ${nav.errorText}`);
     }
     const navLoaderId = nav?.loaderId || null;
+    if (navLoaderId && previousLoaderId != null && navLoaderId === previousLoaderId) {
+      // Page.navigate handed back the CURRENT document's loaderId:
+      // no new main-frame document committed for this navigation, so
+      // a frameNavigated/load pair carrying that loaderId would be
+      // the stale document. Reject naming the URL instead of letting
+      // the predicate below match frame.loaderId === navLoaderId.
+      throw new Error(
+        `unchanged loaderId ${navLoaderId} for ${url}: Page.navigate returned the loaderId of the previous main-frame document; no new document committed`,
+      );
+    }
     if (!navLoaderId) {
       // No loaderId means Chrome treated this as a same-document
       // navigation — the identical URL including its fragment (the
@@ -479,8 +489,12 @@ export async function navigateAndWaitForDocument({
     while (Date.now() < deadline) {
       const committed = frames.find(({ frame }) => {
         if (!frame.loaderId) return false;
+        // Never the previous document, even when Page.navigate
+        // returned a loaderId: an unchanged loaderId (== the
+        // pre-navigation one) is the stale document, not a commit.
+        if (previousLoaderId != null && frame.loaderId === previousLoaderId) return false;
         if (navLoaderId) return frame.loaderId === navLoaderId;
-        return previousLoaderId == null || frame.loaderId !== previousLoaderId;
+        return true;
       });
       if (committed) {
         const committedUrl = frameDocumentUrl(committed.frame);

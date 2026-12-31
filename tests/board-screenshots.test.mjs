@@ -186,6 +186,29 @@ test('stale document with an unchanged loaderId rejects naming the target URL', 
   await assertion;
 });
 
+test('Page.navigate returning the previous loaderId rejects as unchanged naming the target URL', async () => {
+  // Page.getFrameTree reports OLD_LOADER for the current document
+  // and Page.navigate returns that SAME loaderId: no new document
+  // committed for this navigation. A frameNavigated + load carrying
+  // the unchanged loaderId at the target URL must not satisfy the
+  // wait (the earlier predicate accepted frame.loaderId ===
+  // navLoaderId even when navLoaderId equalled the previous
+  // loaderId, so the stale document could settle the capture).
+  const browser = fakeBrowser({ navLoaderId: OLD_LOADER });
+  const waiting = waitFor(browser, { timeoutMs: 2000 });
+  const assertion = assert.rejects(waiting, (err) => {
+    assert.match(err.message, /unchanged loaderId/);
+    assert.ok(err.message.includes(MOCK_URL), `error must name the target URL: ${err.message}`);
+    assert.ok(err.message.includes(OLD_LOADER), `error should name the unchanged loaderId: ${err.message}`);
+    return true;
+  });
+  await tick();
+  browser.state.href = MOCK_URL;
+  browser.frameNavigated({ loaderId: OLD_LOADER, url: MOCK_URL });
+  browser.loadFired();
+  await assertion;
+});
+
 test('new document for a different page rejects as a route mismatch naming the target URL', async () => {
   const browser = fakeBrowser();
   const waiting = waitFor(browser, { timeoutMs: 5000 });
