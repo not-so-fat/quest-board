@@ -1578,7 +1578,7 @@ function goalObjectiveRowsHtml(tasks, rawById) {
 }
 
 function goalObjectiveTableHtml(caption, leader, tasks, rawById) {
-  return `<table class="tack-table tack-obj-table" data-leader="${esc(leader)}"><caption>${esc(caption)}</caption><thead><tr>`
+  return `<table class="tack-table tack-obj-table" data-leader="${esc(leader)}" aria-label="${esc(caption)}"><thead><tr>`
     + '<th scope="col">Objective</th><th scope="col">Check</th><th scope="col">State</th><th scope="col">Runs</th>'
     + `</tr></thead><tbody>${goalObjectiveRowsHtml(tasks, rawById)}</tbody></table>`;
 }
