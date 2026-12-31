@@ -19,6 +19,11 @@
 // proves the goal slice on this counterpart: direct focused-quest
 // open, a scoped objective create + goal-page readback, a
 // no-write-scope refusal, and recovery (proveGoalCounterpart).
+// On an /objective capture path (NOT-1785) it proves the run
+// slice instead: the seeded passed run opens with its decision,
+// account and evidence, an unknown run is explicit, a foreign
+// selection is refused, and the passed run recovers
+// (proveObjectiveCounterpart).
 //
 // Capture is gated on the NEW document committing for the target
 // URL (new main-frame loaderId, then load, then a location.href +
@@ -250,6 +255,46 @@ async function seedViaOwnerApi(serviceUrl) {
         title: 'Running fixture objective', goal_id: goal.id, quest: quest1.id,
         waiting_on: 'run', run: 'run-fixture-running',
       });
+      // NOT-1785 (tack.run.v1): a checked objective with a real
+      // attempt + stored result, seeded through the owner API only
+      // (manual claim -> accept -> complete, one evidence line, and
+      // the run result submitted with the admin grant), so the
+      // /objective capture reads back a genuine passed run.
+      const checked = await objective({
+        title: 'Checked fixture objective', goal_id: goal.id, quest: quest1.id,
+        waiting_on: 'run', done_check: 'fixture jig record passes', check_by: '2999-01-20',
+      });
+      created[leader].checked = { objectiveId: checked.id, run: 'run-check-passed' };
+      const claim = await api(serviceUrl, 'POST',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}/claim`, secret, {
+          run: 'run-check-passed', session: 'claude:screenshot-session-1',
+          session_override: 'claude:screenshot-session-1',
+        }, { ifMatch: checked.version ?? 1 });
+      const attempt = claim.attempt;
+      await api(serviceUrl, 'POST',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}/attempts/${encodeURIComponent(attempt.id)}/accept`,
+        secret, { run: 'run-check-passed' }, { ifMatch: attempt.version ?? 1 });
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 1100));
+      await api(serviceUrl, 'POST',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}/attempts/${encodeURIComponent(attempt.id)}/complete`,
+        secret, { run: 'run-check-passed' }, { ifMatch: 2 });
+      await api(serviceUrl, 'POST',
+        `/v1/leaders/${leader}/objectives/${encodeURIComponent(checked.id)}/evidence`, secret, {
+          body: 'Fixture check evidence from the screenshot run',
+        }, { ifMatch: checked.version ?? 1 });
+      await api(serviceUrl, 'POST', '/v1/runs/run-check-passed/result', ADMIN_SECRET, {
+        schema: 'agent-result/1', run: 'run-check-passed', status: 'complete',
+        summary: 'Fixture run reached the mark',
+        detail: 'The fixture arm reached the jig mark.',
+        evidence: ['Fixture jig record from the screenshot run'],
+        ledger: checked.id,
+        verified: [{
+          claim: 'the fixture arm reaches the mark',
+          failed_first: 'fixture reading stayed red',
+          passes_now: 'fixture reading turned green',
+        }],
+        unverified: [],
+      });
       const askObj = await objective({
         title: 'Ask fixture objective', goal_id: goal.id, quest: quest1.id,
       });
@@ -384,6 +429,132 @@ export async function proveGoalCounterpart({ base, goalPath, fetchFn = fetch }) 
   };
 }
 
+// Slice out the <section> element whose opening tag carries the
+// marker attribute, honouring nested sections. Returns null when
+// no such section (or no matching close) exists — callers must
+// treat null as absent, never fall back to whole-page substrings.
+// Exported for tests/board-screenshots.test.mjs.
+export function sectionContainingMarker(text, marker) {
+  const idx = String(text).indexOf(marker);
+  if (idx < 0) return null;
+  const start = text.lastIndexOf('<section', idx);
+  if (start < 0) return null;
+  const tagEnd = text.indexOf('>', start);
+  if (tagEnd < 0 || tagEnd < idx) return null;
+  let depth = 0;
+  const re = /<section\b[^>]*>|<\/section\s*>/g;
+  re.lastIndex = start;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m[0].startsWith('</')) {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, re.lastIndex);
+    } else if (!m[0].endsWith('/>')) {
+      depth += 1;
+    }
+  }
+  return null;
+}
+
+export function selectedRunSection(text, run) {
+  return sectionContainingMarker(text, `data-run="${run}"`);
+}
+
+export function objectiveEvidenceSection(text) {
+  return sectionContainingMarker(text, 'data-route-slot="objective-evidence"');
+}
+
+// tack.run.v1 real-counterpart proof (NOT-1785): when the capture
+// path is an objective page, exercise THAT path against the real
+// serve counterpart seeded above — the passed run opens with its
+// Passed decision, account/session and evidence on the deep link,
+// an unknown run is an explicit notice, a selection for a leader
+// with no grant is an explicit unavailable page leaking no data,
+// and the passed run recovers on reload. Any mismatch throws, so
+// CI can never pass on a fabricated run success. Runs after the
+// captures. Exported for tests/board-screenshots.test.mjs.
+export async function proveObjectiveCounterpart({ base, objectivePath, fetchFn = fetch }) {
+  const root = String(base).replace(/\/+$/, '');
+  const parsed = new URL(objectivePath, `${root}/`);
+  const objectiveSel = parseGoalSelection(parsed.searchParams.get('objective') ?? '');
+  const leader = objectiveSel.leader || '';
+  const objectiveId = objectiveSel.id || '';
+  const run = parsed.searchParams.get('run') || '';
+  if (!leader || !objectiveId || !run) {
+    throw new Error(`objective counterpart proof needs leader/objective/run selections in ${objectivePath}`);
+  }
+  const getObjective = async (path) => {
+    const res = await fetchFn(`${root}${path.startsWith('/') ? path : `/${path}`}`);
+    return { status: res.status, headers: res.headers, text: await res.text() };
+  };
+
+  // Direct open of the seeded passed run on the deep link. The
+  // readback is parsed, not substring-scanned as a whole page: the
+  // selected-run section (the <section> carrying
+  // data-run="<run>", which also carries its data-decision) must
+  // itself contain the Passed decision, the seeded summary, the
+  // account/session and the run's result evidence — those values
+  // appearing in another run's section or in the objective history
+  // must never pass this proof. The seeded objective evidence is
+  // unlinked to a run, so it is asserted in the separate
+  // objective-evidence history section where it is recorded.
+  const seededAccount = 'claude:screenshot-session-1';
+  const seededSummary = 'Fixture run reached the mark';
+  const seededResultEvidence = 'Fixture jig record from the screenshot run';
+  const seededEvidence = 'Fixture check evidence from the screenshot run';
+  const runMarker = `data-run="${run}"`;
+  const passedRunPresent = (text) => {
+    const runSection = selectedRunSection(text, run);
+    const historySection = objectiveEvidenceSection(text);
+    return runSection != null
+      && historySection != null
+      && runSection.includes('data-decision="passed"')
+      && runSection.includes(seededSummary)
+      && runSection.includes(seededAccount)
+      && runSection.includes(seededResultEvidence)
+      && historySection.includes(seededEvidence);
+  };
+  const opened = await getObjective(parsed.pathname + parsed.search);
+  console.log(`real-counterpart objective open: GET ${objectivePath} status=${opened.status} x-tack-run=${opened.headers.get('x-tack-run')} selectedRun=${opened.text.includes(runMarker)} evidence=${opened.text.includes(seededResultEvidence)}`);
+  if (opened.status !== 200 || opened.headers.get('x-tack-run') !== 'tack.run.v1'
+    || !passedRunPresent(opened.text)) {
+    throw new Error(`objective counterpart passed-run open failed: status=${opened.status} passed=${opened.text.includes('data-decision="passed"')} selectedRun=${opened.text.includes(runMarker)} evidence=${opened.text.includes(seededResultEvidence)}`);
+  }
+
+  // Unknown run: explicit notice, never a fabricated selection.
+  const unknown = new URLSearchParams(parsed.search);
+  unknown.set('run', 'run-counterpart-unknown');
+  const unknownPage = await getObjective(`${parsed.pathname}?${unknown.toString()}`);
+  console.log(`real-counterpart objective unknown-run: GET run=run-counterpart-unknown status=${unknownPage.status} notice=${unknownPage.text.includes('not found for this objective')}`);
+  if (unknownPage.status !== 200 || !unknownPage.text.includes('not found for this objective')) {
+    throw new Error('objective counterpart unknown-run case failed: no explicit notice');
+  }
+
+  // Refusal without scope: an unconfigured leader's objective is an
+  // explicit unavailable page and leaks no other scope's result —
+  // neither its summary, its account/session, its seeded evidence,
+  // nor the selected-run marker may appear there.
+  const unavailable = await getObjective(`/objective?objective=${encodeURIComponent('nobody::nobody/O1')}`);
+  const leaked = unavailable.text.includes(seededSummary)
+    || unavailable.text.includes(seededAccount)
+    || unavailable.text.includes(seededResultEvidence)
+    || unavailable.text.includes(seededEvidence)
+    || unavailable.text.includes(runMarker);
+  console.log(`real-counterpart objective refused: unavailable page=${unavailable.text.includes('Unavailable')} leaked=${leaked}`);
+  if (!unavailable.text.includes('Unavailable') || leaked) {
+    throw new Error('objective counterpart refusal case failed: foreign selection not explicitly unavailable');
+  }
+
+  // Recovery: the deep link still shows the passed run — selected
+  // marker, decision, account and seeded evidence — after that.
+  const recovered = await getObjective(parsed.pathname + parsed.search);
+  console.log(`real-counterpart objective recovery: GET ${objectivePath} status=${recovered.status}`);
+  if (recovered.status !== 200 || !passedRunPresent(recovered.text)) {
+    throw new Error(`objective counterpart passed-run readback did not recover: status=${recovered.status}`);
+  }
+  return { leader, objectiveId, run };
+}
+
 // Minimal CDP client over the Node 22 global WebSocket (flatten
 // sessions), mirroring browser-perf.mjs.
 class Cdp {
@@ -424,11 +595,21 @@ class Cdp {
 async function launchChrome(chrome) {
   const port = await freePort();
   const userDataDir = mkdtempSync(join(tmpdir(), 'quest-board-shots-'));
+  // A headless launch must never inherit a (possibly malformed) dbus
+  // or display address from the environment: on CI that made Chrome
+  // loop "Could not parse server address" and never expose DevTools.
+  const env = { ...process.env };
+  delete env.DBUS_SESSION_BUS_ADDRESS;
+  delete env.DISPLAY;
+  delete env.WAYLAND_DISPLAY;
   const child = spawn(chrome, [
     '--headless=new', '--disable-gpu', '--no-sandbox',
+    '--no-first-run', '--no-default-browser-check',
+    '--disable-dev-shm-usage', '--disable-extensions',
+    '--disable-sync', '--disable-background-networking', '--mute-audio',
     '--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`,
     `--user-data-dir=${userDataDir}`, '--window-size=1440,900', 'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { stdio: ['ignore', 'pipe', 'pipe'], env });
   child.stderr.on('data', () => {});
   const deadline = Date.now() + 30000;
   let version = null;
@@ -765,11 +946,23 @@ async function main() {
         goalPath: realPath,
       });
     }
+    // tack.run.v1 counterpart proof, only on an objective capture
+    // path: passed-run deep link, unknown-run notice, refusal
+    // without scope, and recovery — all on /objective against the
+    // real serve service (see proveObjectiveCounterpart).
+    let objectiveCounterpart = null;
+    if (new URL(pageUrl).pathname === '/objective') {
+      objectiveCounterpart = await proveObjectiveCounterpart({
+        base: `http://127.0.0.1:${boardPort}`,
+        objectivePath: realPath,
+      });
+    }
     console.log(JSON.stringify({
       pass: true, service: 'quest-service serve (real counterpart)',
       url: pageUrl, mockUrl: MOCK_URL, path: realPath, mockRoute,
       screenshots: written,
       goalCounterpart,
+      objectiveCounterpart,
     }, null, 2));
   } finally {
     try { ws?.close(); } catch { /* gone */ }
