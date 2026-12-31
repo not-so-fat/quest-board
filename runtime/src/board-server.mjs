@@ -3028,7 +3028,7 @@ ${sections}
 // naming another leader; rendering only ever shows what those
 // scoped reads recorded. Uploaded local sources are the
 // name/size registrations an objective's extra carries
-// (knowledge_uploads) — deduplicated by name per leader, so a
+// (knowledge_uploads) — deduplicated by name per objective, so a
 // replayed ingest cannot list (or count) a source twice.
 export function sanitizeKnowledgeUploads(extra) {
   const list = extra && typeof extra === 'object' ? extra.knowledge_uploads : null;
@@ -4561,16 +4561,10 @@ export function createBoardServer({
         });
       }
     }
-    const seenUploads = new Set();
-    const dedupedUploads = uploads.filter((u) => {
-      if (seenUploads.has(u.name)) return false;
-      seenUploads.add(u.name);
-      return true;
-    });
     return {
       leader: grant.leader, available: true, error: null,
       objectives: objectives.map((o) => ({ id: o.id, title: o.title })),
-      uploads: dedupedUploads, runs, partial,
+      uploads, runs, partial,
     };
   }
 
@@ -4655,15 +4649,10 @@ export function createBoardServer({
         });
       }
     }
-    const seenUploads = new Set();
     return renderKnowledgePage([{
       leader: snapLeader, available: true, error: null,
       objectives: objectives.map((o) => ({ id: o.id, title: o.title })),
-      uploads: uploads.filter((u) => {
-        if (seenUploads.has(u.name)) return false;
-        seenUploads.add(u.name);
-        return true;
-      }),
+      uploads,
       runs, partial: [],
     }], {
       grants, scope: scopeParam4 || snapLeader, params: searchParams,

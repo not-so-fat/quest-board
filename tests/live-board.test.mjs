@@ -4468,6 +4468,21 @@ test("live board: tack.knowledge.v1 upload a file, switch runs with per-run cita
     assert.ok(!r.text.includes("size unknown"), "no uploaded source on the page has unknown size");
     console.log("knowledge zero-byte observed: 0-byte upload renders 0 bytes, not size unknown");
 
+    // Filename uniqueness is local to the selected objective.
+    const second = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O5`, filename: "fixture-upload.csv", size: 5678 },
+      { "Idempotency-Key": "knowledge-fixture-upload-o5" },
+    );
+    assert.equal(second.status, 200, second.text);
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.equal(r.status, 200);
+    const cards = r.text.match(/<article [^>]*data-source-name="fixture-upload\.csv"[^>]*>.*?<\/article>/gs) || [];
+    assert.equal(cards.length, 2, "one registration per objective for the same filename");
+    assert.ok(cards.some((card) => card.includes("Checked fixture objective") && card.includes("1234 bytes")));
+    assert.ok(cards.some((card) => card.includes("No-runs fixture objective") && card.includes("5678 bytes")));
+    assert.ok(!packSection(r.text).includes("fixture-upload.csv"));
+    console.log("knowledge observed: same filename listed once each under O1 and O5");
+
     // --- Scope: another leader's knowledge never leaks into this
     // scope, and an unconfigured leader is explicit unavailable.
     r = await getPage(knowledgeUrl(`leader=${JIN}&run=run-check-failed`));
