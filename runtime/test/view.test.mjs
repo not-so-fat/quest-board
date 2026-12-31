@@ -157,6 +157,86 @@ test('1 snapshot validation: fixture, schema file, and Python refusals', () => {
 });
 
 // ----------------------------------------------------------------
+// 1b. Snapshot cost shape (NOT-1887): objective and quest entries
+// carry `cost: {usd, known_runs, unknown_runs}`; usd is a number
+// >= 0 or null (null = no known-cost run, never a fabricated 0).
+// ----------------------------------------------------------------
+test('1b snapshot schema: cost on objectives and quests, validated when present', () => {
+  const schema = JSON.parse(readFileSync(
+    path.join(REPO_ROOT, 'schema', 'quest-board-snapshot-1.schema.json'), 'utf8'));
+  const goalProps = schema.properties.goals.items.properties;
+  for (const section of ['objectives', 'quests']) {
+    const cost = goalProps[section].items.properties.cost;
+    assert.ok(cost, `schema types ${section}[].cost`);
+    assert.deepEqual([...cost.required].sort(), ['known_runs', 'unknown_runs', 'usd']);
+    assert.deepEqual([...cost.properties.usd.type].sort(), ['null', 'number']);
+    assert.equal(cost.properties.usd.minimum, 0);
+    assert.equal(cost.properties.known_runs.type, 'integer');
+    assert.equal(cost.properties.unknown_runs.type, 'integer');
+  }
+
+  const data = loadFixture();
+  const known = structuredClone(data);
+  known.goals[0].objectives[0].cost = { usd: 0.42, known_runs: 1, unknown_runs: 0 };
+  known.goals[0].quests[0].cost = { usd: null, known_runs: 0, unknown_runs: 2 };
+  validateSnapshot(known);
+
+  for (const bad of [
+    { usd: '0.42', known_runs: 1, unknown_runs: 0 },
+    { usd: -1, known_runs: 1, unknown_runs: 0 },
+    { usd: 0.42, known_runs: 1.5, unknown_runs: 0 },
+    '0.42',
+  ]) {
+    const wrong = structuredClone(known);
+    wrong.goals[0].objectives[0].cost = bad;
+    assert.throws(() => validateSnapshot(wrong), /cost/,
+      `cost ${JSON.stringify(bad)} must be refused`);
+  }
+});
+
+// ----------------------------------------------------------------
+// 1c. OpenAPI board cost (NOT-1887 repair): the board response
+// contract defines the cost aggregate on BoardObjective and on
+// board quests (BoardQuest, mirroring BoardObjective vs the
+// stored-row Objective/Quest schemas), in all three copies.
+// ----------------------------------------------------------------
+test('1c openapi: board cost aggregate defined on objectives and quests in all copies', () => {
+  const copies = [
+    'openapi/quest-service.openapi.json',
+    'runtime/openapi/quest-service.openapi.json',
+    'src/quest_service/data/quest-service.openapi.json',
+  ];
+  const bytes = copies.map((p) => readFileSync(path.join(REPO_ROOT, p)));
+  assert.ok(bytes[1].equals(bytes[0]) && bytes[2].equals(bytes[0]),
+    'all three OpenAPI copies are byte-identical');
+  const doc = JSON.parse(bytes[0].toString('utf8'));
+  const schemas = doc.components.schemas;
+  const cost = schemas.CostAggregate;
+  assert.ok(cost, 'OpenAPI defines a CostAggregate component');
+  assert.deepEqual([...cost.required].sort(), ['known_runs', 'unknown_runs', 'usd']);
+  assert.deepEqual([...cost.properties.usd.type].sort(), ['null', 'number']);
+  assert.equal(cost.properties.usd.minimum, 0);
+  assert.equal(cost.properties.known_runs.type, 'integer');
+  assert.equal(cost.properties.unknown_runs.type, 'integer');
+  assert.equal(cost.additionalProperties, false);
+
+  const boardProps = (name) => schemas[name].allOf
+    .find((s) => s.properties)?.properties ?? {};
+  assert.equal(boardProps('BoardObjective').cost?.$ref,
+    '#/components/schemas/CostAggregate',
+    'BoardObjective.cost references CostAggregate');
+
+  const questRef = schemas.BoardGoal.properties.quests.items.$ref;
+  assert.equal(questRef, '#/components/schemas/BoardQuest',
+    'BoardGoal.quests nests board quests under BoardQuest');
+  assert.ok(schemas.BoardQuest.allOf.some((s) => s.$ref === '#/components/schemas/Quest'),
+    'BoardQuest extends the stored Quest schema');
+  assert.equal(boardProps('BoardQuest').cost?.$ref,
+    '#/components/schemas/CostAggregate',
+    'BoardQuest.cost references CostAggregate');
+});
+
+// ----------------------------------------------------------------
 // 2. Rendering (ported RenderTest) + escaping and asset URLs
 // ----------------------------------------------------------------
 test('2 render: journal goals, quests, owner, escaping, asset URLs', () => {

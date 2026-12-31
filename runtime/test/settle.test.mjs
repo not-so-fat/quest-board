@@ -224,6 +224,126 @@ test('2 run-end refusals: wrong run scope is 404, non-terminal state is 422, not
   } finally { await h.svc.close(); }
 });
 
+test('2b run-end stores cost_usd and usage on the matching attempt (NOT-1887)', async () => {
+  const h = await setup();
+  try {
+    const usage = {
+      input_tokens: 1200, output_tokens: 300,
+      cache_read_input_tokens: 40, cache_creation_input_tokens: 5,
+    };
+    const st = await h.postObj('run-end', { run: 'run-1', state: 'complete', cost_usd: 0.42, usage });
+    assert.equal(st.status, 200, JSON.stringify(st.body));
+    const att = h.repo.getAttempt('mara/O1/A1');
+    assert.equal(att.cost_usd, 0.42);
+    assert.deepEqual(att.usage, usage);
+    assert.equal(att.state, 'complete');
+    // A cost-only run-end (usage sent separately by some runtimes) and
+    // an explicit null cost both settle: null reads unknown, never 0.
+    h.repo.upsertAttempt(mkAttempt('mara/O1/A2', 'run-2'));
+    const st2 = await h.postObj('run-end', { run: 'run-2', state: 'complete', cost_usd: null });
+    assert.equal(st2.status, 200, JSON.stringify(st2.body));
+    const att2 = h.repo.getAttempt('mara/O1/A2');
+    assert.equal(att2.cost_usd, null);
+    assert.ok(!('usage' in att2), 'absent usage stays absent (unknown)');
+  } finally { await h.svc.close(); }
+});
+
+test('2c run-end replay and done objective: cost fields store once, nothing else changes (NOT-1887)', async () => {
+  const h = await setup();
+  try {
+    // First settle carries no cost (older consumer); the replay from a
+    // cost-aware consumer fills the attempt fields and nothing else.
+    const first = await h.postObj('run-end', { run: 'run-1', state: 'complete' });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    const beforeObj = structuredClone(h.repo.getObjective('mara/O1'));
+    const beforeAtt = structuredClone(h.repo.getAttempt('mara/O1/A1'));
+    const beforeEvents = h.repo.listEvents(0).length;
+    const replay = await h.postObj('run-end', {
+      run: 'run-1', state: 'complete', cost_usd: 0.42, usage: { input_tokens: 10, output_tokens: 2 },
+    });
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    const att = h.repo.getAttempt('mara/O1/A1');
+    assert.equal(att.cost_usd, 0.42);
+    assert.deepEqual(att.usage, { input_tokens: 10, output_tokens: 2 });
+    assert.equal(att.state, beforeAtt.state, 'replay does not re-settle the attempt');
+    assert.equal(att.updated_at, beforeAtt.updated_at, 'replay touches only cost fields');
+    assert.deepEqual(h.repo.getObjective('mara/O1'), beforeObj, 'replay changes no objective field');
+    assert.equal(h.evidence().filter((l) => l.includes('run-end run-1:')).length, 1);
+    assert.equal(h.repo.listEvents(0).length, beforeEvents, 'replay appends no event');
+    // Stored once: a later replay with a different cost overwrites nothing.
+    const again = await h.postObj('run-end', { run: 'run-1', state: 'complete', cost_usd: 9.99 });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.equal(h.repo.getAttempt('mara/O1/A1').cost_usd, 0.42);
+
+    // The same on an already-done objective: fields store, objective is
+    // untouched (no evidence, no version move, status stays done).
+    h.repo.upsertObjective(objective('mara/O1', { status: 'done', version: beforeObj.version + 1 }));
+    h.repo.upsertAttempt(mkAttempt('mara/O1/A2', 'run-2'));
+    const doneBefore = structuredClone(h.repo.getObjective('mara/O1'));
+    const doneAttBefore = structuredClone(h.repo.getAttempt('mara/O1/A2'));
+    const done = await h.postObj('run-end', { run: 'run-2', state: 'complete', cost_usd: 1.5 });
+    assert.equal(done.status, 200, JSON.stringify(done.body));
+    const doneAtt = h.repo.getAttempt('mara/O1/A2');
+    assert.equal(doneAtt.cost_usd, 1.5);
+    assert.equal(doneAtt.state, doneAttBefore.state);
+    assert.equal(doneAtt.updated_at, doneAttBefore.updated_at);
+    assert.deepEqual(h.repo.getObjective('mara/O1'), doneBefore);
+    assert.equal(h.evidence().filter((l) => l.includes('run-end run-2:')).length, 0);
+  } finally { await h.svc.close(); }
+});
+
+test('2d run-end cost/usage wrong types are refused with a named code and store nothing (NOT-1887)', async () => {
+  const h = await setup();
+  try {
+    const cases = [
+      [{ run: 'run-1', state: 'complete', cost_usd: '0.42' }, /cost_usd/],
+      [{ run: 'run-1', state: 'complete', cost_usd: -1 }, /cost_usd/],
+      [{ run: 'run-1', state: 'complete', cost_usd: true }, /cost_usd/],
+      [{ run: 'run-1', state: 'complete', usage: { input_tokens: 'many' } }, /input_tokens/],
+      [{ run: 'run-1', state: 'complete', usage: { output_tokens: 1.5 } }, /output_tokens/],
+      [{ run: 'run-1', state: 'complete', usage: [1, 2] }, /usage/],
+      [{ run: 'run-1', state: 'complete', usage: null }, /usage/],
+    ];
+    for (const [body, fieldRe] of cases) {
+      const res = await h.postObj('run-end', body);
+      assert.equal(res.status, 422, `${JSON.stringify(body)} -> ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.code, 'validation_failed');
+      assert.match(String(res.body.field), fieldRe);
+    }
+    const att = h.repo.getAttempt('mara/O1/A1');
+    assert.equal(att.state, 'pending', 'refused run-end settles nothing');
+    assert.ok(!('cost_usd' in att) && !('usage' in att), 'refused run-end stores no cost fields');
+    const obj = h.repo.getObjective('mara/O1');
+    assert.equal(obj.status, 'active');
+    assert.equal(obj.version, 1);
+    assert.deepEqual(h.evidence(), []);
+    assert.equal(h.repo.getSignal('run', 'run-1'), null);
+  } finally { await h.svc.close(); }
+});
+
+test('2e fake-mode board projects run-end cost per objective and quest (NOT-1887)', async () => {
+  const h = await setup(new MemoryRepository(), 'fake');
+  try {
+    const st = await h.postObj('run-end', {
+      run: 'run-1', state: 'complete', cost_usd: 0.42, usage: { input_tokens: 10 },
+    });
+    assert.equal(st.status, 200, JSON.stringify(st.body));
+    assert.equal(h.repo.getAttempt('mara/O1/A1').cost_usd, 0.42);
+    const board = await h.svc.request('GET', '/v1/leaders/mara/board', { token: READ });
+    assert.equal(board.status, 200, JSON.stringify(board.body));
+    const goal = board.body.goals.find((g) => g.id === 'mara/G1');
+    assert.ok(goal, 'fake board carries the goal');
+    assert.deepEqual(
+      goal.objectives.find((o) => o.id === 'mara/O1')?.cost,
+      { usd: 0.42, known_runs: 1, unknown_runs: 0 },
+    );
+    assert.deepEqual(
+      goal.quests.find((q) => q.id === 'mara/G1/Q1')?.cost,
+      { usd: 0.42, known_runs: 1, unknown_runs: 0 },
+    );
+  } finally { await h.svc.close(); }
+});
+
 test('3 submitResult: run token submits and replaces its own; wrong run is 403, signals allowed', async () => {
   const h = await setup();
   try {

@@ -57,7 +57,7 @@ function show(q,focus){
  document.body.classList.add('open')
  history.replaceState(null,'','#'+encodeURIComponent(q.id))
  syncJournalBackLink(q)
- page.innerHTML='<div class=goal>'+esc(goals[q.goal]?.[0]?.replace(' (placeholder)','')||'')+'</div><h1>'+knot+esc(q.title)+knot+'</h1><p>'+esc(q.summary)+'</p><h2>'+knot+'Objectives'+knot+'</h2>'
+ page.innerHTML='<div class=goal>'+esc(goals[q.goal]?.[0]?.replace(' (placeholder)','')||'')+'</div><h1>'+knot+esc(q.title)+knot+'</h1><p>'+esc(q.summary)+'</p>'+(q.cost?'<p class=quest-cost>'+esc(q.cost)+'</p>':'')+'<h2>'+knot+'Objectives'+knot+'</h2>'
  for(const t of q.tasks){
   let row=document.createElement('div')
   row.className='task'+(t.done?' done':'')+(focus===t?' focus':'')
@@ -79,6 +79,7 @@ function show(q,focus){
   }else{const label=document.createElement('span');label.className='label';label.title=t.label;label.textContent=t.label;row.append(label)}
   const worker=document.createElement('span')
   worker.className='worker';worker.textContent=t.worker;row.append(worker)
+  if(t.cost){const cost=document.createElement('span');cost.className='cost';cost.textContent=t.cost;row.append(cost)}
   page.append(row)
  }
  page.querySelector('.goal').style.color=goals[q.goal]?.[1]||''

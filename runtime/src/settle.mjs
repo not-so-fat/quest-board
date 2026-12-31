@@ -877,12 +877,77 @@ export function createSettleHandlers(repo, clock) {
     return [200, clean(rec), {}];
   }
 
+  // NOT-1887: a run-end may carry the run's own cost and token usage
+  // (the Runner result event's `total_cost_usd` / `usage`). Cost is
+  // stored verbatim — never derived from tokens — and a null/absent
+  // cost stays unknown. Wrong shapes are refused before any write;
+  // the HTTP layer's OpenAPI validation refuses the same shapes
+  // first, this keeps direct handler calls equally strict.
+  const USAGE_INT_FIELDS = [
+    'input_tokens', 'output_tokens',
+    'cache_read_input_tokens', 'cache_creation_input_tokens',
+  ];
+  function runEndCostFields(body) {
+    const fields = {};
+    if ('cost_usd' in body) {
+      const raw = body.cost_usd;
+      if (raw === null) {
+        fields.cost_usd = null;
+      } else {
+        const value = raw instanceof Number ? raw.valueOf() : raw;
+        const ok = (typeof value === 'number' && Number.isFinite(value) && value >= 0)
+          || (typeof value === 'bigint' && value >= 0n);
+        if (!ok) {
+          throw err(422, 'validation_failed',
+            'cost_usd must be a number >= 0 or null', 'cost_usd');
+        }
+        fields.cost_usd = Number(value);
+      }
+    }
+    if ('usage' in body) {
+      const usage = body.usage;
+      if (usage === null || typeof usage !== 'object' || Array.isArray(usage)
+        || usage instanceof Number) {
+        throw err(422, 'validation_failed', 'usage must be an object', 'usage');
+      }
+      for (const key of USAGE_INT_FIELDS) {
+        if (!(key in usage)) continue;
+        const value = usage[key] instanceof Number ? usage[key].valueOf() : usage[key];
+        const ok = (typeof value === 'number' && Number.isInteger(value) && value >= 0)
+          || (typeof value === 'bigint' && value >= 0n);
+        if (!ok) {
+          throw err(422, 'validation_failed',
+            `usage.${key} must be an integer >= 0`, `usage/${key}`);
+        }
+      }
+      fields.usage = structuredClone(usage);
+    }
+    return fields;
+  }
+
+  // Write cost fields onto one attempt record. In the early-return
+  // paths (replayed run-end, objective already done/canceled) only
+  // fields the attempt does not carry yet are set — stored once —
+  // and nothing else on the record changes.
+  function applyCostFields(attRec, fields, { onlyIfAbsent = false } = {}) {
+    let changed = false;
+    for (const key of ['cost_usd', 'usage']) {
+      if (!(key in fields)) continue;
+      if (onlyIfAbsent && key in attRec) continue;
+      if (key === 'usage') attRec.usage = structuredClone(fields.usage);
+      else attRec.cost_usd = fields.cost_usd;
+      changed = true;
+    }
+    return changed;
+  }
+
   function runEnd(ctx) {
     return repo.atomic(() => {
       const obj = objectiveOr404(repo, ctx.params.id);
       const body = ctx.body ?? {};
       const run = body.run ?? null;
       const state = body.state ?? null;
+      const costFields = runEndCostFields(body);
       const attempts = repo.listAttempts(obj.id).filter((a) => a.run === run);
       if (!attempts.length) {
         throw err(404, 'not_found',
@@ -894,9 +959,24 @@ export function createSettleHandlers(repo, clock) {
       }
       const existing = evidenceLines(repo, obj.id, 'evidence');
       if (existing.some((line) => line.includes(`run-end ${pyFmt(run)}:`))) {
+        // NOT-1887: a replayed run-end still records the run's cost
+        // on its attempts (once), and changes nothing else.
+        for (const att of attempts) {
+          const attRec = structuredClone(att);
+          if (applyCostFields(attRec, costFields, { onlyIfAbsent: true })) {
+            repo.upsertAttempt(attRec);
+          }
+        }
         return [200, clean(obj), {}];
       }
       if (['done', 'canceled'].includes(obj.status)) {
+        // NOT-1887: same cost-only store on a closed objective.
+        for (const att of attempts) {
+          const attRec = structuredClone(att);
+          if (applyCostFields(attRec, costFields, { onlyIfAbsent: true })) {
+            repo.upsertAttempt(attRec);
+          }
+        }
         return [200, clean(obj), {}];
       }
       const flagged = asArray(body.scratch_flagged);
@@ -918,6 +998,7 @@ export function createSettleHandlers(repo, clock) {
         const attRec = structuredClone(att);
         attRec.state = ATTEMPT_STATES.has(state) ? state : 'complete';
         attRec.updated_at = clock.nowIso();
+        applyCostFields(attRec, costFields);
         repo.upsertAttempt(attRec);
       }
       const existingSig = run ? repo.getSignal('run', run) : null;

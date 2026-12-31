@@ -76,7 +76,8 @@ function wirePayload(ctx, body) {
   return body?.payload;
 }
 import {
-  cleanRecord, serveGetAsks, serveGetBoard, serveGetObjectiveContext, serveGetWork, serveListClaims,
+  cleanRecord, costOfAttempts, serveGetAsks, serveGetBoard, serveGetObjectiveContext, serveGetWork, serveListClaims,
+  sumObjectiveCosts,
 } from './work.mjs';
 
 export { insertRoutineObjective, baseObjective } from './lifecycle.mjs';
@@ -342,11 +343,29 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       }
       const objParts = partitionStoredRows('objective', repo.listObjectives(leader));
       // NOT-1709: goal headers are judged against the stored Goal
-      // schema and quest entries against the full Quest schema the
+      // schema and quest entries against the BoardQuest schema the
       // board response nests them under (id pattern included, as
       // the final response validates it); failures are omitted
       // and named in diagnostics, never breaking the board list.
       const diagnostics = [...objParts.diagnostics];
+      // NOT-1887: fake mode shares the settle runEnd handler, so it
+      // stores cost on attempts too; project the same per-objective
+      // and per-quest cost aggregates serve mode computes: within an
+      // objective a run counts once, and the quest total sums its
+      // objectives' aggregates (one rule, as journalModel renders).
+      const attemptsByObjective = new Map();
+      for (const att of repo.listAttempts()) {
+        if (!att?.objective_id) continue;
+        const list = attemptsByObjective.get(att.objective_id) ?? [];
+        list.push(att);
+        attemptsByObjective.set(att.objective_id, list);
+      }
+      const costByObjective = new Map(
+        objParts.valid.map((o) => [o.id, costOfAttempts(attemptsByObjective.get(o.id) ?? [])]),
+      );
+      const questCostOf = (questId) => sumObjectiveCosts(
+        objParts.valid.filter((o) => o.quest === questId).map((o) => costByObjective.get(o.id)),
+      );
       const goals = [];
       for (const g of repo.listGoals(leader)) {
         const entry = clean(g);
@@ -360,9 +379,10 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         const quests = [];
         for (const q of repo.listQuests(leader).filter((qq) => qq.goal_id === g.id)) {
           const qe = clean(q);
+          qe.cost = questCostOf(q.id);
           const storedQuestErrors = storedRowErrors('quest', q);
           const questErrors = storedQuestErrors.length
-            ? storedQuestErrors : renderedEntryErrors('Quest', qe);
+            ? storedQuestErrors : renderedEntryErrors('BoardQuest', qe);
           if (questErrors.length) {
             diagnostics.push(invalidRowDiagnostic('quest', q, questErrors));
             continue;
@@ -372,7 +392,12 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         goals.push({
           ...entry,
           quests,
-          objectives: objParts.valid.filter((o) => o.goal_id === g.id).map(clean),
+          objectives: objParts.valid.filter((o) => o.goal_id === g.id).map((o) => {
+            const entry = clean(o);
+            entry.cost = costByObjective.get(o.id)
+              ?? { usd: null, known_runs: 0, unknown_runs: 0 };
+            return entry;
+          }),
         });
       }
       const boardBody = {

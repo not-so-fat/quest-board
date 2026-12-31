@@ -83,8 +83,9 @@ export function storedRowErrors(kind, record, validator = null) {
 }
 
 // Schema errors for a rendered board entry against the schema the
-// board response nests it under (BoardGoal for a goal header, Quest
-// for a quest entry) — in full, including the Quest /id pattern:
+// board response nests it under (BoardGoal for a goal header,
+// BoardQuest for a quest entry) — in full, including the Quest /id
+// pattern:
 // the final Board response validates nested quests against that
 // same schema, so an entry failing only the pattern would turn
 // the whole board into a 503 if kept. Board builders omit such
