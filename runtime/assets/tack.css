@@ -182,7 +182,48 @@
 .tack-routine-preview p{margin:6px 0}
 .tack-routine-preview ol{margin:4px 0;padding-left:22px}
 .tack-routine-preview-stale{opacity:.65;border-style:dashed}
-@media (max-width:1100px){.tack-layout{grid-template-columns:200px minmax(0,1fr)}.tack-rail{grid-column:1/-1;padding:0 24px 24px}}
+/* tack.goal.v1: goal page — crumbs, Owner/Why/Limits/Progress
+   summary cards, ordered quest sections with Done-when lines, the
+   Objective/Check/State/Runs table, run chips, and the closed
+   in-context New objective form. Scoped under .tack-shell. */
+.tack-goal-crumbs{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--tack-muted);margin-bottom:12px;flex-wrap:wrap;overflow-wrap:anywhere}
+.tack-goal-crumbs a{color:var(--tack-navy);font-weight:700}
+.tack-goal-summary{display:grid;grid-template-columns:1fr 1.2fr 1.6fr 1.2fr;gap:12px;margin-bottom:20px}
+.tack-goal-summary .tack-card{margin:0}
+.tack-goal-summary span{display:flex;align-items:center;flex-wrap:wrap;font-size:14px;overflow-wrap:anywhere}
+.tack-goal-summary .tack-progress.tack-progress-wide{margin:8px 0 0}
+.tack-goal-card-lbl{display:block;font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;color:var(--tack-muted);margin-bottom:4px}
+.tack-goal-quest{margin-bottom:20px;scroll-margin-top:16px}
+.tack-goal-quest.tack-goal-quest-focus{box-shadow:0 0 0 3px var(--tack-sky-deep)}
+.tack-goal-quest-head{display:flex;gap:16px;align-items:flex-start}
+.tack-goal-quest-titlewrap{flex:1;min-width:0}
+.tack-goal-quest-titlewrap h2{display:inline;font-size:18px;margin:0 0 0 8px;overflow-wrap:anywhere}
+.tack-quest-qid{font-size:12px;font-weight:800;color:var(--tack-muted)}
+.tack-quest-donewhen-line{margin:8px 0 0;font-size:14px;overflow-wrap:anywhere}
+.tack-goal-quest-meta{text-align:right;display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:none}
+.tack-goal-quest-meta small{font-size:13px;color:var(--tack-muted);font-weight:700}
+.tack-goal-quest-note{margin:12px 0 0;padding:8px 12px;border-radius:9px;background:#e3ecf6;font-size:13px;font-weight:650;overflow-wrap:anywhere}
+.tack-goal-quest-progress{margin:12px 0 0}
+.tack-goal-quest .tack-obj-table{margin-top:12px}
+.tack-obj-table td small{display:block;font-size:12px;color:var(--tack-muted);font-weight:600;margin-top:2px}
+.tack-check-by{display:inline-block;font-weight:700}
+.tack-check-by small{display:inline!important;margin:0 0 0 6px}
+.tack-done-check{display:inline-block;margin-top:2px}
+.tack-no-check{color:var(--tack-muted);font-size:13px}
+.tack-run-chip{display:inline-block;font-size:12px;font-weight:750;border-radius:6px;padding:2px 7px;margin-right:4px;background:#e3ecf6;color:var(--tack-navy);white-space:nowrap}
+.tack-run-chip[data-run-state="running"]{background:var(--tack-sky-deep);color:#fff}
+.tack-run-chip[data-run-state="waiting"]{background:#e3ecf6;color:var(--tack-muted)}
+.tack-new-objective-details{margin-top:12px}
+.tack-new-objective-btn{font:inherit;font-size:14px;font-weight:800;background:var(--tack-navy);color:var(--tack-lemon);border:2px solid var(--tack-navy);border-radius:8px;padding:6px 12px;cursor:pointer;list-style:none;display:inline-block}
+.tack-new-objective-btn::-webkit-details-marker{display:none}
+.tack-new-objective-form{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:end}
+.tack-new-objective-form label{display:flex;flex-direction:column;gap:4px;font-weight:700;font-size:14px}
+.tack-new-objective-form input{font:inherit;font-weight:600;padding:8px 10px;border:1.5px solid var(--tack-navy-soft);border-radius:8px;color:var(--tack-ink);background:#fff;max-width:100%;min-width:0}
+.tack-new-objective-form button{font:inherit;font-weight:800;background:var(--tack-lemon);color:var(--tack-navy);border:2px solid var(--tack-navy);border-radius:8px;padding:7px 14px;cursor:pointer}
+.tack-new-objective-form button:disabled{opacity:.55;cursor:default}
+.tack-new-objective-status{font-weight:700;font-size:14px}
+.tack-goal-pick h3{margin:0 0 6px;font-size:16px}
+@media (max-width:1100px){.tack-layout{grid-template-columns:200px minmax(0,1fr)}.tack-rail{grid-column:1/-1;padding:0 24px 24px}.tack-goal-summary{grid-template-columns:1fr 1fr}}
 @media (max-width:760px){
   .tack-menu{display:inline-block}
   .tack-layout{grid-template-columns:minmax(0,1fr)}
@@ -209,4 +250,12 @@
   .tack-new-task-details{position:static}
   .tack-new-task-panel{left:16px;right:16px;width:auto}
   .tack-goal-count{white-space:normal}
+  .tack-goal-summary{grid-template-columns:1fr}
+  .tack-goal-quest-head{flex-direction:column;gap:8px}
+  .tack-goal-quest-meta{text-align:left;align-items:flex-start}
+  .tack-new-objective-form{flex-direction:column;align-items:stretch}
+  .tack-new-objective-form input{width:100%}
+  /* Goal objective rows stack label-over-value on phones so the
+     multi-line Objective/Check cells never squeeze horizontally. */
+  .tack-obj-table td{display:block}
 }
