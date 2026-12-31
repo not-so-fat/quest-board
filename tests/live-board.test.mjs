@@ -4319,7 +4319,7 @@ test("live board: tack.knowledge.v1 upload a file, switch runs with per-run cita
     // --- Knowledge page: contract, Sources, Items most cited.
     let r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
     console.log(`knowledge page: status=${r.status} knowledgeHeader=${r.headers.get("x-tack-knowledge")}`);
-    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.status, 200, `knowledge page serves tack.knowledge.v1 (local-source upload, per-run citation packs, failed-ingest retry): ${r.text.slice(0, 300)}`);
     assert.equal(r.headers.get("x-tack-knowledge"), "tack.knowledge.v1", "knowledge contract header");
     assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1", "shell contract header");
     assert.ok(r.text.includes('<meta name="tack-knowledge" content="tack.knowledge.v1">'), "knowledge contract meta");
