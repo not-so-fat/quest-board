@@ -10,11 +10,26 @@ name: Quest Runtime (Node)
 # service targets.
 
 on:
+  workflow_dispatch:
+    inputs:
+      mock_url:
+        description: "Mock base URL (blank = default public tack-mock)"
+        required: false
+        default: ""
+      path:
+        description: "Real-app path"
+        required: false
+        default: "/tack?leader=all"
+      mock_route:
+        description: "Mock hash route"
+        required: false
+        default: "#/board"
   push:
     branches: [main]
     paths:
       - "runtime/**"
       - "tests/live-board.test.mjs"
+      - "tests/board-screenshots.test.mjs"
       - "tests/parity/**"
       - "tests/tagged-install.sh"
       - ".github/workflows/quest-runtime.yml"
@@ -22,6 +37,7 @@ on:
     paths:
       - "runtime/**"
       - "tests/live-board.test.mjs"
+      - "tests/board-screenshots.test.mjs"
       - "tests/parity/**"
       - "tests/tagged-install.sh"
       - ".github/workflows/quest-runtime.yml"
@@ -48,6 +64,7 @@ jobs:
           node --version
           npm --prefix runtime test
           node --test tests/live-board.test.mjs
+          node --test tests/board-screenshots.test.mjs
       - name: Install headless Chrome (board screenshots)
         run: |
           npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/chrome"
@@ -57,7 +74,10 @@ jobs:
           "$chrome_bin" --version
       - name: Capture Tack board screenshots (1440x900, 390x844)
         run: |
-          node runtime/scripts/board-screenshots.mjs --out-dir board-screenshots
+          node runtime/scripts/board-screenshots.mjs --out-dir board-screenshots \
+            --path "${{ inputs.path || '/tack?leader=all' }}" \
+            --mock-route "${{ inputs.mock_route || '#/board' }}" \
+            --mock-url "${{ inputs.mock_url }}"
       - name: Upload board screenshots
         if: always()
         uses: actions/upload-artifact@v4
