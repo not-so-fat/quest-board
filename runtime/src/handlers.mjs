@@ -342,7 +342,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       }
       const objParts = partitionStoredRows('objective', repo.listObjectives(leader));
       // NOT-1709: goal headers are judged against the stored Goal
-      // schema and quest entries against the full Quest schema the
+      // schema and quest entries against the BoardQuest schema the
       // board response nests them under (id pattern included, as
       // the final response validates it); failures are omitted
       // and named in diagnostics, never breaking the board list.
@@ -362,7 +362,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
           const qe = clean(q);
           const storedQuestErrors = storedRowErrors('quest', q);
           const questErrors = storedQuestErrors.length
-            ? storedQuestErrors : renderedEntryErrors('Quest', qe);
+            ? storedQuestErrors : renderedEntryErrors('BoardQuest', qe);
           if (questErrors.length) {
             diagnostics.push(invalidRowDiagnostic('quest', q, questErrors));
             continue;

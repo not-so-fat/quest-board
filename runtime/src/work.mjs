@@ -1300,7 +1300,7 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   // headers are judged against the stored Goal schema (the serve
   // projection omits unmapped states, so a bogus stored state
   // would slip past BoardGoal undiagnosed) and quest entries
-  // against the full Quest schema the board response nests them
+  // against the BoardQuest schema the board response nests them
   // under — id pattern included, since the final response
   // validates it and keeping such a quest would 503 the board.
   const quests = snap.quests.filter((q) => q.leader === leader);
@@ -1513,7 +1513,7 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
       qe.cost = questCost(quest.id);
       const storedQuestErrors = storedRowErrors('quest', quest);
       const questErrors = storedQuestErrors.length
-        ? storedQuestErrors : renderedEntryErrors('Quest', qe);
+        ? storedQuestErrors : renderedEntryErrors('BoardQuest', qe);
       if (questErrors.length) {
         diagnostics.push(invalidRowDiagnostic('quest', quest, questErrors));
         continue;

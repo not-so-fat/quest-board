@@ -195,6 +195,48 @@ test('1b snapshot schema: cost on objectives and quests, validated when present'
 });
 
 // ----------------------------------------------------------------
+// 1c. OpenAPI board cost (NOT-1887 repair): the board response
+// contract defines the cost aggregate on BoardObjective and on
+// board quests (BoardQuest, mirroring BoardObjective vs the
+// stored-row Objective/Quest schemas), in all three copies.
+// ----------------------------------------------------------------
+test('1c openapi: board cost aggregate defined on objectives and quests in all copies', () => {
+  const copies = [
+    'openapi/quest-service.openapi.json',
+    'runtime/openapi/quest-service.openapi.json',
+    'src/quest_service/data/quest-service.openapi.json',
+  ];
+  const bytes = copies.map((p) => readFileSync(path.join(REPO_ROOT, p)));
+  assert.ok(bytes[1].equals(bytes[0]) && bytes[2].equals(bytes[0]),
+    'all three OpenAPI copies are byte-identical');
+  const doc = JSON.parse(bytes[0].toString('utf8'));
+  const schemas = doc.components.schemas;
+  const cost = schemas.CostAggregate;
+  assert.ok(cost, 'OpenAPI defines a CostAggregate component');
+  assert.deepEqual([...cost.required].sort(), ['known_runs', 'unknown_runs', 'usd']);
+  assert.deepEqual([...cost.properties.usd.type].sort(), ['null', 'number']);
+  assert.equal(cost.properties.usd.minimum, 0);
+  assert.equal(cost.properties.known_runs.type, 'integer');
+  assert.equal(cost.properties.unknown_runs.type, 'integer');
+  assert.equal(cost.additionalProperties, false);
+
+  const boardProps = (name) => schemas[name].allOf
+    .find((s) => s.properties)?.properties ?? {};
+  assert.equal(boardProps('BoardObjective').cost?.$ref,
+    '#/components/schemas/CostAggregate',
+    'BoardObjective.cost references CostAggregate');
+
+  const questRef = schemas.BoardGoal.properties.quests.items.$ref;
+  assert.equal(questRef, '#/components/schemas/BoardQuest',
+    'BoardGoal.quests nests board quests under BoardQuest');
+  assert.ok(schemas.BoardQuest.allOf.some((s) => s.$ref === '#/components/schemas/Quest'),
+    'BoardQuest extends the stored Quest schema');
+  assert.equal(boardProps('BoardQuest').cost?.$ref,
+    '#/components/schemas/CostAggregate',
+    'BoardQuest.cost references CostAggregate');
+});
+
+// ----------------------------------------------------------------
 // 2. Rendering (ported RenderTest) + escaping and asset URLs
 // ----------------------------------------------------------------
 test('2 render: journal goals, quests, owner, escaping, asset URLs', () => {

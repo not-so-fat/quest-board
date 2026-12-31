@@ -1292,6 +1292,33 @@
           }
         }
       },
+      "CostAggregate": {
+        "type": "object",
+        "description": "Run cost aggregate over ended runs (NOT-1887): usd sums the runs with a known cost and is null when none is known (unknown runs are counted, never read as $0); known_runs/unknown_runs count each kind. On a quest the aggregate is summed over its objectives.",
+        "required": [
+          "usd",
+          "known_runs",
+          "unknown_runs"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "known_runs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unknown_runs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "BoardGoal": {
         "type": "object",
         "required": [
@@ -1328,7 +1355,7 @@
           "quests": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Quest"
+              "$ref": "#/components/schemas/BoardQuest"
             }
           },
           "objectives": {
@@ -1366,6 +1393,28 @@
               "ask_unverifiable": {
                 "type": "boolean",
                 "description": "Optional fail-closed indication (NOT-1768 repair): true when this objective's events could not be read on this read and it otherwise looks like an owner request, so supersession cannot be verified. Snapshot-only readers must not present the ask as an owner request while this is set; no ask_superseded review is guessed. Absent otherwise."
+              },
+              "cost": {
+                "$ref": "#/components/schemas/CostAggregate",
+                "description": "Read-derived run cost aggregate over this objective's ended runs (NOT-1887); usd is null when no run has a known cost."
+              }
+            }
+          }
+        ]
+      },
+      "BoardQuest": {
+        "description": "A Quest as carried on the board snapshot (quest-board-snapshot/1), plus read-derived board-only fields. The Quest schema itself stays the stored-row schema: cost is summed over the quest's objectives on this read and never stored (NOT-1887).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Quest"
+          },
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "cost": {
+                "$ref": "#/components/schemas/CostAggregate",
+                "description": "Read-derived run cost aggregate summed over this quest's objectives (NOT-1887), same shape as an objective cost; usd is null when no run has a known cost."
               }
             }
           }
