@@ -3062,6 +3062,67 @@ test("live board: tack.goal.v1 completed objectives never show a live or waiting
 });
 
 
+// NOT-1784 repair: snapshot-command mode serves ONE leader's
+// snapshot. A goal/quest selection (or ?leader= filter) naming a
+// different leader must be rejected before that snapshot renders —
+// never render mara's goal under jin's declared scope, with or
+// without a scoped (<leader>::<id>) selection.
+test("live board: tack.goal.v1 snapshot-command route rejects a selection outside the snapshot leader", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-leader-cmd.sh")}`,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd-refuse.sh")}`,
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    // The fixture snapshot's only leader is mara (LEADER, stamped on
+    // the snapshot by snapshot-leader-cmd.sh). Every foreign-leader
+    // below must degrade to the explicit unavailable page — no
+    // snapshot goal data and no New objective form, even though
+    // this board is writable (actionCmd configured).
+    for (const query of [
+      "leader=jin&goal=G1",
+      `goal=${encodeURIComponent("jin::G1")}`,
+      `leader=all&goal=${encodeURIComponent("jin::G1")}`,
+      "leader=jin&quest=G1/Q1",
+      `quest=${encodeURIComponent("jin::G1/Q1")}`,
+      `leader=all&quest=${encodeURIComponent("jin::G1/Q1")}`,
+      `leader=${LEADER}&goal=${encodeURIComponent("jin::G1")}`,
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", `goal contract header (${query})`);
+      assert.ok(r.text.includes("Unavailable"), `${query}: mismatched snapshot leader is explicitly unavailable`);
+      assert.ok(!r.text.includes("Ship the demo robot"), `${query}: snapshot goal title not rendered under a foreign leader`);
+      assert.ok(!r.text.includes("Assemble the fixture chassis"), `${query}: snapshot quest not rendered under a foreign leader`);
+      assert.ok(!r.text.includes("tack-new-objective-form"), `${query}: no New objective form under a foreign leader`);
+    }
+    console.log("goal snapshot-leader observed: foreign leader/filter/scoped selections unavailable with no snapshot goal or form");
+    // Positive controls: the snapshot leader's own selections —
+    // bare, scoped, and under leader=all — still render the goal.
+    for (const query of [
+      `leader=${LEADER}&goal=G1`,
+      "goal=G1",
+      `goal=${encodeURIComponent(`${LEADER}::G1`)}`,
+      `leader=all&goal=${encodeURIComponent(`${LEADER}::G1`)}`,
+      `leader=${LEADER}&quest=G1/Q2`,
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.ok(r.text.includes("Ship the demo robot"), `${query}: snapshot leader's own goal still renders`);
+      assert.ok(!r.text.includes("Goal unavailable"), `${query}: snapshot leader's own goal is not refused`);
+    }
+    console.log("goal snapshot-leader observed: snapshot leader's bare/scoped/all selections still render the goal");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+
 // NOT-1794: tack.tools.v1 — show local tool connections and
 // subscription readiness. One tool disconnects and reconnects
 // through the board server (audited server-side through the

@@ -2492,6 +2492,22 @@ export function createBoardServer({
         return renderUnavailable('', err.message, scopeParam2 || 'all');
       }
       const snapLeader = String(snapshot.leader || primaryLeader || '');
+      // The single snapshot IS one leader's board: an explicit
+      // ?leader= filter or a scoped selection naming anyone else
+      // must never render this snapshot's goal under that scope.
+      // (The earlier check catches selections outside an explicit
+      // filter, but not a bare ID under a foreign filter, nor a
+      // scoped selection that only matches the filter.)
+      const outsideSnapshotLeader = (candidate) => Boolean(candidate && snapLeader && candidate !== snapLeader);
+      if (outsideSnapshotLeader(explicitLeader)
+        || outsideSnapshotLeader(goalSel.leader)
+        || outsideSnapshotLeader(questSel.leader)) {
+        return renderUnavailable(
+          explicitLeader || goalSel.leader || questSel.leader || snapLeader,
+          'selection is outside the requested leader scope',
+          scopeParam2 || snapLeader,
+        );
+      }
       return renderGoalFromSnapshot({
         snapshot, leader: snapLeader, scope: scopeParam2 || snapLeader,
         goalSel, questSel, writable: Boolean(actionCmd), grants,
