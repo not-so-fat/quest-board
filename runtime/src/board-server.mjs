@@ -120,8 +120,10 @@ export const TACK_RUN_CONTRACT = 'tack.run.v1';
 // Stuck with its reason and a refresh retry, then Finished with
 // check evidence from the owner's objective-context read. A write
 // re-reads the objective server-side and refuses definitively
-// (stale_ask) when the ask on record is no longer the ask the form
-// was rendered for, so a stale decision cannot modify a new ask.
+// (stale_ask) when the ask on record is no longer the ask instance
+// the form was rendered for — its wording or its recorded
+// asked_at has moved — so a stale decision cannot modify a new
+// ask, including one that repeats the old wording.
 export const TACK_REVIEW_CONTRACT = 'tack.review.v1';
 // Tack tools contract (tack.tools.v1): local tool connections and
 // AI subscription readiness on the installed board. Reads are
@@ -698,6 +700,18 @@ export function boardStateOf(task) {
   return 'open';
 }
 
+// The recorded instant an ask instance was raised: the objective's
+// asked_at, falling back to the legacy extra.ask_updated stamp the
+// shared status rules accept. The ask endpoints stamp asked_at on
+// every (re-)ask, so two asks with identical wording are different
+// instances once this value moves — review/board decision forms pin
+// it beside the wording so a stale decision cannot modify a new ask
+// that happens to repeat the old one's text.
+function askStampOf(record) {
+  const stamp = record?.asked_at || record?.extra?.ask_updated || '';
+  return stamp ? String(stamp) : '';
+}
+
 // Annotate journal tasks with their board state and compute
 // per-quest progress ({done,total} over non-canceled raw
 // objectives, falling back to the visible journal tasks when the
@@ -725,6 +739,7 @@ export function annotateBoardModel(model, snapshot) {
     for (const t of q.tasks || []) {
       const c = classifyBoardTask(t, rawById.get(String(t.id)) || null);
       t.board_state = c.state;
+      t.asked_at = askStampOf(rawById.get(String(t.id)) || null);
       if (c.reason) t.stuck_reason = c.reason;
       else delete t.stuck_reason;
     }
@@ -742,6 +757,7 @@ export function annotateBoardModel(model, snapshot) {
     for (const t of tasks || []) {
       const c = classifyBoardTask(t, rawById.get(String(t.id)) || null);
       t.board_state = c.state;
+      t.asked_at = askStampOf(rawById.get(String(t.id)) || null);
       if (c.reason) t.stuck_reason = c.reason;
       else delete t.stuck_reason;
     }
@@ -1196,7 +1212,7 @@ function needsStripHtml(items, total) {
     `<li><details class="tack-need tack-details" data-quest-key="${esc(scopedKey(leader, quest.id))}">`
     + `<summary class="tack-need-chip"><span class="tack-leader-badge">${esc(leader)}</span> <span class="tack-need-text">${esc(task.ask || task.label)}</span> <span class="tack-need-arrow" aria-hidden="true">→</span></summary>`
     + `<div class="tack-need-panel"><p class="tack-need-ask"><strong>${esc(task.label)}</strong>${task.ask ? ` — ${esc(task.ask)}` : ''}</p>`
-    + `<form class="tack-answer-form"${leader ? ` data-leader="${esc(leader)}"` : ''} data-goal="${esc(quest.goal || '')}" data-goal-key="${esc(scopedKey(leader, quest.goal || ''))}" data-quest="${esc(quest.id)}" data-quest-key="${esc(scopedKey(leader, quest.id))}" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}">`
+    + `<form class="tack-answer-form"${leader ? ` data-leader="${esc(leader)}"` : ''} data-goal="${esc(quest.goal || '')}" data-goal-key="${esc(scopedKey(leader, quest.goal || ''))}" data-quest="${esc(quest.id)}" data-quest-key="${esc(scopedKey(leader, quest.id))}" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}" data-ask-at="${esc(task.asked_at || '')}">`
     + '<input name="answer" aria-label="Your answer" placeholder="Your answer" autocomplete="off" required>'
     + '<button type="submit">Answer</button><span class="tack-answer-status" role="status"></span></form>'
     + `<p class="tack-need-open"><a href="${esc(href)}">Open quest in Journal →</a></p></div>`
@@ -3014,9 +3030,14 @@ export function renderReviewPage(entries, { grants = [], scope = 'all', params =
       item.raw?.check_by ? `check by ${item.raw.check_by}` : ''].filter(Boolean).join(' · ');
     const needsItems = needs.map((item) => {
       const { task } = item;
-      return `<li><details class="tack-review-item" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}">`
+      // Pin the ask INSTANCE: its wording plus the recorded instant
+      // it was raised (raw snapshot record first, the annotated
+      // task's stamp as fallback). Identical wording re-asked later
+      // is a new instance the stale form must not touch.
+      const askAt = item.raw ? askStampOf(item.raw) : String(task.asked_at || '');
+      return `<li><details class="tack-review-item" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}" data-ask-at="${esc(askAt)}">`
         + `<summary><span class="tack-badge" data-state="needs-you">Needs you</span> <strong>${esc(task.label)}</strong> — ${esc(task.ask || '')}<small class="tack-review-meta">${esc(metaOf(item))}</small></summary>`
-        + `<form class="tack-review-answer-form" data-leader="${esc(leader)}" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}">`
+        + `<form class="tack-review-answer-form" data-leader="${esc(leader)}" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}" data-ask-at="${esc(askAt)}">`
         + '<input name="answer" aria-label="Your answer, changed ask, or defer note" placeholder="Your answer" autocomplete="off">'
         + '<button type="submit" name="mode" value="answer">Answer</button>'
         + '<button type="submit" name="mode" value="change">Change ask</button>'
@@ -3043,7 +3064,13 @@ export function renderReviewPage(entries, { grants = [], scope = 'all', params =
         : '';
       const evidenceNote = evidence?.error
         ? `<p class="tack-unavailable-inline" role="status">Check evidence unavailable: ${esc(evidence.error)}. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Retry — refresh</a></p>`
-        : (!lines && !item.raw?.done_check ? '<p class="tack-review-meta">No check evidence recorded.</p>' : '');
+        : !evidence
+          // No evidence record at all (snapshot-command mode carries
+          // no objective-context reads): the absence is explicit per
+          // item, never a silent presentation of partial data as
+          // complete.
+          ? `<p class="tack-unavailable-inline" role="status">Check evidence unavailable: not read for this item. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Retry — refresh</a></p>`
+          : (!lines ? '<p class="tack-review-meta">No check evidence recorded.</p>' : '');
       return `<li><details class="tack-review-item" data-objective="${esc(task.id)}">`
         + `<summary><span class="tack-badge" data-state="done">Done</span> <strong>${esc(task.label)}</strong><small class="tack-review-meta">${esc(metaOf(item))}</small></summary>`
         + check + lines + evidenceNote
@@ -3851,6 +3878,17 @@ export function createBoardServer({
       try {
         const snapshot = await loadSnapshot();
         const leaderName = String(snapshot.leader || primaryLeader || '');
+        // Snapshot-command mode serves ONE leader's snapshot: a
+        // ?leader= filter naming anyone else must degrade to the
+        // explicit unavailable state for the requested leader —
+        // never render this snapshot under its actual leader as if
+        // that were the requested scope (mirrors tack.goal.v1).
+        if (scopeParam && scopeParam !== 'all' && scopeParam !== leaderName) {
+          return {
+            scope: scopeParam, scoped: true,
+            entries: [{ leader: scopeParam, available: false, error: 'leader is not authorized on this board', snapshot: null, finishedEvidence: {} }],
+          };
+        }
         return {
           scope: leaderName, scoped: false,
           entries: [{ leader: leaderName, available: true, error: null, snapshot, finishedEvidence: {} }],
@@ -3884,7 +3922,11 @@ export function createBoardServer({
         };
         for (const q of [...(model.quests || []), model.misc].filter(Boolean)) collectDone(q.tasks);
         for (const tasks of Object.values(model.goalTasks || {})) collectDone(tasks);
-        for (const objectiveId of doneIds.slice(0, 25)) {
+        // Every rendered Finished item gets its evidence read: a
+        // cap here would leave later items silently evidence-less
+        // while still rendering as complete. A failed read is an
+        // explicit per-item error below, never a fabricated line.
+        for (const objectiveId of doneIds) {
           const resp = await questScopedJson(
             grant,
             `/v1/leaders/${quoteRoutineLeader(leaderName)}/objectives/${quoteRoutineLeader(objectiveId)}/context`,
@@ -3926,12 +3968,15 @@ export function createBoardServer({
   // or defer an ask through the owner's scoped objective
   // answer/ask operations with the grant's own token and the
   // client's Idempotency-Key forwarded. When the form pins the
-  // ask it was rendered for (expectedAsk), the objective is
-  // re-read first and a changed ask refuses definitively
-  // (stale_ask) before any write, so a stale decision cannot
-  // modify a new ask. Resolves {status, payload}; only successes
-  // are recorded for idempotent replay.
-  async function writeReviewDecision({ grant, objectiveId, mode, text, expectedAsk = '', idempotencyKey }) {
+  // ask it was rendered for (expectedAsk wording plus
+  // expectedAskedAt, the recorded instant that ask instance was
+  // raised), the objective is re-read first and a changed instance
+  // refuses definitively (stale_ask) before any write, so a stale
+  // decision cannot modify a new ask — including a new ask that
+  // repeats the old one's wording, whose asked_at has moved.
+  // Resolves {status, payload}; only successes are recorded for
+  // idempotent replay.
+  async function writeReviewDecision({ grant, objectiveId, mode, text, expectedAsk = '', expectedAskedAt = '', idempotencyKey }) {
     const replayKey = `${grant.leader}::${objectiveId}::${mode}::${idempotencyKey}`;
     const recorded = reviewActionResults.get(replayKey);
     if (recorded) return { status: recorded.status, payload: recorded.payload, replay: true };
@@ -3963,6 +4008,18 @@ export function createBoardServer({
         return fail(403, 'objective belongs to another leader', true, { code: 'forbidden', field: 'leader' });
       }
       if (expectedAsk && (current.ask ?? null) !== expectedAsk) {
+        return fail(409, 'this ask has changed — reload review for the current ask', true, { code: 'stale_ask', field: 'ask' });
+      }
+      // Instance pin: identical wording re-asked later is a NEW ask.
+      // The ask endpoints stamp asked_at on every (re-)ask, so a
+      // pinned stamp that no longer matches the record's stamp
+      // refuses stale_ask even when the wording still matches —
+      // and If-Match below must never carry the new objective
+      // version forward for the old form's decision. A pinned stamp
+      // the current record cannot produce (no stamp recorded) fails
+      // closed the same way. Forms rendered from records carrying
+      // no stamp send no pin and keep the wording-only check above.
+      if (expectedAskedAt && askStampOf(current) !== String(expectedAskedAt)) {
         return fail(409, 'this ask has changed — reload review for the current ask', true, { code: 'stale_ask', field: 'ask' });
       }
       if (current.version !== null && current.version !== undefined) currentVersion = current.version;
@@ -4413,6 +4470,7 @@ export function createBoardServer({
           const result = await writeReviewDecision({
             grant, objectiveId, mode, text,
             expectedAsk: payload.ask != null ? String(payload.ask) : '',
+            expectedAskedAt: payload.ask_at != null ? String(payload.ask_at) : (payload.asked_at != null ? String(payload.asked_at) : ''),
             idempotencyKey,
           });
           send(result.status, pyJsonDumps(result.payload), 'application/json');
@@ -4707,7 +4765,7 @@ export function createBoardServer({
             // owner write as POST /review/answer, so the Board
             // needs-you strip answers through the quest service
             // with the leader's grant token instead of dead-ending
-            // at 501. A pinned payload.ask gets the stale guard.
+            // at 501. A pinned payload.ask/ask_at gets the stale guard.
             const leaderName = String(payload.leader || primaryLeader || '');
             const grant = grants.find((g) => g.leader === leaderName);
             if (!grant) {
@@ -4731,6 +4789,7 @@ export function createBoardServer({
             const result = await writeReviewDecision({
               grant, objectiveId, mode, text,
               expectedAsk: payload.ask != null ? String(payload.ask) : '',
+              expectedAskedAt: payload.ask_at != null ? String(payload.ask_at) : (payload.asked_at != null ? String(payload.asked_at) : ''),
               idempotencyKey,
             });
             send(result.status, pyJsonDumps(result.payload), 'application/json');

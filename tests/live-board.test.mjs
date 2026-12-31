@@ -4368,7 +4368,27 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
   const stuckNow = await serveJson("POST", `/v1/leaders/${LEADER}/objectives/${stuckCreated.id}/update`,
     { waiting_on: "run" }, { token: MARA_RW_SECRET, ifMatch: stuckCreated.version });
   assert.equal(stuckNow.status, 200, stuckNow.text);
-  console.log(`review seed observed: serve goals/quests/objectives created; mara asks O2/O5/O6/O7, done O3 with evidence, stuck O4`);
+  // Bulk Finished seed (repair round 2): 30 done objectives across
+  // six quests (five each, the per-quest Finished render cap), each
+  // with its own recorded evidence line. With the O3 done objective
+  // the Finished section renders 31 items — past the old 25-item
+  // evidence-read limit — so every rendered item must carry its
+  // evidence or an explicit omission, never silence.
+  for (let qi = 0; qi < 6; qi++) {
+    const bulkQuest = await seedQuest(LEADER, MARA_RW_SECRET, maraGoal, `Mara bulk finished quest ${qi + 1}`);
+    for (let oi = 0; oi < 5; oi++) {
+      const n = qi * 5 + oi + 1;
+      const created = await seedObjective(LEADER, MARA_RW_SECRET, {
+        id: `${LEADER}/O${9 + n}`, title: `Bulk done fixture objective ${String(n).padStart(2, "0")}`,
+        goal_id: maraGoal, quest: bulkQuest,
+        check_by: "2999-02-01", done_check: `bulk fixture record ${String(n).padStart(2, "0")} passes`, status: "done",
+      });
+      const evRow = await serveJson("POST", `/v1/leaders/${LEADER}/objectives/${created.id}/evidence`,
+        { body: `Fixture bulk evidence ${String(n).padStart(2, "0")}` }, { token: MARA_RW_SECRET, ifMatch: created.version });
+      assert.equal(evRow.status, 200, evRow.text);
+    }
+  }
+  console.log(`review seed observed: serve goals/quests/objectives created; mara asks O2/O5/O6/O7, done O3 with evidence, stuck O4, 30 bulk done with evidence`);
   const port = await freePort();
   const srv = createBoardServer({
     questUrl: serveUrl,
@@ -4441,6 +4461,13 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
     assert.ok(finished.includes("fixture record passes"), "finished shows the done check");
     assert.ok(finished.includes("Fixture jig record verified"), "finished shows recorded check evidence");
     assert.ok(/href="\/objective\?[^"]*objective=mara%3A%3Amara%2FO3/.test(finished), "finished reopens its objective");
+    // Every rendered Finished item past the old 25-item evidence
+    // read limit keeps its recorded evidence — no silent omission.
+    for (let n = 1; n <= 30; n++) {
+      const line = `Fixture bulk evidence ${String(n).padStart(2, "0")}`;
+      assert.ok(finished.includes(line), `finished evidence beyond the 25-item limit is read: ${line}`);
+    }
+    assert.ok(!finished.includes("Check evidence unavailable"), "no finished item's evidence is silently omitted or failed here");
     // Board nav gains Review with scope preserved.
     const board = await getPage(`${base}/tack?leader=${LEADER}`);
     assert.ok(/href="\/review\?[^"]*leader=mara/.test(board.text), "Board nav carries Review for the selected leader");
@@ -4563,6 +4590,84 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
     assert.equal((ctx.answers || []).length, 2, "fresh answer recorded after reload recovery");
     console.log("review stale observed: stale form refused (stale_ask, new ask intact); reload recovery answers the new ask");
 
+    // --- Repair round 2: the form pins the ask INSTANCE, not only
+    // its wording. O8's ask is answered upstream and re-raised with
+    // identical wording but a new recorded asked_at; the old form
+    // (same text, old asked_at) must still refuse stale_ask and
+    // leave the new ask untouched, while the reloaded form (new
+    // asked_at) answers it.
+    const o8Created = await seedObjective(LEADER, MARA_RW_SECRET, {
+      id: `${LEADER}/O8`, title: "Repeated ask fixture objective", goal_id: maraGoal, quest: maraQ1,
+      check_by: "2999-02-01", done_check: "repeated ask fixture record",
+    });
+    await seedAsk(LEADER, MARA_RW_SECRET, o8Created, "Repeated fixture ask?");
+    let o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
+    const o8FirstAskedAt = o8Ctx.objective.asked_at;
+    assert.ok(o8FirstAskedAt, "seeded ask carries its recorded asked_at");
+    r = await getPage(`${base}/review?leader=${LEADER}`);
+    const o8Needs = sectionOf(r.text, "review-needs");
+    const o8Form = o8Needs.match(new RegExp(`<form class="tack-review-answer-form"[^>]*data-objective="mara/O8"[^>]*>`));
+    assert.ok(o8Form, "O8 in-place form rendered");
+    assert.ok(o8Form[0].includes(`data-ask-at="${o8FirstAskedAt}"`), "form pins the ask instance by its recorded asked_at, not only its wording");
+    // Answer upstream and re-raise the identical wording; the new
+    // ask instance must carry a different recorded timestamp.
+    const o8Write = async (verb, body, key) => {
+      const before = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
+      const res = await fetch(`${serveUrl}/v1/leaders/${LEADER}/objectives/${LEADER}/O8/${verb}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${MARA_RW_SECRET}`,
+          "Idempotency-Key": key,
+          "If-Match": String(before.objective.version),
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      assert.equal(res.status, 200, text);
+      return text;
+    };
+    await o8Write("answer", { body: "Direct repeated-ask answer" }, "review-o8-direct-answer-1");
+    // asked_at carries one-second granularity (formatPT truncates),
+    // so wait until the wall-clock second has moved past the first
+    // ask's stamp before re-raising the identical wording: the new
+    // instance must land in a later second to carry a new stamp.
+    const o8FirstSecond = Math.floor(Date.parse(o8FirstAskedAt) / 1000);
+    const o8Deadline = Date.now() + 5000;
+    while (Math.floor(Date.now() / 1000) <= o8FirstSecond && Date.now() < o8Deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    assert.ok(Math.floor(Date.now() / 1000) > o8FirstSecond, "wall clock moved past the first ask's second");
+    await o8Write("ask", { ask: "Repeated fixture ask?" }, "review-o8-direct-ask-1");
+    o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
+    const o8SecondAskedAt = o8Ctx.objective.asked_at;
+    assert.ok(o8SecondAskedAt && o8SecondAskedAt !== o8FirstAskedAt, "re-raised identical ask is a new instance (new asked_at)");
+    // The stale form: identical wording, superseded asked_at.
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O8`, mode: "answer",
+      answer: "Stale repeated-ask decision", ask: "Repeated fixture ask?", ask_at: o8FirstAskedAt,
+    }, { "Idempotency-Key": "review-o8-stale-1" });
+    console.log(`review o8 stale-same-wording: status=${w.status} definitive=${w.body?.definitive} code=${w.body?.code}`);
+    assert.equal(w.body?.ok, false, w.text);
+    assert.equal(w.body?.definitive, true, "same-wording stale decision is a definitive refusal");
+    assert.equal(w.body?.code, "stale_ask", "same-wording stale decision refused by ask instance, not wording");
+    o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
+    assert.equal(o8Ctx.objective.ask, "Repeated fixture ask?", "stale same-wording decision did not modify the new ask");
+    assert.equal((o8Ctx.answers || []).length, 1, "stale same-wording decision recorded no answer (only the direct one)");
+    assert.equal(o8Ctx.objective.asked_at, o8SecondAskedAt, "new ask instance untouched by the stale decision");
+    // Recovery: the reloaded form pins the new instance and answers.
+    r = await getPage(`${base}/review?leader=${LEADER}`);
+    const o8NeedsAfter = sectionOf(r.text, "review-needs");
+    assert.ok(o8NeedsAfter.includes(`data-ask-at="${o8SecondAskedAt}"`), "reload pins the new ask instance");
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O8`, mode: "answer",
+      answer: "Fresh repeated-ask answer", ask: "Repeated fixture ask?", ask_at: o8SecondAskedAt,
+    }, { "Idempotency-Key": "review-o8-recovery-1" });
+    assert.equal(w.body?.ok, true, w.text);
+    o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
+    assert.equal((o8Ctx.answers || []).length, 2, "fresh answer recorded for the new ask instance after reload");
+    console.log("review o8 observed: identical-wording re-ask refused stale by asked_at pin; reload recovery answers the new instance");
+
     // --- Foreign leader write refused definitively, nothing stored.
     w = await postReview({
       leader: "nobody", objective_id: "nobody/O2", mode: "answer",
@@ -4584,6 +4689,7 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
     const js = await getPage(`${base}/assets/tack.js`);
     assert.ok(js.text.includes("/review/answer"), "review answers post to the board server");
     assert.ok(js.text.includes("tack-review-answer-form"), "review answer protection wired in tack.js");
+    assert.ok(js.text.includes("ask_at"), "review and board answer forms send the pinned ask instance (ask_at) with the decision");
     const css = await getPage(`${base}/assets/tack.css`);
     assert.ok(css.text.includes(".tack-review"), "review styles scoped in tack.css");
     const { readFileSync } = await import("node:fs");
@@ -4594,6 +4700,56 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
     console.log("review observed: refused->retry once + reload counts, defer/change recorded, stale refused with recovery, foreign refused");
   } finally {
     serveChild.kill("SIGTERM");
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1786 repair round 2: snapshot-command mode serves ONE
+// leader's snapshot. GET /review?leader=<other> must return the
+// explicit unavailable state for the requested leader — never
+// render the loaded snapshot under its actual leader as if that
+// were the requested scope. Snapshot-mode Finished items carry no
+// objective-context evidence reads, so their evidence absence is
+// explicit per item, and the snapshot ask form pins its recorded
+// asked_at like the live form.
+test("live board: tack.review.v1 snapshot-command mode rejects a requested leader outside the snapshot", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-review-cmd.sh")}`,
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    // Foreign requested leader: explicit unavailable, no snapshot
+    // items, no answer form.
+    let r = await getPage(`${base}/review?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-review"), "tack.review.v1", "review contract header on the unavailable state");
+    assert.ok(r.text.includes("not authorized"), "foreign leader reads unavailable on snapshot-mode review");
+    assert.ok(r.text.includes('data-leader="jin"'), "unavailable section names the requested leader");
+    assert.ok(r.text.includes('data-unavailable="true"'), "foreign leader section is explicitly unavailable");
+    assert.ok(!r.text.includes("Snapshot fixture ask?"), "foreign leader sees none of the snapshot's asks");
+    assert.ok(!r.text.includes("tack-review-answer-form"), "foreign leader gets no answer form");
+    assert.ok(!r.text.includes("Snapshot done fixture objective"), "foreign leader sees none of the snapshot's finished items");
+    console.log("review snapshot-leader observed: /review?leader=jin unavailable with no snapshot items or forms");
+    // Positive controls: the snapshot leader's own scope, the
+    // unscoped read, and leader=all all render the one snapshot.
+    for (const query of [`leader=${LEADER}`, "", "leader=all"]) {
+      r = await getPage(`${base}/review${query ? `?${query}` : ""}`);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("x-tack-review"), "tack.review.v1", `review contract header (${query})`);
+      assert.ok(r.text.includes('data-available="true"'), `snapshot renders available (${query || "unscoped"})`);
+      assert.ok(r.text.includes("Snapshot fixture ask?"), `snapshot ask renders (${query || "unscoped"})`);
+      assert.ok(r.text.includes('data-ask-at="2026-01-02T03:04:05.000Z"'), "snapshot ask form pins its recorded asked_at");
+      assert.ok(r.text.includes("Snapshot done fixture objective"), `snapshot finished item renders (${query || "unscoped"})`);
+      assert.ok(r.text.includes("Check evidence unavailable"), "snapshot-mode finished evidence absence is explicit per item, never silent");
+      assert.ok(!r.text.includes("not authorized"), `snapshot leader is not refused (${query || "unscoped"})`);
+    }
+    console.log("review snapshot-leader observed: snapshot leader, unscoped and all reads render the snapshot; finished evidence explicitly unavailable");
+  } finally {
     await new Promise((resolve) => srv.close(resolve));
   }
 });
