@@ -31,7 +31,8 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderPage, scriptJson } from './board-render.mjs';
-import { journalModel, needsCount } from './board-journal.mjs';
+import { journalModel, needsCount, isAsk as journalIsAsk, isLive as journalIsLive, isPlanned as journalIsPlanned } from './board-journal.mjs';
+import { isOwnerRequest, normalizeStatusSnapshot } from './status-invariants.mjs';
 import { pythonFloatRepr } from './python-json.mjs';
 import {
   SNAPSHOT_SCHEMA,
@@ -2258,16 +2259,21 @@ function attemptDuration(attempt) {
   return rest ? `${hours}h ${rest}m` : `${hours}h`;
 }
 
-function recordedSkill(attempt, result) {
+function recordedSkillRecord(attempt, result) {
   const sources = [attempt?.extra, result?.extra, result];
   for (const src of sources) {
     if (!src || typeof src !== 'object') continue;
     const name = scalarText(src.skill || src.skill_id || src.skillId);
     if (!name) continue;
     const version = scalarText(src.skill_version || src.skillVersion || src.version);
-    return version ? `${name}@${version}` : name;
+    return { name, version, label: version ? `${name}@${version}` : name };
   }
-  return '';
+  return null;
+}
+
+function recordedSkill(attempt, result) {
+  const rec = recordedSkillRecord(attempt, result);
+  return rec ? rec.label : '';
 }
 
 function recordedSources(attempt, result, linkedEvidence) {
@@ -2329,9 +2335,15 @@ export function runDecisionFor({ attempt, grade, result, resultState }) {
   return { state: 'waiting', label: 'Waiting', detail: '' };
 }
 
-function sourceChipHtml(id) {
-  return /^https?:\/\/\S+$/.test(id)
-    ? `<a href="${esc(id)}">${esc(id)}</a>`
+function sourceChipHtml(id, href = null) {
+  if (/^https?:\/\/\S+$/.test(id)) {
+    return `<a href="${esc(id)}">${esc(id)}</a>`;
+  }
+  // A non-URL recorded source ID links to the record that carries
+  // it (the evidence event anchored in the history below, or the
+  // run record), never plain code with no way to open the record.
+  return href
+    ? `<a href="${esc(href)}" data-source-id="${esc(id)}"><code>${esc(id)}</code></a>`
     : `<code>${esc(id)}</code>`;
 }
 
@@ -2393,6 +2405,25 @@ export function renderObjectivePage(ctx = {}) {
     const result = resultRec && resultRec.result && typeof resultRec.result === 'object'
       ? resultRec.result : null;
     const linkedEvidence = (ctx.evidence || []).filter((ev) => evidenceLinkedToAttempt(ev, selected));
+    const allEvidence = ctx.evidence || [];
+    // Recorded-ID navigation: every evidence record carries a
+    // stable anchor (id="evidence-<recorded id>") in the history
+    // below, and a cited source links to the first record that
+    // recorded it. Sources no evidence record carries fall back
+    // to the run record that recorded them on this run.
+    const slugRecordId = (v) => String(v ?? '').replace(/[^A-Za-z0-9_-]+/g, '-');
+    const evidenceBySource = new Map();
+    for (const ev of allEvidence) {
+      if (!ev || !ev.id) continue;
+      for (const s of recordedSources(null, null, [ev])) {
+        if (!evidenceBySource.has(s)) evidenceBySource.set(s, ev);
+      }
+    }
+    const sourceChipFor = (id) => {
+      if (/^https?:\/\/\S+$/.test(id)) return sourceChipHtml(id);
+      const ev = evidenceBySource.get(id);
+      return sourceChipHtml(id, ev ? `#evidence-${slugRecordId(ev.id)}` : '#run-record');
+    };
     const grade = gradeForAttempt(objective, ctx.grades || [], selected);
     const decision = runDecisionFor({
       attempt: selected, grade, result, resultState: ctx.resultState || 'none',
@@ -2427,21 +2458,54 @@ export function renderObjectivePage(ctx = {}) {
     crumbTrail.push(`<span aria-current="page">${esc(objectiveId)}</span>`);
     preHeading = `<nav class="tack-goal-crumbs" aria-label="Breadcrumb">${crumbTrail.join('<span aria-hidden="true">›</span>')}</nav>`;
 
-    // Status badge from the objective's own recorded state, with
-    // the snapshot's live signal when the board carried one.
+    // Status badge through the board/journal status rules — the
+    // same predicates the Board applies (board-journal.mjs over
+    // status-invariants.mjs), never the stored ask alone: a
+    // superseded or unverifiable ask is suppressed here exactly as
+    // on the Board, and a planned objective reads Planned instead
+    // of a hardcoded Open. The snapshot entry (rawBoard) carries
+    // the server-computed review codes; when it is absent the
+    // shared predicate runs over this read's own snapshot
+    // (objective, events, attempts, claims, selected result). A
+    // snapshot diagnostic naming this objective's events unreadable
+    // fails the ask closed, mirroring journalModel.
     const rawBoard = ctx.rawBoard || null;
     let statusBadge;
     if (objective.status === 'canceled') {
       statusBadge = '<span class="tack-badge" data-state="canceled">Canceled</span>';
     } else {
+      const statusRecord = { ...(objective || {}) };
+      for (const [k, v] of Object.entries(rawBoard || {})) {
+        if (v !== undefined) statusRecord[k] = v;
+      }
+      const unreadableIds = new Set(
+        (ctx.snapshotDiagnostics || [])
+          .filter((d) => d && d.code === 'objective_events_unreadable')
+          .map((d) => String(d.objective_id || d.id || '')),
+      );
+      if (unreadableIds.has(String(statusRecord.id || objectiveId))
+        && statusRecord.ask_unverifiable !== true) {
+        statusRecord.ask_unverifiable = true;
+      }
+      const statusSnap = normalizeStatusSnapshot({
+        objectives: [statusRecord],
+        objectiveEvents: [...(ctx.evidence || []), ...(ctx.answers || [])],
+        attempts: ctx.attempts || [],
+        claims: ctx.claims || [],
+        results: resultRec ? [resultRec] : [],
+      });
+      const ownerAsk = isOwnerRequest(statusRecord, statusSnap)
+        ? scalarText(statusRecord.ask || objective.ask)
+        : '';
       const shim = {
         id: objectiveId, label: pageTitle,
-        done: objective.status === 'done',
-        ask: objective.ask || null,
-        live: Boolean(rawBoard && BOARD_RUNNING_SIGNALS.has(String(rawBoard.signal_state || '').toLowerCase())),
-        planned: false,
+        done: statusRecord.status === 'done' || objective.status === 'done',
+        ask: ownerAsk || null,
+        live: journalIsLive(statusRecord)
+          || Boolean(rawBoard && BOARD_RUNNING_SIGNALS.has(String(rawBoard.signal_state || '').toLowerCase())),
+        planned: journalIsPlanned(statusRecord),
       };
-      const cls = classifyBoardTask(shim, rawBoard || objective);
+      const cls = classifyBoardTask(shim, statusRecord);
       statusBadge = `<span class="tack-badge" data-state="${esc(cls.state)}">${BOARD_STATE_LABELS[cls.state] || 'Open'}</span>`;
     }
     const statusLine = `<p class="tack-objective-statusline">Status ${statusBadge} `
@@ -2531,9 +2595,9 @@ export function renderObjectivePage(ctx = {}) {
       const resultArtifacts = result && Array.isArray(result.artifacts)
         ? result.artifacts.filter((e) => typeof e === 'string' && e.trim()) : [];
       const evidenceItems = [
-        ...linkedEvidence.map((ev) => `<li>${esc(ev.body || '')}${scalarText(ev.at) ? ` <small>${esc(ev.at)}</small>` : ''}</li>`),
+        ...linkedEvidence.map((ev) => `<li${ev.id ? ` data-evidence-id="${esc(ev.id)}"` : ''}>${esc(ev.body || '')}${scalarText(ev.at) ? ` <small>${esc(ev.at)}</small>` : ''}</li>`),
         ...resultEvidence.map((e) => `<li>${esc(e)}</li>`),
-        ...resultArtifacts.map((a) => `<li>${sourceChipHtml(a)}</li>`),
+        ...resultArtifacts.map((a) => `<li>${sourceChipFor(a)}</li>`),
       ];
       evidenceHtml = '<h3>Evidence</h3>'
         + (evidenceItems.length
@@ -2554,14 +2618,16 @@ export function renderObjectivePage(ctx = {}) {
 
     // Objective evidence history: every recorded evidence event,
     // labelled with the run it was recorded for when it names one.
-    const allEvidence = ctx.evidence || [];
+    // Each item is anchored by its recorded ID so cited sources
+    // recorded on it can link straight to this record.
     const evidenceSection = allEvidence.length
       ? `<section class="tack-card" data-route-slot="objective-evidence"><h2>Objective evidence</h2><ul class="tack-objective-evidence">`
         + allEvidence.map((ev) => {
           const runId = scalarText(ev.extra?.run || ev.run);
           const attemptId = scalarText(ev.extra?.attempt_id || ev.extra?.attempt || ev.attempt_id);
           const label = runId || attemptId;
-          return `<li>${esc(ev.body || '')}${scalarText(ev.at) ? ` <small>${esc(ev.at)}</small>` : ''}${label ? ` <small>for ${esc(label)}</small>` : ''}</li>`;
+          const attrs = ev.id ? ` id="evidence-${slugRecordId(ev.id)}" data-evidence-id="${esc(ev.id)}"` : '';
+          return `<li${attrs}>${esc(ev.body || '')}${scalarText(ev.at) ? ` <small>${esc(ev.at)}</small>` : ''}${label ? ` <small>for ${esc(label)}</small>` : ''}</li>`;
         }).join('')
         + '</ul></section>'
       : '';
@@ -2600,7 +2666,7 @@ export function renderObjectivePage(ctx = {}) {
       const account = attemptAccount(selected, ctx.claims || [], result);
       const duration = attemptDuration(selected);
       const resolvedAttempt = ['failed', 'complete'].includes(selected.state);
-      const skill = recordedSkill(selected, result);
+      const skillRec = recordedSkillRecord(selected, result);
       const sources = recordedSources(selected, result, linkedEvidence);
       const worker = scalarText(selected.extra?.runtime || result?.client || selected.client);
       const rows = [
@@ -2615,10 +2681,10 @@ export function renderObjectivePage(ctx = {}) {
         ['Finished', resolvedAttempt ? (scalarText(selected.updated_at) || 'Not recorded') : 'Not finished yet'],
         ['Leader', leader || 'Not recorded'],
       ];
-      executionSection = `<div data-route-slot="objective-execution"><h3>Run record · run ${esc(attemptTabId(selected))}</h3>`
+      executionSection = `<div id="run-record" data-run-record="${esc(attemptTabId(selected))}" data-route-slot="objective-execution"><h3>Run record · run ${esc(attemptTabId(selected))}</h3>`
         + `<dl class="tack-kv-rows">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`
-        + (skill ? `<p>Skill: <code>${esc(skill)}</code></p>` : '')
-        + (sources.length ? `<p>Cited sources: ${sources.map(sourceChipHtml).join(' · ')}</p>` : '')
+        + (skillRec ? `<p>Skill: <a class="tack-skill-link" href="#run-record" data-skill="${esc(skillRec.name)}"${skillRec.version ? ` data-skill-version="${esc(skillRec.version)}"` : ''}><code>${esc(skillRec.label)}</code></a></p>` : '')
+        + (sources.length ? `<p>Cited sources: ${sources.map(sourceChipFor).join(' · ')}</p>` : '')
         + '</div>';
     }
 
@@ -3363,6 +3429,7 @@ export function createBoardServer({
       return renderObjectivePage({
         mode: 'objective', leader: snapLeader, scope: scopeParam3 || snapLeader,
         grants, objective: hit.raw, rawBoard: hit.raw,
+        snapshotDiagnostics: Array.isArray(snapshot.diagnostics) ? snapshot.diagnostics : [],
         goal: hit.goal,
         quest: (!hit.isMisc && hit.raw.quest) ? (hit.quest || { id: hit.raw.quest }) : null,
         attempts: [], evidence: [], grades: [], claims: [],
@@ -3451,6 +3518,11 @@ export function createBoardServer({
       .filter((ev) => inScope(ev) && (!ev.objective_id || String(ev.objective_id) === realId));
     const claims = (Array.isArray(data.claims) ? data.claims : [])
       .filter((c) => inScope(c) && (!c.objective_id || String(c.objective_id) === realId));
+    // Answers ride the context read separately from evidence; the
+    // shared status snapshot needs them to suppress a superseded
+    // ask exactly as the board does.
+    const answers = (Array.isArray(data.answers) ? data.answers : [])
+      .filter((a) => inScope(a) && (!a.objective_id || String(a.objective_id) === realId));
 
     let selected = null;
     let runNotice = null;
@@ -3517,8 +3589,9 @@ export function createBoardServer({
     return renderObjectivePage({
       mode: 'objective', leader: targetLeader, scope: linkScope, grants,
       objective, rawBoard: snapshotHit?.raw || null,
+      snapshotDiagnostics: Array.isArray(snapshot.diagnostics) ? snapshot.diagnostics : [],
       goal, quest: isMisc ? null : quest,
-      attempts, evidence, grades, claims,
+      attempts, evidence, grades, claims, answers,
       selectedAttempt: selected, resultRec, resultState, resultError, runNotice,
       retryHref, backHref: boardHrefFor2(linkScope),
       revision: snapshot.revision ?? null,

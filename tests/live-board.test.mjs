@@ -3875,7 +3875,15 @@ function runFirstState() {
     title: "Misc checked objective", status: "active", waiting_on: "none",
     goal_id: null, quest: "misc", done_check: "misc fixture record",
   });
-  state.objectives = [repoChecked, repoNoRuns, repoWaiting, repoMisc];
+  // Superseded ask: a stored owner ask with a newer recorded answer.
+  // The board's shared status rules suppress it (ask_superseded), so
+  // the inspector must not revive it as "Needs you" from the raw ask.
+  const repoSuperseded = boardFirstObjective(LEADER, 7, {
+    title: "Superseded fixture objective", status: "active", waiting_on: "owner",
+    signal_state: "unknown", ask: "Fixture owner ask?", asked_at: "2026-01-10T10:00:00Z",
+    check_by: "2999-01-20", done_check: "superseded record",
+  });
+  state.objectives = [repoChecked, repoNoRuns, repoWaiting, repoMisc, repoSuperseded];
   state.attempts = [
     {
       id: `${LEADER}/O1/A1`, objective_id: `${LEADER}/O1`, leader: LEADER,
@@ -4001,6 +4009,12 @@ function runFirstState() {
       at: "2026-01-15T11:03:00Z",
       attempt_id: `${LEADER}/O1/A2`, extra: {},
     },
+    // The answer that supersedes O7's stored ask (newer than asked_at).
+    {
+      id: `${LEADER}/O7/E1`, objective_id: `${LEADER}/O7`, leader: LEADER,
+      kind: "answer", body: "Fixture owner answer",
+      at: "2026-01-12T10:00:00Z", extra: {},
+    },
   ];
   return state;
 }
@@ -4085,6 +4099,16 @@ test("live board: tack.run.v1 switch failed to passed attempt by deep link; evid
     assert.ok(failedHistory.includes("Unlinked objective note"), "unlinked note remains in objective history");
     assert.ok(r.text.includes("fixture-source-failed"), "cited source recorded ID renders");
     assert.ok(r.text.includes("1.2.0"), "recorded skill version for the failed attempt renders");
+    // Navigable by recorded ID: the non-URL cited source links to
+    // the evidence record that recorded it (stable anchor in the
+    // objective evidence history), and the skill/version links to
+    // the run record that recorded them — never plain code text.
+    assert.ok(/<a [^>]*data-source-id="fixture-source-failed"[^>]*><code>fixture-source-failed<\/code><\/a>/.test(r.text)
+      || /<a [^>]*><code>fixture-source-failed<\/code><\/a>/.test(r.text),
+    "cited source ID is a link, not plain code");
+    assert.ok(r.text.includes('id="evidence-mara-O1-E1"'), "evidence record carrying the source has a stable anchor");
+    assert.ok(/<a [^>]*data-skill-version="1\.2\.0"[^>]*>[\s\S]*?fixture-check@1\.2\.0[\s\S]*?<\/a>/.test(r.text),
+    "recorded skill version is a link by recorded ID, not plain code");
     // Execution details follow the failed attempt: account + duration.
     assert.ok(r.text.includes("claude:session-failed-1"), "failed attempt account/session renders");
     assert.ok(r.text.includes("12m"), "failed attempt duration is 12m");
@@ -4114,6 +4138,9 @@ test("live board: tack.run.v1 switch failed to passed attempt by deep link; evid
     assert.ok(passedSection.includes("Passed top-level linked note"), "top-level attempt_id linkage counts as recorded linkage");
     assert.ok(r.text.includes("https://example.invalid/fixture-passed"), "passed cited source link renders");
     assert.ok(r.text.includes("1.3.0"), "recorded skill version for the passed attempt renders");
+    assert.ok(/<a [^>]*data-skill-version="1\.3\.0"[^>]*>[\s\S]*?fixture-check@1\.3\.0[\s\S]*?<\/a>/.test(r.text),
+    "passed recorded skill version is a link by recorded ID");
+    assert.ok(!r.text.includes('data-skill-version="1.2.0"'), "failed skill version link does not leak into the passed view");
     assert.ok(r.text.includes("claude:session-passed-2"), "passed attempt account/session renders");
     assert.ok(r.text.includes("5m"), "passed attempt duration is 5m");
     assert.ok(!r.text.includes("claude:session-failed-1") || r.text.includes("claude:session-passed-2"), "passed view leads with the passed account");
@@ -4162,7 +4189,24 @@ test("live board: tack.run.v1 switch failed to passed attempt by deep link; evid
     assert.ok(r.text.includes("No runs recorded yet"), "no-runs state is explicit");
     assert.ok(!r.text.includes("data-run-tab="), "no run tabs without runs");
     assert.ok(!/data-decision="(passed|failed)"/.test(r.text), "no fabricated decision without runs");
+    // Status follows the board/journal rules: an active objective
+    // waiting on nothing reads Planned here, exactly as on the
+    // board — never a hardcoded Open.
+    assert.ok(r.text.includes('data-state="planned"'), "planned objective reads Planned on the inspector, matching the board");
+    assert.ok(!r.text.includes('data-state="open"'), "planned objective is not mislabeled Open");
     console.log("run-first no-runs observed: explicit empty state, no tabs, no fabricated decision");
+
+    // --- Superseded ask: the stored ask is history once a newer
+    // answer is recorded. The board suppresses it (ask_superseded);
+    // the inspector derives its badge through the same rules, so it
+    // never revives "Needs you" from the raw stored ask.
+    r = await getPage(`${base}/objective?leader=${LEADER}&objective=${encodeURIComponent(`${LEADER}::${LEADER}/O7`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("Superseded fixture objective"), "superseded-ask objective renders");
+    assert.ok(!r.text.includes('data-state="needs-you"'), "superseded ask does not read Needs you on the inspector");
+    assert.ok(!r.text.includes(">Needs you<"), "superseded ask badge label is not Needs you");
+    assert.ok(r.text.includes('data-state="open"'), "superseded-ask objective reads Open, matching the board");
+    console.log("run-first superseded observed: newer answer suppresses the stored ask on the inspector, badge Open");
 
     // --- Misc preserved: a goal-less objective's breadcrumbs say
     // Misc and its run still inspects normally.
