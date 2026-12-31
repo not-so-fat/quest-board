@@ -110,6 +110,19 @@ export const TACK_GOAL_CONTRACT = 'tack.goal.v1';
 // selected attempt, and a missing result, a waiting run and no
 // runs are explicit states — never fabricated from another run.
 export const TACK_RUN_CONTRACT = 'tack.run.v1';
+// Tack review contract (tack.review.v1): resolve Needs you beside
+// Stuck and Finished on the installed board. One scoped board read
+// per configured grant server-side (GET /review?leader=<scope>);
+// the page shows Needs-you decisions first (answer, change or
+// defer an ask in place through the owner's scoped objective
+// answer/ask operations with that leader's grant token, receipt
+// only after confirmation, existing answer protection kept), then
+// Stuck with its reason and a refresh retry, then Finished with
+// check evidence from the owner's objective-context read. A write
+// re-reads the objective server-side and refuses definitively
+// (stale_ask) when the ask on record is no longer the ask the form
+// was rendered for, so a stale decision cannot modify a new ask.
+export const TACK_REVIEW_CONTRACT = 'tack.review.v1';
 // Tack tools contract (tack.tools.v1): local tool connections and
 // AI subscription readiness on the installed board. Reads are
 // scoped server-side per grant from the board snapshot's signals
@@ -1183,7 +1196,7 @@ function needsStripHtml(items, total) {
     `<li><details class="tack-need tack-details" data-quest-key="${esc(scopedKey(leader, quest.id))}">`
     + `<summary class="tack-need-chip"><span class="tack-leader-badge">${esc(leader)}</span> <span class="tack-need-text">${esc(task.ask || task.label)}</span> <span class="tack-need-arrow" aria-hidden="true">→</span></summary>`
     + `<div class="tack-need-panel"><p class="tack-need-ask"><strong>${esc(task.label)}</strong>${task.ask ? ` — ${esc(task.ask)}` : ''}</p>`
-    + `<form class="tack-answer-form"${leader ? ` data-leader="${esc(leader)}"` : ''} data-goal="${esc(quest.goal || '')}" data-goal-key="${esc(scopedKey(leader, quest.goal || ''))}" data-quest="${esc(quest.id)}" data-quest-key="${esc(scopedKey(leader, quest.id))}" data-objective="${esc(task.id)}">`
+    + `<form class="tack-answer-form"${leader ? ` data-leader="${esc(leader)}"` : ''} data-goal="${esc(quest.goal || '')}" data-goal-key="${esc(scopedKey(leader, quest.goal || ''))}" data-quest="${esc(quest.id)}" data-quest-key="${esc(scopedKey(leader, quest.id))}" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}">`
     + '<input name="answer" aria-label="Your answer" placeholder="Your answer" autocomplete="off" required>'
     + '<button type="submit">Answer</button><span class="tack-answer-status" role="status"></span></form>'
     + `<p class="tack-need-open"><a href="${esc(href)}">Open quest in Journal →</a></p></div>`
@@ -1325,6 +1338,7 @@ ${newTaskHtml([{ leader, model }])}
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a href="/tack" aria-current="page">Board</a>
+<a class="tack-scope-link" href="/review?leader=${esc(leader)}">Review</a>
 <a class="tack-scope-link" href="/routines?leader=${esc(leader)}">Routines</a>
 <a class="tack-scope-link" href="/tools?leader=${esc(leader)}">Tools</a>
 <a href="/journal">Journal</a>
@@ -1532,6 +1546,7 @@ ${newTaskHtml(scoped.leaders)}
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(scopeHref(scope))}" aria-current="page">Board</a>
+<a class="tack-scope-link" href="${esc(scopeHref(scope, '/review'))}">Review</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/routines'))}">Routines</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/tools'))}">Tools</a>
 <a class="tack-scope-link" href="${esc(scopeHref(scope, '/journal'))}">Journal</a>
@@ -1713,6 +1728,7 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Review</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines', filter === 'all' ? null : filter))}" aria-current="page">Routines</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Tools</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
@@ -1917,6 +1933,7 @@ export function renderGoalPage(ctx = {}) {
   const journalHref = leader
     ? `/journal?leader=${encodeURIComponent(leader)}${ctx.questKey ? `&quest=${encodeURIComponent(ctx.questKey)}` : ''}${ctx.goalId ? `&goal=${encodeURIComponent(ctx.goalId)}` : ''}`
     : '/journal';
+  const reviewHref = `/review?leader=${encodeURIComponent(scope)}`;
   const routinesHref = `/routines?leader=${encodeURIComponent(scope)}`;
   const toolsHref = `/tools?leader=${encodeURIComponent(scope)}`;
 
@@ -2094,6 +2111,7 @@ export function renderGoalPage(ctx = {}) {
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(backHref)}">Board</a>
+<a class="tack-scope-link" href="${esc(reviewHref)}">Review</a>
 <a class="tack-scope-link" href="${esc(routinesHref)}">Routines</a>
 <a class="tack-scope-link" href="${esc(toolsHref)}">Tools</a>
 <a class="tack-scope-link" href="${esc(journalHref)}">Journal</a>
@@ -2371,6 +2389,7 @@ export function renderObjectivePage(ctx = {}) {
   const journalHref = leader
     ? `/journal?leader=${encodeURIComponent(leader)}${ctx.quest ? `&quest=${encodeURIComponent(goalSelectionKey(leader, ctx.quest.id))}` : ''}${ctx.goal ? `&goal=${encodeURIComponent(ctx.goal.id)}` : ''}`
     : '/journal';
+  const reviewHref = `/review?leader=${encodeURIComponent(scope)}`;
   const routinesHref = `/routines?leader=${encodeURIComponent(scope)}`;
   const toolsHref = `/tools?leader=${encodeURIComponent(scope)}`;
 
@@ -2722,6 +2741,7 @@ export function renderObjectivePage(ctx = {}) {
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(backHref)}">Board</a>
+<a class="tack-scope-link" href="${esc(reviewHref)}">Review</a>
 <a class="tack-scope-link" href="${esc(routinesHref)}">Routines</a>
 <a class="tack-scope-link" href="${esc(toolsHref)}">Tools</a>
 <a class="tack-scope-link" href="${esc(journalHref)}">Journal</a>
@@ -2879,6 +2899,7 @@ ${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<t
 <div class="tack-layout">
 <nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Review</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}" aria-current="page">Tools</a>
 <a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
@@ -2897,6 +2918,190 @@ ${sections}
 <p>Connected ${counts.connected} · Held ${counts.held} · Disconnected ${counts.disconnected} · Unavailable ${counts.unavailable} · Reset ${counts.reset}</p>
 <p>A held tool's actions stay held until its plan resets. Disconnecting a tool also holds its actions at the service; reconnecting clears that hold.</p></section>
 <section class="tack-card" data-route-slot="leader"><h2>Leader</h2><ul>${leaderList}</ul></section>
+</aside>
+</div>
+<script id="data" type="application/json">${scriptJson(pageData)}</script>
+<script src="/assets/tack.js"></script>
+</body></html>
+`;
+}
+
+
+// Tack review page (tack.review.v1): Needs-you decisions first,
+// Stuck beside them with reason and retry, Finished with check
+// evidence. Each entry is one leader's scoped board read (already
+// performed server-side per grant); an unavailable leader renders
+// explicit partial data with a refresh retry and no other scope's
+// items. Finished evidence lines arrive on entry.finishedEvidence
+// (objective id -> {lines, error}) from the owner's scoped
+// objective-context reads; a failed evidence read is explicit per
+// item, never a fabricated line.
+export function renderReviewPage(entries, { grants = [], scope = 'all', params = null, scoped = false } = {}) {
+  const configured = grants.map((g) => String(g.leader || g));
+  const baseParams = new URLSearchParams();
+  if (params instanceof URLSearchParams) {
+    for (const [k, v] of params) baseParams.append(k, v);
+  } else if (typeof params === 'string') {
+    for (const [k, v] of new URLSearchParams(params.replace(/^\?/, ''))) baseParams.append(k, v);
+  } else if (params && typeof params === 'object') {
+    for (const [k, v] of Object.entries(params)) {
+      if (v === null || v === undefined) continue;
+      if (Array.isArray(v)) for (const item of v) baseParams.append(k, String(item));
+      else baseParams.append(k, String(v));
+    }
+  }
+  baseParams.delete('leader');
+  baseParams.delete('scope');
+  const hrefFor = (leader, path = '/review') => {
+    const p = new URLSearchParams();
+    p.set('leader', String(leader));
+    for (const [k, v] of baseParams) p.append(k, v);
+    return `${path}?${p.toString()}`;
+  };
+  const optionLeaders = [];
+  for (const name of [...configured, ...entries.map((e) => e.leader)]) {
+    if (name && !optionLeaders.includes(name)) optionLeaders.push(name);
+  }
+  const options = (configured.length > 1
+    ? [`<option value="all"${scope === 'all' ? ' selected' : ''}>All leaders</option>`]
+    : [])
+    .concat(optionLeaders.map((name) => `<option value="${esc(name)}"${scope === name ? ' selected' : ''}>${esc(name)}</option>`))
+    .join('');
+  const objectiveHrefFor = (leader, raw, task) => {
+    const p = new URLSearchParams();
+    p.set('leader', String(leader));
+    p.set('objective', goalSelectionKey(leader, String(task.id)));
+    if (raw && raw.run) p.set('run', String(raw.run));
+    return `/objective?${p.toString()}`;
+  };
+  const sections = entries.map((entry) => {
+    const leader = entry.leader;
+    if (!entry.available || !entry.snapshot) {
+      return `<section class="tack-scope-section" data-leader="${esc(leader)}" data-unavailable="true">`
+        + `<h2>${esc(leader)}</h2>`
+        + `<p class="tack-unavailable" role="status">Unavailable — this leader's review could not be read: ${esc(entry.error || 'unavailable')}. No items from another leader are shown here. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Retry — refresh</a></p>`
+        + `</section>`;
+    }
+    const snapshot = entry.snapshot;
+    const model = journalModel(snapshot);
+    annotateBoardModel(model, snapshot);
+    const rawById = new Map();
+    for (const goal of snapshot.goals || []) {
+      for (const o of goal.objectives || []) {
+        if (o && o.id) rawById.set(String(o.id), o);
+      }
+    }
+    const needs = [];
+    const stuck = [];
+    const finished = [];
+    const collect = (questTitle, tasks) => {
+      for (const task of tasks || []) {
+        const raw = rawById.get(String(task.id)) || null;
+        const item = { task, raw, questTitle };
+        const state = boardStateOf(task);
+        if (state === 'needs-you' && task.ask) needs.push(item);
+        else if (state === 'stuck') stuck.push(item);
+        else if (state === 'done' || task.done) finished.push(item);
+      }
+    };
+    for (const q of [...(model.quests || []), model.misc].filter(Boolean)) {
+      collect(q.title, q.tasks);
+    }
+    for (const [gid, tasks] of Object.entries(model.goalTasks || {})) {
+      collect(model.goals[gid] ? model.goals[gid][0] : gid, tasks);
+    }
+    const metaOf = (item) => [item.questTitle, leader,
+      item.raw?.check_by ? `check by ${item.raw.check_by}` : ''].filter(Boolean).join(' · ');
+    const needsItems = needs.map((item) => {
+      const { task } = item;
+      return `<li><details class="tack-review-item" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}">`
+        + `<summary><span class="tack-badge" data-state="needs-you">Needs you</span> <strong>${esc(task.label)}</strong> — ${esc(task.ask || '')}<small class="tack-review-meta">${esc(metaOf(item))}</small></summary>`
+        + `<form class="tack-review-answer-form" data-leader="${esc(leader)}" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}">`
+        + '<input name="answer" aria-label="Your answer, changed ask, or defer note" placeholder="Your answer" autocomplete="off">'
+        + '<button type="submit" name="mode" value="answer">Answer</button>'
+        + '<button type="submit" name="mode" value="change">Change ask</button>'
+        + '<button type="submit" name="mode" value="defer">Defer</button>'
+        + '<span class="tack-review-answer-status" role="status"></span></form>'
+        + `<p class="tack-review-open"><a href="${esc(objectiveHrefFor(leader, item.raw, task))}">Reopen objective →</a></p>`
+        + '</details></li>';
+    }).join('');
+    const stuckItems = stuck.map((item) => {
+      const { task } = item;
+      const meta = [item.questTitle, leader, task.stuck_reason || 'stuck'].filter(Boolean).join(' · ');
+      return `<li><details class="tack-review-item" data-objective="${esc(task.id)}">`
+        + `<summary><span class="tack-badge" data-state="stuck">Stuck</span> <strong>${esc(task.label)}</strong><small class="tack-review-meta">${esc(meta)}</small></summary>`
+        + `<p class="tack-review-reason">${esc(task.stuck_reason || 'Stuck — this work should be moving but is not.')}</p>`
+        + `<p class="tack-review-open"><a href="${esc(objectiveHrefFor(leader, item.raw, task))}">Reopen objective →</a> · <a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Retry — refresh</a></p>`
+        + '</details></li>';
+    }).join('');
+    const finishedItems = finished.map((item) => {
+      const { task } = item;
+      const evidence = (entry.finishedEvidence || {})[String(task.id)] || null;
+      const check = item.raw?.done_check ? `<p class="tack-review-check">Check: ${esc(item.raw.done_check)}</p>` : '';
+      const lines = evidence && Array.isArray(evidence.lines) && evidence.lines.length
+        ? `<ul class="tack-review-evidence">${evidence.lines.map((line) => `<li>${esc(line)}</li>`).join('')}</ul>`
+        : '';
+      const evidenceNote = evidence?.error
+        ? `<p class="tack-unavailable-inline" role="status">Check evidence unavailable: ${esc(evidence.error)}. <a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}">Retry — refresh</a></p>`
+        : (!lines && !item.raw?.done_check ? '<p class="tack-review-meta">No check evidence recorded.</p>' : '');
+      return `<li><details class="tack-review-item" data-objective="${esc(task.id)}">`
+        + `<summary><span class="tack-badge" data-state="done">Done</span> <strong>${esc(task.label)}</strong><small class="tack-review-meta">${esc(metaOf(item))}</small></summary>`
+        + check + lines + evidenceNote
+        + `<p class="tack-review-open"><a href="${esc(objectiveHrefFor(leader, item.raw, task))}">Reopen objective →</a></p>`
+        + '</details></li>';
+    }).join('');
+    return `<section class="tack-scope-section tack-review" data-leader="${esc(leader)}" data-available="true"><h2>${esc(leader)}</h2>`
+      + `<section class="tack-card" data-route-slot="review-needs"><h3>Needs you ${countBadge(needs.length)}</h3>`
+      + (needsItems ? `<ul class="tack-review-list">${needsItems}</ul>` : '<p>Nothing needs you right now.</p>')
+      + '</section>'
+      + `<section class="tack-card" data-route-slot="review-stuck"><h3>Stuck ${countBadge(stuck.length)}</h3>`
+      + (stuckItems ? `<ul class="tack-review-list">${stuckItems}</ul>` : '<p>Nothing is stuck right now.</p>')
+      + '</section>'
+      + `<section class="tack-card" data-route-slot="review-finished"><h3>Finished ${countBadge(finished.length)}</h3>`
+      + (finishedItems ? `<ul class="tack-review-list">${finishedItems}</ul>` : '<p>Nothing finished yet.</p>')
+      + '</section>'
+      + '</section>';
+  }).join('');
+  const unavailable = entries.filter((e) => !e.available);
+  const notice = unavailable.length
+    ? `<p class="tack-notice" role="status">Partial data: ${unavailable.length} of ${entries.length} leader${entries.length === 1 ? '' : 's'} unavailable — unavailable sections are shown explicitly below with no items from another scope. Reload to retry.</p>`
+    : '';
+  const pageData = {
+    contract: TACK_REVIEW_CONTRACT,
+    scope,
+    leaders: entries.map((e) => ({
+      leader: e.leader, available: Boolean(e.available), error: e.error || null,
+    })),
+  };
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="tack-contract" content="${TACK_CONTRACT}">
+<meta name="tack-review" content="${TACK_REVIEW_CONTRACT}">
+${scoped ? `<meta name="tack-scope" content="${TACK_SCOPE_CONTRACT}">\n` : ''}<title>Review · Tack</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tack.css">
+</head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-review="${TACK_REVIEW_CONTRACT}" data-scope="${esc(scope)}">
+<header class="tack-header">
+<button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
+<p class="tack-brand">Tack</p><span class="tack-title">Review</span>
+<label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader">${options}</select></label>
+</header>
+<div class="tack-layout">
+<nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tack'))}">Board</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/review'))}" aria-current="page">Review</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/routines'))}">Routines</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/tools'))}">Tools</a>
+<a class="tack-scope-link" href="${esc(hrefFor(scope, '/journal'))}">Journal</a>
+</nav>
+<main class="tack-main" data-route="review">
+<h1>Review</h1>
+${notice}
+<p class="tack-review-intro">Needs you decisions come first. Answer, change or defer an ask in place — a receipt shows only after the quest service confirms, and a refused answer stays here to retry. Stuck work shows its reason; Finished work keeps its check evidence.</p>
+${sections}
+</main>
+<aside class="tack-rail" aria-label="Contextual">
+<section class="tack-card" data-route-slot="review-summary"><h2>Review</h2>
+<p>Open an item to decide it in place, or reopen its objective for the full record. Secondary choices stay closed until invoked.</p></section>
 </aside>
 </div>
 <script id="data" type="application/json">${scriptJson(pageData)}</script>
@@ -2983,6 +3188,12 @@ export function createBoardServer({
   // writing upstream twice. Only successes are recorded — a
   // refusal or transport failure leaves the key retryable.
   const toolActionResults = new Map();
+  // Successful review-decision results by idempotency key
+  // (leader::objective::mode::key): a duplicate submission
+  // replays the recorded success here instead of re-reading the
+  // ask or writing upstream twice. Only successes are recorded —
+  // a refusal (definitive or stale) leaves the key retryable.
+  const reviewActionResults = new Map();
   let rendered = { snapshot: null, html: '' };
   const pageFor = (snapshot) => {
     if (rendered.snapshot !== snapshot) rendered = { snapshot, html: renderPage(snapshot) };
@@ -3628,6 +3839,168 @@ export function createBoardServer({
     return { scope, scoped: fallback.length > 1 || Boolean(scopeParam), entries };
   }
 
+  // Scoped review read (tack.review.v1): the same grant resolution
+  // as the board, one scoped board read per in-scope leader, plus
+  // one scoped objective-context read per Finished objective for
+  // its check evidence (with that grant's own token). A failed
+  // leader degrades to an unavailable entry; a failed evidence
+  // read degrades only that item, explicitly. Snapshot-command
+  // mode reads the one snapshot and carries no context evidence.
+  async function loadReviewScoped(scopeParam) {
+    if (!questUrl) {
+      try {
+        const snapshot = await loadSnapshot();
+        const leaderName = String(snapshot.leader || primaryLeader || '');
+        return {
+          scope: leaderName, scoped: false,
+          entries: [{ leader: leaderName, available: true, error: null, snapshot, finishedEvidence: {} }],
+        };
+      } catch (err) {
+        if (!(err instanceof SnapshotError)) throw err;
+        return {
+          scope: scopeParam || 'all', scoped: false,
+          entries: [{ leader: scopeParam || primaryLeader || '', available: false, error: err.message, snapshot: null, finishedEvidence: {} }],
+        };
+      }
+    }
+    const { scope, entries } = await loadScoped(scopeParam);
+    const mapped = [];
+    for (const entry of entries) {
+      const leaderName = entry.leader;
+      if (!entry.snapshot) {
+        mapped.push({ leader: leaderName, available: false, error: entry.error || 'unavailable', snapshot: null, finishedEvidence: {} });
+        continue;
+      }
+      const grant = grants.find((g) => g.leader === leaderName);
+      const finishedEvidence = {};
+      if (grant) {
+        const model = journalModel(entry.snapshot);
+        annotateBoardModel(model, entry.snapshot);
+        const doneIds = [];
+        const collectDone = (tasks) => {
+          for (const t of tasks || []) {
+            if ((t.done || boardStateOf(t) === 'done') && !doneIds.includes(String(t.id))) doneIds.push(String(t.id));
+          }
+        };
+        for (const q of [...(model.quests || []), model.misc].filter(Boolean)) collectDone(q.tasks);
+        for (const tasks of Object.values(model.goalTasks || {})) collectDone(tasks);
+        for (const objectiveId of doneIds.slice(0, 25)) {
+          const resp = await questScopedJson(
+            grant,
+            `/v1/leaders/${quoteRoutineLeader(leaderName)}/objectives/${quoteRoutineLeader(objectiveId)}/context`,
+          );
+          if (resp.status !== 200 || !resp.data || typeof resp.data !== 'object' || !resp.data.objective) {
+            const detail = resp.error
+              || (resp.data && typeof resp.data.message === 'string' ? resp.data.message : '')
+              || `quest service objective request failed with HTTP ${resp.status}`;
+            finishedEvidence[objectiveId] = { lines: [], error: detail };
+            continue;
+          }
+          const objective = resp.data.objective;
+          if (objective.leader && String(objective.leader) !== String(leaderName)) {
+            finishedEvidence[objectiveId] = { lines: [], error: 'evidence belongs to another leader' };
+            continue;
+          }
+          const inScope = (rec) => rec && typeof rec === 'object'
+            && (!rec.leader || String(rec.leader) === String(leaderName));
+          const lines = [];
+          for (const ev of Array.isArray(resp.data.evidence) ? resp.data.evidence : []) {
+            if (!inScope(ev)) continue;
+            const bodyText = scalarText(ev.body) || scalarText(ev.text) || scalarText(ev.detail);
+            if (bodyText) lines.push(bodyText);
+          }
+          for (const grade of Array.isArray(resp.data.grades) ? resp.data.grades : []) {
+            if (!inScope(grade)) continue;
+            const detail = scalarText(grade.detail);
+            if (detail) lines.push(detail);
+          }
+          finishedEvidence[objectiveId] = { lines: lines.slice(0, 5), error: null };
+        }
+      }
+      mapped.push({ leader: leaderName, available: true, error: null, snapshot: entry.snapshot, finishedEvidence });
+    }
+    return { scope, scoped: grants.length > 1 || Boolean(scopeParam), entries: mapped };
+  }
+
+  // One audited review decision (tack.review.v1): answer, change
+  // or defer an ask through the owner's scoped objective
+  // answer/ask operations with the grant's own token and the
+  // client's Idempotency-Key forwarded. When the form pins the
+  // ask it was rendered for (expectedAsk), the objective is
+  // re-read first and a changed ask refuses definitively
+  // (stale_ask) before any write, so a stale decision cannot
+  // modify a new ask. Resolves {status, payload}; only successes
+  // are recorded for idempotent replay.
+  async function writeReviewDecision({ grant, objectiveId, mode, text, expectedAsk = '', idempotencyKey }) {
+    const replayKey = `${grant.leader}::${objectiveId}::${mode}::${idempotencyKey}`;
+    const recorded = reviewActionResults.get(replayKey);
+    if (recorded) return { status: recorded.status, payload: recorded.payload, replay: true };
+    const fail = (status, error, definitive, extra = {}) => ({
+      status, payload: { ok: false, definitive, error, ...extra },
+    });
+    // Always re-read first: the owner API requires If-Match with
+    // the objective's current version, and a pinned ask gets the
+    // stale guard against the same read. Any failure here stops
+    // before the write, so the refusal is definitive (retryable).
+    let currentVersion = null;
+    {
+      const ctxResp = await questScopedJson(
+        grant,
+        `/v1/leaders/${quoteRoutineLeader(grant.leader)}/objectives/${quoteRoutineLeader(objectiveId)}/context`,
+      );
+      if (ctxResp.status === 404) {
+        return fail(409, 'this objective no longer exists — reload review', true, { code: 'stale_ask', field: 'objective' });
+      }
+      if (ctxResp.status !== 200 || !ctxResp.data || typeof ctxResp.data !== 'object'
+        || !ctxResp.data.objective || typeof ctxResp.data.objective !== 'object') {
+        const detail = ctxResp.error
+          || (ctxResp.data && typeof ctxResp.data.message === 'string' ? ctxResp.data.message : '')
+          || `quest service objective request failed with HTTP ${ctxResp.status}`;
+        return fail(502, `could not verify the current ask before writing: ${detail}`, true, { code: 'stale_ask', field: 'objective' });
+      }
+      const current = ctxResp.data.objective;
+      if (current.leader && String(current.leader) !== String(grant.leader)) {
+        return fail(403, 'objective belongs to another leader', true, { code: 'forbidden', field: 'leader' });
+      }
+      if (expectedAsk && (current.ask ?? null) !== expectedAsk) {
+        return fail(409, 'this ask has changed — reload review for the current ask', true, { code: 'stale_ask', field: 'ask' });
+      }
+      if (current.version !== null && current.version !== undefined) currentVersion = current.version;
+    }
+    const upstreamPath = mode === 'change'
+      ? `/objectives/${quoteRoutineLeader(objectiveId)}/ask`
+      : `/objectives/${quoteRoutineLeader(objectiveId)}/answer`;
+    const upstreamBody = mode === 'change'
+      ? { ask: text }
+      : mode === 'defer' ? { body: text, deferred: true } : { body: text };
+    let upstream;
+    try {
+      upstream = await questRoutineWrite(grant, upstreamPath, upstreamBody, { idempotencyKey, ifMatch: currentVersion });
+    } catch (exc) {
+      return fail(502, `review request failed: ${exc?.message ?? exc}`, false);
+    }
+    if ((upstream.status === 200 || upstream.status === 201) && upstream.body && typeof upstream.body === 'object') {
+      const payload = {
+        ok: true,
+        review: {
+          mode, leader: grant.leader, objective_id: objectiveId,
+          ...(typeof upstream.body.id === 'string' ? { id: upstream.body.id } : {}),
+        },
+      };
+      if (reviewActionResults.size >= 512) {
+        reviewActionResults.delete(reviewActionResults.keys().next().value);
+      }
+      reviewActionResults.set(replayKey, { status: upstream.status, payload });
+      return { status: upstream.status, payload };
+    }
+    if (upstream.status >= 400 && upstream.status < 500 && upstream.body && typeof upstream.body.message === 'string') {
+      return fail(upstream.status, upstream.body.message, true, {
+        code: upstream.body.code || 'refused', field: upstream.body.field ?? null,
+      });
+    }
+    return fail(502, `review request failed with HTTP ${upstream.status}`, false);
+  }
+
   // One audited tools write through the owner's signals API
   // (PUT /v1/signals/{kind}/{key}). Resolves {status, body};
   // rejects on transport failure so the caller can answer
@@ -3723,7 +4096,27 @@ export function createBoardServer({
           }
           return;
         }
-        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/goal' || path === '/objective' || path === '/tools') {
+        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/goal' || path === '/objective' || path === '/tools' || path === '/review') {
+          // Review (tack.review.v1) rides the Tack shell: Needs you
+          // beside Stuck and Finished, scoped reads per grant (see
+          // loadReviewScoped).
+          if (path === '/review') {
+            if (!tackEnabled) {
+              send(404, 'not found');
+              return;
+            }
+            const reviewHeaders = {
+              'Cache-Control': 'no-store',
+              'X-Tack-Contract': TACK_CONTRACT,
+              'X-Tack-Review': TACK_REVIEW_CONTRACT,
+            };
+            const loaded = await loadReviewScoped(scopeParam);
+            if (loaded.scoped) reviewHeaders['X-Tack-Scope'] = TACK_SCOPE_CONTRACT;
+            send(200, renderReviewPage(loaded.entries, {
+              grants, scope: loaded.scope, params: searchParams, scoped: loaded.scoped,
+            }), 'text/html; charset=utf-8', reviewHeaders);
+            return;
+          }
           // Tools & connections (tack.tools.v1) rides the Tack
           // shell like Routines: only with --tack and a live quest
           // service to read scoped readiness from.
@@ -3976,6 +4369,55 @@ export function createBoardServer({
         // definitive:false (check status first, never replay).
         // The response carries only the tool id and resulting
         // state — never the upstream signal body or a credential.
+        const reviewAction = path === '/review/answer';
+        if (tackEnabled && reviewAction) {
+          const sendReviewError = (status, error, definitive, extra = {}) => {
+            send(status, pyJsonDumps({ ok: false, definitive, error, ...extra }), 'application/json');
+          };
+          let payload;
+          try {
+            payload = await readJsonObject(req);
+          } catch (exc) {
+            sendReviewError(400, `bad review body: ${exc?.message ?? exc}`, true);
+            return;
+          }
+          if (!questUrl) {
+            sendReviewError(501, 'no quest service configured', true);
+            return;
+          }
+          const leaderName = String(payload.leader || '');
+          const grant = grants.find((g) => g.leader === leaderName);
+          if (!grant) {
+            sendReviewError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
+            return;
+          }
+          const mode = String(payload.mode || 'answer');
+          if (!['answer', 'change', 'defer'].includes(mode)) {
+            sendReviewError(422, `invalid review mode ${JSON.stringify(mode)}`, true, { code: 'validation_failed', field: 'mode' });
+            return;
+          }
+          const objectiveId = String(payload.objective_id || payload.objective || '');
+          if (!objectiveId) {
+            sendReviewError(422, 'objective_id is required', true, { code: 'validation_failed', field: 'objective_id' });
+            return;
+          }
+          let text = String(payload.answer ?? payload.body ?? payload.text ?? '');
+          if (!text.trim()) {
+            if (mode !== 'defer') {
+              sendReviewError(422, mode === 'change' ? 'changed ask is required' : 'answer is required', true, { code: 'validation_failed', field: 'answer' });
+              return;
+            }
+            text = 'Deferred';
+          }
+          const idempotencyKey = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
+          const result = await writeReviewDecision({
+            grant, objectiveId, mode, text,
+            expectedAsk: payload.ask != null ? String(payload.ask) : '',
+            idempotencyKey,
+          });
+          send(result.status, pyJsonDumps(result.payload), 'application/json');
+          return;
+        }
         const toolAction = /^\/tools\/([^/]+)\/(disconnect|reconnect)$/.exec(path);
         if (tackEnabled && toolAction) {
           const sendToolError = (status, error, definitive, extra = {}) => {
@@ -4260,6 +4702,40 @@ export function createBoardServer({
           // Idempotency-Key forwarded — instead of dead-ending
           // the form the live Board renders. Any other action
           // keeps the definitive 501.
+          if (action === 'answer' && questUrl) {
+            // Live-board answer (tack.review.v1): the same audited
+            // owner write as POST /review/answer, so the Board
+            // needs-you strip answers through the quest service
+            // with the leader's grant token instead of dead-ending
+            // at 501. A pinned payload.ask gets the stale guard.
+            const leaderName = String(payload.leader || primaryLeader || '');
+            const grant = grants.find((g) => g.leader === leaderName);
+            if (!grant) {
+              sendActionError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
+              return;
+            }
+            const objectiveId = String(payload.objective_id || payload.objective || '');
+            if (!objectiveId) {
+              sendActionError(422, 'objective_id is required', true, { code: 'validation_failed', field: 'objective_id' });
+              return;
+            }
+            const text = String(payload.answer ?? payload.body ?? payload.text ?? '');
+            if (!text.trim()) {
+              sendActionError(422, 'answer is required', true, { code: 'validation_failed', field: 'answer' });
+              return;
+            }
+            const mode = ['answer', 'change', 'defer'].includes(String(payload.mode || ''))
+              ? String(payload.mode)
+              : (payload.deferred ? 'defer' : 'answer');
+            const idempotencyKey = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
+            const result = await writeReviewDecision({
+              grant, objectiveId, mode, text,
+              expectedAsk: payload.ask != null ? String(payload.ask) : '',
+              idempotencyKey,
+            });
+            send(result.status, pyJsonDumps(result.payload), 'application/json');
+            return;
+          }
           if (action === 'create' && questUrl) {
             const leaderName = String(payload.leader || primaryLeader || '');
             const grant = grants.find((g) => g.leader === leaderName);
@@ -4377,6 +4853,7 @@ export function createBoardServer({
     routineContract: TACK_ROUTINE_CONTRACT,
     goalContract: TACK_GOAL_CONTRACT,
     runContract: TACK_RUN_CONTRACT,
+    reviewContract: TACK_REVIEW_CONTRACT,
     toolsContract: TACK_TOOLS_CONTRACT,
   };
   return server;

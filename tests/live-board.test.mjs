@@ -9,7 +9,7 @@
 // and the next healthy load must recover. No Python runtime is
 // involved on either side.
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
@@ -4253,6 +4253,347 @@ test("live board: tack.run.v1 switch failed to passed attempt by deep link; evid
     assert.ok(arch.includes("X-Tack-Run"), "ARCHITECTURE.md records the run response header");
     console.log("run-first observed: failed->passed switch + deep-link reload, evidence/account/duration follow, no-runs/waiting/unavailable explicit");
   } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1786: tack.review.v1 — resolve Needs you beside Stuck and
+// Finished. The Review page reads scoped boards server-side per
+// grant: Needs-you decisions first (answer / change / defer an ask
+// in place, secondary choices closed until invoked), Stuck with its
+// reason and a retry, Finished with its check evidence. Writes go
+// through the owner's scoped objective answer/ask operations with
+// that leader's grant token and a stale-ask guard: a refused answer
+// stays actionable (definitive refusal, retry succeeds once),
+// a confirmed answer survives reload and updates the selected
+// leader's counts, and a stale decision form cannot modify a new
+// ask. State is seeded as repo records (no scripted board
+// override), so the fake generates the board from the same records
+// the writes mutate — reload readback is the real counterpart.
+test("live board: tack.review.v1 needs-you beside stuck and finished; refused answer retries once, stale decision cannot modify a new ask", { timeout: 120000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  // Real counterpart: the installed quest service in serve mode
+  // (fake mode stubs answer/ask with 501). Seed it through its own
+  // owner API, then point the live Node board at it.
+  const MARA_RW_SECRET = "qs-fixture-review-mara";
+  const JIN_RW_SECRET = "qs-fixture-review-jin";
+  const scratch = mkdtempSync(path.join(tmpdir(), "tack-review-"));
+  const tokenFile = path.join(scratch, "tokens.json");
+  writeFileSync(tokenFile, JSON.stringify([
+    { id: "tok-review-admin", secret: "qs-fixture-review-admin", leader: null, label: "review admin", scopes: ["admin"], session: null, run: null, revoked: false, version: 1 },
+    { id: "tok-review-mara", secret: MARA_RW_SECRET, leader: LEADER, label: "mara review writer", scopes: ["read:mara", "write:mara"], session: "claude:review-fixture-1", run: null, revoked: false, version: 1 },
+    { id: "tok-review-jin", secret: JIN_RW_SECRET, leader: JIN, label: "jin review writer", scopes: ["read:jin", "write:jin"], session: "claude:review-fixture-2", run: null, revoked: false, version: 1 },
+  ]));
+  const servePort = await freePort();
+  const serveUrl = `http://127.0.0.1:${servePort}`;
+  const serveChild = spawnNodeBin("bin/quest-service.mjs", [
+    "serve", "--host", "127.0.0.1", "--port", String(servePort),
+    "--db", path.join(scratch, "quest.db"), "--token-file", tokenFile,
+  ]);
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      const ready = await fetch(`${serveUrl}/v1/leaders/${LEADER}/board`);
+      console.log(`review serve ready: status=${ready.status}`);
+      break;
+    } catch (e) {
+      if (attempt === 19) throw e;
+      await new Promise((r2) => setTimeout(r2, 250));
+    }
+  }
+  let idemN = 0;
+  const serveJson = async (method, pathName, body, { token = MARA_RW_SECRET, ifMatch = null } = {}) => {
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
+    if (method !== "GET") headers["Idempotency-Key"] = `review-seed-${++idemN}`;
+    if (ifMatch !== null) headers["If-Match"] = String(ifMatch);
+    const res = await fetch(`${serveUrl}${pathName}`, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  const seedGoal = async (leader, token, title) => {
+    const r = await serveJson("POST", `/v1/leaders/${leader}/goals`, {
+      title, why: "Review fixture goal", owner_quote: "fixture review seeding", source: "live-board test",
+    }, { token });
+    assert.equal(r.status, 201, r.text);
+    return r.body.id;
+  };
+  const seedQuest = async (leader, token, goalId, title) => {
+    const r = await serveJson("POST", `/v1/leaders/${leader}/quests`, { goal_id: goalId, title }, { token });
+    assert.equal(r.status, 201, r.text);
+    return r.body.id;
+  };
+  const seedObjective = async (leader, token, body) => {
+    const r = await serveJson("POST", `/v1/leaders/${leader}/objectives`, { form: "new", ...body }, { token });
+    assert.equal(r.status, 201, r.text);
+    return r.body;
+  };
+  const seedAsk = async (leader, token, objective, ask) => {
+    const r = await serveJson("POST", `/v1/leaders/${leader}/objectives/${objective.id}/ask`,
+      { ask }, { token, ifMatch: objective.version });
+    assert.equal(r.status, 200, r.text);
+    return r.body;
+  };
+  const maraGoal = await seedGoal(LEADER, MARA_RW_SECRET, "Mara review goal");
+  const maraQ1 = await seedQuest(LEADER, MARA_RW_SECRET, maraGoal, "Mara review quest");
+  const maraQ2 = await seedQuest(LEADER, MARA_RW_SECRET, maraGoal, "Mara stuck quest");
+  const jinGoal = await seedGoal(JIN, JIN_RW_SECRET, "Jin review goal");
+  const jinQ1 = await seedQuest(JIN, JIN_RW_SECRET, jinGoal, "Jin review quest");
+  const askSeed = async (leader, token, goalId, quest, n, title, ask) => {
+    const created = await seedObjective(leader, token, {
+      id: `${leader}/O${n}`, title, goal_id: goalId, quest,
+      check_by: "2999-02-01", done_check: "fixture record",
+    });
+    return seedAsk(leader, token, created, ask);
+  };
+  await askSeed(LEADER, MARA_RW_SECRET, maraGoal, maraQ1, 2, "Ask fixture objective", "Mara board ask?");
+  await askSeed(LEADER, MARA_RW_SECRET, maraGoal, maraQ1, 5, "Defer fixture objective", "Defer fixture ask?");
+  await askSeed(LEADER, MARA_RW_SECRET, maraGoal, maraQ1, 6, "Change fixture objective", "Change fixture ask?");
+  await askSeed(LEADER, MARA_RW_SECRET, maraGoal, maraQ1, 7, "Stale fixture objective", "Stale fixture ask?");
+  await askSeed(JIN, JIN_RW_SECRET, jinGoal, jinQ1, 2, "Jin ask fixture objective", "Jin board ask?");
+  const doneCreated = await seedObjective(LEADER, MARA_RW_SECRET, {
+    id: `${LEADER}/O3`, title: "Done fixture objective", goal_id: maraGoal, quest: maraQ1,
+    check_by: "2999-02-01", done_check: "fixture record passes", status: "done",
+  });
+  const ev = await serveJson("POST", `/v1/leaders/${LEADER}/objectives/${doneCreated.id}/evidence`,
+    { body: "Fixture jig record verified" }, { token: MARA_RW_SECRET, ifMatch: doneCreated.version });
+  assert.equal(ev.status, 200, ev.text);
+
+  const stuckCreated = await seedObjective(LEADER, MARA_RW_SECRET, {
+    id: `${LEADER}/O4`, title: "Stuck fixture objective", goal_id: maraGoal, quest: maraQ2,
+    check_by: "2999-02-01", done_check: "stuck record",
+  });
+  const stuckNow = await serveJson("POST", `/v1/leaders/${LEADER}/objectives/${stuckCreated.id}/update`,
+    { waiting_on: "run" }, { token: MARA_RW_SECRET, ifMatch: stuckCreated.version });
+  assert.equal(stuckNow.status, 200, stuckNow.text);
+  console.log(`review seed observed: serve goals/quests/objectives created; mara asks O2/O5/O6/O7, done O3 with evidence, stuck O4`);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: serveUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: MARA_RW_SECRET },
+      { leader: JIN, token: JIN_RW_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const postReview = async (body, headers = {}) => {
+    const res = await fetch(`${base}/review/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  const upstreamContext = async (leader, id, secret) => {
+    const r = await httpJson("GET", `${serveUrl}/v1/leaders/${leader}/objectives/${id}/context`, undefined, secret);
+    assert.equal(r.status, 200, r.text);
+    return r.body;
+  };
+  const sectionOf = (html, slot) => {
+    const m = html.match(new RegExp(`<section[^>]*data-route-slot="${slot}"[^>]*>([\\s\\S]*?)</section>`));
+    assert.ok(m, `review section ${slot} present`);
+    return m[1];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+
+    // --- Review page for the selected leader: Needs you first,
+    // then Stuck, then Finished, under the tack.review.v1 contract.
+    let r = await getPage(`${base}/review?leader=${LEADER}`);
+    console.log(`review page: status=${r.status} reviewHeader=${r.headers.get("x-tack-review")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-review"), "tack.review.v1", "review contract header");
+    assert.ok(r.text.includes('<meta name="tack-review" content="tack.review.v1">'), "review contract meta");
+    assert.ok(r.text.includes('data-tack-review="tack.review.v1"'), "review contract on shell");
+    assert.equal(boardServer.TACK_REVIEW_CONTRACT, "tack.review.v1", "review contract export");
+    const needs = sectionOf(r.text, "review-needs");
+    const stuck = sectionOf(r.text, "review-stuck");
+    const finished = sectionOf(r.text, "review-finished");
+    assert.ok(r.text.indexOf('data-route-slot="review-needs"') < r.text.indexOf('data-route-slot="review-stuck"')
+      && r.text.indexOf('data-route-slot="review-stuck"') < r.text.indexOf('data-route-slot="review-finished"'),
+    "Needs you decisions come first, beside Stuck and Finished");
+    // Selected leader's counts: four mara asks pending.
+    assert.ok(/Needs you[\s\S]*?>\s*4\s*</.test(needs) || needs.includes("4"), "needs count badge reads 4 for mara");
+    assert.ok(needs.includes("Mara board ask?"), "needs section carries the ask text");
+    assert.ok(needs.includes("Ask fixture objective"), "needs section carries the objective label");
+    assert.ok(needs.includes('data-ask="Mara board ask?"'), "answer form pins the ask it was rendered for (stale guard)");
+    assert.ok(needs.includes("tack-review-answer-form"), "in-place answer form present");
+    assert.ok(needs.includes('value="answer"') && needs.includes('value="change"') && needs.includes('value="defer"'),
+      "answer, change and defer are offered in place");
+    assert.ok(/<details[^>]*class="tack-review-item"/.test(needs), "each ask decision sits in a details item");
+    assert.ok(!/<details[^>]*class="tack-review-item"[^>]*\sopen[\s>]/.test(needs), "secondary choices stay closed until invoked");
+    assert.ok(/href="\/objective\?[^"]*objective=mara%3A%3Amara%2FO2/.test(needs), "each ask reopens its objective");
+    assert.ok(!needs.includes("Jin board ask?"), "selected-leader review leaks no other scope's ask");
+    // Stuck beside it, with reason and retry.
+    assert.ok(stuck.includes("Stuck fixture objective"), "stuck section carries the stuck objective");
+    assert.ok(stuck.includes("waiting on a run with no live signal"), "stuck shows its reason");
+    assert.ok(/href="\/review\?[^"]*leader=mara[^"]*">Retry/.test(stuck), "stuck offers a retry refresh");
+    // Finished with check evidence.
+    assert.ok(finished.includes("Done fixture objective"), "finished section carries the done objective");
+    assert.ok(finished.includes("fixture record passes"), "finished shows the done check");
+    assert.ok(finished.includes("Fixture jig record verified"), "finished shows recorded check evidence");
+    assert.ok(/href="\/objective\?[^"]*objective=mara%3A%3Amara%2FO3/.test(finished), "finished reopens its objective");
+    // Board nav gains Review with scope preserved.
+    const board = await getPage(`${base}/tack?leader=${LEADER}`);
+    assert.ok(/href="\/review\?[^"]*leader=mara/.test(board.text), "Board nav carries Review for the selected leader");
+    console.log("review observed: Needs you first (4, closed in-place forms), Stuck with reason+retry, Finished with check evidence");
+
+    // --- All leaders: both scopes render, counts follow scope.
+    r = await getPage(`${base}/review?leader=all`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("Jin board ask?"), "all-leaders review carries jin's ask under jin");
+    assert.ok(r.text.includes("Mara board ask?"), "all-leaders review carries mara's ask under mara");
+    // Unconfigured leader: explicit unavailable, no leak.
+    r = await getPage(`${base}/review?leader=nobody`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("not authorized"), "unconfigured leader reads unavailable on review");
+    assert.ok(!r.text.includes("Mara board ask?"), "unconfigured leader leaks no other scope's ask");
+    console.log("review scope observed: all-leaders sections coexist; unconfigured leader unavailable with no leak");
+
+    // --- A refused answer stays actionable: a multiline answer is
+    // definitively refused upstream (nothing stored), then the
+    // retry under a fresh key succeeds exactly once.
+    let w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O2`, mode: "answer",
+      answer: "first line\nsecond line", ask: "Mara board ask?",
+    }, { "Idempotency-Key": "review-refused-1" });
+    console.log(`review refused: status=${w.status} definitive=${w.body?.definitive} code=${w.body?.code} error=${w.body?.error}`);
+    assert.equal(w.body?.ok, false, w.text);
+    assert.equal(w.body?.definitive, true, "upstream refusal is definitive: the form stays actionable for retry");
+    let ctx = await upstreamContext(LEADER, `${LEADER}/O2`, MARA_RW_SECRET);
+    assert.equal(ctx.objective.ask, "Mara board ask?", "refused answer stored nothing: ask stands");
+    assert.equal((ctx.answers || []).length, 0, "refused answer recorded no answer event");
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O2`, mode: "answer",
+      answer: "Use the matte fixture finish", ask: "Mara board ask?",
+    }, { "Idempotency-Key": "review-retry-1" });
+    console.log(`review retry: status=${w.status} ok=${w.body?.ok}`);
+    assert.equal(w.status, 200, w.text);
+    assert.equal(w.body?.ok, true, "retry after definitive refusal succeeds");
+    // Duplicate submission under the same key replays the recorded
+    // success instead of writing twice.
+    const dupe = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O2`, mode: "answer",
+      answer: "Use the matte fixture finish", ask: "Mara board ask?",
+    }, { "Idempotency-Key": "review-retry-1" });
+    assert.equal(dupe.body?.ok, true, "duplicate submission replays the recorded success");
+    ctx = await upstreamContext(LEADER, `${LEADER}/O2`, MARA_RW_SECRET);
+    assert.equal((ctx.answers || []).length, 1, "exactly one answer recorded after retry + duplicate");
+    assert.equal(ctx.answers[0].body, "Use the matte fixture finish", "recorded answer is the retried text");
+    assert.ok(!ctx.objective.ask, "answered ask is cleared upstream");
+    // Survives reload and updates the selected leader's counts.
+    r = await getPage(`${base}/review?leader=${LEADER}`);
+    const needsAfter = sectionOf(r.text, "review-needs");
+    assert.ok(!needsAfter.includes("Mara board ask?"), "answered ask leaves Needs you after reload");
+    assert.ok(needsAfter.includes("Defer fixture ask?"), "unanswered asks remain after reload");
+    assert.ok(/Needs you[\s\S]*?>\s*3\s*</.test(needsAfter) || needsAfter.includes(">3<"), "needs count drops 4 -> 3 for the selected leader after reload");
+    console.log("review retry observed: refused (nothing stored) -> retry succeeded once, duplicate replayed, reload shows 3 needs");
+
+    // --- Defer and change in place.
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O5`, mode: "defer",
+      answer: "Decide next week", ask: "Defer fixture ask?",
+    }, { "Idempotency-Key": "review-defer-1" });
+    assert.equal(w.body?.ok, true, w.text);
+    ctx = await upstreamContext(LEADER, `${LEADER}/O5`, MARA_RW_SECRET);
+    assert.equal((ctx.answers || []).length, 1, "defer records exactly one answer upstream");
+    assert.equal(ctx.answers[0].extra?.deferred, true, "defer is recorded as deferred upstream");
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O6`, mode: "change",
+      answer: "Changed fixture ask?", ask: "Change fixture ask?",
+    }, { "Idempotency-Key": "review-change-1" });
+    assert.equal(w.body?.ok, true, w.text);
+    ctx = await upstreamContext(LEADER, `${LEADER}/O6`, MARA_RW_SECRET);
+    assert.equal(ctx.objective.ask, "Changed fixture ask?", "change rewrites the ask in place upstream");
+    assert.equal(ctx.objective.waiting_on, "owner", "changed ask still waits on the owner");
+    console.log("review defer/change observed: deferred answer recorded; changed ask waits on owner with new wording");
+
+    // --- A stale decision cannot modify a new ask. The rendered
+    // form for O7 pins "Stale fixture ask?"; upstream the ask is
+    // answered and a new ask raised. Submitting the stale form
+    // must be definitively refused and leave the new ask intact.
+    const directWrite = async (verb, body, key) => {
+      const before = await upstreamContext(LEADER, `${LEADER}/O7`, MARA_RW_SECRET);
+      const res = await fetch(`${serveUrl}/v1/leaders/${LEADER}/objectives/${LEADER}/O7/${verb}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${MARA_RW_SECRET}`,
+          "Idempotency-Key": key,
+          "If-Match": String(before.objective.version),
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      return { status: res.status, text };
+    };
+    const direct = await directWrite("answer", { body: "Direct fixture answer" }, "review-direct-answer-1");
+    assert.equal(direct.status, 200, direct.text);
+    const reask = await directWrite("ask", { ask: "Brand new fixture ask?" }, "review-direct-ask-1");
+    assert.equal(reask.status, 200, reask.text);
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O7`, mode: "answer",
+      answer: "Stale decision text", ask: "Stale fixture ask?",
+    }, { "Idempotency-Key": "review-stale-1" });
+    console.log(`review stale: status=${w.status} definitive=${w.body?.definitive} code=${w.body?.code}`);
+    assert.equal(w.body?.ok, false, w.text);
+    assert.equal(w.body?.definitive, true, "stale decision is a definitive refusal, nothing written");
+    assert.equal(w.body?.code, "stale_ask", "stale refusal names the stale ask");
+    ctx = await upstreamContext(LEADER, `${LEADER}/O7`, MARA_RW_SECRET);
+    assert.equal(ctx.objective.ask, "Brand new fixture ask?", "stale decision did not modify the new ask");
+    assert.equal((ctx.answers || []).length, 1, "stale decision recorded no answer (only the direct one)");
+    // Recovery: reload shows the new ask actionable, and answering
+    // it through the board succeeds.
+    r = await getPage(`${base}/review?leader=${LEADER}`);
+    assert.ok(sectionOf(r.text, "review-needs").includes("Brand new fixture ask?"), "reload shows the new ask in Needs you");
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O7`, mode: "answer",
+      answer: "Fresh fixture answer", ask: "Brand new fixture ask?",
+    }, { "Idempotency-Key": "review-stale-recovery-1" });
+    assert.equal(w.body?.ok, true, w.text);
+    ctx = await upstreamContext(LEADER, `${LEADER}/O7`, MARA_RW_SECRET);
+    assert.equal((ctx.answers || []).length, 2, "fresh answer recorded after reload recovery");
+    console.log("review stale observed: stale form refused (stale_ask, new ask intact); reload recovery answers the new ask");
+
+    // --- Foreign leader write refused definitively, nothing stored.
+    w = await postReview({
+      leader: "nobody", objective_id: "nobody/O2", mode: "answer",
+      answer: "Foreign fixture answer", ask: "Mara board ask?",
+    }, { "Idempotency-Key": "review-foreign-1" });
+    assert.equal(w.body?.ok, false, w.text);
+    assert.equal(w.body?.definitive, true, "unconfigured leader write is definitively refused");
+    // Without --tack the review surface does not exist.
+    const plainPort = await freePort();
+    const plain = createBoardServer({ questUrl: serveUrl, leader: LEADER, host: "127.0.0.1", port: plainPort });
+    try {
+      await new Promise((resolve) => plain.listen(plainPort, "127.0.0.1", resolve));
+      const off = await getPage(`http://127.0.0.1:${plainPort}/review`);
+      assert.equal(off.status, 404, "without --tack /review is unavailable");
+    } finally {
+      await new Promise((resolve) => plain.close(resolve));
+    }
+    // Assets carry the review handler/styles; architecture records it.
+    const js = await getPage(`${base}/assets/tack.js`);
+    assert.ok(js.text.includes("/review/answer"), "review answers post to the board server");
+    assert.ok(js.text.includes("tack-review-answer-form"), "review answer protection wired in tack.js");
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.ok(css.text.includes(".tack-review"), "review styles scoped in tack.css");
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.review.v1"), "ARCHITECTURE.md records the tack.review.v1 contract");
+    assert.ok(arch.includes("/review"), "ARCHITECTURE.md records the public /review route");
+    assert.ok(arch.includes("X-Tack-Review"), "ARCHITECTURE.md records the review response header");
+    console.log("review observed: refused->retry once + reload counts, defer/change recorded, stale refused with recovery, foreign refused");
+  } finally {
+    serveChild.kill("SIGTERM");
     await new Promise((resolve) => srv.close(resolve));
   }
 });
