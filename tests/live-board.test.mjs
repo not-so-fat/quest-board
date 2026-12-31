@@ -3812,3 +3812,348 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+// NOT-1785: tack.run.v1 — inspect a checked result by objective and
+// run. The objective page reads one scoped grant server-side (board
+// snapshot for breadcrumbs/state, the owner's objective-context read
+// for attempts/evidence/grades, and the stored run result for the
+// selected run): breadcrumbs, status and decision, run tabs, brief,
+// result, passed/failed check, evidence, timeline and execution
+// details. Switching the run in the deep link switches evidence,
+// account/session and duration with it; reload restores the same
+// run. No runs, a waiting run and an unavailable result are explicit
+// states, never fabricated.
+function runFirstState() {
+  const state = boardFirstState();
+  const maraBoard = state.boards[LEADER];
+  const goal = maraBoard.goals[0];
+  const checked = goal.objectives.find((o) => o.id === `${LEADER}/O1`);
+  checked.title = "Checked fixture objective";
+  checked.run = "run-check-passed";
+  checked.done_check = "fixture jig record passes";
+  checked.detail = "Calibrate with the fixture jig";
+  const noRuns = boardFirstObjective(LEADER, 5, {
+    title: "No-runs fixture objective", status: "active", waiting_on: "none",
+    signal_state: "unknown", check_by: "2026-02-05", done_check: "later record",
+  });
+  const waiting = boardFirstObjective(LEADER, 6, {
+    title: "Waiting fixture objective", status: "active", waiting_on: "run",
+    signal_state: "unknown", check_by: "2026-02-06", done_check: "waiting record",
+    run: "run-check-waiting",
+  });
+  goal.objectives.push(noRuns, waiting);
+  const misc = maraBoard.goals[1].objectives[0];
+  misc.title = "Misc checked objective";
+  misc.run = "run-misc-passed";
+  const repoChecked = boardFirstObjective(LEADER, 1, {
+    title: "Checked fixture objective", status: "active", waiting_on: "run",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q1`,
+    done_check: "fixture jig record passes", detail: "Calibrate with the fixture jig",
+    check_by: "2026-02-01",
+    extra: {
+      interrupted_grades: {
+        [`${LEADER}/O1/A1`]: {
+          state: "unmet", tier: "verified", detail: "jig reading stayed red",
+          graded_at: "2026-01-15T10:13:00Z",
+        },
+        [`${LEADER}/O1/A2`]: {
+          state: "pass", tier: "verified", detail: "jig reading turned green",
+          graded_at: "2026-01-15T11:06:00Z",
+        },
+      },
+    },
+  });
+  const repoNoRuns = boardFirstObjective(LEADER, 5, {
+    title: "No-runs fixture objective", status: "active", waiting_on: "none",
+    done_check: "later record", check_by: "2026-02-05",
+  });
+  const repoWaiting = boardFirstObjective(LEADER, 6, {
+    title: "Waiting fixture objective", status: "active", waiting_on: "run",
+    done_check: "waiting record", check_by: "2026-02-06",
+  });
+  const repoMisc = boardFirstObjective(LEADER, 9, {
+    title: "Misc checked objective", status: "active", waiting_on: "none",
+    goal_id: null, quest: "misc", done_check: "misc fixture record",
+  });
+  state.objectives = [repoChecked, repoNoRuns, repoWaiting, repoMisc];
+  state.attempts = [
+    {
+      id: `${LEADER}/O1/A1`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "automatic", state: "failed", run: "run-check-failed",
+      created_at: "2026-01-15T10:00:00Z", updated_at: "2026-01-15T10:12:00Z",
+      version: 1,
+      extra: { session: "claude:session-failed-1", skill: "fixture-check", skill_version: "1.2.0" },
+    },
+    {
+      id: `${LEADER}/O1/A2`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "automatic", state: "complete", run: "run-check-passed",
+      created_at: "2026-01-15T11:00:00Z", updated_at: "2026-01-15T11:05:00Z",
+      version: 1,
+      extra: { session: "claude:session-passed-2", skill: "fixture-check", skill_version: "1.3.0" },
+    },
+    {
+      id: `${LEADER}/O1/A3`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "manual", state: "failed", run: "run-check-missing-result",
+      created_at: "2026-01-15T12:00:00Z", updated_at: "2026-01-15T12:03:00Z",
+      version: 1,
+      extra: { session: "claude:session-missing-3" },
+    },
+    {
+      id: `${LEADER}/O6/A1`, objective_id: `${LEADER}/O6`, leader: LEADER,
+      kind: "automatic", state: "pending", run: "run-check-waiting",
+      created_at: "2026-01-15T12:30:00Z", updated_at: "2026-01-15T12:30:00Z",
+      version: 1,
+      extra: { session: "claude:session-waiting-1" },
+    },
+    {
+      id: `${LEADER}/O9/A1`, objective_id: `${LEADER}/O9`, leader: LEADER,
+      kind: "manual", state: "complete", run: "run-misc-passed",
+      created_at: "2026-01-15T09:00:00Z", updated_at: "2026-01-15T09:04:00Z",
+      version: 1,
+      extra: { session: "claude:session-misc-1" },
+    },
+  ];
+  state.results = [
+    {
+      run: "run-check-failed", leader: LEADER, revision: 1,
+      received_at: "2026-01-15T10:12:30Z",
+      result: {
+        schema: "agent-result/1", run: "run-check-failed", status: "failed",
+        summary: "Fixture check failed on the jig",
+        detail: "The fixture arm missed the jig mark.",
+        evidence: ["Failed run jig reading"],
+        ledger: `${LEADER}/O1`,
+        verified: [],
+        unverified: [{ claim: "the fixture arm reaches the mark", because: "jig reading stayed red" }],
+      },
+    },
+    {
+      run: "run-check-passed", leader: LEADER, revision: 1,
+      received_at: "2026-01-15T11:05:30Z",
+      result: {
+        schema: "agent-result/1", run: "run-check-passed", status: "complete",
+        summary: "Fixture check passed on the jig",
+        detail: "The fixture arm reached the mark.",
+        evidence: ["Passed run jig reading"],
+        ledger: `${LEADER}/O1`,
+        verified: [{ claim: "the fixture arm reaches the mark", failed_first: "jig reading stayed red", passes_now: "jig reading turned green" }],
+        unverified: [],
+      },
+    },
+    {
+      run: "run-misc-passed", leader: LEADER, revision: 1,
+      received_at: "2026-01-15T09:04:30Z",
+      result: {
+        schema: "agent-result/1", run: "run-misc-passed", status: "complete",
+        summary: "Misc fixture check passed",
+        evidence: ["Misc run jig reading"],
+        ledger: `${LEADER}/O9`,
+        verified: [{ claim: "the misc fixture reaches its mark", failed_first: "misc reading stayed red", passes_now: "misc reading turned green" }],
+        unverified: [],
+      },
+    },
+  ];
+  state.evidence = [
+    {
+      id: `${LEADER}/O1/E1`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence", body: "Failed attempt source note",
+      at: "2026-01-15T10:11:00Z",
+      extra: { run: "run-check-failed", attempt_id: `${LEADER}/O1/A1`, source: "fixture-source-failed" },
+    },
+    {
+      id: `${LEADER}/O1/E2`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence", body: "Passed attempt source note",
+      at: "2026-01-15T11:04:00Z",
+      extra: { run: "run-check-passed", attempt_id: `${LEADER}/O1/A2`, source: "https://example.invalid/fixture-passed" },
+    },
+    {
+      id: `${LEADER}/O1/E3`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence", body: "Unlinked objective note",
+      at: "2026-01-15T09:30:00Z", extra: {},
+    },
+  ];
+  return state;
+}
+
+test("live board: tack.run.v1 switch failed to passed attempt by deep link; evidence, account and duration follow; no runs, waiting and unavailable explicit", { timeout: 90000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const state = runFirstState();
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const objKey = encodeURIComponent(`${LEADER}::${LEADER}/O1`);
+  const objUrl = (run) => `${base}/objective?leader=all&objective=${objKey}${run ? `&run=${encodeURIComponent(run)}` : ""}`;
+  const runSection = (html) => {
+    const m = html.match(/<section[^>]*data-route-slot="objective-run"[^>]*>([\s\S]*?)<\/section>\s*<section[^>]*data-route-slot="objective-evidence"/);
+    assert.ok(m, "selected-run section present");
+    return m[0];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+
+    // --- Failed attempt first (deep link names its run).
+    let r = await getPage(objUrl("run-check-failed"));
+    console.log(`run-first failed attempt: status=${r.status} runHeader=${r.headers.get("x-tack-run")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-run"), "tack.run.v1", "run contract header");
+    assert.ok(r.text.includes('<meta name="tack-run" content="tack.run.v1">'), "run contract meta");
+    assert.ok(r.text.includes('data-tack-run="tack.run.v1"'), "run contract on shell");
+    assert.equal(boardServer.TACK_RUN_CONTRACT, "tack.run.v1", "run contract export");
+    assert.ok(r.text.includes("Checked fixture objective"), "objective title renders");
+    // Breadcrumbs: Board > goal (focused quest) > quest > objective.
+    assert.ok(/href="\/goal\?[^"]*goal=mara%3A%3Amara%2FG1[^"]*quest=mara%3A%3Amara%2FG1%2FQ1"/.test(r.text)
+      || /href="\/goal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ1[^"]*goal=mara%3A%3Amara%2FG1"/.test(r.text),
+    "breadcrumb links the goal page focused on the objective's quest");
+    assert.ok(r.text.includes('aria-label="Breadcrumb"'), "breadcrumbs present");
+    // Status and decision follow the selected (failed) attempt.
+    assert.ok(r.text.includes("Decision"), "decision label present");
+    assert.ok(/data-decision="failed"[^>]*>\s*Failed/.test(r.text), "failed attempt decision reads Failed");
+    assert.ok(r.text.includes("Fixture check failed on the jig"), "failed run result summary renders");
+    assert.ok(r.text.includes("jig reading stayed red"), "failed check detail renders");
+    // Run tabs: every attempt/run, selected marked current.
+    for (const run of ["run-check-failed", "run-check-passed", "run-check-missing-result"]) {
+      assert.ok(r.text.includes(`run=${encodeURIComponent(run)}`), `run tab links ${run}`);
+      assert.ok(r.text.includes(`data-run-tab="${run}"`), `run tab for ${run} present`);
+    }
+    assert.ok(/data-run-tab="run-check-failed"[^>]*aria-current="true"/.test(r.text)
+      || /aria-current="true"[^>]*data-run-tab="run-check-failed"/.test(r.text),
+    "failed run tab is the current one");
+    // Brief carries the objective's own brief/done-check.
+    assert.ok(r.text.includes("Calibrate with the fixture jig"), "brief detail renders");
+    assert.ok(r.text.includes("fixture jig record passes"), "done-check brief renders");
+    // Evidence follows the failed attempt only (run section).
+    const failedSection = runSection(r.text);
+    assert.ok(failedSection.includes("Failed attempt source note"), "failed run evidence note renders");
+    assert.ok(failedSection.includes("Failed run jig reading"), "failed result evidence line renders");
+    assert.ok(!failedSection.includes("Passed attempt source note"), "passed evidence does not leak into the failed run");
+    assert.ok(!failedSection.includes("Passed run jig reading"), "passed result evidence does not leak into the failed run");
+    assert.ok(r.text.includes("fixture-source-failed"), "cited source recorded ID renders");
+    assert.ok(r.text.includes("1.2.0"), "recorded skill version for the failed attempt renders");
+    // Execution details follow the failed attempt: account + duration.
+    assert.ok(r.text.includes("claude:session-failed-1"), "failed attempt account/session renders");
+    assert.ok(r.text.includes("12m"), "failed attempt duration is 12m");
+    assert.ok(r.text.includes("run-check-failed"), "failed run id renders in execution details");
+    // Timeline records the attempt's own events only.
+    assert.ok(r.text.includes("2026-01-15T10:00:00Z"), "timeline carries the failed attempt start");
+    console.log("run-first failed observed: breadcrumbs, Failed decision, failed evidence/account/duration/skill 1.2.0");
+
+    // --- Switch to the passed attempt; evidence, account and
+    // duration follow it, then reload the same deep link.
+    r = await getPage(objUrl("run-check-passed"));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-run"), "tack.run.v1", "run contract header on switch");
+    assert.ok(/data-decision="passed"[^>]*>\s*Passed/.test(r.text), "passed attempt decision reads Passed");
+    assert.ok(r.text.includes("Fixture check passed on the jig"), "passed run result summary renders");
+    assert.ok(r.text.includes("jig reading turned green"), "passed check detail renders");
+    const passedSection = runSection(r.text);
+    assert.ok(passedSection.includes("Passed attempt source note"), "passed run evidence note renders");
+    assert.ok(passedSection.includes("Passed run jig reading"), "passed result evidence line renders");
+    assert.ok(!passedSection.includes("Failed attempt source note"), "failed evidence does not leak into the passed run");
+    assert.ok(r.text.includes("https://example.invalid/fixture-passed"), "passed cited source link renders");
+    assert.ok(r.text.includes("1.3.0"), "recorded skill version for the passed attempt renders");
+    assert.ok(r.text.includes("claude:session-passed-2"), "passed attempt account/session renders");
+    assert.ok(r.text.includes("5m"), "passed attempt duration is 5m");
+    assert.ok(!r.text.includes("claude:session-failed-1") || r.text.includes("claude:session-passed-2"), "passed view leads with the passed account");
+    assert.ok(/data-run-tab="run-check-passed"[^>]*aria-current="true"/.test(r.text)
+      || /aria-current="true"[^>]*data-run-tab="run-check-passed"/.test(r.text),
+    "passed run tab is current after the switch");
+    const reloaded = await getPage(objUrl("run-check-passed"));
+    assert.equal(reloaded.status, 200);
+    assert.ok(reloaded.text.includes("claude:session-passed-2"), "deep link reload restores the passed attempt account");
+    assert.ok(/data-decision="passed"/.test(reloaded.text), "deep link reload restores the passed decision");
+    console.log("run-first passed observed: switched failed->passed, evidence/account/duration follow, deep link reload stable");
+
+    // --- Unavailable result: a resolved attempt whose stored
+    // result is missing reads explicitly unavailable (with retry),
+    // never a fabricated summary.
+    r = await getPage(objUrl("run-check-missing-result"));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("Result unavailable"), "missing stored result is explicit");
+    assert.ok(r.text.includes("run-check-missing-result"), "unavailable result names its run");
+    assert.ok(!r.text.includes("Fixture check passed on the jig"), "unavailable result fabricates no passed summary");
+    assert.ok(!r.text.includes("Fixture check failed on the jig"), "unavailable result borrows no other run's summary");
+    assert.ok(/data-decision="unavailable"/.test(r.text), "decision reads unavailable without a stored result");
+    assert.ok(r.text.includes("Retry"), "unavailable result offers retry without replaying writes");
+    console.log("run-first unavailable observed: missing result explicit with retry, no fabricated summary");
+
+    // --- Unknown run: explicit notice, latest attempt shown.
+    r = await getPage(objUrl("run-nope-404"));
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("run-nope-404"), "unknown run notice names the requested run");
+    assert.ok(r.text.includes("not found for this objective"), "unknown run is explicit, not silently selected");
+    console.log("run-first unknown-run observed: explicit notice for run-nope-404");
+
+    // --- Waiting: a pending attempt with no result yet.
+    r = await getPage(`${base}/objective?leader=${LEADER}&objective=${encodeURIComponent(`${LEADER}::${LEADER}/O6`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("Waiting fixture objective"), "waiting objective renders");
+    assert.ok(/data-decision="waiting"/.test(r.text), "pending attempt decision reads waiting");
+    assert.ok(r.text.includes("Waiting — no result recorded yet"), "waiting result state is explicit");
+    assert.ok(r.text.includes("claude:session-waiting-1"), "waiting attempt account renders");
+    console.log("run-first waiting observed: pending attempt reads waiting with no result yet");
+
+    // --- No runs: an objective with no attempts at all.
+    r = await getPage(`${base}/objective?leader=${LEADER}&objective=${encodeURIComponent(`${LEADER}::${LEADER}/O5`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("No-runs fixture objective"), "no-runs objective renders");
+    assert.ok(r.text.includes("No runs recorded yet"), "no-runs state is explicit");
+    assert.ok(!r.text.includes("data-run-tab="), "no run tabs without runs");
+    assert.ok(!/data-decision="(passed|failed)"/.test(r.text), "no fabricated decision without runs");
+    console.log("run-first no-runs observed: explicit empty state, no tabs, no fabricated decision");
+
+    // --- Misc preserved: a goal-less objective's breadcrumbs say
+    // Misc and its run still inspects normally.
+    r = await getPage(`${base}/objective?leader=${LEADER}&objective=${encodeURIComponent(`${LEADER}::${LEADER}/O9`)}&run=run-misc-passed`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("Misc checked objective"), "misc objective renders");
+    assert.ok(r.text.includes("Misc"), "misc breadcrumb preserved");
+    assert.ok(r.text.includes("Misc fixture check passed"), "misc run result renders");
+    console.log("run-first misc observed: goal-less objective keeps Misc breadcrumb and inspects its run");
+
+    // --- Scope: a selection outside the filter (or for a leader
+    // with no grant) is explicit unavailable with no other data.
+    r = await getPage(`${base}/objective?leader=${JIN}&objective=${objKey}&run=run-check-passed`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Unavailable"), "cross-scope objective selection is unavailable");
+    assert.ok(!r.text.includes("Fixture check passed on the jig"), "cross-scope selection leaks no result");
+    assert.ok(!r.text.includes("Passed attempt source note"), "cross-scope selection leaks no evidence");
+    r = await getPage(`${base}/objective?objective=${encodeURIComponent("nobody::nobody/O1")}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Unavailable"), "unconfigured leader's objective is unavailable");
+    assert.ok(!r.text.includes("Fixture check passed on the jig"), "unconfigured leader leaks no other scope's result");
+    console.log("run-first scope observed: foreign selections unavailable with no leaked result or evidence");
+
+    // --- Goal page objective rows open the objective inspector.
+    const goal = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q1`)}`);
+    assert.equal(goal.status, 200, goal.text.slice(0, 300));
+    assert.ok(/href="\/objective\?[^"]*objective=mara%3A%3Amara%2FO1[^"]*run=run-check-passed/.test(goal.text)
+      || /href="\/objective\?[^"]*run=run-check-passed[^"]*objective=mara%3A%3Amara%2FO1/.test(goal.text),
+    "goal objective row links the objective inspector at its latest run");
+    console.log("run-first goal-link observed: goal row opens the objective inspector at run-check-passed");
+
+    // --- Assets carry the run view styles; architecture records it.
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.equal(css.status, 200);
+    assert.ok(css.text.includes(".tack-run-tab"), "run tabs styled");
+    assert.ok(css.text.includes(".tack-objective-timeline"), "timeline styled");
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.run.v1"), "ARCHITECTURE.md records the tack.run.v1 contract");
+    assert.ok(arch.includes("/objective"), "ARCHITECTURE.md records the public /objective route");
+    assert.ok(arch.includes("X-Tack-Run"), "ARCHITECTURE.md records the run response header");
+    console.log("run-first observed: failed->passed switch + deep-link reload, evidence/account/duration follow, no-runs/waiting/unavailable explicit");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});

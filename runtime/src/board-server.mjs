@@ -93,6 +93,17 @@ export const TACK_ROUTINE_CONTRACT = 'tack.routine.v1';
 // the existing scoped Quest write (/actions/create) — never with a
 // token or a write for a leader outside the configured grants.
 export const TACK_GOAL_CONTRACT = 'tack.goal.v1';
+// Tack run contract (tack.run.v1): inspect a checked result by
+// objective and run. One scoped grant reads server-side
+// (GET /objective?leader=&objective=<leader>::<id>&run=<run>):
+// breadcrumbs, status and decision, run tabs, brief, result,
+// passed/failed check, evidence, timeline and execution details.
+// Attempts, evidence and the stored result come from the owner's
+// scoped objective-context and run-result reads with that leader's
+// own token; evidence, account/session and duration follow the
+// selected attempt, and a missing result, a waiting run and no
+// runs are explicit states — never fabricated from another run.
+export const TACK_RUN_CONTRACT = 'tack.run.v1';
 // Tack tools contract (tack.tools.v1): local tool connections and
 // AI subscription readiness on the installed board. Reads are
 // scoped server-side per grant from the board snapshot's signals
@@ -1828,7 +1839,7 @@ export function goalCheckCellHtml(raw) {
   return parts.length ? parts.join('<br>') : '<span class="tack-no-check">No check set</span>';
 }
 
-function goalObjectiveRowsHtml(tasks, rawById) {
+function goalObjectiveRowsHtml(tasks, rawById, objectiveHrefFor = null) {
   if (!tasks.length) return '<tr><td data-label="Objective">No objectives yet.</td><td data-label="Check"></td><td data-label="State"></td><td data-label="Runs"></td></tr>';
   return tasks.map((t) => {
     const raw = rawById.get(String(t.id)) || null;
@@ -1836,8 +1847,15 @@ function goalObjectiveRowsHtml(tasks, rawById) {
     if (t.ask) sublines.push(`<small class="tack-objective-ask">Needs you — ${esc(t.ask)}</small>`);
     if (raw && raw.routine_id) sublines.push(`<small class="tack-objective-routine">Opened by routine · ${esc(raw.routine_id)}</small>`);
     if (t.stuck_reason) sublines.push(`<small class="tack-objective-stuck">${esc(t.stuck_reason)}</small>`);
+    // tack.run.v1: every objective row opens its inspector; when
+    // the snapshot records a run for it the deep link names that
+    // run, otherwise the inspector shows the latest attempt (or
+    // the explicit no-runs state).
+    const inspectHref = objectiveHrefFor ? objectiveHrefFor(raw, t) : null;
+    const inspect = inspectHref
+      ? ` <a class="tack-objective-inspect" href="${esc(inspectHref)}">Inspect run →</a>` : '';
     return '<tr>'
-      + `<td data-label="Objective"><strong>${esc(t.label)}</strong>${sublines.join('')}</td>`
+      + `<td data-label="Objective"><strong>${esc(t.label)}</strong>${inspect}${sublines.join('')}</td>`
       + `<td data-label="Check">${goalCheckCellHtml(raw)}</td>`
       + `<td data-label="State">${tackBadge(t)}</td>`
       + `<td data-label="Runs">${goalRunChipHtml(raw, t)}</td>`
@@ -1845,10 +1863,10 @@ function goalObjectiveRowsHtml(tasks, rawById) {
   }).join('');
 }
 
-function goalObjectiveTableHtml(caption, leader, tasks, rawById) {
+function goalObjectiveTableHtml(caption, leader, tasks, rawById, objectiveHrefFor = null) {
   return `<table class="tack-table tack-obj-table" data-leader="${esc(leader)}" aria-label="${esc(caption)}"><thead><tr>`
     + '<th scope="col">Objective</th><th scope="col">Check</th><th scope="col">State</th><th scope="col">Runs</th>'
-    + `</tr></thead><tbody>${goalObjectiveRowsHtml(tasks, rawById)}</tbody></table>`;
+    + `</tr></thead><tbody>${goalObjectiveRowsHtml(tasks, rawById, objectiveHrefFor)}</tbody></table>`;
 }
 
 // In-context New objective (tack.goal.v1): a closed <details> per
@@ -1990,6 +2008,18 @@ export function renderGoalPage(ctx = {}) {
       + '</div>';
     const crumbs = `<nav class="tack-goal-crumbs" aria-label="Breadcrumb"><a href="${esc(backHref)}">Board</a>`
       + `<span aria-hidden="true">›</span><span>${esc(goalId)}${banner ? ` · ${esc(banner)}` : ''}</span></nav>`;
+    // tack.run.v1: each objective row opens its run inspector,
+    // scoped to this leader and naming the snapshot-recorded run
+    // when the objective carries one.
+    const objectiveHrefFor = (raw, task) => {
+      const oid = raw && raw.id ? String(raw.id) : String(task.id);
+      const p = new URLSearchParams();
+      p.set('leader', String(scope));
+      p.set('objective', goalSelectionKey(leader, oid));
+      const run = raw && raw.run ? String(raw.run) : '';
+      if (run) p.set('run', run);
+      return `/objective?${p.toString()}`;
+    };
     // Ordered quests (snapshot order), each with its Done-when line,
     // state/progress meta, objective checks table and — only in
     // write scope — a closed in-context New objective form.
@@ -2018,7 +2048,7 @@ export function renderGoalPage(ctx = {}) {
         + `<div class="tack-goal-quest-meta"><span class="tack-badge" data-state="${esc(state)}">${BOARD_STATE_LABELS[state] || 'Open'}</span>${byLine ? `<small>${esc(byLine)}</small>` : ''}</div></header>`
         + (hold ? `<p class="tack-goal-quest-note">${esc(hold)}</p>` : '')
         + `<p class="tack-goal-quest-progress">${pipsHtml(tasks, p)}</p>`
-        + goalObjectiveTableHtml(`${questTitle} objectives`, leader, tasks, rawById)
+        + goalObjectiveTableHtml(`${questTitle} objectives`, leader, tasks, rawById, objectiveHrefFor)
         + (ctx.writable ? goalNewObjectiveHtml({ leader, goalId, questId: qid }) : '')
         + '</section>';
     }).join('');
@@ -2028,7 +2058,7 @@ export function renderGoalPage(ctx = {}) {
     const directSection = direct.length
       ? `<section class="tack-card tack-goal-quest tack-goal-direct" data-leader="${esc(leader)}" data-goal="${esc(goalId)}">`
         + '<header class="tack-goal-quest-head"><div class="tack-goal-quest-titlewrap"><h2>Directly under this goal</h2></div></header>'
-        + goalObjectiveTableHtml('Objectives directly under this goal', leader, direct, rawById)
+        + goalObjectiveTableHtml('Objectives directly under this goal', leader, direct, rawById, objectiveHrefFor)
         + '</section>'
       : '';
     body = notice + questNotice + summary
@@ -2063,6 +2093,537 @@ export function renderGoalPage(ctx = {}) {
 <a class="tack-scope-link" href="${esc(journalHref)}">Journal</a>
 </nav>
 <main class="tack-main" data-route="goal">
+${preHeading}<h1>${esc(heading)}</h1>
+${body}
+</main>
+<aside class="tack-rail" aria-label="Contextual">
+${railExtra || `<section class="tack-card" data-route-slot="leader"><h2>Leader</h2><p>${esc(leader || 'none')}</p></section>`}
+</aside>
+</div>
+<script id="data" type="application/json">${scriptJson(pageData)}</script>
+<script src="/assets/tack.js"></script>
+</body></html>
+`;
+}
+
+// ---- tack.run.v1: objective inspector ----
+// Scoped reads only: the caller (loadObjectiveData) has already
+// resolved one configured grant and verified every record against
+// it. What renders here is exactly what those reads recorded —
+// attempts, evidence events, grades and the stored result for the
+// selected run — and missing pieces render as explicit states.
+const RUN_ATTEMPT_STATE_LABELS = {
+  complete: 'Complete', failed: 'Failed', pending: 'Pending',
+  accepted: 'Accepted', uncertain: 'Uncertain',
+};
+
+function scalarText(value) {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+function attemptTabId(attempt) {
+  return scalarText(attempt?.run) || String(attempt?.id || '');
+}
+
+function sortAttempts(attempts) {
+  return [...attempts].sort((a, b) => {
+    const ka = String(a.created_at || a.updated_at || a.id || '');
+    const kb = String(b.created_at || b.updated_at || b.id || '');
+    return ka < kb ? -1 : ka > kb ? 1 : String(a.id || '').localeCompare(String(b.id || ''));
+  });
+}
+
+// The snapshot objective (and its goal/quest placement) a bare or
+// scoped selection names: exact ID first, then a unique `/<id>`
+// suffix. The unlinked bucket is searched too — Misc objectives
+// inspect like any other, with Misc as their placement.
+export function findObjectiveInSnapshot(snapshot, objectiveId) {
+  const wanted = String(objectiveId || '');
+  if (!wanted) return null;
+  const entries = [];
+  for (const goal of (snapshot && snapshot.goals) || []) {
+    if (!goal) continue;
+    for (const raw of goal.objectives || []) {
+      if (!raw || !raw.id) continue;
+      entries.push({
+        raw, goal: goal.unlinked ? null : goal, isMisc: Boolean(goal.unlinked),
+        quest: (goal.quests || []).find((q) => q && String(q.id) === String(raw.quest)) || null,
+      });
+    }
+  }
+  const exact = entries.find((e) => String(e.raw.id) === wanted);
+  if (exact) return exact;
+  const suffix = entries.filter((e) => String(e.raw.id).endsWith(`/${wanted}`));
+  return suffix.length === 1 ? suffix[0] : null;
+}
+
+function normalizeRunGrade(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const state = scalarText(raw.state || raw.grade_state || raw.outcome);
+  if (!state) return null;
+  return {
+    state,
+    tier: scalarText(raw.tier),
+    detail: scalarText(raw.detail || raw.reason || raw.because),
+    gradedAt: scalarText(raw.graded_at || raw.at),
+  };
+}
+
+function gradeForAttempt(objective, grades, attempt) {
+  if (!attempt) return null;
+  const extra = (objective && objective.extra) || {};
+  const byAttempt = extra.interrupted_grades;
+  if (byAttempt && typeof byAttempt === 'object' && attempt.id && byAttempt[attempt.id]) {
+    const g = normalizeRunGrade(byAttempt[attempt.id]);
+    if (g) return g;
+  }
+  const last = extra.last_interrupted_grade;
+  if (last && attempt.id && last.attempt_id === attempt.id) {
+    const g = normalizeRunGrade(last);
+    if (g) return g;
+  }
+  for (const ev of grades || []) {
+    if (!ev || typeof ev !== 'object') continue;
+    const linkedAttempt = scalarText(ev.attempt_id || ev.extra?.attempt_id || ev.extra?.attempt);
+    const linkedRun = scalarText(ev.run || ev.extra?.run);
+    const matches = (attempt.id && linkedAttempt === String(attempt.id))
+      || (attempt.run && linkedRun === String(attempt.run));
+    if (!matches) continue;
+    const candidates = [ev.grade, ev.done_check_grade, ev.extra?.grade, ev];
+    for (const c of candidates) {
+      const g = normalizeRunGrade(c);
+      if (g) return g;
+    }
+    if (typeof ev.body === 'string') {
+      try {
+        const g = normalizeRunGrade(JSON.parse(ev.body));
+        if (g) return g;
+      } catch { /* a prose grade body is evidence, not a verdict */ }
+    }
+  }
+  return null;
+}
+
+// Evidence recorded for one attempt: events whose own recorded
+// run/attempt IDs name it. Unlinked objective evidence is shown
+// separately as objective history — never assigned to a run.
+function evidenceLinkedToAttempt(ev, attempt) {
+  if (!ev || !attempt) return false;
+  const extra = ev.extra && typeof ev.extra === 'object' && !Array.isArray(ev.extra) ? ev.extra : {};
+  if (attempt.id && scalarText(extra.attempt_id || extra.attempt) === String(attempt.id)) return true;
+  if (attempt.run) {
+    if (scalarText(extra.run) === String(attempt.run)) return true;
+    if (scalarText(ev.run) === String(attempt.run)) return true;
+    const body = typeof ev.body === 'string' ? ev.body : '';
+    if (body.includes(String(attempt.run))) return true;
+  }
+  if (attempt.id && typeof ev.body === 'string' && ev.body.includes(String(attempt.id))) return true;
+  return false;
+}
+
+function attemptAccount(attempt, claims, result) {
+  const fromClaim = (claims || []).find((c) => c && attempt.id && String(c.attempt_id) === String(attempt.id));
+  const candidates = [
+    attempt.extra?.session, attempt.extra?.account, attempt.session, attempt.account,
+    fromClaim?.extra?.session, fromClaim?.extra?.account,
+    result?.extra?.session, result?.extra?.account, result?.session, result?.account,
+  ];
+  for (const c of candidates) {
+    const text = scalarText(c);
+    if (text) return text;
+  }
+  return '';
+}
+
+function attemptDuration(attempt) {
+  const start = Date.parse(attempt?.created_at || '');
+  const end = Date.parse(attempt?.updated_at || '');
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return '';
+  const seconds = Math.round((end - start) / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours}h ${rest}m` : `${hours}h`;
+}
+
+function recordedSkill(attempt, result) {
+  const sources = [attempt?.extra, result?.extra, result];
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    const name = scalarText(src.skill || src.skill_id || src.skillId);
+    if (!name) continue;
+    const version = scalarText(src.skill_version || src.skillVersion || src.version);
+    return version ? `${name}@${version}` : name;
+  }
+  return '';
+}
+
+function recordedSources(attempt, result, linkedEvidence) {
+  const out = [];
+  const add = (v) => {
+    if (Array.isArray(v)) { v.forEach(add); return; }
+    const text = scalarText(v);
+    if (text && !out.includes(text)) out.push(text);
+  };
+  for (const ev of linkedEvidence || []) {
+    add(ev.extra?.source); add(ev.extra?.sources);
+    add(ev.source); add(ev.sources);
+  }
+  add(attempt?.extra?.source); add(attempt?.extra?.sources);
+  add(result?.extra?.source); add(result?.extra?.sources);
+  add(result?.sources);
+  return out;
+}
+
+// The check verdict for the selected attempt. A recorded grade
+// decides first; then the stored result; then the attempt state.
+// A resolved attempt with no stored result and no grade is
+// unavailable — never passed or failed by guesswork.
+export function runDecisionFor({ attempt, grade, result, resultState }) {
+  if (!attempt) return { state: 'none', label: 'No decision yet', detail: '' };
+  if (grade) {
+    if (grade.state === 'pass') return { state: 'passed', label: 'Passed', detail: grade.detail };
+    if (['unmet', 'invalid', 'missing'].includes(grade.state)) {
+      return { state: 'failed', label: 'Failed', detail: grade.detail };
+    }
+  }
+  if (result && typeof result === 'object') {
+    if (result.status === 'failed' || result.status === 'failure') {
+      const because = (result.unverified || [])
+        .map((u) => scalarText(u?.because)).filter(Boolean).join('; ');
+      return { state: 'failed', label: 'Failed', detail: because || scalarText(result.detail) };
+    }
+    if (result.status === 'complete' || result.status === 'completed' || result.status === 'done') {
+      const unverified = Array.isArray(result.unverified) ? result.unverified : [];
+      if (unverified.length) {
+        const because = unverified.map((u) => scalarText(u?.because)).filter(Boolean).join('; ');
+        return { state: 'failed', label: 'Failed', detail: because || 'some checks did not pass' };
+      }
+      const passes = (result.verified || []).map((v) => scalarText(v?.passes_now)).filter(Boolean);
+      return { state: 'passed', label: 'Passed', detail: passes.join('; ') || scalarText(result.detail) };
+    }
+    if (result.status === 'uncertain') {
+      return { state: 'waiting', label: 'Uncertain', detail: scalarText(result.detail) };
+    }
+  }
+  if (['failed', 'complete'].includes(attempt.state)) {
+    if (resultState === 'missing' || resultState === 'unavailable') {
+      return { state: 'unavailable', label: 'Unavailable', detail: '' };
+    }
+    return attempt.state === 'complete'
+      ? { state: 'passed', label: 'Passed', detail: '' }
+      : { state: 'failed', label: 'Failed', detail: '' };
+  }
+  return { state: 'waiting', label: 'Waiting', detail: '' };
+}
+
+function sourceChipHtml(id) {
+  return /^https?:\/\/\S+$/.test(id)
+    ? `<a href="${esc(id)}">${esc(id)}</a>`
+    : `<code>${esc(id)}</code>`;
+}
+
+// Objective inspector shell (tack.run.v1): same Tack header/nav/
+// rail as the goal page. ctx.mode is 'objective' (one scoped
+// context read), 'unavailable' (explicit failure with retry, no
+// other scope's data) or 'not-found'.
+export function renderObjectivePage(ctx = {}) {
+  const mode = ctx.mode || 'unavailable';
+  const leader = String(ctx.leader || '');
+  const scope = String(ctx.scope || leader || 'all');
+  const grants = ctx.grants || [];
+  const configured = grants.map((g) => String(g.leader || g));
+  const optionLeaders = [];
+  for (const name of [...configured, leader, scope !== 'all' ? scope : '']) {
+    if (name && name !== 'all' && !optionLeaders.includes(name)) optionLeaders.push(name);
+  }
+  const options = (configured.length > 1
+    ? [`<option value="all"${scope === 'all' ? ' selected' : ''}>All leaders</option>`]
+    : [])
+    .concat(optionLeaders.map((name) => `<option value="${esc(name)}"${scope === name ? ' selected' : ''}>${esc(name)}</option>`))
+    .join('');
+  const backHref = ctx.backHref || '/tack';
+  const retryHref = ctx.retryHref || '/objective';
+  const journalHref = leader
+    ? `/journal?leader=${encodeURIComponent(leader)}${ctx.quest ? `&quest=${encodeURIComponent(goalSelectionKey(leader, ctx.quest.id))}` : ''}${ctx.goal ? `&goal=${encodeURIComponent(ctx.goal.id)}` : ''}`
+    : '/journal';
+  const routinesHref = `/routines?leader=${encodeURIComponent(scope)}`;
+  const toolsHref = `/tools?leader=${encodeURIComponent(scope)}`;
+
+  let heading = 'Objective';
+  let pageTitle = 'Objective';
+  let body = '';
+  let preHeading = '';
+  let railExtra = '';
+  let pageData = { contract: TACK_RUN_CONTRACT, mode, leader: leader || null, scope };
+
+  if (mode === 'unavailable') {
+    heading = 'Objective unavailable';
+    pageTitle = 'Objective unavailable';
+    body = `<section class="tack-scope-section" data-unavailable="true">`
+      + `<p class="tack-unavailable" role="status">Unavailable — this objective could not be read${leader ? ` for ${esc(leader)}` : ''}: ${esc(ctx.error || 'unavailable')}. No data from another leader is shown here. <a href="${esc(retryHref)}">Retry — refresh</a></p>`
+      + `<p><a href="${esc(backHref)}">← Back to the Board</a></p></section>`;
+  } else if (mode === 'not-found') {
+    heading = 'Objective not found';
+    pageTitle = 'Objective not found';
+    body = `<section class="tack-scope-section" data-not-found="true">`
+      + `<p class="tack-notice" role="status">Objective ${esc(ctx.objectiveId || '')} was not found${leader ? ` for ${esc(leader)}` : ''} on this board. <a href="${esc(retryHref)}">Retry — refresh</a> or <a href="${esc(backHref)}">return to the Board</a>.</p></section>`;
+  } else {
+    const objective = ctx.objective || {};
+    const goal = ctx.goal || null;
+    const quest = ctx.quest || null;
+    const objectiveId = String(objective.id || ctx.objectiveId || '');
+    pageTitle = String(objective.title || objective.label || objectiveId);
+    heading = pageTitle;
+    const attempts = sortAttempts(ctx.attempts || []);
+    const selected = ctx.selectedAttempt || null;
+    const resultRec = ctx.resultRec || null;
+    const result = resultRec && resultRec.result && typeof resultRec.result === 'object'
+      ? resultRec.result : null;
+    const linkedEvidence = (ctx.evidence || []).filter((ev) => evidenceLinkedToAttempt(ev, selected));
+    const grade = gradeForAttempt(objective, ctx.grades || [], selected);
+    const decision = runDecisionFor({
+      attempt: selected, grade, result, resultState: ctx.resultState || 'none',
+    });
+    pageData = {
+      contract: TACK_RUN_CONTRACT, mode, leader, scope,
+      objective: goalSelectionKey(leader, objectiveId),
+      run: selected ? attemptTabId(selected) : null,
+      attempts: attempts.map((a) => ({ id: a.id, run: a.run || null, state: a.state || null })),
+    };
+    const runHrefFor = (attempt) => {
+      const p = new URLSearchParams();
+      p.set('leader', String(scope));
+      p.set('objective', goalSelectionKey(leader, objectiveId));
+      const tab = attemptTabId(attempt);
+      if (tab) p.set('run', tab);
+      return `/objective?${p.toString()}`;
+    };
+    const goalHref = goal
+      ? (() => {
+          const p = new URLSearchParams();
+          p.set('leader', String(scope));
+          p.set('goal', goalSelectionKey(leader, goal.id));
+          if (quest) p.set('quest', goalSelectionKey(leader, quest.id));
+          return `/goal?${p.toString()}`;
+        })()
+      : null;
+    const crumbTrail = [`<a href="${esc(backHref)}">Board</a>`];
+    if (goal) crumbTrail.push(`<a href="${esc(goalHref)}">${esc(goal.title || goal.id)}</a>`);
+    if (quest) crumbTrail.push(`<a href="${esc(goalHref)}">${esc(quest.title || quest.id)}</a>`);
+    if (!goal && !quest) crumbTrail.push('<span>Misc</span>');
+    crumbTrail.push(`<span aria-current="page">${esc(objectiveId)}</span>`);
+    preHeading = `<nav class="tack-goal-crumbs" aria-label="Breadcrumb">${crumbTrail.join('<span aria-hidden="true">›</span>')}</nav>`;
+
+    // Status badge from the objective's own recorded state, with
+    // the snapshot's live signal when the board carried one.
+    const rawBoard = ctx.rawBoard || null;
+    let statusBadge;
+    if (objective.status === 'canceled') {
+      statusBadge = '<span class="tack-badge" data-state="canceled">Canceled</span>';
+    } else {
+      const shim = {
+        id: objectiveId, label: pageTitle,
+        done: objective.status === 'done',
+        ask: objective.ask || null,
+        live: Boolean(rawBoard && BOARD_RUNNING_SIGNALS.has(String(rawBoard.signal_state || '').toLowerCase())),
+        planned: false,
+      };
+      const cls = classifyBoardTask(shim, rawBoard || objective);
+      statusBadge = `<span class="tack-badge" data-state="${esc(cls.state)}">${BOARD_STATE_LABELS[cls.state] || 'Open'}</span>`;
+    }
+    const statusLine = `<p class="tack-objective-statusline">Status ${statusBadge} `
+      + `Decision <span class="tack-decision" data-decision="${esc(decision.state)}">${esc(decision.label)}</span>`
+      + (decision.detail ? ` <span class="tack-decision-detail">${esc(decision.detail)}</span>` : '')
+      + '</p>';
+    const runNotice = ctx.runNotice
+      ? `<p class="tack-notice" role="status">${esc(ctx.runNotice)}</p>` : '';
+    const partialNotice = ctx.snapshotMode
+      ? '<p class="tack-notice" role="status">Partial data: run history is not carried by this snapshot, so attempts, results and evidence for this objective are unavailable here. Open the board against the quest service to inspect checked runs.</p>'
+      : '';
+
+    // Run tabs: one deep link per attempt, the selected one current.
+    let tabsHtml;
+    if (attempts.length) {
+      tabsHtml = '<nav class="tack-run-tabs" aria-label="Runs">'
+        + attempts.map((a) => {
+          const current = selected && String(a.id) === String(selected.id);
+          return `<a class="tack-run-tab" data-run-tab="${esc(attemptTabId(a))}" data-run-state="${esc(a.state || '')}" href="${esc(runHrefFor(a))}"${current ? ' aria-current="true"' : ''}>Run ${esc(attemptTabId(a))} <span>${esc(RUN_ATTEMPT_STATE_LABELS[a.state] || a.state || '')}</span></a>`;
+        }).join('')
+        + '</nav>';
+    } else {
+      tabsHtml = `<p class="tack-empty" data-no-runs="true">${objective.waiting_on === 'run'
+        ? 'Waiting for a run — no runs recorded yet for this objective.'
+        : 'No runs recorded yet for this objective.'}</p>`;
+    }
+
+    // Brief (the objective's own recorded brief/check), then the
+    // selected run's result, check and evidence.
+    const briefHtml = '<h2>Brief</h2>'
+      + (scalarText(objective.detail)
+        ? `<p>${esc(objective.detail)}</p>`
+        : '<p>No brief recorded for this objective.</p>')
+      + (objective.done_check ? `<p><strong>Done check:</strong> ${esc(objective.done_check)}</p>` : '')
+      + `<p>${goalCheckCellHtml(rawBoard || objective)}</p>`;
+
+    let resultHtml = '';
+    let checkHtml = '';
+    let evidenceHtml = '';
+    if (selected) {
+      if (ctx.resultState === 'ok' && result) {
+        resultHtml = '<h2>Result</h2>'
+          + `<p><strong>${esc(result.summary || 'Result recorded')}</strong></p>`
+          + (scalarText(result.detail) ? `<p>${esc(result.detail)}</p>` : '')
+          + `<p>Result status: ${esc(result.status || 'unknown')}`
+          + (scalarText(resultRec.received_at) ? ` · received ${esc(resultRec.received_at)}` : '')
+          + '</p>';
+      } else if (ctx.resultState === 'missing' || ctx.resultState === 'unavailable') {
+        resultHtml = '<h2>Result</h2>'
+          + `<p class="tack-unavailable" role="status">Result unavailable — ${ctx.resultState === 'missing'
+            ? `no stored result for run ${esc(selected.run || selected.id)}`
+            : `the stored result for run ${esc(selected.run || selected.id)} could not be read${ctx.resultError ? `: ${esc(ctx.resultError)}` : ''}`}. `
+          + `<a href="${esc(retryHref)}">Retry — refresh</a></p>`;
+      } else {
+        resultHtml = '<h2>Result</h2><p>Waiting — no result recorded yet.</p>';
+      }
+
+      const verified = result && Array.isArray(result.verified) ? result.verified : [];
+      const unverified = result && Array.isArray(result.unverified) ? result.unverified : [];
+      checkHtml = '<h2>Check</h2>'
+        + `<p><span class="tack-decision" data-decision="${esc(decision.state)}">${esc(decision.label)}</span>`
+        + (grade && grade.detail ? ` <span class="tack-decision-detail">${esc(grade.detail)}</span>` : '')
+        + (grade && grade.tier ? ` <span class="tack-decision-detail">(${esc(grade.tier)})</span>` : '')
+        + '</p>'
+        + (verified.length
+          ? `<ul>${verified.map((v) => `<li>Passed: ${esc(v.claim || '')}${scalarText(v.passes_now) ? ` — ${esc(v.passes_now)}` : ''}</li>`).join('')}</ul>` : '')
+        + (unverified.length
+          ? `<ul>${unverified.map((u) => `<li>Not passed: ${esc(u.claim || '')}${scalarText(u.because) ? ` — ${esc(u.because)}` : ''}</li>`).join('')}</ul>` : '')
+        + (!verified.length && !unverified.length && !grade
+          ? `<p>${decision.state === 'waiting' ? 'No check recorded yet for this run.'
+            : decision.state === 'unavailable' ? 'No check can be shown without the stored result.'
+            : 'No check detail recorded for this run.'}</p>` : '');
+
+      const resultEvidence = result && Array.isArray(result.evidence)
+        ? result.evidence.filter((e) => typeof e === 'string' && e.trim()) : [];
+      const resultArtifacts = result && Array.isArray(result.artifacts)
+        ? result.artifacts.filter((e) => typeof e === 'string' && e.trim()) : [];
+      const evidenceItems = [
+        ...linkedEvidence.map((ev) => `<li>${esc(ev.body || '')}${scalarText(ev.at) ? ` <small>${esc(ev.at)}</small>` : ''}</li>`),
+        ...resultEvidence.map((e) => `<li>${esc(e)}</li>`),
+        ...resultArtifacts.map((a) => `<li>${sourceChipHtml(a)}</li>`),
+      ];
+      evidenceHtml = '<h2>Evidence</h2>'
+        + (evidenceItems.length
+          ? `<ul class="tack-objective-evidence">${evidenceItems.join('')}</ul>`
+          : '<p>No evidence recorded for this run.</p>');
+    }
+
+    const runSection = `<section class="tack-card tack-objective-run" data-route-slot="objective-run" data-leader="${esc(leader)}" data-objective="${esc(objectiveId)}"${selected ? ` data-run="${esc(attemptTabId(selected))}"` : ''}>`
+      + briefHtml + resultHtml + checkHtml + evidenceHtml
+      + '</section>';
+
+    // Objective evidence history: every recorded evidence event,
+    // labelled with the run it was recorded for when it names one.
+    const allEvidence = ctx.evidence || [];
+    const evidenceSection = allEvidence.length
+      ? `<section class="tack-card" data-route-slot="objective-evidence"><h2>Objective evidence</h2><ul class="tack-objective-evidence">`
+        + allEvidence.map((ev) => {
+          const runId = scalarText(ev.extra?.run || ev.run);
+          const attemptId = scalarText(ev.extra?.attempt_id || ev.extra?.attempt || ev.attempt_id);
+          const label = runId || attemptId;
+          return `<li>${esc(ev.body || '')}${scalarText(ev.at) ? ` <small>${esc(ev.at)}</small>` : ''}${label ? ` <small>for ${esc(label)}</small>` : ''}</li>`;
+        }).join('')
+        + '</ul></section>'
+      : '';
+
+    // Timeline: recorded instants only — attempt create/update,
+    // this run's evidence, its grade and its stored result.
+    let timelineSection = '';
+    if (selected) {
+      const items = [];
+      const push = (at, label) => { if (scalarText(at)) items.push({ at: String(at), label }); };
+      push(selected.created_at, 'Attempt created');
+      if (scalarText(selected.updated_at) && scalarText(selected.updated_at) !== scalarText(selected.created_at)) {
+        push(selected.updated_at, `Attempt ${RUN_ATTEMPT_STATE_LABELS[selected.state] || selected.state || 'updated'}`);
+      }
+      for (const ev of linkedEvidence) push(ev.at, 'Evidence recorded');
+      if (grade && grade.gradedAt) push(grade.gradedAt, 'Check graded');
+      if (resultRec) push(resultRec.received_at, 'Result received');
+      items.sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0));
+      const seen = new Set();
+      const unique = items.filter((i) => {
+        const k = `${i.at}|${i.label}`;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+      timelineSection = `<section class="tack-card" data-route-slot="objective-timeline"><h2>Timeline</h2>`
+        + (unique.length
+          ? `<ol class="tack-objective-timeline">${unique.map((i) => `<li><time datetime="${esc(i.at)}">${esc(i.at)}</time> ${esc(i.label)}</li>`).join('')}</ol>`
+          : '<p>No timeline events recorded for this run.</p>')
+        + '</section>';
+    }
+
+    // Execution details for the selected attempt.
+    let executionSection = '';
+    if (selected) {
+      const account = attemptAccount(selected, ctx.claims || [], result);
+      const duration = attemptDuration(selected);
+      const resolvedAttempt = ['failed', 'complete'].includes(selected.state);
+      const skill = recordedSkill(selected, result);
+      const sources = recordedSources(selected, result, linkedEvidence);
+      const rows = [
+        ['Run', scalarText(selected.run) || 'Not recorded'],
+        ['Attempt', String(selected.id || '')],
+        ['Kind', scalarText(selected.kind) || 'Not recorded'],
+        ['State', RUN_ATTEMPT_STATE_LABELS[selected.state] || scalarText(selected.state) || 'Not recorded'],
+        ['Account', account || 'Not recorded'],
+        ['Duration', duration || (resolvedAttempt ? 'Not recorded' : 'Not finished yet')],
+        ['Started', scalarText(selected.created_at) || 'Not recorded'],
+        ['Finished', resolvedAttempt ? (scalarText(selected.updated_at) || 'Not recorded') : 'Not finished yet'],
+        ['Leader', leader || 'Not recorded'],
+      ];
+      executionSection = `<section class="tack-card" data-route-slot="objective-execution"><h2>Execution details</h2>`
+        + `<dl class="tack-execution-details">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`
+        + (skill ? `<p>Skill: <code>${esc(skill)}</code></p>` : '')
+        + (sources.length ? `<p>Cited sources: ${sources.map(sourceChipHtml).join(' · ')}</p>` : '')
+        + '</section>';
+    }
+
+    body = partialNotice + runNotice + statusLine + tabsHtml + runSection
+      + evidenceSection + timelineSection + executionSection;
+    railExtra = `<section class="tack-card" data-route-slot="objective-summary"><h2>Objective</h2>`
+      + `<p><span class="tack-leader-chip" data-leader-chip="${esc(leader)}">${esc(leader)}</span></p>`
+      + (selected ? `<p>Run ${esc(attemptTabId(selected))}</p>` : '<p>No runs recorded yet</p>')
+      + `<p><a href="${esc(backHref)}">← Board</a>${goal ? ` · <a href="${esc(goalHref)}">Goal</a>` : ''} · <a href="${esc(journalHref)}">Journal</a></p></section>`
+      + `<section class="tack-card" data-route-slot="leader"><h2>Leader</h2><p>${esc(leader)}</p><p>Revision ${esc(ctx.revision ?? 'unknown')}</p></section>`;
+  }
+
+  const revisions = ctx.revision !== undefined && ctx.revision !== null ? String(ctx.revision) : '';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="tack-contract" content="${TACK_CONTRACT}">
+<meta name="tack-run" content="${TACK_RUN_CONTRACT}">
+<title>${esc(pageTitle)} · Tack</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tack.css">
+</head><body class="tack-shell" data-tack-contract="${TACK_CONTRACT}" data-tack-run="${TACK_RUN_CONTRACT}" data-scope="${esc(scope)}" data-revision="${esc(revisions)}">
+<header class="tack-header">
+<button class="tack-menu" id="tack-menu" aria-expanded="false" aria-controls="tack-nav" aria-label="Menu">Menu</button>
+<p class="tack-brand">Tack</p><span class="tack-head-title"><span class="tack-title">${esc(pageTitle)}</span><span class="tack-board-summary">${esc(leader)}</span></span>
+<label class="tack-leader">Leader <select id="tack-leader" aria-label="Leader">${options}</select></label>
+</header>
+<div class="tack-layout">
+<nav class="tack-nav" id="tack-nav" aria-label="Tack" data-route-slot="nav">
+<a class="tack-scope-link" href="${esc(backHref)}">Board</a>
+<a class="tack-scope-link" href="${esc(routinesHref)}">Routines</a>
+<a class="tack-scope-link" href="${esc(toolsHref)}">Tools</a>
+<a class="tack-scope-link" href="${esc(journalHref)}">Journal</a>
+</nav>
+<main class="tack-main" data-route="objective">
 ${preHeading}<h1>${esc(heading)}</h1>
 ${body}
 </main>
@@ -2673,6 +3234,260 @@ export function createBoardServer({
     });
   }
 
+  // Objective inspector data (tack.run.v1): resolve
+  // ?objective=<leader>::<id> (bare IDs on a single-leader board,
+  // uniquely resolved against the scoped board snapshot) and
+  // ?run=<run|attempt> to ONE configured grant, then read that
+  // leader's own objective context and the selected run's stored
+  // result server-side with the grant's token. Records naming
+  // another leader (or a result recorded for another objective)
+  // are refused as unavailable — never rendered under this scope.
+  // Snapshot-command mode carries no attempt history, so it
+  // renders the objective brief with that partial state explicit.
+  async function questScopedJson(grant, path) {
+    const url = `${String(questUrl).replace(/\/+$/, '')}${path}`;
+    const headers = { Accept: 'application/json' };
+    if (grant.token) headers.Authorization = `Bearer ${grant.token}`;
+    let resp;
+    try {
+      resp = await fetch(url, {
+        method: 'GET', headers, redirect: 'error',
+        signal: AbortSignal.timeout(questTimeout * 1000),
+      });
+    } catch (err) {
+      return { status: 0, data: null, error: String(err?.message ?? err) };
+    }
+    let data = null;
+    try { data = JSON.parse(await resp.text()); } catch { data = null; }
+    return { status: resp.status, data, error: null };
+  }
+
+  async function loadObjectiveData(searchParams) {
+    const objectiveSel = parseGoalSelection(
+      searchParams.get('objective') || searchParams.get('id') || '',
+    );
+    const runParam = String(searchParams.get('run') || '');
+    const scopeParam3 = searchParams.get('leader') ?? searchParams.get('scope') ?? null;
+    const retryHref = `/objective?${searchParams.toString()}`;
+    const boardHrefFor2 = (scopeVal) => {
+      const p = new URLSearchParams();
+      p.set('leader', String(scopeVal || 'all'));
+      return `/tack?${p.toString()}`;
+    };
+    const renderUnavailable2 = (leaderName, error, scopeVal) => renderObjectivePage({
+      mode: 'unavailable', leader: leaderName,
+      scope: scopeVal || scopeParam3 || leaderName,
+      grants, error, retryHref, backHref: boardHrefFor2(scopeVal || scopeParam3 || leaderName),
+    });
+    const explicitLeader2 = scopeParam3 && scopeParam3 !== 'all' ? scopeParam3 : '';
+    if (explicitLeader2 && objectiveSel.leader && objectiveSel.leader !== explicitLeader2) {
+      return renderUnavailable2(
+        explicitLeader2,
+        'selection is outside the requested leader scope',
+        explicitLeader2,
+      );
+    }
+    if (!objectiveSel.id) {
+      return renderUnavailable2(
+        explicitLeader2 || objectiveSel.leader,
+        'no objective was selected',
+        scopeParam3 || objectiveSel.leader || 'all',
+      );
+    }
+
+    if (!questUrl) {
+      // Snapshot-command mode: one board document, one leader, no
+      // attempt history carried by the snapshot.
+      let snapshot;
+      try {
+        snapshot = await loadSnapshot();
+      } catch (err) {
+        if (!(err instanceof SnapshotError)) throw err;
+        return renderUnavailable2('', err.message, scopeParam3 || 'all');
+      }
+      const snapLeader = String(snapshot.leader || primaryLeader || '');
+      if ((explicitLeader2 && explicitLeader2 !== snapLeader)
+        || (objectiveSel.leader && objectiveSel.leader !== snapLeader)) {
+        return renderUnavailable2(
+          explicitLeader2 || objectiveSel.leader || snapLeader,
+          'selection is outside the requested leader scope',
+          scopeParam3 || snapLeader,
+        );
+      }
+      const hit = findObjectiveInSnapshot(snapshot, objectiveSel.id);
+      if (!hit) {
+        return renderObjectivePage({
+          mode: 'not-found', leader: snapLeader, scope: scopeParam3 || snapLeader,
+          grants, objectiveId: objectiveSel.id, retryHref,
+          backHref: boardHrefFor2(scopeParam3 || snapLeader),
+          revision: snapshot.revision ?? null,
+        });
+      }
+      return renderObjectivePage({
+        mode: 'objective', leader: snapLeader, scope: scopeParam3 || snapLeader,
+        grants, objective: hit.raw, rawBoard: hit.raw,
+        goal: hit.goal,
+        quest: (!hit.isMisc && hit.raw.quest) ? (hit.quest || { id: hit.raw.quest }) : null,
+        attempts: [], evidence: [], grades: [], claims: [],
+        selectedAttempt: null, resultRec: null, resultState: 'none',
+        snapshotMode: true, retryHref,
+        backHref: boardHrefFor2(scopeParam3 || snapLeader),
+        revision: snapshot.revision ?? null,
+      });
+    }
+
+    let targetLeader = explicitLeader2 || objectiveSel.leader
+      || (grants.length === 1 ? grants[0].leader : '');
+    let snapshot = null;
+    let snapshotHit = null;
+    if (!targetLeader) {
+      // Bare ID under an all-leaders scope: resolve it against the
+      // configured boards only, and only when exactly one leader's
+      // board names it — never guess between scopes.
+      const { entries } = await loadScoped('all');
+      const hits = [];
+      for (const e of entries) {
+        if (!e.snapshot) continue;
+        const hit = findObjectiveInSnapshot(e.snapshot, objectiveSel.id);
+        if (hit) hits.push({ leader: e.leader, snapshot: e.snapshot, hit });
+      }
+      if (hits.length !== 1) {
+        return renderUnavailable2(
+          '',
+          hits.length > 1
+            ? 'objective matches more than one leader — open it from that leader’s board'
+            : 'objective could not be resolved to one leader on this board',
+          scopeParam3 || 'all',
+        );
+      }
+      targetLeader = hits[0].leader;
+      snapshot = hits[0].snapshot;
+      snapshotHit = hits[0].hit;
+    }
+    const grant = grants.find((g) => g.leader === targetLeader);
+    const linkScope = scopeParam3 || targetLeader;
+    if (!grant) {
+      return renderUnavailable2(targetLeader, 'leader is not authorized on this board', linkScope);
+    }
+    if (!snapshot) {
+      try {
+        snapshot = await loadSnapshotFor(grant);
+      } catch (err) {
+        if (!(err instanceof SnapshotError)) throw err;
+        return renderUnavailable2(targetLeader, err.message, linkScope);
+      }
+      snapshotHit = findObjectiveInSnapshot(snapshot, objectiveSel.id);
+    }
+    const canonicalId = snapshotHit ? String(snapshotHit.raw.id) : objectiveSel.id;
+    const contextPath = `/v1/leaders/${quoteRoutineLeader(targetLeader)}/objectives/${quoteRoutineLeader(canonicalId)}/context`;
+    const ctxResp = await questScopedJson(grant, contextPath);
+    if (ctxResp.status === 404) {
+      return renderObjectivePage({
+        mode: 'not-found', leader: targetLeader, scope: linkScope, grants,
+        objectiveId: canonicalId, retryHref, backHref: boardHrefFor2(linkScope),
+        revision: snapshot.revision ?? null,
+      });
+    }
+    if (ctxResp.status !== 200 || !ctxResp.data || typeof ctxResp.data !== 'object'
+      || !ctxResp.data.objective || typeof ctxResp.data.objective !== 'object') {
+      const detail = ctxResp.error
+        || (ctxResp.data && typeof ctxResp.data.message === 'string' ? ctxResp.data.message : '')
+        || `quest service objective request failed with HTTP ${ctxResp.status}`;
+      return renderUnavailable2(targetLeader, detail, linkScope);
+    }
+    const data = ctxResp.data;
+    const objective = data.objective;
+    // Leader-scope guard: the context read ran with this grant,
+    // but a record naming another leader is never rendered under
+    // this scope (the fake-mode context read is unscoped).
+    if (objective.leader && String(objective.leader) !== String(targetLeader)) {
+      return renderUnavailable2(targetLeader, 'objective belongs to another leader', linkScope);
+    }
+    const realId = String(objective.id || canonicalId);
+    const inScope = (rec) => rec && typeof rec === 'object'
+      && (!rec.leader || String(rec.leader) === String(targetLeader));
+    const attempts = sortAttempts((Array.isArray(data.attempts) ? data.attempts : [])
+      .filter((a) => inScope(a) && (!a.objective_id || String(a.objective_id) === realId)));
+    const evidence = (Array.isArray(data.evidence) ? data.evidence : [])
+      .filter((ev) => inScope(ev) && (!ev.objective_id || String(ev.objective_id) === realId));
+    const grades = (Array.isArray(data.grades) ? data.grades : [])
+      .filter((ev) => inScope(ev) && (!ev.objective_id || String(ev.objective_id) === realId));
+    const claims = (Array.isArray(data.claims) ? data.claims : [])
+      .filter((c) => inScope(c) && (!c.objective_id || String(c.objective_id) === realId));
+
+    let selected = null;
+    let runNotice = null;
+    if (runParam) {
+      selected = attempts.find((a) => attemptTabId(a) === runParam)
+        || attempts.find((a) => String(a.id) === runParam)
+        || null;
+      if (!selected) {
+        runNotice = `Run ${runParam} was not found for this objective — showing the latest run.`;
+      }
+    }
+    if (!selected && attempts.length) selected = attempts[attempts.length - 1];
+
+    let resultRec = null;
+    let resultState = 'none';
+    let resultError = null;
+    if (selected) {
+      if (!scalarText(selected.run)) {
+        resultState = 'waiting';
+      } else {
+        const resResp = await questScopedJson(
+          grant, `/v1/runs/${quoteRoutineLeader(String(selected.run))}/result`,
+        );
+        if (resResp.status === 200 && resResp.data && typeof resResp.data === 'object') {
+          const rec = resResp.data;
+          const recResult = rec.result && typeof rec.result === 'object' ? rec.result : null;
+          const wrongScope = (rec.leader && String(rec.leader) !== String(targetLeader))
+            || (recResult?.ledger && String(recResult.ledger) !== realId)
+            || (recResult?.run && String(recResult.run) !== String(selected.run));
+          if (wrongScope || !recResult) {
+            resultState = 'unavailable';
+            resultError = wrongScope
+              ? 'the stored result belongs to another objective or leader'
+              : 'the stored result was malformed';
+          } else {
+            resultRec = rec;
+            resultState = 'ok';
+          }
+        } else if (resResp.status === 404) {
+          // No stored result yet is the waiting state for an
+          // unresolved attempt; only a resolved attempt's missing
+          // result is unavailable.
+          resultState = ['failed', 'complete'].includes(selected.state) ? 'missing' : 'waiting';
+        } else {
+          resultState = 'unavailable';
+          resultError = resResp.error
+            || (resResp.data && typeof resResp.data.message === 'string' ? resResp.data.message : '')
+            || `quest service run result request failed with HTTP ${resResp.status}`;
+        }
+      }
+    }
+
+    const goal = data.goal && typeof data.goal === 'object' && data.goal.id
+      ? { id: String(data.goal.id), title: scalarText(data.goal.title) || String(data.goal.id) }
+      : (snapshotHit?.goal
+        ? { id: String(snapshotHit.goal.id), title: String(snapshotHit.goal.title || snapshotHit.goal.id) }
+        : null);
+    const quest = data.quest && typeof data.quest === 'object' && data.quest.id
+      ? { id: String(data.quest.id), title: scalarText(data.quest.title) || String(data.quest.id) }
+      : (snapshotHit?.quest
+        ? { id: String(snapshotHit.quest.id), title: String(snapshotHit.quest.title || snapshotHit.quest.id) }
+        : null);
+    const isMisc = !goal && !quest;
+    return renderObjectivePage({
+      mode: 'objective', leader: targetLeader, scope: linkScope, grants,
+      objective, rawBoard: snapshotHit?.raw || null,
+      goal, quest: isMisc ? null : quest,
+      attempts, evidence, grades, claims,
+      selectedAttempt: selected, resultRec, resultState, resultError, runNotice,
+      retryHref, backHref: boardHrefFor2(linkScope),
+      revision: snapshot.revision ?? null,
+    });
+  }
+
   // Scoped tools read (tack.tools.v1): the same grant resolution
   // as the board, one scoped board read per in-scope leader with
   // that leader's own token; readiness derives server-side from
@@ -2798,7 +3613,7 @@ export function createBoardServer({
           }
           return;
         }
-        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/goal' || path === '/tools') {
+        if (path === '/' || path === '/tack' || path === '/journal' || path === '/snapshot.json' || path === '/routines' || path === '/goal' || path === '/objective' || path === '/tools') {
           // Tools & connections (tack.tools.v1) rides the Tack
           // shell like Routines: only with --tack and a live quest
           // service to read scoped readiness from.
@@ -2863,6 +3678,23 @@ export function createBoardServer({
             };
             if (grants.length > 1) goalHeaders['X-Tack-Scope'] = TACK_SCOPE_CONTRACT;
             send(200, await loadGoalData(searchParams), 'text/html; charset=utf-8', goalHeaders);
+            return;
+          }
+          // Objective inspector (tack.run.v1): Tack only, scoped
+          // objective-context + run-result reads per load (see
+          // loadObjectiveData).
+          if (path === '/objective') {
+            if (!tackEnabled) {
+              send(404, 'not found');
+              return;
+            }
+            const runHeaders = {
+              'Cache-Control': 'no-store',
+              'X-Tack-Contract': TACK_CONTRACT,
+              'X-Tack-Run': TACK_RUN_CONTRACT,
+            };
+            if (grants.length > 1) runHeaders['X-Tack-Scope'] = TACK_SCOPE_CONTRACT;
+            send(200, await loadObjectiveData(searchParams), 'text/html; charset=utf-8', runHeaders);
             return;
           }
           // Route slots: the Tack shell exists only when enabled
@@ -3434,6 +4266,7 @@ export function createBoardServer({
     boardContract: TACK_BOARD_CONTRACT,
     routineContract: TACK_ROUTINE_CONTRACT,
     goalContract: TACK_GOAL_CONTRACT,
+    runContract: TACK_RUN_CONTRACT,
     toolsContract: TACK_TOOLS_CONTRACT,
   };
   return server;
