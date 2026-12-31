@@ -3122,6 +3122,64 @@ test("live board: tack.goal.v1 snapshot-command route rejects a selection outsid
   }
 });
 
+// NOT-1784 repair (round 9): a schema-valid leaderless snapshot must
+// not lend its goal to any explicit leader scope. With no snapshot
+// leader and no configured primary, every nonempty explicitLeader
+// (?leader= or its ?scope= alias), goalSel.leader and questSel.leader
+// is unverified and must refuse before rendering data or forms —
+// never infer authority from the URL. Unscoped bare reads and
+// leader=all without a scoped ID still recover.
+test("live board: tack.goal.v1 leaderless snapshot refuses explicit leader scopes, unscoped recovery renders", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-cmd.sh")}`,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    for (const query of [
+      "leader=jin&goal=G1",
+      `goal=${encodeURIComponent("jin::G1")}`,
+      `leader=all&quest=${encodeURIComponent("jin::G1/Q1")}`,
+      "scope=jin&goal=G1",
+      `quest=${encodeURIComponent("jin::G1/Q1")}`,
+      "leader=jin&quest=G1/Q1",
+      `scope=jin&quest=${encodeURIComponent("jin::G1/Q1")}`,
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", `goal contract header (${query})`);
+      assert.ok(r.text.includes("Unavailable"), `${query}: leaderless snapshot refuses explicit leader scope`);
+      assert.ok(!r.text.includes("Ship the demo robot"), `${query}: no goal text under unverified leader`);
+      assert.ok(!r.text.includes("Assemble the fixture chassis"), `${query}: no quest text under unverified leader`);
+      assert.ok(!r.text.includes("Choose the fixture paint colour"), `${query}: no focused quest text under unverified leader`);
+      assert.ok(!r.text.includes("tack-new-objective-form"), `${query}: no New objective form under unverified leader`);
+    }
+    console.log("goal leaderless observed: explicit leader/scope/scoped selections unavailable with no goal/quest text or form");
+    // Valid unscoped recovery: bare goal and leader=all without a
+    // scoped ID still render the snapshot goal.
+    for (const query of [
+      "goal=G1",
+      "leader=all&goal=G1",
+      "goal=G1&quest=G1/Q2",
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.ok(r.text.includes("Ship the demo robot"), `${query}: unscoped bare read recovers on leaderless snapshot`);
+    }
+    const chooser = await getPage(`${base}/goal?leader=all`);
+    assert.equal(chooser.status, 200);
+    assert.ok(chooser.text.includes("Ship the demo robot"), "leader=all without a scoped ID still lists the leaderless snapshot goal");
+    console.log("goal leaderless observed: unscoped bare and leader=all recovery render the snapshot goal");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
 
 // NOT-1794: tack.tools.v1 — show local tool connections and
 // subscription readiness. One tool disconnects and reconnects

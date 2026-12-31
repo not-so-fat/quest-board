@@ -2493,12 +2493,18 @@ export function createBoardServer({
       }
       const snapLeader = String(snapshot.leader || primaryLeader || '');
       // The single snapshot IS one leader's board: an explicit
-      // ?leader= filter or a scoped selection naming anyone else
-      // must never render this snapshot's goal under that scope.
-      // (The earlier check catches selections outside an explicit
-      // filter, but not a bare ID under a foreign filter, nor a
-      // scoped selection that only matches the filter.)
-      const outsideSnapshotLeader = (candidate) => Boolean(candidate && snapLeader && candidate !== snapLeader);
+      // ?leader= filter (or its ?scope= alias) or a scoped selection
+      // naming anyone else must never render this snapshot's goal
+      // under that scope. (The earlier check catches selections
+      // outside an explicit filter, but not a bare ID under a foreign
+      // filter, nor a scoped selection that only matches the filter.)
+      // Every nonempty candidate must EQUAL the established snapshot
+      // or configured primary leader — a missing effective leader
+      // (schema-valid leaderless snapshot with no primary) fails any
+      // such constraint instead of passing vacuously. Never infer
+      // authority from the URL. Unscoped bare reads (no candidate)
+      // are unaffected.
+      const outsideSnapshotLeader = (candidate) => Boolean(candidate && candidate !== snapLeader);
       if (outsideSnapshotLeader(explicitLeader)
         || outsideSnapshotLeader(goalSel.leader)
         || outsideSnapshotLeader(questSel.leader)) {
