@@ -33,6 +33,11 @@ The board page and quest service share one repository and this architecture docu
 - Selects configured leader scopes for live reads or runs a supplied snapshot
   command. Routes actions to a configured command. The Node server also supports
   direct service requests for task creation and routine management.
+- Renders the Tack route views (board, routines, tools). Tools readiness
+  (`tack.tools.v1`) derives server-side from the snapshot's signals; the
+  snapshot projects only whitelisted client-cap/session signal body fields
+  for it, and disconnect/reconnect write through the owner's signals API
+  with the scoped grant's token after a server-side state check.
 
 ## Does not own
 

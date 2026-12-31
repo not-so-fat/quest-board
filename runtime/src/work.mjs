@@ -118,6 +118,19 @@ function signalStateOf(signal) {
   return state ? String(state).toLowerCase() : null;
 }
 
+// A client-cap signal reporting used >= limit has exhausted its
+// plan window even when the producer did not also set a capped
+// flag: the service holds the client exactly as the board's
+// tools derivation reads the same counters (tack.tools.v1).
+function exhaustedByNumbers(body) {
+  const usedRaw = body.used ?? body.usage_used ?? body.used_units;
+  const limitRaw = body.limit ?? body.usage_limit ?? body.limit_units;
+  if (usedRaw == null || limitRaw == null) return false;
+  const used = Number(usedRaw);
+  const limit = Number(limitRaw);
+  return Number.isFinite(used) && Number.isFinite(limit) && limit > 0 && used >= limit;
+}
+
 // Capture one consistent read snapshot inside a single atomic
 // transaction. repo.atomic joins an outer transaction when the
 // caller already opened one (nested calls join, as in Python).
@@ -252,7 +265,8 @@ class WorkCtx {
         continue;
       }
       if (body.cap != null || body.capped || body.disabled
-        || body.slots === 0 || ['capped', 'full', 'blocked'].includes(signalStateOf(s))) {
+        || body.slots === 0 || ['capped', 'full', 'blocked', 'exhausted'].includes(signalStateOf(s))
+        || exhaustedByNumbers(body)) {
         capped.add(client);
       }
     }
@@ -1153,6 +1167,72 @@ export function serveListClaims(repo, clock, token, key) {
   return [200, body, {}];
 }
 
+// ----- board snapshot signal projection -----
+// The snapshot carries only the signal fields a board reader may
+// act on. For client-cap signals that is the subscription
+// readiness the tools page derives (tack.tools.v1): plan, usage
+// counters, cap/disconnect facts and both clocks — the
+// informational reset_at and the service-recognized hold-until
+// (until/capped_until/until_at/blocked_until). Everything else on
+// the stored body (a credential a producer recorded there, for
+// one) is dropped here, server-side, so it can never reach a
+// snapshot consumer. State/status/phase are NOT projected into
+// the body: entry.state is the freshness-aware projected state.
+// Session rows additionally carry the body's memory value and the
+// tool naming fields local health is keyed by.
+const CLIENT_CAP_BODY_FIELDS = [
+  'tool', 'client', 'label', 'name', 'plan', 'subscription', 'plan_name',
+  'used', 'usage_used', 'used_units', 'limit', 'usage_limit', 'limit_units',
+  'capped', 'disabled', 'connected', 'disconnected', 'slots', 'cap',
+  'until', 'capped_until', 'until_at', 'blocked_until',
+  'reset_at', 'resets_at', 'resetAt',
+];
+const SESSION_BODY_FIELDS = ['tool', 'client', 'label', 'name'];
+
+function scalarBodyFields(body, fields) {
+  const out = {};
+  for (const name of fields) {
+    const value = body[name];
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string' || typeof value === 'boolean'
+      || (typeof value === 'number' && Number.isFinite(value))) {
+      out[name] = value;
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+export function projectBoardSignal(sig, state) {
+  const entry = {
+    kind: sig.kind ?? null, key: sig.key ?? null,
+    state: state ?? null,
+    observed_at: sig.observed_at ?? null,
+  };
+  const b = sig.body && typeof sig.body === 'object' && !Array.isArray(sig.body) ? sig.body : {};
+  if (sig.kind === 'client-cap') {
+    const projected = scalarBodyFields(b, CLIENT_CAP_BODY_FIELDS);
+    // The service holds a client whenever body.cap is non-null —
+    // including object, array and empty-string values the scalar
+    // projection drops or keeps verbatim. Carry only the fact's
+    // presence as a safe boolean, never the raw cap value.
+    const withCap = b.cap !== null && b.cap !== undefined
+      ? { ...(projected || {}), cap: true } : projected;
+    if (withCap) entry.body = withCap;
+  }
+  if (sig.kind === 'session') {
+    // Session rows on the journal show memory alongside lifecycle
+    // (NOT-1686): carry the signal body's memory value when the
+    // producer recorded one, else null (rendered "unknown").
+    const mem = b.memory ?? b.memory_bytes ?? b.memory_mb ?? null;
+    entry.memory = typeof mem === 'string' && mem ? mem
+      : typeof mem === 'number' && Number.isFinite(mem) ? String(mem)
+      : null;
+    const projected = scalarBodyFields(b, SESSION_BODY_FIELDS);
+    if (projected) entry.body = projected;
+  }
+  return entry;
+}
+
 // ----- GET /board (serve) -----
 // Port of ServiceHandlers.getBoard: one read transaction over
 // committed state plus stored signals at one revision.
@@ -1405,22 +1485,7 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   };
   if (diagnostics.length) body.diagnostics = diagnostics;
   for (const sig of signals) {
-    const entry = {
-      kind: sig.kind ?? null, key: sig.key ?? null,
-      state: signalState(sig.kind, sig.key),
-      observed_at: sig.observed_at ?? null,
-    };
-    // Session rows on the journal show memory alongside lifecycle
-    // (NOT-1686): carry the signal body's memory value when the
-    // producer recorded one, else null (rendered "unknown").
-    if (sig.kind === 'session') {
-      const b = sig.body && typeof sig.body === 'object' ? sig.body : {};
-      const mem = b.memory ?? b.memory_bytes ?? b.memory_mb ?? null;
-      entry.memory = typeof mem === 'string' && mem ? mem
-        : typeof mem === 'number' && Number.isFinite(mem) ? String(mem)
-        : null;
-    }
-    body.signals.push(entry);
+    body.signals.push(projectBoardSignal(sig, signalState(sig.kind, sig.key)));
   }
   return [200, body, { ETag: etag }];
 }

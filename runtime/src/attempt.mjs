@@ -126,6 +126,18 @@ function signalState(signal) {
   return state ? String(state).toLowerCase() : null;
 }
 
+// Same exhausted-by-numbers rule as work.mjs _cappedClients: a
+// client-cap body reporting used >= limit holds the client even
+// without an explicit capped flag.
+function exhaustedByNumbers(body) {
+  const usedRaw = body.used ?? body.usage_used ?? body.used_units;
+  const limitRaw = body.limit ?? body.usage_limit ?? body.limit_units;
+  if (usedRaw == null || limitRaw == null) return false;
+  const used = Number(usedRaw);
+  const limit = Number(limitRaw);
+  return Number.isFinite(used) && Number.isFinite(limit) && limit > 0 && used >= limit;
+}
+
 // ---------- evaluation context (one consistent read) ----------
 
 export function buildContext(repo, clock) {
@@ -218,7 +230,8 @@ function cappedClients(ctx) {
       continue;
     }
     if (body.cap != null || body.capped || body.disabled || body.slots === 0
-      || ['capped', 'full', 'blocked'].includes(signalState(s))) {
+      || ['capped', 'full', 'blocked', 'exhausted'].includes(signalState(s))
+      || exhaustedByNumbers(body)) {
       capped.add(client);
     }
   }

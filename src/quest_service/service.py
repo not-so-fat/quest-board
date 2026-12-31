@@ -808,11 +808,47 @@ class ServiceHandlers(FakeHandlers):
                 "signals": [], "signal_state": "unknown" if not signals else "known",
             }
             for sig in signals:
-                body["signals"].append({
+                entry = {
                     "kind": sig.get("kind"), "key": sig.get("key"),
                     "state": signal_state(sig.get("kind"), sig.get("key")),
                     "observed_at": sig.get("observed_at"),
-                })
+                }
+                # Mirror work.mjs projectBoardSignal: client-cap
+                # rows carry the whitelisted subscription-readiness
+                # body fields (never state*, never other body keys
+                # such as a recorded credential); session rows
+                # carry memory plus the health naming fields.
+                sig_body = sig.get("body") if isinstance(sig.get("body"), dict) else {}
+                if sig.get("kind") == "client-cap":
+                    fields = ("tool", "client", "label", "name", "plan",
+                              "subscription", "plan_name", "used", "usage_used",
+                              "used_units", "limit", "usage_limit", "limit_units",
+                              "capped", "disabled", "connected", "disconnected",
+                              "slots", "cap", "until", "capped_until", "until_at",
+                              "blocked_until", "reset_at", "resets_at", "resetAt")
+                elif sig.get("kind") == "session":
+                    mem = sig_body.get("memory", sig_body.get(
+                        "memory_bytes", sig_body.get("memory_mb")))
+                    entry["memory"] = mem if isinstance(mem, str) and mem else (
+                        str(mem) if isinstance(mem, (int, float)) else None)
+                    fields = ("tool", "client", "label", "name")
+                else:
+                    fields = ()
+                projected = {
+                    name: sig_body[name] for name in fields
+                    if isinstance(sig_body.get(name), (str, bool, int, float))
+                    and sig_body.get(name) is not None
+                }
+                # Mirror work.mjs projectBoardSignal: the service
+                # holds a client whenever body.cap is non-null,
+                # including object/array/empty values the scalar
+                # projection drops; carry only its presence as a
+                # safe boolean, never the raw cap value.
+                if sig.get("kind") == "client-cap" and sig_body.get("cap") is not None:
+                    projected["cap"] = True
+                if projected:
+                    entry["body"] = projected
+                body["signals"].append(entry)
             return 200, body, {"ETag": etag}
 
     # ---------- tokens (persisted via repository) ----------
