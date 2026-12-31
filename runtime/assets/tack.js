@@ -200,7 +200,7 @@
           leader: form.dataset.leader || '',
           goal_id: form.dataset.goal || '', quest_id: form.dataset.quest || '',
           objective_id: form.dataset.objective || '', answer: value,
-          ask: form.dataset.ask || '', ask_at: form.dataset.askAt || '',
+          ask: form.dataset.ask || '', ask_at: form.dataset.askAt || '', ask_version: form.dataset.askVersion || '',
           idempotency_key: pending.key,
         }),
       }).then(function (r) {
@@ -705,9 +705,12 @@
   // an explicit retry under the same idempotency key, and an
   // ambiguous outcome locks into a read-only Check status reload.
   // The form pins the ask it was rendered for (data-ask wording plus
-  // data-ask-at, the recorded instant that ask instance was raised);
+  // data-ask-at, the recorded instant that ask instance was raised,
+  // plus data-ask-version, the objective version at render time —
+  // the value that changes for every ask instance, even when a
+  // re-ask lands in the same wall-clock second as the old stamp);
   // the server refuses a stale decision without writing — including
-  // a new ask that repeats the old wording with a newer asked_at.
+  // a new ask that repeats the old wording.
   document.querySelectorAll('.tack-review-answer-form').forEach(function (form) {
     var pending = null; // { intent, key } for the in-flight/retried value
     form.addEventListener('submit', function (e) {
@@ -738,7 +741,7 @@
           leader: form.dataset.leader || '',
           objective_id: form.dataset.objective || '',
           mode: mode, answer: value,
-          ask: form.dataset.ask || '', ask_at: form.dataset.askAt || '',
+          ask: form.dataset.ask || '', ask_at: form.dataset.askAt || '', ask_version: form.dataset.askVersion || '',
           idempotency_key: pending.key,
         }),
       }).then(function (r) {

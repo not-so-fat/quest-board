@@ -121,9 +121,12 @@ export const TACK_RUN_CONTRACT = 'tack.run.v1';
 // check evidence from the owner's objective-context read. A write
 // re-reads the objective server-side and refuses definitively
 // (stale_ask) when the ask on record is no longer the ask instance
-// the form was rendered for — its wording or its recorded
-// asked_at has moved — so a stale decision cannot modify a new
-// ask, including one that repeats the old wording.
+// the form was rendered for — its wording, its recorded asked_at,
+// or the objective version pinned at render time has moved (the
+// version changes for every ask instance, including a same-second
+// re-ask whose whole-second asked_at stamp collides) — so a stale
+// decision cannot modify a new ask, including one that repeats
+// the old wording.
 export const TACK_REVIEW_CONTRACT = 'tack.review.v1';
 // Tack tools contract (tack.tools.v1): local tool connections and
 // AI subscription readiness on the installed board. Reads are
@@ -707,9 +710,25 @@ export function boardStateOf(task) {
 // instances once this value moves — review/board decision forms pin
 // it beside the wording so a stale decision cannot modify a new ask
 // that happens to repeat the old one's text.
+//
+// asked_at alone is NOT a sufficient instance pin: the service
+// stamps it with whole-second precision (formatPT truncates), so
+// two identical-wording asks raised within the same second can
+// carry the same asked_at. The objective's version is the value
+// that changes for EVERY ask instance: the repository bumps it on
+// every persisted write, so an answer-then-re-ask (or any re-ask)
+// always moves it, even inside one wall-clock second. Decision
+// forms pin it beside the wording and the stamp, and the writer
+// refuses stale_ask when it has moved — a stale decision must
+// never borrow the new objective's version for its If-Match.
 function askStampOf(record) {
   const stamp = record?.asked_at || record?.extra?.ask_updated || '';
   return stamp ? String(stamp) : '';
+}
+
+function askVersionOf(record) {
+  const version = record?.version;
+  return version === null || version === undefined || version === '' ? '' : String(version);
 }
 
 // Annotate journal tasks with their board state and compute
@@ -740,6 +759,7 @@ export function annotateBoardModel(model, snapshot) {
       const c = classifyBoardTask(t, rawById.get(String(t.id)) || null);
       t.board_state = c.state;
       t.asked_at = askStampOf(rawById.get(String(t.id)) || null);
+      t.ask_version = askVersionOf(rawById.get(String(t.id)) || null);
       if (c.reason) t.stuck_reason = c.reason;
       else delete t.stuck_reason;
     }
@@ -758,6 +778,7 @@ export function annotateBoardModel(model, snapshot) {
       const c = classifyBoardTask(t, rawById.get(String(t.id)) || null);
       t.board_state = c.state;
       t.asked_at = askStampOf(rawById.get(String(t.id)) || null);
+      t.ask_version = askVersionOf(rawById.get(String(t.id)) || null);
       if (c.reason) t.stuck_reason = c.reason;
       else delete t.stuck_reason;
     }
@@ -1212,7 +1233,7 @@ function needsStripHtml(items, total) {
     `<li><details class="tack-need tack-details" data-quest-key="${esc(scopedKey(leader, quest.id))}">`
     + `<summary class="tack-need-chip"><span class="tack-leader-badge">${esc(leader)}</span> <span class="tack-need-text">${esc(task.ask || task.label)}</span> <span class="tack-need-arrow" aria-hidden="true">→</span></summary>`
     + `<div class="tack-need-panel"><p class="tack-need-ask"><strong>${esc(task.label)}</strong>${task.ask ? ` — ${esc(task.ask)}` : ''}</p>`
-    + `<form class="tack-answer-form"${leader ? ` data-leader="${esc(leader)}"` : ''} data-goal="${esc(quest.goal || '')}" data-goal-key="${esc(scopedKey(leader, quest.goal || ''))}" data-quest="${esc(quest.id)}" data-quest-key="${esc(scopedKey(leader, quest.id))}" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}" data-ask-at="${esc(task.asked_at || '')}">`
+    + `<form class="tack-answer-form"${leader ? ` data-leader="${esc(leader)}"` : ''} data-goal="${esc(quest.goal || '')}" data-goal-key="${esc(scopedKey(leader, quest.goal || ''))}" data-quest="${esc(quest.id)}" data-quest-key="${esc(scopedKey(leader, quest.id))}" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}" data-ask-at="${esc(task.asked_at || '')}" data-ask-version="${esc(task.ask_version || '')}">`
     + '<input name="answer" aria-label="Your answer" placeholder="Your answer" autocomplete="off" required>'
     + '<button type="submit">Answer</button><span class="tack-answer-status" role="status"></span></form>'
     + `<p class="tack-need-open"><a href="${esc(href)}">Open quest in Journal →</a></p></div>`
@@ -3032,12 +3053,16 @@ export function renderReviewPage(entries, { grants = [], scope = 'all', params =
       const { task } = item;
       // Pin the ask INSTANCE: its wording plus the recorded instant
       // it was raised (raw snapshot record first, the annotated
-      // task's stamp as fallback). Identical wording re-asked later
-      // is a new instance the stale form must not touch.
+      // task's stamp as fallback) plus the objective version at
+      // render time. Identical wording re-asked later is a new
+      // instance the stale form must not touch — and the version
+      // moves on every re-ask even when the whole-second asked_at
+      // stamp collides within one second.
       const askAt = item.raw ? askStampOf(item.raw) : String(task.asked_at || '');
-      return `<li><details class="tack-review-item" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}" data-ask-at="${esc(askAt)}">`
+      const askVersion = item.raw ? askVersionOf(item.raw) : String(task.ask_version || '');
+      return `<li><details class="tack-review-item" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}" data-ask-at="${esc(askAt)}" data-ask-version="${esc(askVersion)}">`
         + `<summary><span class="tack-badge" data-state="needs-you">Needs you</span> <strong>${esc(task.label)}</strong> — ${esc(task.ask || '')}<small class="tack-review-meta">${esc(metaOf(item))}</small></summary>`
-        + `<form class="tack-review-answer-form" data-leader="${esc(leader)}" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}" data-ask-at="${esc(askAt)}">`
+        + `<form class="tack-review-answer-form" data-leader="${esc(leader)}" data-objective="${esc(task.id)}" data-ask="${esc(task.ask || '')}" data-ask-at="${esc(askAt)}" data-ask-version="${esc(askVersion)}">`
         + '<input name="answer" aria-label="Your answer, changed ask, or defer note" placeholder="Your answer" autocomplete="off">'
         + '<button type="submit" name="mode" value="answer">Answer</button>'
         + '<button type="submit" name="mode" value="change">Change ask</button>'
@@ -3956,7 +3981,10 @@ export function createBoardServer({
             const detail = scalarText(grade.detail);
             if (detail) lines.push(detail);
           }
-          finishedEvidence[objectiveId] = { lines: lines.slice(0, 5), error: null };
+          // Show EVERY recorded evidence/grade line: slicing here
+          // (the old first-five cap) silently presented partial
+          // evidence as complete, with no omission marker.
+          finishedEvidence[objectiveId] = { lines, error: null };
         }
       }
       mapped.push({ leader: leaderName, available: true, error: null, snapshot: entry.snapshot, finishedEvidence });
@@ -3970,13 +3998,20 @@ export function createBoardServer({
   // client's Idempotency-Key forwarded. When the form pins the
   // ask it was rendered for (expectedAsk wording plus
   // expectedAskedAt, the recorded instant that ask instance was
-  // raised), the objective is re-read first and a changed instance
-  // refuses definitively (stale_ask) before any write, so a stale
-  // decision cannot modify a new ask — including a new ask that
-  // repeats the old one's wording, whose asked_at has moved.
+  // raised, plus expectedAskVersion, the objective version at
+  // render time), the objective is re-read first and a changed
+  // instance refuses definitively (stale_ask) before any write, so
+  // a stale decision cannot modify a new ask — including a new ask
+  // that repeats the old one's wording, whose asked_at may even
+  // collide with the old stamp when both land in one wall-clock
+  // second (asked_at has whole-second precision). The version pin
+  // is what changes for every ask instance: the repository bumps
+  // the objective version on every persisted write, so any re-ask
+  // moves it, and a pinned version that no longer matches refuses
+  // before If-Match can borrow the new objective's version.
   // Resolves {status, payload}; only successes are recorded for
   // idempotent replay.
-  async function writeReviewDecision({ grant, objectiveId, mode, text, expectedAsk = '', expectedAskedAt = '', idempotencyKey }) {
+  async function writeReviewDecision({ grant, objectiveId, mode, text, expectedAsk = '', expectedAskedAt = '', expectedAskVersion = '', idempotencyKey }) {
     const replayKey = `${grant.leader}::${objectiveId}::${mode}::${idempotencyKey}`;
     const recorded = reviewActionResults.get(replayKey);
     if (recorded) return { status: recorded.status, payload: recorded.payload, replay: true };
@@ -4013,13 +4048,24 @@ export function createBoardServer({
       // Instance pin: identical wording re-asked later is a NEW ask.
       // The ask endpoints stamp asked_at on every (re-)ask, so a
       // pinned stamp that no longer matches the record's stamp
-      // refuses stale_ask even when the wording still matches —
-      // and If-Match below must never carry the new objective
-      // version forward for the old form's decision. A pinned stamp
-      // the current record cannot produce (no stamp recorded) fails
-      // closed the same way. Forms rendered from records carrying
-      // no stamp send no pin and keep the wording-only check above.
+      // refuses stale_ask even when the wording still matches.
+      // But asked_at has whole-second precision: a re-ask inside
+      // the same wall-clock second carries the SAME stamp, so the
+      // stamp check above can pass for a stale form — and If-Match
+      // below must then never carry the new objective version
+      // forward for the old form's decision. The version pin is
+      // the value that changes for every ask instance (the
+      // repository bumps the objective version on every persisted
+      // write, answer and re-ask included): a pinned version that
+      // no longer matches refuses stale_ask here, fail-closed,
+      // before any write. A pinned stamp/version the current
+      // record cannot produce (none recorded) fails closed the
+      // same way. Forms rendered from records carrying no stamp
+      // or version send no pin and keep the wording-only check.
       if (expectedAskedAt && askStampOf(current) !== String(expectedAskedAt)) {
+        return fail(409, 'this ask has changed — reload review for the current ask', true, { code: 'stale_ask', field: 'ask' });
+      }
+      if (expectedAskVersion && askVersionOf(current) !== String(expectedAskVersion)) {
         return fail(409, 'this ask has changed — reload review for the current ask', true, { code: 'stale_ask', field: 'ask' });
       }
       if (current.version !== null && current.version !== undefined) currentVersion = current.version;
@@ -4471,6 +4517,7 @@ export function createBoardServer({
             grant, objectiveId, mode, text,
             expectedAsk: payload.ask != null ? String(payload.ask) : '',
             expectedAskedAt: payload.ask_at != null ? String(payload.ask_at) : (payload.asked_at != null ? String(payload.asked_at) : ''),
+            expectedAskVersion: payload.ask_version != null ? String(payload.ask_version) : '',
             idempotencyKey,
           });
           send(result.status, pyJsonDumps(result.payload), 'application/json');
@@ -4790,6 +4837,7 @@ export function createBoardServer({
               grant, objectiveId, mode, text,
               expectedAsk: payload.ask != null ? String(payload.ask) : '',
               expectedAskedAt: payload.ask_at != null ? String(payload.ask_at) : (payload.asked_at != null ? String(payload.asked_at) : ''),
+            expectedAskVersion: payload.ask_version != null ? String(payload.ask_version) : '',
               idempotencyKey,
             });
             send(result.status, pyJsonDumps(result.payload), 'application/json');

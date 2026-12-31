@@ -4360,6 +4360,16 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
   const ev = await serveJson("POST", `/v1/leaders/${LEADER}/objectives/${doneCreated.id}/evidence`,
     { body: "Fixture jig record verified" }, { token: MARA_RW_SECRET, ifMatch: doneCreated.version });
   assert.equal(ev.status, 200, ev.text);
+  // Repair round 3: six more evidence lines on O3 (seven total).
+  // The Finished render must show every recorded line — or mark
+  // any omission explicitly — never silently stop after five.
+  for (let ln = 2; ln <= 7; ln++) {
+    const ctxNow = await serveJson("GET", `/v1/leaders/${LEADER}/objectives/${doneCreated.id}/context`, undefined, { token: MARA_RW_SECRET });
+    assert.equal(ctxNow.status, 200, ctxNow.text);
+    const evRow = await serveJson("POST", `/v1/leaders/${LEADER}/objectives/${doneCreated.id}/evidence`,
+      { body: `Fixture jig evidence line 0${ln}` }, { token: MARA_RW_SECRET, ifMatch: ctxNow.body.objective.version });
+    assert.equal(evRow.status, 200, evRow.text);
+  }
 
   const stuckCreated = await seedObjective(LEADER, MARA_RW_SECRET, {
     id: `${LEADER}/O4`, title: "Stuck fixture objective", goal_id: maraGoal, quest: maraQ2,
@@ -4460,6 +4470,11 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
     assert.ok(finished.includes("Done fixture objective"), "finished section carries the done objective");
     assert.ok(finished.includes("fixture record passes"), "finished shows the done check");
     assert.ok(finished.includes("Fixture jig record verified"), "finished shows recorded check evidence");
+    // Repair round 3: all seven recorded evidence lines on O3 are
+    // shown — the render no longer silently stops after five.
+    for (let ln = 2; ln <= 7; ln++) {
+      assert.ok(finished.includes(`Fixture jig evidence line 0${ln}`), `finished evidence past the old five-line slice is shown: line ${ln}`);
+    }
     assert.ok(/href="\/objective\?[^"]*objective=mara%3A%3Amara%2FO3/.test(finished), "finished reopens its objective");
     // Every rendered Finished item past the old 25-item evidence
     // read limit keeps its recorded evidence — no silent omission.
@@ -4590,12 +4605,15 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
     assert.equal((ctx.answers || []).length, 2, "fresh answer recorded after reload recovery");
     console.log("review stale observed: stale form refused (stale_ask, new ask intact); reload recovery answers the new ask");
 
-    // --- Repair round 2: the form pins the ask INSTANCE, not only
-    // its wording. O8's ask is answered upstream and re-raised with
-    // identical wording but a new recorded asked_at; the old form
-    // (same text, old asked_at) must still refuse stale_ask and
-    // leave the new ask untouched, while the reloaded form (new
-    // asked_at) answers it.
+    // --- Repair round 3: the form pins the ask INSTANCE by a value
+    // that changes for EVERY ask instance, not only its wording or
+    // its whole-second asked_at stamp. O8's ask is answered upstream
+    // and re-raised with identical wording IMMEDIATELY (no wait for
+    // the next second): the new instance may carry the very same
+    // asked_at second, but its objective version has moved, so the
+    // old form (same text, old asked_at, old version) must still
+    // refuse stale_ask and leave the new ask untouched, while the
+    // reloaded form (new version) answers it.
     const o8Created = await seedObjective(LEADER, MARA_RW_SECRET, {
       id: `${LEADER}/O8`, title: "Repeated ask fixture objective", goal_id: maraGoal, quest: maraQ1,
       check_by: "2999-02-01", done_check: "repeated ask fixture record",
@@ -4603,14 +4621,19 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
     await seedAsk(LEADER, MARA_RW_SECRET, o8Created, "Repeated fixture ask?");
     let o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
     const o8FirstAskedAt = o8Ctx.objective.asked_at;
+    const o8FirstVersion = o8Ctx.objective.version;
     assert.ok(o8FirstAskedAt, "seeded ask carries its recorded asked_at");
+    assert.ok(o8FirstVersion !== null && o8FirstVersion !== undefined, "seeded ask carries its objective version");
     r = await getPage(`${base}/review?leader=${LEADER}`);
     const o8Needs = sectionOf(r.text, "review-needs");
     const o8Form = o8Needs.match(new RegExp(`<form class="tack-review-answer-form"[^>]*data-objective="mara/O8"[^>]*>`));
     assert.ok(o8Form, "O8 in-place form rendered");
     assert.ok(o8Form[0].includes(`data-ask-at="${o8FirstAskedAt}"`), "form pins the ask instance by its recorded asked_at, not only its wording");
-    // Answer upstream and re-raise the identical wording; the new
-    // ask instance must carry a different recorded timestamp.
+    assert.ok(o8Form[0].includes(`data-ask-version="${o8FirstVersion}"`), "form pins the ask instance by its objective version, which changes for every ask instance");
+    // Answer upstream and re-raise the identical wording with NO
+    // wait for a new wall-clock second: asked_at (whole-second
+    // precision) may collide with the first instance's stamp, but
+    // the version must move.
     const o8Write = async (verb, body, key) => {
       const before = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
       const res = await fetch(`${serveUrl}/v1/leaders/${LEADER}/objectives/${LEADER}/O8/${verb}`, {
@@ -4628,26 +4651,21 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
       return text;
     };
     await o8Write("answer", { body: "Direct repeated-ask answer" }, "review-o8-direct-answer-1");
-    // asked_at carries one-second granularity (formatPT truncates),
-    // so wait until the wall-clock second has moved past the first
-    // ask's stamp before re-raising the identical wording: the new
-    // instance must land in a later second to carry a new stamp.
-    const o8FirstSecond = Math.floor(Date.parse(o8FirstAskedAt) / 1000);
-    const o8Deadline = Date.now() + 5000;
-    while (Math.floor(Date.now() / 1000) <= o8FirstSecond && Date.now() < o8Deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 40));
-    }
-    assert.ok(Math.floor(Date.now() / 1000) > o8FirstSecond, "wall clock moved past the first ask's second");
     await o8Write("ask", { ask: "Repeated fixture ask?" }, "review-o8-direct-ask-1");
     o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
     const o8SecondAskedAt = o8Ctx.objective.asked_at;
-    assert.ok(o8SecondAskedAt && o8SecondAskedAt !== o8FirstAskedAt, "re-raised identical ask is a new instance (new asked_at)");
-    // The stale form: identical wording, superseded asked_at.
+    const o8SecondVersion = o8Ctx.objective.version;
+    assert.ok(o8SecondAskedAt, "re-raised identical ask carries a recorded asked_at");
+    assert.ok(o8SecondVersion !== o8FirstVersion, "re-raised identical ask is a new instance (new objective version)");
+    // The stale form: identical wording, superseded asked_at AND
+    // superseded objective version. Even when the re-raise landed
+    // in the same wall-clock second (same asked_at), the version
+    // pin alone must refuse it.
     w = await postReview({
       leader: LEADER, objective_id: `${LEADER}/O8`, mode: "answer",
-      answer: "Stale repeated-ask decision", ask: "Repeated fixture ask?", ask_at: o8FirstAskedAt,
+      answer: "Stale repeated-ask decision", ask: "Repeated fixture ask?", ask_at: o8FirstAskedAt, ask_version: String(o8FirstVersion),
     }, { "Idempotency-Key": "review-o8-stale-1" });
-    console.log(`review o8 stale-same-wording: status=${w.status} definitive=${w.body?.definitive} code=${w.body?.code}`);
+    console.log(`review o8 stale-same-wording: status=${w.status} definitive=${w.body?.definitive} code=${w.body?.code} sameSecond=${o8SecondAskedAt === o8FirstAskedAt}`);
     assert.equal(w.body?.ok, false, w.text);
     assert.equal(w.body?.definitive, true, "same-wording stale decision is a definitive refusal");
     assert.equal(w.body?.code, "stale_ask", "same-wording stale decision refused by ask instance, not wording");
@@ -4655,18 +4673,20 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
     assert.equal(o8Ctx.objective.ask, "Repeated fixture ask?", "stale same-wording decision did not modify the new ask");
     assert.equal((o8Ctx.answers || []).length, 1, "stale same-wording decision recorded no answer (only the direct one)");
     assert.equal(o8Ctx.objective.asked_at, o8SecondAskedAt, "new ask instance untouched by the stale decision");
+    assert.equal(o8Ctx.objective.version, o8SecondVersion, "stale decision did not bump the new ask instance");
     // Recovery: the reloaded form pins the new instance and answers.
     r = await getPage(`${base}/review?leader=${LEADER}`);
     const o8NeedsAfter = sectionOf(r.text, "review-needs");
-    assert.ok(o8NeedsAfter.includes(`data-ask-at="${o8SecondAskedAt}"`), "reload pins the new ask instance");
+    assert.ok(o8NeedsAfter.includes(`data-ask-at="${o8SecondAskedAt}"`), "reload pins the new ask instance by asked_at");
+    assert.ok(o8NeedsAfter.includes(`data-ask-version="${o8SecondVersion}"`), "reload pins the new ask instance by objective version");
     w = await postReview({
       leader: LEADER, objective_id: `${LEADER}/O8`, mode: "answer",
-      answer: "Fresh repeated-ask answer", ask: "Repeated fixture ask?", ask_at: o8SecondAskedAt,
+      answer: "Fresh repeated-ask answer", ask: "Repeated fixture ask?", ask_at: o8SecondAskedAt, ask_version: String(o8SecondVersion),
     }, { "Idempotency-Key": "review-o8-recovery-1" });
     assert.equal(w.body?.ok, true, w.text);
     o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
     assert.equal((o8Ctx.answers || []).length, 2, "fresh answer recorded for the new ask instance after reload");
-    console.log("review o8 observed: identical-wording re-ask refused stale by asked_at pin; reload recovery answers the new instance");
+    console.log(`review o8 observed: identical-wording re-ask refused stale by version pin (sameSecond=${o8SecondAskedAt === o8FirstAskedAt}); reload recovery answers the new instance`);
 
     // --- Foreign leader write refused definitively, nothing stored.
     w = await postReview({
@@ -4690,6 +4710,7 @@ test("live board: tack.review.v1 needs-you beside stuck and finished; refused an
     assert.ok(js.text.includes("/review/answer"), "review answers post to the board server");
     assert.ok(js.text.includes("tack-review-answer-form"), "review answer protection wired in tack.js");
     assert.ok(js.text.includes("ask_at"), "review and board answer forms send the pinned ask instance (ask_at) with the decision");
+    assert.ok(js.text.includes("ask_version"), "review and board answer forms send the pinned ask instance version (ask_version) with the decision");
     const css = await getPage(`${base}/assets/tack.css`);
     assert.ok(css.text.includes(".tack-review"), "review styles scoped in tack.css");
     const { readFileSync } = await import("node:fs");
@@ -4744,6 +4765,7 @@ test("live board: tack.review.v1 snapshot-command mode rejects a requested leade
       assert.ok(r.text.includes('data-available="true"'), `snapshot renders available (${query || "unscoped"})`);
       assert.ok(r.text.includes("Snapshot fixture ask?"), `snapshot ask renders (${query || "unscoped"})`);
       assert.ok(r.text.includes('data-ask-at="2026-01-02T03:04:05.000Z"'), "snapshot ask form pins its recorded asked_at");
+      assert.ok(r.text.includes('data-ask-version="2"'), "snapshot ask form pins its recorded objective version");
       assert.ok(r.text.includes("Snapshot done fixture objective"), `snapshot finished item renders (${query || "unscoped"})`);
       assert.ok(r.text.includes("Check evidence unavailable"), "snapshot-mode finished evidence absence is explicit per item, never silent");
       assert.ok(!r.text.includes("not authorized"), `snapshot leader is not refused (${query || "unscoped"})`);

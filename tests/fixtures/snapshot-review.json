@@ -18,6 +18,7 @@
           "waiting_on": "owner",
           "ask": "Snapshot fixture ask?",
           "asked_at": "2026-01-02T03:04:05.000Z",
+          "version": 2,
           "check_by": "2999-02-01",
           "quest": "G1/Q1",
           "goal_id": "G1"
