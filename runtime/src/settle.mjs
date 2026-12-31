@@ -1436,6 +1436,17 @@ export function createSettleHandlers(repo, clock) {
       if (finalStatus === 'done') {
         // Python grades 200.0 as an invalid status even though JSON.parse yields 200.
         grade = gradeDoneCheck(repo, obj, effectiveResult, ctx.typedBody?.probes ?? probes, source);
+        // NOT-1885: a mechanical done check graded unmet refuses the
+        // record before any write below (status, evidence, children
+        // and the grade itself store nothing). Flag-only grades
+        // (ungraded/invalid/missing, the owner tier, and verified)
+        // close as before, and Dealer-linked closes stay ungraded by
+        // this refusal — their merge-evidence gate above already ran.
+        if (!dealerLinked && grade.state === 'unmet'
+          && ['file', 'merged', 'url'].includes(grade.tier)) {
+          throw err(422, 'done_check_unmet',
+            `done check unmet (${grade.tier}): ${grade.detail}`, 'status');
+        }
       }
 
       // Build and validate the recorded row before creating any
