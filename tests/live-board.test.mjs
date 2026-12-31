@@ -2621,6 +2621,16 @@ test("live board: tack.goal.v1 open second quest directly, add objective there, 
     assert.ok(r.text.includes("<strong>Done when</strong> Mara stuck quest is done and verified"), "second quest shows its Done-when line");
     assert.equal(countOf(r.text, "data-focus-quest="), 1, "exactly one quest is the direct-open focus");
     assert.ok(r.text.includes(`data-focus-quest="${LEADER}::${LEADER}/G1/Q2"`), "focus marker names the requested second quest");
+    // Only a quest-only link may infer its parent goal.
+    const selection = new URL(goalUrl);
+    selection.searchParams.set("goal", `${LEADER}::${LEADER}/G999`);
+    const stale = await getPage(selection.href);
+    assert.ok(stale.text.includes('data-not-found="true"'), "a stale explicit goal must not open Q2's parent");
+    assert.ok(!stale.text.includes("data-focus-quest="), "no quest is focused for a missing goal");
+    selection.searchParams.delete("goal");
+    const questOnly = await getPage(selection.href);
+    assert.ok(questOnly.text.includes(`data-focus-quest="${LEADER}::${LEADER}/G1/Q2"`), "quest alone still opens its parent and focuses Q2");
+
     const q1 = questSection(r.text, `${LEADER}::${LEADER}/G1/Q1`);
     const q2 = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
     assert.ok(!q1.includes("data-focus-quest="), "first quest is not focused when the second is opened directly");

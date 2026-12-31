@@ -2591,7 +2591,7 @@ export function createBoardServer({
       });
     }
     let rawGoal = goalSel.id ? findGoalEntry(snapshot, goalSel.id) : null;
-    if (!rawGoal && questSel.id) {
+    if (!goalSel.id && questSel.id) {
       // Quest-only deep link: the quest's own goal is the goal page.
       const qid = questSel.id;
       for (const g of snapshot.goals || []) {
