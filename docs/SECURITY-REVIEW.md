@@ -1,5 +1,7 @@
 # Security review: public npm release of quest-board
 
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for current module boundaries and interfaces.
+
 Redacted review for publishing `@not-so-fat/quest-board` (MIT) as a
 thin npm entry point backed by the bundled Python renderer in this
 repository. No sensitive values appear in this document: concrete

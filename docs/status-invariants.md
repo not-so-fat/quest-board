@@ -1,5 +1,7 @@
 # Objective status invariants (NOT-1768)
 
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for current module boundaries and interfaces.
+
 Quest objective status — `waiting_on`, `ask`/`asked_at`, `check_by`,
 `depends_on`, `reported` — is stored once and never re-derived from
 evidence. Until NOT-1768 the work view, the asks view, the board and

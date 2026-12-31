@@ -1,26 +1,6 @@
-# Quest service Node runtime — frozen boundary (NOT-1650) + objective lifecycle (NOT-1653) + board (NOT-1660) + routines (NOT-1658) + Python-free bundle gate (NOT-1661)
+# Quest service Node runtime
 
-Node 22, `node:` builtins only, no Python runtime and no Tack
-dependency. This directory froze the *boundary* of the planned
-Node port of the quest service (NOT-1650): the operation registry,
-repository and transaction interfaces, the memory adapter, the HTTP
-boundary rules, a test harness, and the local bin layout. NOT-1653
-ports the serve-mode goal/quest/focus/objective transitions from
-`service.py` (`lifecycle.mjs`, plus the goal/quest/focus handlers
-from NOT-1650), NOT-1656 ports admission/attempt transitions
-(`attempt.mjs`), and NOT-1658 ports scheduled routines from
-`routines.py` (`routines.mjs`: create/list, pause/resume, manual
-fire, due tick and the serve `--routine-tick-interval` hook, all
-firing ordinary objectives through the shared
-`insertRoutineObjective` creator, with no Tack/hosted connection).
-Settlement is shared by both modes (NOT-1657, `settle.mjs`).
-Goal → Quest → Objective → run
-remains service-owned (see `openapi/quest-service.openapi.json`).
-
-Independent of the root npm renderer package (NOT-1645, preserved
-unchanged): this tree is released by tag as the scoped public
-package `@not-so-fat/quest-service` (NOT-1670). Existing Python
-code and tests are untouched and serve as development oracles.
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for boundaries, contracts, storage and deployment.
 
 ## Layout
 
@@ -190,7 +170,7 @@ runtime/
   blocking activation, and atomic activation/abort. Fake mode
   keeps the plain FakeHandlers import surface. Tokens keep the
   shared semantics in both modes: the secret is returned once at
-  creation, stored only as `_secret`, and revocation is a cleaned
+  creation, kept as `_secret` in records, and revocation is a cleaned
   `{id, revoked: true}`. Leader ownership is a boundary
   rule in both modes: a quest's `goal_id`, a changed/updated goal or
   quest, and focus entries must belong to the leader in the path
@@ -388,7 +368,7 @@ runtime/
 
 ## Security constraints carried to Node
 
-Bearer secrets are stored only as `_secret` and stripped from
+Bearer secrets are kept as `_secret` in records and stripped from
 every response record (`clean()`), token lookup rejects revoked
 tokens, write tokens without a session cannot drive objective
 transitions, and body-supplied `session`/`raised_in` are refused
@@ -398,7 +378,7 @@ synthetic test credentials only. The server binds loopback by
 default in both bins and in the test harness; fake controls
 exist only in fake mode.
 
-## Board (NOT-1660)
+## Board
 
 `bin/quest-board` serves the approved quest journal (the
 2026-12-13 mockup, rev 3) directly from the live quest service. The
@@ -419,7 +399,7 @@ legacy snapshot-command mode remains isolated for the pre-cutover path
 and renders the same journal from its snapshot document.
 
 - **Live mode** (`--quest-url` + `--leader`, exactly one source):
-  every `GET /` and `GET /snapshot.json` performs exactly one
+  in the single-leader journal, each page or snapshot load makes one
   scoped `GET /v1/leaders/{leader}/board` fetch against the quest
   service — no files, no build, no cache, no subprocess. A board
   change is visible on the next load; `Cache-Control: no-store`
@@ -438,7 +418,7 @@ and renders the same journal from its snapshot document.
   0/1) and `--version` prints the package version.
 - **Actions**: `POST /actions/<name>` keeps the Python envelope
   (`{action, snapshot_schema, payload}` on the action command's
-  stdin, 10s timeout), refusals (bad name `404`, no command
+  stdin, 10s timeout), refusals (bad name `404`, unsupported action without a command
   `501`, bad body `400`), and `502` behavior for failing,
   non-JSON, or timed-out commands. Asset URLs, HTML escaping,
   and auth boundaries match the Python server and are compared
@@ -479,16 +459,6 @@ node runtime/bin/quest-board serve --quest-url http://127.0.0.1:8765 \
   --leader mara --quest-token qs-fixture-mara-read --port 8766
 node runtime/bin/quest-board validate tests/fixtures/snapshot.json
 ```
-
-`serve` boots over the `node:sqlite` store when `--db` (or
-`QUEST_SERVICE_DB`) is given and over memory otherwise; `fake`
-always boots over seeded memory, as in Python. In serve mode,
-`--routine-tick-interval SECONDS` (NOT-1658, as in cli.py) starts
-the in-process ticker: it ticks every leader's due routines
-immediately and then on that interval; `0` (the default) disables
-it and creates nothing on its own — the `routines/tick` endpoint
-still works when called explicitly. No Tack/hosted connection is
-made in either mode.
 
 ## Tests and evidence
 
@@ -703,16 +673,7 @@ closed store surfaces `503 store_unavailable` until `reopen()`.
 
 ## Bundle gate (NOT-1661)
 
-`runtime/` is self-contained and versioned (package version
-0.1.0): the OpenAPI document, agent-result schema and
-two-leaders fixture are vendored byte-identically under
-`openapi/`, `schema/` and `fixtures/` (`src/paths.mjs` resolves
-them first, falling back to the repo root), and the three
-launchers (`bin/quest`, `bin/quest-service.mjs`,
-`bin/quest-board`) are real executables. `quest-service`
-composes every handler: `serve`, `fake`, the scheduled tick
-(`--routine-tick-interval` in-process, or the one-shot `tick`
-command) and `backup`.
+See [deployment](../ARCHITECTURE.md#deploy) for packaging.
 
 - `test/bundle.test.mjs` copies `runtime/` alone, removes
   Python/uv/Tack from PATH (only a node symlink remains),
@@ -736,23 +697,15 @@ command) and `backup`.
   below 2000 ms against both `serve` and `fake` targets, a
   write visible on the next reload, timings JSON + screenshot.
 
-## Tagged release (NOT-1670)
+## Install checks
 
-`runtime/package.json` is the single version source: all three
-CLIs (`quest`, `quest-service`, `quest-board`) print it for
-`--version` via `src/version.mjs`, and it is bumped to match the
-git tag before tagging (the release workflow refuses a mismatch).
-The documented anonymous install command is
-`npm install -g @not-so-fat/quest-service@<tag-version>` (Node 22+,
-no Python, no account). `bash tests/tagged-install.sh` gates the
+`bash tests/tagged-install.sh` gates the
 candidate: clean Node 22 install of the packed tarball, SHA-256
 digest verification with tamper rejection, the owner-data scan on
 the archive, all three CLI versions equal to the tag, installed
 `serve` loopback-only with no default token, and the NOT-1629
 scheduled-routine regression through the installed service showing
-exactly one firing. The GitHub Release attaches the tarball and
-its `.tgz.sha256` digest; publishing the tarball to npm remains an
-operator step after merge.
+exactly one firing.
 
 ### SQLite reads and replay retention
 
