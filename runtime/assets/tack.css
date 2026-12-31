@@ -262,6 +262,22 @@
 .tack-review-evidence{margin:8px 0 0;padding-left:18px}
 .tack-review-evidence li{margin-bottom:4px;overflow-wrap:anywhere}
 .tack-unavailable-inline{color:#a12b27;font-size:14px;font-weight:700;overflow-wrap:anywhere}
+/* tack.leaders.v1: Leaders — one project card per leader with
+   purpose, count pills, goal group chips and the Show on board /
+   Review actions. Cards stack in the main column at every width;
+   pills and chips wrap, nothing clips on phones. */
+.tack-leaders-intro{font-size:15px;margin:0 0 16px;overflow-wrap:anywhere}
+.tack-leader-card{min-width:0}
+.tack-leader-card h2{font-size:20px;margin:0 0 6px;overflow-wrap:anywhere}
+.tack-leader-purpose{margin:0 0 12px;overflow-wrap:anywhere}
+.tack-leader-stats{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px;padding:0;list-style:none}
+.tack-leader-stats li{background:#eef6fd;border:1px solid var(--tack-line);border-radius:999px;padding:4px 12px;font-weight:700;font-size:14px;color:var(--tack-navy-soft);white-space:nowrap}
+.tack-leader-groups{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+.tack-leader-group-chip{display:inline-block;font-weight:700;color:var(--tack-navy);background:var(--tack-sky);border-radius:999px;padding:4px 12px;text-decoration:none;overflow-wrap:anywhere}
+.tack-leader-none{color:var(--tack-muted);font-size:14px;margin:0 0 12px}
+.tack-leader-actions{display:flex;flex-wrap:wrap;gap:8px;margin:0}
+.tack-leader-actions a{font-weight:800;color:var(--tack-navy);background:var(--tack-lemon);border:2px solid var(--tack-navy);border-radius:8px;padding:6px 12px;text-decoration:none;overflow-wrap:anywhere}
+.tack-leader-actions a.tack-leader-show{background:var(--tack-navy);color:var(--tack-lemon)}
 /* tack.run.v1: objective inspector — status/decision line, run
    tabs, brief/result/check/evidence sections, timeline and the
    execution-details grid. Decision colors reuse the board badge
@@ -350,6 +366,10 @@
   .tack-execution-details{grid-template-columns:1fr}
   .tack-objective-ogrid{grid-template-columns:1fr}
   .tack-rungrid{grid-template-columns:1fr}
+  /* tack.leaders.v1: project card actions stack full-width on
+     phones so the two switches stay tappable without clipping. */
+  .tack-leader-actions{flex-direction:column;align-items:stretch}
+  .tack-leader-actions a{text-align:center}
 }
 /* tack.knowledge.v1: Knowledge — Sources cards and Items most
    cited on the left, the selected run's pack on the right (the

@@ -5016,3 +5016,313 @@ test("live board: tack.review.v1 snapshot-command mode rejects a requested leade
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+// NOT-1792: tack.leaders.v1 — switch projects from Leaders. The
+// Leaders page lists every configured leader (the box leader list)
+// as a project card with its purpose, Needs-you / running / goals /
+// routines counts and goal group chips, read server-side per grant.
+// "Show on board" opens that project's filtered board and the
+// Review link its scoped review; returning to All restores both
+// projects on board, review and this page. A missing leader (expired
+// grant or unconfigured name) is an explicit unavailable card with
+// retry and no other scope's data. State is seeded as scripted
+// boards + routine records on the real fake counterpart.
+function leadersState({ jinRevoked = false, maraDiagnostics = false } = {}) {
+  const maraRunning = boardFirstObjective(LEADER, 1, {
+    title: "Mara leaders running objective", status: "active",
+    waiting_on: "run", signal_state: "running",
+  });
+  const maraAsk = boardFirstObjective(LEADER, 2, {
+    title: "Mara leaders ask objective", status: "waiting",
+    waiting_on: "owner", signal_state: "unknown",
+    ask: "Mara leaders ask?", asked_at: "2026-01-15T12:00:00-08:00",
+  });
+  const jinAsk = boardFirstObjective(JIN, 1, {
+    title: "Jin leaders ask objective", status: "waiting",
+    waiting_on: "owner", signal_state: "unknown",
+    ask: "Jin leaders ask?", asked_at: "2026-01-15T12:00:00-08:00",
+  });
+  const boardFor = (leader, goals, diagnostics) => ({
+    schema: "quest-board-snapshot/1",
+    generated_at: "2026-01-15T12:00:00Z",
+    title: `${leader} leaders board`,
+    leader,
+    goals,
+    ...(diagnostics ? { diagnostics } : {}),
+  });
+  return {
+    tokens: [TOKEN, { ...JIN_TOKEN, revoked: jinRevoked }],
+    boards: {
+      [LEADER]: boardFor(LEADER, [
+        {
+          id: `${LEADER}/G1`, title: "Mara leaders goal", state: "active",
+          why: "Mara leaders fixture purpose", done_when: "Mara leaders fixture done",
+          objectives: [maraRunning, maraAsk],
+          quests: [boardFirstQuest(LEADER, 1, "Mara leaders quest")],
+          done: [],
+        },
+        {
+          id: `${LEADER}/G2`, title: "Mara second leaders goal", state: "active",
+          done_when: "Mara second leaders fixture done",
+          objectives: [], quests: [], done: [],
+        },
+      ], maraDiagnostics
+        ? [{ code: "objective_events_unreadable", objective_id: `${LEADER}/O9` }]
+        : null),
+      [JIN]: boardFor(JIN, [
+        {
+          id: `${JIN}/G1`, title: "Jin leaders goal", state: "active",
+          why: "Jin leaders fixture purpose", done_when: "Jin leaders fixture done",
+          objectives: [jinAsk],
+          quests: [boardFirstQuest(JIN, 1, "Jin leaders quest")],
+          done: [],
+        },
+      ]),
+    },
+    routines: [{
+      id: "leaders-check", leader: LEADER, title: "Mara leaders fixture check",
+      label: null, schedule: "daily 06:00", timezone: "America/Los_Angeles",
+      instructions: "Run the mara leaders fixture check.",
+      enabled: true, hosted_scheduler: false,
+      goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q1`, no_goal_reason: null,
+      action_class: "internal", done_tier: "verified",
+      done_check: "the check run is verified by a stored result",
+      owner: `leader:${LEADER}`, created_at: "2026-01-15T05:00:00-08:00",
+      last_fired_at: null, last_objective_id: null, version: 1,
+      extra: { enabled_at: "2026-01-15T05:00:00-08:00" },
+    }],
+  };
+}
+
+test("live board: tack.leaders.v1 two projects open distinct board and review filters, missing leader unavailable, All restores both", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const cardOf = (html, leader) => {
+    const m = html.match(new RegExp(`<section class="tack-card tack-leader-card" data-leader="${leader}"[\\s\\S]*?</section>`));
+    assert.ok(m, `leaders card for ${leader} present`);
+    return m[0];
+  };
+  const hrefOf = (html, text) => {
+    const m = html.match(new RegExp(`<a[^>]*href="([^"]+)"[^>]*>${text}</a>`));
+    assert.ok(m, `link "${text}" present`);
+    return m[1].replace(/&amp;/g, "&");
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    let put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState());
+    assert.equal(put.status, 200, put.text);
+
+    // --- Leaders page, All leaders: two distinct project cards.
+    let r = await getPage(`${base}/leaders?leader=all`);
+    console.log(`leaders page: status=${r.status} leadersHeader=${r.headers.get("x-tack-leaders")} scopeHeader=${r.headers.get("x-tack-scope")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-leaders"), "tack.leaders.v1", "leaders contract header");
+    assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1");
+    assert.equal(r.headers.get("x-tack-scope"), "tack.scope.v1");
+    assert.ok(r.text.includes('<meta name="tack-leaders" content="tack.leaders.v1">'), "leaders contract meta");
+    assert.ok(r.text.includes('data-tack-leaders="tack.leaders.v1"'), "leaders contract on shell");
+    assert.ok(r.text.includes('data-route="leaders"'), "leaders route landmark");
+    assert.equal(boardServer.TACK_LEADERS_CONTRACT, "tack.leaders.v1", "leaders contract export");
+    assert.ok(r.text.includes('<option value="all" selected>All leaders</option>'), "shared selector present with All selected");
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "secondary choices stay closed until invoked");
+
+    const maraCard = cardOf(r.text, LEADER);
+    assert.ok(/data-available="true"/.test(maraCard), "mara card marked available");
+    assert.ok(!maraCard.includes("Partial data") && !/data-partial="true"/.test(maraCard), "clean mara card carries no partial-data marker");
+    assert.ok(maraCard.includes("Mara leaders fixture purpose"), "mara card carries its purpose");
+    assert.ok(/Needs you[\s\S]*?<strong>1<\/strong>/.test(maraCard), "mara card Needs you count 1");
+    assert.ok(/Running[\s\S]*?<strong>1<\/strong>/.test(maraCard), "mara card running count 1");
+    assert.ok(/Goals[\s\S]*?<strong>2<\/strong>/.test(maraCard), "mara card goals count 2");
+    assert.ok(/Routines[\s\S]*?<strong>1<\/strong>/.test(maraCard), "mara card routines count 1");
+    assert.ok(maraCard.includes('data-goal-key="mara::mara/G1"') && maraCard.includes("Mara leaders goal"), "mara goal group chip links its goal");
+    assert.ok(maraCard.includes('data-goal-key="mara::mara/G2"') && maraCard.includes("Mara second leaders goal"), "mara second goal group chip present");
+    assert.ok(!maraCard.includes("Jin leaders fixture purpose"), "mara card leaks no jin purpose");
+    const maraBoardHref = hrefOf(maraCard, "Show on board");
+    const maraReviewHref = hrefOf(maraCard, "Review");
+    assert.ok(/^\/tack\?[^"]*leader=mara/.test(maraBoardHref), `mara Show on board opens her filtered board: ${maraBoardHref}`);
+    assert.ok(/^\/review\?[^"]*leader=mara/.test(maraReviewHref), `mara Review opens her scoped review: ${maraReviewHref}`);
+
+    const jinCard = cardOf(r.text, JIN);
+    assert.ok(/data-available="true"/.test(jinCard), "jin card marked available");
+    assert.ok(jinCard.includes("Jin leaders fixture purpose"), "jin card carries its purpose");
+    assert.ok(/Needs you[\s\S]*?<strong>1<\/strong>/.test(jinCard), "jin card Needs you count 1");
+    assert.ok(/Running[\s\S]*?<strong>0<\/strong>/.test(jinCard), "jin card running count 0");
+    assert.ok(/Goals[\s\S]*?<strong>1<\/strong>/.test(jinCard), "jin card goals count 1");
+    assert.ok(/Routines[\s\S]*?<strong>0<\/strong>/.test(jinCard), "jin card routines count 0");
+    assert.ok(jinCard.includes('data-goal-key="jin::jin/G1"') && jinCard.includes("Jin leaders goal"), "jin goal group chip links its goal");
+    assert.ok(!jinCard.includes("Mara leaders fixture purpose"), "jin card leaks no mara purpose");
+    const jinBoardHref = hrefOf(jinCard, "Show on board");
+    const jinReviewHref = hrefOf(jinCard, "Review");
+    assert.ok(/^\/tack\?[^"]*leader=jin/.test(jinBoardHref), `jin Show on board opens his filtered board: ${jinBoardHref}`);
+    assert.ok(/^\/review\?[^"]*leader=jin/.test(jinReviewHref), `jin Review opens his scoped review: ${jinReviewHref}`);
+    console.log(`leaders all observed: mara board=${maraBoardHref} review=${maraReviewHref}; jin board=${jinBoardHref} review=${jinReviewHref}`);
+
+    // --- The two projects open distinct board and review filters.
+    r = await getPage(`${base}${maraBoardHref}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Mara leaders goal"), "mara Show on board renders mara's goal");
+    assert.ok(!r.text.includes("Jin leaders goal"), "mara board leaks no jin goal");
+    r = await getPage(`${base}${jinBoardHref}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Jin leaders goal"), "jin Show on board renders jin's goal");
+    assert.ok(!r.text.includes("Mara leaders goal"), "jin board leaks no mara goal");
+    r = await getPage(`${base}${jinReviewHref}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Jin leaders ask?"), "jin scoped review carries jin's ask");
+    assert.ok(!r.text.includes("Mara leaders ask?"), "jin review leaks no mara ask");
+    r = await getPage(`${base}${maraReviewHref}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Mara leaders ask?"), "mara scoped review carries mara's ask");
+    assert.ok(!r.text.includes("Jin leaders ask?"), "mara review leaks no jin ask");
+    console.log("leaders distinct observed: each Show on board / Review opens only its own project");
+
+    // --- Returning to All restores both, on board, review and here.
+    r = await getPage(`${base}/tack?leader=all`);
+    assert.ok(r.text.includes("Mara leaders goal") && r.text.includes("Jin leaders goal"), "All board restores both projects");
+    assert.ok(/href="\/leaders\?[^"]*leader=all/.test(r.text), "Board nav gains Leaders with scope preserved");
+    r = await getPage(`${base}/review?leader=all`);
+    assert.ok(r.text.includes("Mara leaders ask?") && r.text.includes("Jin leaders ask?"), "All review restores both projects");
+    r = await getPage(`${base}/leaders?leader=all`);
+    assert.ok(cardOf(r.text, LEADER).includes("Mara leaders fixture purpose")
+      && cardOf(r.text, JIN).includes("Jin leaders fixture purpose"), "All leaders restores both cards");
+    console.log("leaders all-restore observed: board, review and leaders page all show both projects again");
+
+    // --- A missing leader (expired grant) is marked unavailable:
+    // explicit card with retry, healthy project intact, no leak.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState({ jinRevoked: true }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/leaders?leader=all`);
+    console.log(`leaders expired-jin: status=${r.status} unavailable=${/data-unavailable="true"/.test(r.text)}`);
+    assert.equal(r.status, 200, "one expired grant degrades to a card, not a whole-page failure");
+    assert.ok(r.text.includes("Partial data: 1 of 2 leaders unavailable"), "partial data explicit at top");
+    const jinDown = cardOf(r.text, JIN);
+    assert.ok(/data-unavailable="true"/.test(jinDown), "missing leader card is marked unavailable");
+    assert.ok(jinDown.includes("Unavailable"), "unavailable stated explicitly on the card");
+    assert.ok(/href="\/leaders\?leader=all"[^>]*>Retry — refresh/.test(jinDown), "unavailable card offers a refresh retry preserving scope");
+    assert.ok(!jinDown.includes("Jin leaders fixture purpose") && !jinDown.includes("Jin leaders goal"), "unavailable card shows no jin data");
+    assert.ok(!jinDown.includes("Show on board"), "unavailable card offers no board switch into a missing project");
+    const maraOk = cardOf(r.text, LEADER);
+    assert.ok(maraOk.includes("Mara leaders fixture purpose"), "healthy project card intact beside the unavailable one");
+
+    // Selecting the missing leader alone, and an unconfigured
+    // leader, are likewise explicit unavailable cards — never
+    // another scope's data substituted.
+    r = await getPage(`${base}/leaders?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.ok(/data-leader="jin"[^>]*data-unavailable="true"/.test(r.text), "missing leader alone is unavailable");
+    assert.ok(!r.text.includes("Mara leaders fixture purpose"), "unavailable scope never falls back to another leader's data");
+    r = await getPage(`${base}/leaders?leader=nobody`);
+    assert.equal(r.status, 200);
+    assert.ok(/data-leader="nobody"[^>]*data-unavailable="true"/.test(r.text), "unconfigured leader is marked unavailable, not leaked");
+    assert.ok(!r.text.includes("Mara leaders fixture purpose") && !r.text.includes("Jin leaders fixture purpose"), "unconfigured leader leaks no project's data");
+    console.log("leaders unavailable observed: expired jin and unconfigured leader marked unavailable with retry, no scope leak");
+
+    // Restore the grant and refresh: jin's card recovers.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState());
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/leaders?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(!/data-unavailable="true"/.test(r.text), "restored grant no longer unavailable");
+    assert.ok(cardOf(r.text, JIN).includes("Jin leaders fixture purpose"), "restored leader's card reads again after refresh");
+    console.log("leaders restored observed: jin card available again after grant restore + refresh");
+
+    // --- Partial snapshot diagnostics surface ON the affected
+    // card: mara's board read carries an unreadable-record
+    // diagnostic, so her definitive-looking counts are qualified
+    // as partial on her card (with a refresh retry), while jin's
+    // clean card stays unmarked. Clearing the diagnostic and
+    // refreshing removes the marker.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState({ maraDiagnostics: true }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/leaders?leader=all`);
+    assert.equal(r.status, 200);
+    const maraPartial = cardOf(r.text, LEADER);
+    console.log(`leaders mara-diagnostics: partial=${/data-partial="true"/.test(maraPartial)} diagnostics=${(maraPartial.match(/data-diagnostics="(\d+)"/) || [])[1] || "none"}`);
+    assert.ok(/data-available="true"/.test(maraPartial), "partial mara card still renders its available data");
+    assert.ok(/data-partial="true"/.test(maraPartial), "diagnostic mara card is marked partial");
+    assert.ok(/data-diagnostics="1"/.test(maraPartial), "diagnostic mara card carries the unreadable-record count");
+    assert.ok(maraPartial.includes("Partial data: 1 record could not be read in full"), "partial-data diagnostic stated explicitly on the affected card");
+    assert.ok(maraPartial.includes("counts on this card may be incomplete"), "card counts are qualified as possibly incomplete, not definitive");
+    assert.ok(/href="\/leaders\?leader=all"[^>]*>Retry — refresh/.test(maraPartial), "partial card offers a refresh retry preserving scope");
+    assert.ok(/Needs you[\s\S]*?<strong>1<\/strong>/.test(maraPartial), "partial mara card still shows its readable counts, qualified");
+    const jinClean = cardOf(r.text, JIN);
+    assert.ok(!jinClean.includes("Partial data") && !/data-partial="true"/.test(jinClean), "clean jin card is not marked partial by mara's diagnostic");
+    console.log("leaders partial observed: mara card marked partial with qualified counts and retry; jin card clean");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState());
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/leaders?leader=all`);
+    assert.ok(!cardOf(r.text, LEADER).includes("Partial data"), "cleared diagnostic no longer marks mara's card partial after refresh");
+    console.log("leaders partial-recovery observed: diagnostic cleared, mara card clean again after refresh");
+
+    // Without --tack the surface stays unavailable.
+    const plainLeaders = await getPage(`${pageUrl}/leaders`);
+    assert.equal(plainLeaders.status, 404, "without --tack /leaders is unavailable");
+
+    // Assets carry the leaders styles; architecture records it.
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.ok(css.text.includes(".tack-leader-card"), "leaders styles scoped in tack.css");
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.leaders.v1"), "ARCHITECTURE.md records the tack.leaders.v1 contract");
+    assert.ok(arch.includes("/leaders"), "ARCHITECTURE.md records the public /leaders route");
+    assert.ok(arch.includes("X-Tack-Leaders"), "ARCHITECTURE.md records the leaders response header");
+    console.log("leaders observed: two projects distinct on board+review, missing leader unavailable with recovery, All restores both");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// Snapshot-command mode serves ONE leader's snapshot: the Leaders
+// page renders that leader's card (routines and any unrecorded
+// purpose explicitly unavailable, never fabricated zeros), and a
+// ?leader= filter naming anyone else degrades to the explicit
+// unavailable card — never the snapshot rendered under a foreign
+// scope (mirrors tack.review.v1 snapshot mode).
+test("live board: tack.leaders.v1 snapshot-command mode rejects a requested leader outside the snapshot", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-review-cmd.sh")}`,
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    let r = await getPage(`${base}/leaders?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-leaders"), "tack.leaders.v1", "leaders contract header on the unavailable state");
+    assert.ok(r.text.includes("not authorized"), "foreign leader reads unavailable on snapshot-mode leaders");
+    assert.ok(r.text.includes('data-leader="jin"'), "unavailable card names the requested leader");
+    assert.ok(r.text.includes('data-unavailable="true"'), "foreign leader card is explicitly unavailable");
+    assert.ok(!r.text.includes('data-available="true"'), "foreign leader gets no available project card");
+    assert.ok(!r.text.includes("Show on board"), "foreign leader gets no board switch");
+    assert.ok(!r.text.includes("Ship the demo robot"), "foreign leader sees none of the snapshot's goals");
+    console.log("leaders snapshot-leader observed: /leaders?leader=jin unavailable with no snapshot card or goals");
+    for (const query of [`leader=${LEADER}`, "", "leader=all"]) {
+      r = await getPage(`${base}/leaders${query ? `?${query}` : ""}`);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("x-tack-leaders"), "tack.leaders.v1", `leaders contract header (${query})`);
+      assert.ok(r.text.includes('data-available="true"'), `snapshot renders available (${query || "unscoped"})`);
+      assert.ok(r.text.includes("Ship the demo robot"), `snapshot goal chip renders (${query || "unscoped"})`);
+      assert.ok(r.text.includes("No purpose recorded"), "unrecorded purpose is explicit, never fabricated");
+      assert.ok(r.text.includes("Routines unavailable"), "snapshot-mode routines absence is explicit, never a fabricated zero");
+      assert.ok(!r.text.includes("not authorized"), `snapshot leader is not refused (${query || "unscoped"})`);
+    }
+    console.log("leaders snapshot-leader observed: snapshot leader, unscoped and all reads render the card; purpose/routines absence explicit");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
