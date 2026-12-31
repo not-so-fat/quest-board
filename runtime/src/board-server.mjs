@@ -90,7 +90,11 @@ export const TACK_ROUTINE_CONTRACT = 'tack.routine.v1';
 // Disconnect/reconnect are audited server-side through the
 // owner's PUT /v1/signals/client-cap/{tool} operation with that
 // leader's own grant token, so a disconnected tool also holds its
-// actions at the service. Only an allowlist of signal fields ever
+// actions at the service. The write route re-reads the tool's
+// derived state with that grant and only disconnects a connected
+// tool or reconnects a disconnected one — a direct POST cannot
+// release a held tool's cap or pair a new tool; a successful
+// write's idempotency key replays its recorded result. Only an allowlist of signal fields ever
 // reaches the page — a tool credential stored on a signal body is
 // dropped server-side and never rendered or returned.
 export const TACK_TOOLS_CONTRACT = 'tack.tools.v1';
@@ -376,6 +380,15 @@ export function sanitizeToolSignal(entry, leader = '') {
   };
   const resetRaw = pickStr('reset_at', 'resets_at', 'resetAt', 'until', 'capped_until', 'blocked_until');
   const resetMs = resetRaw ? Date.parse(resetRaw) : null;
+  // The hold-until is a different clock from the display reset:
+  // only the fields the service's cap rule recognizes
+  // (until/capped_until/until_at/blocked_until) can release a
+  // held client. reset_at is informational (when the plan window
+  // resets) and never by itself makes a capped tool spendable —
+  // the service keeps holding it until the producer clears the
+  // cap or writes a recognized until in the past.
+  const holdRaw = pickStr('until', 'capped_until', 'until_at', 'blocked_until');
+  const holdMs = holdRaw ? Date.parse(holdRaw) : null;
   const stateRaw = String(pickStr('state', 'status', 'phase') || entry.state || '').toLowerCase() || null;
   return {
     kind: String(entry.kind || ''),
@@ -387,25 +400,32 @@ export function sanitizeToolSignal(entry, leader = '') {
     limit: pickNum('limit', 'usage_limit', 'limit_units'),
     resetAtRaw: resetRaw,
     resetAtMs: Number.isFinite(resetMs) ? resetMs : null,
+    holdUntilRaw: holdRaw,
+    holdUntilMs: Number.isFinite(holdMs) ? holdMs : null,
     stateRaw,
-    capped: body.capped === true || body.disabled === true,
-    disconnected: body.connected === false || body.disconnected === true,
+    capped: body.capped === true || entry.capped === true
+      || body.disabled === true || entry.disabled === true,
+    disconnected: body.connected === false || entry.connected === false
+      || body.disconnected === true || entry.disconnected === true,
     observedAt: typeof entry.observed_at === 'string' ? entry.observed_at.slice(0, 40) : null,
   };
 }
 
 // One tool's readiness state. Disconnected wins first (the owner
 // turned it off, whatever the cap says); a capped tool whose
-// reset instant has passed is reset — ready again, never still
-// held on a stale cap; a capped tool before its reset is held
-// (its actions stay held); an unknown/unavailable reading is
-// unavailable, distinct from both; anything else is connected.
+// service-recognized hold-until has passed is reset — the
+// service's cap rule releases it at that same instant, so the
+// page may call it spendable; a capped tool before its hold-until
+// (or with only an informational reset_at) is held; an
+// unknown/unavailable reading is unavailable, distinct from both;
+// anything else is connected.
 export function toolStateOf(tool, nowMs = Date.now()) {
   if (tool.disconnected || TOOL_DISCONNECTED_STATES.has(tool.stateRaw)) return 'disconnected';
   const exhaustedByNumbers = tool.used !== null && tool.limit !== null
     && tool.limit > 0 && tool.used >= tool.limit;
   const capped = tool.capped || exhaustedByNumbers || TOOL_HELD_STATES.has(tool.stateRaw);
-  if (capped && tool.resetAtMs !== null && tool.resetAtMs <= nowMs) return 'reset';
+  if (capped && tool.holdUntilMs !== null && tool.holdUntilMs !== undefined
+    && tool.holdUntilMs <= nowMs) return 'reset';
   if (capped) return 'held';
   if (tool.stateRaw === 'reset') return 'reset';
   if (TOOL_UNAVAILABLE_STATES.has(tool.stateRaw)) return 'unavailable';
@@ -1830,6 +1850,12 @@ export function createBoardServer({
     if (!revalidates.has(grantLeader)) revalidates.set(grantLeader, { etag: '', snapshot: null });
     return revalidates.get(grantLeader);
   };
+  // Successful tool-action results by idempotency key
+  // (leader::tool::verb::key): a duplicate submission replays
+  // the recorded success here instead of re-reading state or
+  // writing upstream twice. Only successes are recorded — a
+  // refusal or transport failure leaves the key retryable.
+  const toolActionResults = new Map();
   let rendered = { snapshot: null, html: '' };
   const pageFor = (snapshot) => {
     if (rendered.snapshot !== snapshot) rendered = { snapshot, html: renderPage(snapshot) };
@@ -2336,6 +2362,44 @@ export function createBoardServer({
             return;
           }
           const idempotencyKey = req.headers['idempotency-key'] || payload.idempotency_key || randomUUID();
+          // A duplicate submission (same key, leader, tool and
+          // verb) replays the recorded success without touching
+          // upstream again.
+          const replayKey = `${grant.leader}::${toolId}::${verb}::${idempotencyKey}`;
+          const recorded = toolActionResults.get(replayKey);
+          if (recorded) {
+            send(recorded.status, recorded.body, 'application/json');
+            return;
+          }
+          // Server-side state guard: the page only offers
+          // Disconnect on a connected tool and Reconnect on a
+          // disconnected one, and the route enforces the same —
+          // a direct POST can neither reconnect a held
+          // (exhausted) or connected tool (which would write a
+          // ready signal and release its held actions) nor
+          // create a signal for a tool this leader has not
+          // paired. The read uses this grant's own snapshot, so
+          // another scope's tool state never adjudicates here.
+          let currentState = null;
+          try {
+            const snapshot = await loadSnapshotFor(grant);
+            const { tools } = deriveTools(snapshot?.signals || [], grant.leader);
+            currentState = tools.find((tool) => tool.id === toolId)?.state ?? null;
+          } catch (err) {
+            if (!(err instanceof SnapshotError)) throw err;
+            sendToolError(502, `tool request failed: could not read current tool state: ${err.message}`, false);
+            return;
+          }
+          const allowedFrom = verb === 'disconnect' ? 'connected' : 'disconnected';
+          if (currentState !== allowedFrom) {
+            sendToolError(409, currentState === null
+              ? `tool ${toolId} is not paired on this board`
+              : verb === 'reconnect'
+                ? `tool ${toolId} is not disconnected (state: ${currentState}); only a disconnected tool can reconnect`
+                : `tool ${toolId} is not connected (state: ${currentState}); only a connected tool can disconnect`,
+            true, { code: 'tool_state_conflict', field: 'tool' });
+            return;
+          }
           const signalBody = verb === 'disconnect'
             ? { client: toolId, state: 'disconnected', capped: true }
             : { client: toolId, state: 'ready', capped: false, disabled: false };
@@ -2349,13 +2413,18 @@ export function createBoardServer({
             return;
           }
           if ((upstream.status === 200 || upstream.status === 201) && upstream.body && typeof upstream.body === 'object') {
-            send(upstream.status, pyJsonDumps({
+            const responseBody = pyJsonDumps({
               ok: true,
               tool: {
                 id: toolId, leader: grant.leader,
                 state: verb === 'disconnect' ? 'disconnected' : 'connected',
               },
-            }), 'application/json');
+            });
+            if (toolActionResults.size >= 512) {
+              toolActionResults.delete(toolActionResults.keys().next().value);
+            }
+            toolActionResults.set(replayKey, { status: upstream.status, body: responseBody });
+            send(upstream.status, responseBody, 'application/json');
             return;
           }
           if (upstream.status >= 400 && upstream.status < 500 && upstream.body && typeof upstream.body.message === 'string') {

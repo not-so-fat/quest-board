@@ -21,6 +21,11 @@ import path from "node:path";
 // error that proves nothing about the criterion.
 import * as boardServer from "../runtime/src/board-server.mjs";
 const { createBoardServer, renderTackPage } = boardServer;
+// Namespace import for the same reason: the tools test below seeds
+// the fake board through the real snapshot signal projection
+// (work.mjs projectBoardSignal) instead of hand-writing board
+// signal entries the installed board never actually returns.
+import * as workModule from "../runtime/src/work.mjs";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -2516,13 +2521,24 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
   const PLANTED = "sk-fixture-tool-secret-9";
   const future = new Date(Date.now() + 86400000).toISOString();
   const past = new Date(Date.now() - 86400000).toISOString();
-  const capSignal = (key, body) => ({
-    kind: "client-cap", key, leader: null, observed_at: past,
-    state: body.state || "known", body,
+  const fresh = new Date().toISOString();
+  // Seed through the real board snapshot projection: stored
+  // signals carry the full producer body (including the planted
+  // credential); the fake board serves only what the installed
+  // board's projection returns, exactly as in production.
+  const projectSignal = (sig) => {
+    assert.equal(typeof workModule.projectBoardSignal, "function",
+      "work.mjs exports projectBoardSignal (the real snapshot projection)");
+    const entry = workModule.projectBoardSignal(sig, sig.body?.state || "known");
+    assert.ok(!JSON.stringify(entry).includes(PLANTED),
+      "snapshot projection drops the planted tool credential");
+    return entry;
+  };
+  const capSignal = (key, body) => projectSignal({
+    kind: "client-cap", key, leader: null, observed_at: fresh, body,
   });
-  const sessSignal = (key, body) => ({
-    kind: "session", key, leader: null, observed_at: past,
-    state: body.state || "known", body,
+  const sessSignal = (key, body) => projectSignal({
+    kind: "session", key, leader: null, observed_at: fresh, body,
   });
   function toolsState({ jinRevoked = false, claudeDisconnected = false } = {}) {
     const maraBoard = {
@@ -2536,11 +2552,26 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
         }),
         capSignal("codex", {
           client: "codex", label: "Codex", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: future, until: future,
+        }),
+        // Exhausted by the numbers alone (no capped flag): the
+        // plan is spent, so its actions are held too.
+        capSignal("windsurf", {
+          client: "windsurf", label: "Windsurf", state: "ready", capped: false,
           plan: "Owner subscription", used: 100, limit: 100, reset_at: future,
         }),
+        // Capped with only an informational reset_at in the past
+        // and no service-recognized until: the service still holds
+        // this client, so the page must NOT call it spendable.
+        capSignal("cursor", {
+          client: "cursor", label: "Cursor", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: past,
+        }),
+        // Reset: the service-recognized until has passed, so the
+        // service releases the client and the page may say so.
         capSignal("gemini-cli", {
           client: "gemini-cli", label: "Gemini CLI", state: "capped", capped: true,
-          plan: "Owner subscription", used: 100, limit: 100, reset_at: past,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: past, until: past,
         }),
         sessSignal("local-agent", { state: "online", label: "Local agent" }),
         sessSignal("orca", { state: "unknown", label: "Orca" }),
@@ -2627,9 +2658,26 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
     assert.ok(codexRow.includes("May not send or spend") || codexRow.includes("may not send"), "held row blocks send/spend");
     assert.ok(!/data-tool-action="(disconnect|reconnect)"[^>]*data-tool-id="codex"/.test(codexRow)
       && !/data-tool-id="codex"[^>]*data-tool-action="(disconnect|reconnect)"/.test(codexRow), "held tool offers no action that could spend");
-    // Reset window: gemini-cli's reset instant has passed.
+    // Reset window: gemini-cli's service-recognized until has passed.
     assert.ok(/data-tool-id="gemini-cli"[^>]*data-tool-state="reset"/.test(r.text), "gemini-cli row is reset");
     assert.ok(r.text.includes("Reset"), "reset state labelled");
+    // Real plan/usage fields survive the snapshot projection:
+    // the connected row shows its plan and counters, not Unknown.
+    const claudeAt = r.text.indexOf('data-tool-id="claude-code"');
+    const claudeRow = r.text.slice(claudeAt, claudeAt + 1200);
+    assert.ok(claudeRow.includes("Owner subscription"), "connected row shows the projected plan");
+    assert.ok(claudeRow.includes("40 of 100 used"), "connected row shows projected usage counters");
+    assert.ok(codexRow.includes("100 of 100 used"), "held row shows projected usage counters");
+    // A past informational reset_at alone does not release a
+    // capped tool: cursor stays held (the service still holds it).
+    assert.ok(/data-tool-id="cursor"[^>]*data-tool-state="held"/.test(r.text),
+      "cursor row is held, not reset, on a past reset_at with no until");
+    const cursorAt = r.text.indexOf('data-tool-id="cursor"');
+    const cursorRow = r.text.slice(cursorAt, cursorAt + 1200);
+    assert.ok(cursorRow.includes("May not send or spend"), "cursor row blocks send/spend");
+    // Exhausted by the numbers alone is held as well.
+    assert.ok(/data-tool-id="windsurf"[^>]*data-tool-state="held"/.test(r.text),
+      "windsurf row is held (used >= limit)");
     // Local health: local agent + box connected, Orca unavailable —
     // unavailable is distinct from disconnected.
     assert.ok(r.text.includes("Local agent") && r.text.includes("Orca") && r.text.includes("Box"), "health rows listed");
@@ -2705,6 +2753,32 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
     assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="connected"/.test(r.text), "reconnected tool reads connected again");
     assert.ok(/data-tool-id="codex"[^>]*data-tool-state="held"/.test(r.text), "exhausted plan stays held after reconnect");
     assert.ok(!r.text.includes(SECRET) && !r.text.includes(PLANTED), "no credential after reconnect");
+
+    // --- Server-side state guard: a direct POST cannot bypass the
+    // page's offered actions. Reconnecting a held (exhausted) or
+    // already-connected tool, or any action on an unpaired tool,
+    // is definitively refused with NO upstream signal write.
+    const putCountFor = async (tool) => {
+      const rec = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+      return rec.body.requests.filter((x) => x.method === "PUT" && x.path === `/v1/signals/client-cap/${tool}`).length;
+    };
+    const guardCases = [
+      ["/tools/codex/reconnect", "codex", "tools-recon-held-1", "reconnect a held tool"],
+      ["/tools/claude-code/reconnect", "claude-code", "tools-recon-connected-1", "reconnect an already-connected tool"],
+      ["/tools/nope-tool/reconnect", "nope-tool", "tools-recon-unpaired-1", "reconnect an unpaired tool"],
+      ["/tools/nope-tool/disconnect", "nope-tool", "tools-disc-unpaired-1", "disconnect an unpaired tool"],
+      ["/tools/codex/disconnect", "codex", "tools-disc-held-1", "disconnect a held tool"],
+    ];
+    for (const [path2, tool, key, label] of guardCases) {
+      const beforeCount = await putCountFor(tool);
+      const refusedGuard = await postTool(path2, { leader: LEADER }, { "Idempotency-Key": key });
+      console.log(`tools guard ${label}: status=${refusedGuard.status} ok=${refusedGuard.body?.ok} definitive=${refusedGuard.body?.definitive}`);
+      assert.equal(refusedGuard.body.ok, false, `${label} is refused`);
+      assert.equal(refusedGuard.body.definitive, true, `${label} refusal is definitive`);
+      assert.equal(await putCountFor(tool), beforeCount, `${label} wrote no upstream signal`);
+      assert.ok(!refusedGuard.text.includes(SECRET) && !refusedGuard.text.includes(PLANTED),
+        `${label} response leaks no credential`);
+    }
 
     // --- Refused write: definitive, retryable after recovery;
     // unauthorized leader refused with no upstream write.

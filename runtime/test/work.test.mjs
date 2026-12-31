@@ -1034,6 +1034,65 @@ test('14 missing objective context keeps the prior wire message naming the id', 
   } finally { await c.svc.close(); }
 });
 
+test('15 board snapshot projects client-cap readiness; service cap rule matches the board derivation', async () => {
+  const c = await makeCase();
+  try {
+    const SECRET_BODY = 'sk-fixture-tool-secret-9';
+    c.signal('client-cap', 'claude-code', {
+      client: 'claude-code', label: 'Claude Code', state: 'ready', capped: false,
+      plan: 'Owner subscription', used: 40, limit: 100,
+      reset_at: '2026-01-21T00:00:00-08:00', api_token: SECRET_BODY,
+    });
+    c.signal('client-cap', 'codex', {
+      client: 'codex', state: 'capped', capped: true,
+      plan: 'Owner subscription', used: 100, limit: 100,
+      until: '2026-01-21T00:00:00-08:00',
+    });
+    // Past informational reset_at, no until: still capped here,
+    // so a board must never read this shape as spendable/reset.
+    c.signal('client-cap', 'cursor', {
+      client: 'cursor', state: 'capped', capped: true,
+      used: 100, limit: 100, reset_at: '2026-01-19T00:00:00-08:00',
+    });
+    // Past service-recognized until: released here.
+    c.signal('client-cap', 'gemini-cli', {
+      client: 'gemini-cli', state: 'capped', capped: true,
+      used: 100, limit: 100,
+      until: '2026-01-19T00:00:00-08:00', reset_at: '2026-01-19T00:00:00-08:00',
+    });
+    // Exhausted by the numbers alone: capped here too.
+    c.signal('client-cap', 'windsurf', {
+      client: 'windsurf', state: 'ready', capped: false, used: 100, limit: 100,
+    });
+
+    const res = await c.board();
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const byKey = Object.fromEntries(
+      res.body.signals.filter((s) => s.kind === 'client-cap').map((s) => [s.key, s]));
+    assert.equal(byKey['claude-code'].body.plan, 'Owner subscription',
+      'board projection carries the plan');
+    assert.equal(byKey['claude-code'].body.used, 40, 'board projection carries used');
+    assert.equal(byKey['claude-code'].body.limit, 100, 'board projection carries limit');
+    assert.equal(byKey['claude-code'].body.capped, false, 'board projection carries capped');
+    assert.equal(byKey['claude-code'].body.reset_at, '2026-01-21T00:00:00-08:00');
+    assert.equal(byKey['codex'].body.until, '2026-01-21T00:00:00-08:00',
+      'board projection carries the hold-until');
+    assert.ok(!JSON.stringify(byKey['claude-code']).includes(SECRET_BODY),
+      'board projection drops credential body fields');
+
+    const w = await c.work();
+    assert.ok(w.capped_clients.includes('codex'), 'future until caps at the service');
+    assert.ok(w.capped_clients.includes('cursor'),
+      'past reset_at without until still caps at the service');
+    assert.ok(!w.capped_clients.includes('gemini-cli'),
+      'past until releases at the service');
+    assert.ok(w.capped_clients.includes('windsurf'),
+      'used >= limit caps at the service');
+    assert.ok(!w.capped_clients.includes('claude-code'),
+      'ready tool under its limit is not capped');
+  } finally { await c.svc.close(); }
+});
+
 test('SQLite projections reuse validated reads but respect filters, expiry, authorization and writes', async (t) => {
   const { SqliteRepository } = await import('../src/sqlite_repository.mjs');
   const repo = new SqliteRepository(':memory:');
