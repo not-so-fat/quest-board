@@ -178,7 +178,7 @@ test('2 render: journal goals, quests, owner, escaping, asset URLs', () => {
   assert.ok(page.includes('<button id=needs></button>') && page.includes('<div class=goals></div>'), 'top frame rendered');
   assert.ok(page.includes('Sessions'), 'session signals section rendered');
   const model = JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(page)[1]);
-  assert.equal(model.owner, data.owner.name, 'owner named on ask rows');
+  assert.equal(model.owner, data.owner.name, 'owner metadata preserved');
 
   const evil = structuredClone(data);
   evil.goals[0].quests[0].title = '<script>alert(1)</script>';

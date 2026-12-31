@@ -145,6 +145,12 @@ test('journal css: quest-list nav rules stay scoped off the Tack back-link nav',
   assert.match(page, /<nav class="tack-journal-nav"[^>]*><a[^>]*id="tack-journal-back"/);
 });
 
+test('journal model: ask rows address even a named owner as You', () => {
+  const model = journalModel({ ...journalBoard(), owner: { name: 'Taylor' } });
+  const asks = model.quests.flatMap(q => q.tasks).filter(t => t.ask);
+  assert.deepEqual(asks.map(t => t.worker), ['You', 'You', 'You']);
+});
+
 test('journal model: goals, quest order, marks, workers, done cap, misc', () => {
   const model = journalModel(journalBoard());
   assert.deepEqual(model.goals[`${LEADER}/G1`], ['The Fixture Forge', '#acc394', 'Ship the fixture robot']);

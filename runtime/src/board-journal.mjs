@@ -81,14 +81,14 @@ export function isPlanned(o) {
   return o.status === 'active' && (o.waiting_on === 'none' || !o.waiting_on);
 }
 
-function workerOf(o, owner) {
-  if (isAsk(o)) return owner;
+function workerOf(o) {
+  if (isAsk(o)) return 'You';
   if (o.dealer_issue) return 'Dealer';
   const client = str(o.client).toLowerCase().split(/[^a-z]/)[0];
   return WORKERS[client] || (client ? client[0].toUpperCase() + client.slice(1) : 'Claude');
 }
 
-function task(o, owner) {
+function task(o) {
   return {
     id: String(o.id),
     label: cleanLabel(str(o.label) || str(o.title)),
@@ -96,7 +96,7 @@ function task(o, owner) {
     live: isLive(o),
     planned: isPlanned(o),
     done: o.status === 'done',
-    worker: workerOf(o, owner),
+    worker: workerOf(o),
     rev: rev(o),
   };
 }
@@ -109,17 +109,16 @@ function sortTasks(tasks) {
   return tasks.sort((a, b) => tier(b) - tier(a) || b.rev - a.rev);
 }
 
-function visibleTasks(objectives, owner, { openOnly = false } = {}) {
+function visibleTasks(objectives, { openOnly = false } = {}) {
   const shown = objectives.filter((o) => o && o.status !== 'canceled' && !(openOnly && o.status === 'done'));
-  const tasks = sortTasks(shown.map((o) => task(o, owner)));
+  const tasks = sortTasks(shown.map((o) => task(o)));
   const open = tasks.filter((t) => !t.done);
   const done = tasks.filter((t) => t.done).slice(0, DONE_SHOWN);
   return [...open, ...done].map(({ rev: _r, ...t }) => t);
 }
 
 export function journalModel(snapshot) {
-  // The adapter fills a missing owner with the leader id; an ask
-  // row names the person who answers, so that fallback reads "You".
+  // Keep owner metadata separate from the second-person ask label.
   const named = str(snapshot && snapshot.owner && snapshot.owner.name);
   const owner = named && named !== str(snapshot && snapshot.leader) ? named : 'You';
   // Fail closed on objectives the server could not read events for
@@ -167,7 +166,7 @@ export function journalModel(snapshot) {
         summary: str(q.summary),
         goal: goal.id,
         done: state === 'done' || q.group === 'done',
-        tasks: visibleTasks(mine, owner),
+        tasks: visibleTasks(mine),
         updated: str(q.updated) || str(q.done),
       });
     }
@@ -198,7 +197,7 @@ export function journalModel(snapshot) {
     goals,
     quests: ordered,
     goalTasks: Object.fromEntries(
-      [...goalDirect.entries()].map(([gid, list]) => [gid, visibleTasks(list, owner)]),
+      [...goalDirect.entries()].map(([gid, list]) => [gid, visibleTasks(list)]),
     ),
     misc: {
       id: 'misc',
@@ -206,7 +205,7 @@ export function journalModel(snapshot) {
       summary: MISC_SUMMARY,
       goal: '',
       done: false,
-      tasks: visibleTasks(miscObjectives, owner, { openOnly: true }),
+      tasks: visibleTasks(miscObjectives, { openOnly: true }),
     },
   };
 }
