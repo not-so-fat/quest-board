@@ -9,7 +9,7 @@
 // and the next healthy load must recover. No Python runtime is
 // involved on either side.
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
@@ -21,6 +21,11 @@ import path from "node:path";
 // error that proves nothing about the criterion.
 import * as boardServer from "../runtime/src/board-server.mjs";
 const { createBoardServer, renderTackPage } = boardServer;
+// Namespace import for the same reason: the tools test below seeds
+// the fake board through the real snapshot signal projection
+// (work.mjs projectBoardSignal) instead of hand-writing board
+// signal entries the installed board never actually returns.
+import * as workModule from "../runtime/src/work.mjs";
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -497,6 +502,7 @@ test("live board: --tack shell contract, journal intact, unavailable route hidde
 function findBrowserBinary() {
   const candidates = [
     process.env.QUEST_BOARD_TEST_BROWSER,
+    process.env.CHROME_BIN,
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/usr/bin/chromium", "/usr/bin/chromium-browser",
@@ -537,7 +543,62 @@ class Cdp {
   }
 }
 
-test("live board: --tack menu keyboard/focus/resize/overflow and answer no-replay (real browser)", { timeout: 90000 }, async (t) => {
+// Launch a headless browser and wait for its DevTools page target.
+// CI repair for node-tests @f498f00: the runner's preinstalled Chrome
+// inherited a malformed DBUS_SESSION_BUS_ADDRESS from the environment
+// and looped "Failed to connect to the bus: Could not parse server
+// address" without ever exposing a page target, failing the first
+// browser test at the 20s poll. Hardening: strip the dbus/display
+// variables a headless launch must never inherit, add the standard
+// CI flags, and retry once with a fresh profile/port when an attempt
+// hangs or exits early (a cold first launch is exactly when this
+// happens). CHROME_BIN (the pinned puppeteer Chrome installed by CI
+// before this suite runs) is honoured by findBrowserBinary above.
+async function launchBrowser(browser, profilePrefix) {
+  let lastStderr = "";
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const debugPort = await freePort();
+    const profile = mkdtempSync(path.join(tmpdir(), profilePrefix));
+    const env = { ...process.env };
+    delete env.DBUS_SESSION_BUS_ADDRESS;
+    delete env.DISPLAY;
+    delete env.WAYLAND_DISPLAY;
+    const chrome = spawn(browser, [
+      "--headless=new", "--disable-gpu", "--no-sandbox",
+      "--no-first-run", "--no-default-browser-check",
+      "--disable-dev-shm-usage", "--disable-extensions",
+      "--disable-sync", "--disable-background-networking", "--mute-audio",
+      `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
+      `--user-data-dir=${profile}`, "about:blank",
+    ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], env });
+    children.push(chrome);
+    let stderrTail = "";
+    chrome.stderr.on("data", (d) => { stderrTail = (stderrTail + d).slice(-4000); });
+    let exited = false;
+    chrome.once("exit", () => { exited = true; });
+    let target = null;
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline && !target) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+        if (res.ok) target = (await res.json()).find((x) => x.type === "page");
+      } catch { /* not up yet */ }
+      if (!target) {
+        if (exited) break;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+    if (target) return { chrome, target };
+    lastStderr = stderrTail;
+    console.log(`browser launch attempt ${attempt} exposed no page target (exited=${exited}); stderr tail: ${lastStderr.slice(-500)}`);
+    try { chrome.kill("SIGTERM"); } catch { /* already gone */ }
+    await new Promise((r) => setTimeout(r, 500));
+    try { chrome.kill("SIGKILL"); } catch { /* already gone */ }
+  }
+  throw new Error(`browser did not expose a page target after 2 attempts; stderr: ${lastStderr}`);
+}
+
+test("live board: --tack menu keyboard/focus/resize/overflow and answer no-replay (real browser)", { timeout: 120000 }, async (t) => {
   const browser = findBrowserBinary();
   if (!browser) {
     t.skip("no Chrome/Chromium binary available; CI owns browser proof");
@@ -546,33 +607,10 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
   const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, tackState());
   assert.equal(put.status, 200, put.text);
 
-  const debugPort = await freePort();
-  const profile = mkdtempSync(path.join(tmpdir(), "tack-browser-"));
-  const chrome = spawn(browser, [
-    "--headless=new", "--disable-gpu", "--no-sandbox",
-    `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
-    `--user-data-dir=${profile}`, "about:blank",
-  ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
-  children.push(chrome);
-  let stderrTail = "";
-  chrome.stderr.on("data", (d) => { stderrTail = (stderrTail + d).slice(-2000); });
+  const { chrome, target } = await launchBrowser(browser, "tack-browser-");
 
   let cdp;
   try {
-    // Wait for the DevTools HTTP endpoint, then attach to the page.
-    let target = null;
-    const deadline = Date.now() + 20000;
-    while (Date.now() < deadline && !target) {
-      try {
-        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-        if (res.ok) {
-          const list = await res.json();
-          target = list.find((x) => x.type === "page");
-        }
-      } catch { /* not up yet */ }
-      if (!target) await new Promise((r) => setTimeout(r, 250));
-    }
-    assert.ok(target, `browser did not expose a page target; stderr: ${stderrTail}`);
     const ws = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => {
       ws.addEventListener("open", resolve, { once: true });
@@ -1568,9 +1606,9 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.ok(maraCard[0].includes("tack-pip"), "quest state pips present");
     assert.ok(maraCard[0].includes('data-state="running"'), "running pip for the live objective");
     assert.ok(maraCard[0].includes('data-state="needs-you"'), "needs-you pip for the ask");
-    assert.ok(/href="\/journal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ1[^"]*goal=mara%2FG1/.test(maraCard[0])
-      || /href="\/journal\?[^"]*goal=mara%2FG1[^"]*quest=mara%3A%3Amara%2FG1%2FQ1/.test(maraCard[0]),
-    "goal-card quest link opens the Journal quest with parent goal focused");
+    assert.ok(/href="\/goal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ1[^"]*goal=mara%3A%3Amara%2FG1/.test(maraCard[0])
+      || /href="\/goal\?[^"]*goal=mara%3A%3Amara%2FG1[^"]*quest=mara%3A%3Amara%2FG1%2FQ1/.test(maraCard[0]),
+    "goal-card quest link opens the goal page at that quest (tack.goal.v1)");
     const misc = sectionOf(r.text, "misc");
     assert.ok(misc.includes("Misc fixture objective"), "Misc below goals lists the goal-less objective");
     // Rail: Running, Stuck, upcoming Routines.
@@ -2067,7 +2105,7 @@ test("live board: new task creates through the owner API without an action comma
 // manual fire under one idempotency key yields exactly one firing;
 // a failed save answers definitive and (in the browser segment)
 // retains the draft for editing instead of losing it.
-test("live board: tack.routine.v1 preview writes nothing, one of each trigger saves, pause and single manual firing", { timeout: 90000 }, async (t) => {
+test("live board: tack.routine.v1 preview writes nothing, one of each trigger saves, pause and single manual firing", { timeout: 120000 }, async (t) => {
   assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
   const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara", "routine:mara"] };
   const JIN_RW = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin", "routine:jin"] };
@@ -2358,26 +2396,9 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
     if (!browser) {
       t.skip("no Chrome/Chromium binary available; CI owns browser proof");
     } else {
-      const debugPort = await freePort();
-      const profile = mkdtempSync(path.join(tmpdir(), "tack-routines-browser-"));
-      const chrome = spawn(browser, [
-        "--headless=new", "--disable-gpu", "--no-sandbox",
-        `--remote-debugging-port=${debugPort}`, "--remote-debugging-address=127.0.0.1",
-        `--user-data-dir=${profile}`, "about:blank",
-      ], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"] });
-      children.push(chrome);
+      const { chrome, target } = await launchBrowser(browser, "tack-routines-browser-");
       let cdp;
       try {
-        let target = null;
-        const deadline = Date.now() + 20000;
-        while (Date.now() < deadline && !target) {
-          try {
-            const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-            if (res.ok) target = (await res.json()).find((x) => x.type === "page");
-          } catch { /* not up yet */ }
-          if (!target) await new Promise((res2) => setTimeout(res2, 250));
-        }
-        assert.ok(target, "browser did not expose a page target");
         const ws = new WebSocket(target.webSocketDebuggerUrl);
         await new Promise((resolve, reject) => {
           ws.addEventListener("open", resolve, { once: true });
@@ -2502,6 +2523,7 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
   }
 });
 
+<<<<<<< HEAD
 // NOT-1791: tack.skills.v1 — inspect skill groups and adopt a version
 // for future runs through the live Node board. A stub quest service
 // stands in for the installed owner API (scoped GET
@@ -2780,5 +2802,2854 @@ test("live board: tack.skills.v1 import, compare, adopt, reload and undo keeps i
     if (srv) await new Promise((resolve) => srv.close(resolve));
     if (plainSrv) await new Promise((resolve) => plainSrv.close(resolve));
     await new Promise((resolve) => stub.close(resolve));
+=======
+// NOT-1784: tack.goal.v1 — open a goal with its focused quest and
+// objective checks. The goal page reads one scoped grant server-side:
+// crumbs + Owner/Why/Limits/Progress summary, ordered quests with
+// Done-when lines, and Objective/Check/State/Runs rows (check-by date
+// and run chips from the objective's live signals). Opening the second
+// quest directly focuses only that quest section; a New objective in
+// that quest posts through the scoped Quest write (/actions/create)
+// and reads back after reload; a leader with no grant on this board
+// gets an explicit unavailable page with no form and no data, and its
+// create is refused definitively without persisting anything.
+function goalFirstState() {
+  const state = boardFirstState();
+  const mara = state.boards[LEADER];
+  const goal = mara.goals[0];
+  goal.priority = 2;
+  goal.done_when = "Mara board goal is done and verified";
+  const q2Objective = goal.objectives.find((o) => o.id === `${LEADER}/O4`);
+  assert.ok(q2Objective, "fixture second-quest objective present");
+  q2Objective.check_by = "2026-02-11";
+  mara.diagnostics = [{ code: "objective_events_unreadable", objective_id: `${LEADER}/O9` }];
+  return state;
+}
+
+test("live board: tack.goal.v1 open second quest directly, add objective there, check-by and run chips, refuse without write scope", { timeout: 90000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara"] };
+  const state = { ...goalFirstState(), tokens: [MARA_RW, JIN_TOKEN] };
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    // Deliberately no actionCmd: New objective goes through the
+    // installed owner API like the Board's goal-first create.
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const countOf = (haystack, needle) => haystack.split(needle).length - 1;
+  const questSection = (html, questId) => {
+    const m = html.match(new RegExp(`<section[^>]*data-quest-key="${questId.replace(/\//g, "\\/")}"[^>]*>[\\s\\S]*?<\\/section>`));
+    assert.ok(m, `quest section ${questId} present`);
+    return m[0];
+  };
+  // NOT-1875: the goal page is not a top-level nav destination, so
+  // no Tack nav item may carry aria-current="page" on any /goal mode
+  // (goal, chooser, unavailable, not-found) — in particular Journal
+  // must never read as the current page to assistive technology.
+  const tackNav = (html) => {
+    const m = html.match(/<nav class="tack-nav"[\s\S]*?<\/nav>/);
+    assert.ok(m, "Tack nav present");
+    return m[0];
+  };
+  const assertNoCurrentNavItem = (html, label) => {
+    const nav = tackNav(html);
+    assert.equal(countOf(nav, 'aria-current="page"'), 0, `${label} marks no nav item as current`);
+    assert.ok(!nav.includes('aria-current="page">Journal'), `${label} does not mark Journal as the current nav item`);
+    assert.ok(!html.includes('aria-current="page">Journal'), `${label} does not mark Journal as current anywhere`);
+  };
+  const postCreate = async (body, headers = {}) => {
+    const res = await fetch(`${base}/actions/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  const listUpstream = async () => {
+    const r = await httpJson("GET", `${fakeUrl}/v1/leaders/${LEADER}/objectives`, undefined, SECRET);
+    assert.equal(r.status, 200, r.text);
+    return r.body.items || [];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const goalUrl = `${base}/goal?leader=all&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q2`)}`;
+
+    // --- Open the second quest directly: focused goal page, summary
+    // cards, ordered quests, objective checks for Q2 only focused.
+    let r = await getPage(goalUrl);
+    console.log(`goal-first direct Q2: status=${r.status} goalHeader=${r.headers.get("x-tack-goal")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header");
+    assert.ok(r.text.includes('<meta name="tack-goal" content="tack.goal.v1">'), "goal contract meta");
+    assert.ok(r.text.includes('data-tack-goal="tack.goal.v1"'), "goal contract on shell");
+    assert.equal(boardServer.TACK_GOAL_CONTRACT, "tack.goal.v1", "goal contract export");
+    assert.ok(r.text.includes("Mara board goal"), "goal title renders");
+    assert.ok(r.text.includes('data-leader-chip="mara"'), "goal page carries the leader chip without leaking jin rows");
+    assert.ok(!r.text.includes("Jin planned objective"), "scoped goal read never leaks another leader's objectives");
+    assertNoCurrentNavItem(r.text, "goal page");
+    assert.ok(r.text.includes('href="/tools?leader='), "goal page nav carries the Tools link (merged tool connections surface)");
+    // Summary cards: Owner / Measure / Why / Limits / Progress.
+    for (const label of ["Owner", "Measure", "Why", "Limits", "Progress"]) {
+      assert.ok(r.text.includes(`>${label}<`), `goal summary card ${label} present`);
+    }
+    assert.ok(r.text.includes("Mara board goal is done and verified"), "Measure card shows the goal done_when");
+    assert.ok(r.text.includes("Board-first fixture"), "Why card shows the goal why");
+    assert.ok(r.text.includes("Priority 2"), "Limits card shows the recorded limit (priority)");
+    assert.ok(r.text.includes("1 of 4 objectives done"), "Progress card counts objectives done across the goal's quests");
+    assert.ok(r.text.includes("Partial data"), "partial-data diagnostic is explicit on the goal page");
+    // Measure with no stored done_when reads explicitly as missing.
+    const noMeasureState = structuredClone(state);
+    noMeasureState.boards[LEADER].goals[0].done_when = null;
+    const noMeasurePut = await httpJson("PUT", `${fakeUrl}/__fake/state`, noMeasureState);
+    assert.equal(noMeasurePut.status, 200, noMeasurePut.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes(">Measure<"), "Measure card present when no measure is recorded");
+    assert.ok(r.text.includes("No measure recorded"), "missing goal measure is explicit, not omitted");
+    assert.ok(!r.text.includes("Mara board goal is done and verified"), "missing measure does not fabricate a value");
+    const restorePut = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+    assert.equal(restorePut.status, 200, restorePut.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Mara board goal is done and verified"), "Measure card restored with the stored done_when");
+    // Ordered quests with Done-when; focus only on the requested quest.
+    const q1At = r.text.indexOf("Mara running quest");
+    const q2At = r.text.indexOf("Mara stuck quest");
+    assert.ok(q1At > -1 && q2At > q1At, "quests render in goal order (first, then second)");
+    assert.ok(r.text.includes("<strong>Done when</strong> Mara stuck quest is done and verified"), "second quest shows its Done-when line");
+    assert.equal(countOf(r.text, "data-focus-quest="), 1, "exactly one quest is the direct-open focus");
+    assert.ok(r.text.includes(`data-focus-quest="${LEADER}::${LEADER}/G1/Q2"`), "focus marker names the requested second quest");
+    // Only a quest-only link may infer its parent goal.
+    const selection = new URL(goalUrl);
+    selection.searchParams.set("goal", `${LEADER}::${LEADER}/G999`);
+    const stale = await getPage(selection.href);
+    assert.ok(stale.text.includes('data-not-found="true"'), "a stale explicit goal must not open Q2's parent");
+    assertNoCurrentNavItem(stale.text, "goal not-found page");
+    assert.ok(!stale.text.includes("data-focus-quest="), "no quest is focused for a missing goal");
+    selection.searchParams.delete("goal");
+    const questOnly = await getPage(selection.href);
+    assert.ok(questOnly.text.includes(`data-focus-quest="${LEADER}::${LEADER}/G1/Q2"`), "quest alone still opens its parent and focuses Q2");
+
+    const q1 = questSection(r.text, `${LEADER}::${LEADER}/G1/Q1`);
+    const q2 = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    assert.ok(!q1.includes("data-focus-quest="), "first quest is not focused when the second is opened directly");
+    assert.ok(q2.includes("tack-goal-quest-focus") || q2.includes("tack-selected"), "focused quest section is marked");
+    // Objective / Check / State / Runs rows in the second quest.
+    for (const head of ["Objective", "Check", "State", "Runs"]) {
+      assert.ok(new RegExp(`<th scope="col">${head}</th>`).test(q2), `objective table column ${head} present`);
+    }
+    assert.ok(q2.includes("Stuck fixture objective"), "second-quest objective row renders");
+    assert.ok(q2.includes("2026-02-11"), "check-by date renders in the Check cell");
+    assert.ok(q2.includes("Check by"), "check-by is labelled");
+    assert.ok(q2.includes("tack-run-chip"), "run chip renders for the waiting-on-run objective");
+    assert.ok(q2.includes("Waiting"), "run chip names the waiting-on-run state");
+    assert.ok(/<span class="tack-badge" data-state="stuck">Stuck<\/span>/.test(q2), "state badge renders Stuck");
+    // New objective in context: closed per-quest form scoped to Q2.
+    assert.ok(q2.includes("tack-new-objective-form"), "second quest exposes a New objective form");
+    assert.ok(q2.includes(`data-quest="${LEADER}/G1/Q2"`), "form is scoped to the second quest");
+    assert.ok(q2.includes(`data-goal="${LEADER}/G1"`), "form is scoped to the goal");
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "secondary choices (new objective) stay closed until invoked");
+    // Return to the same project: back link preserves scope + goal.
+    assert.ok(r.text.includes(`href="/tack?leader=all&amp;goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}`)
+      || r.text.includes(`href="/tack?leader=all&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}`),
+    "back link returns to the Board with the same scope and goal");
+    // Board quest rows open the goal page at that quest.
+    const board = await getPage(`${base}/tack?leader=all`);
+    assert.equal(board.status, 200);
+    // NOT-1875: pages that legitimately are the current nav item
+    // still mark exactly their own item — Board on the Board page,
+    // never Journal.
+    const boardNav = tackNav(board.text);
+    assert.equal(countOf(boardNav, 'aria-current="page"'), 1, "Board page marks exactly one nav item as current");
+    assert.ok(/aria-current="page">Board</.test(boardNav), "Board page marks Board as the current nav item");
+    assert.ok(!boardNav.includes('aria-current="page">Journal'), "Board page does not mark Journal as current");
+    // The Journal itself is the standalone journal shell (no Tack
+    // nav to mark); it must not carry a false page-current Journal
+    // marking either.
+    const journal = await getPage(`${base}/journal?leader=${LEADER}`);
+    assert.equal(journal.status, 200, "standalone Journal page renders");
+    assert.ok(!journal.text.includes('aria-current="page">Journal'), "Journal page does not mark Journal with aria-current=\"page\"");
+    const maraCard = board.text.match(/<section class="tack-card tack-goal-card" data-leader="mara" data-goal="mara\/G1"[\s\S]*?<\/section>/);
+    assert.ok(maraCard, "mara goal card present on Board");
+    assert.ok(/href="\/goal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ2/.test(maraCard[0]), "Board second-quest row opens the goal page focused on Q2");
+    console.log("goal-first direct observed: Q2 focused only, summary cards, Check/State/Runs rows, closed in-context form, Board link opens Q2");
+
+    // --- Add an objective in the second quest through the scoped
+    // Quest write; a duplicate under one key creates once.
+    const created = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`, place: "quest",
+      title: "Second quest new objective", idempotency_key: "goal-first-q2-new-1",
+    }, { "Idempotency-Key": "goal-first-q2-new-1" });
+    console.log(`goal-first create observed: status=${created.status} ok=${created.body?.ok} objective=${created.body?.objective?.id}`);
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.body.ok, true, created.text);
+    assert.equal(created.body.objective.title, "Second quest new objective");
+    assert.equal(created.body.objective.quest, `${LEADER}/G1/Q2`, "created objective lands in the second quest");
+    assert.equal(created.body.objective.goal_id, `${LEADER}/G1`, "created objective carries the goal");
+    const dupe = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`, place: "quest",
+      title: "Second quest new objective", idempotency_key: "goal-first-q2-new-1",
+    }, { "Idempotency-Key": "goal-first-q2-new-1" });
+    assert.equal(dupe.body.ok, true, dupe.text);
+    assert.equal(dupe.body.objective.id, created.body.objective.id, "duplicate create replays the same objective");
+    let upstream = await listUpstream();
+    assert.equal(upstream.filter((o) => o.title === "Second quest new objective").length, 1, "exactly one new objective after duplicate submission");
+
+    // --- Reload: the new objective reads back in Q2 after refresh
+    // (the fake serves a stored board snapshot, refreshed here with
+    // the created record exactly as a serve-mode readback would).
+    const refreshedState = structuredClone(state);
+    refreshedState.boards[LEADER].goals[0].objectives.push(created.body.objective);
+    refreshedState.objectives = [created.body.objective];
+    const reput = await httpJson("PUT", `${fakeUrl}/__fake/state`, refreshedState);
+    assert.equal(reput.status, 200, reput.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    const q2After = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    assert.ok(q2After.includes("Second quest new objective"), "new objective reads back in Q2 after reload");
+    assert.ok(q2After.includes("2026-02-11"), "check-by still renders after reload");
+    console.log("goal-first reload observed: new Q2 objective present after refresh, check-by intact");
+
+    // Both grants exist, but a deep link cannot override a single-leader filter.
+    for (const query of [
+      "leader=jin&goal=mara::mara/G1",
+      "scope=jin&quest=mara::mara/G1/Q2",
+      "leader=jin&goal=jin::jin/G1&quest=mara::mara/G1/Q2",
+      "leader=jin&quest=mara::mara/G1/Q2",
+      "scope=mara&goal=jin::jin/G1",
+      // Goal and quest selections naming different leaders conflict
+      // even without a leader filter (or under leader=all): neither
+      // leader's goal may be picked silently.
+      "goal=mara::mara/G1&quest=jin::jin/G1/Q2",
+      "leader=all&goal=jin::jin/G1&quest=mara::mara/G1/Q2",
+    ]) {
+      const conflict = await getPage(`${base}/goal?${query}`);
+      assert.equal(conflict.status, 200);
+      assert.ok(conflict.text.includes("Unavailable"), query);
+      assert.doesNotMatch(conflict.text, /Mara board goal|Jin board goal|Mara stuck quest|Second quest new objective|Jin planned objective|tack-new-objective-form/);
+    }
+
+    // --- Refusal without write scope: an unconfigured leader has no
+    // grant here — its goal page is an explicit unavailable page with
+    // no form and no other scope's data, and creates are refused
+    // definitively with nothing persisted.
+    r = await getPage(`${base}/goal?goal=${encodeURIComponent("nobody::nobody/G1")}`);
+    assert.equal(r.status, 200, "unavailable goal page still renders explicitly");
+    assert.ok(r.text.includes("Unavailable"), "unconfigured leader's goal is explicitly unavailable");
+    assertNoCurrentNavItem(r.text, "goal unavailable page");
+    assert.ok(!r.text.includes("tack-new-objective-form"), "no New objective form without write scope");
+    assert.ok(!r.text.includes("Mara board goal") && !r.text.includes("Second quest new objective"), "unavailable goal shows no other scope's data");
+    const refused = await postCreate({
+      leader: "nobody", goal_id: "nobody/G1", quest: "nobody/G1/Q2", place: "quest",
+      title: "Foreign goal objective", idempotency_key: "goal-first-foreign-1",
+    }, { "Idempotency-Key": "goal-first-foreign-1" });
+    console.log(`goal-first refused observed: status=${refused.status} definitive=${refused.body?.definitive} code=${refused.body?.code}`);
+    assert.equal(refused.body.ok, false, refused.text);
+    assert.equal(refused.body.definitive, true, "create without write scope is definitively refused");
+    assert.equal(refused.body.code, "forbidden", "refusal names the missing write scope");
+    upstream = await listUpstream();
+    assert.ok(!upstream.some((o) => o.title === "Foreign goal objective"), "refused create persisted nothing");
+
+    // --- Unknown quest in a known goal: explicit notice, no focus.
+    r = await getPage(`${base}/goal?leader=mara&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q404`)}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("not part of this goal"), "unknown requested quest is explicit, not silently focused");
+    assert.equal(countOf(r.text, "data-focus-quest="), 0, "no quest focused for an unknown requested quest");
+
+    // --- Chooser: no goal requested lists goals (and unavailable
+    // leaders explicitly) across the scope.
+    r = await getPage(`${base}/goal?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Mara board goal") && r.text.includes("Jin board goal"), "chooser lists every in-scope goal");
+    assertNoCurrentNavItem(r.text, "goal chooser page");
+    assert.ok(/href="\/goal\?[^"]*goal=jin%3A%3Ajin%2FG1/.test(r.text), "chooser links open each leader's goal scoped");
+    console.log("goal-first chooser observed: all leaders' goals listed with scoped links");
+
+    // --- Client contract: in-context form posts through the action
+    // proxy and direct-open scrolls only to the requested quest.
+    const js = await getPage(`${base}/assets/tack.js`);
+    assert.equal(js.status, 200);
+    assert.ok(js.text.includes("tack-new-objective-form"), "tack.js handles the in-context New objective form");
+    assert.ok(js.text.includes("/actions/create"), "new objective posts through the scoped Quest write");
+    assert.ok(js.text.includes("data-focus-quest") && js.text.includes("scrollIntoView"), "direct open scrolls only to the requested quest");
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.ok(css.text.includes(".tack-run-chip"), "run chips styled");
+    assert.ok(css.text.includes(".tack-goal-summary"), "goal summary styled");
+    assert.ok(css.text.includes(".tack-goal-quest-focus"), "focused quest styled");
+    console.log("goal-first observed: second quest direct-open + objective added + reload readback + check-by/run chips + scoped refusal");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1784 repair: goal detail rows come from the full scoped
+// snapshot, not the journal model. The journal model skips every
+// quest of a done goal and shows at most five done objectives per
+// quest, so a completed goal could read "No objectives yet" beside
+// a nonzero progress count, and an active quest with more than five
+// completed objectives lost checks. The goal page must show every
+// non-canceled objective of the snapshot goal instead.
+test("live board: tack.goal.v1 goal rows are complete for a done goal and a quest with more than five done objectives", { timeout: 90000 }, async () => {
+  const doneObjectives = Array.from({ length: 7 }, (_, i) => boardFirstObjective(LEADER, 20 + i, {
+    title: `Completed goal check ${i + 1}`, status: "done",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: `${LEADER}/G9`, quest: `${LEADER}/G9/Q1`,
+    check_by: "2026-03-01", done_check: `record ${i + 1}`,
+  }));
+  const manyDone = Array.from({ length: 6 }, (_, i) => boardFirstObjective(LEADER, 40 + i, {
+    title: `Active goal completed check ${i + 1}`, status: "done",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`,
+    check_by: "2026-03-02", done_check: `record ${i + 1}`,
+  }));
+  const activeOpen = boardFirstObjective(LEADER, 50, {
+    title: "Active goal open check", status: "active",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`,
+    check_by: "2026-03-03",
+  });
+  const doneQuest = {
+    ...boardFirstQuest(LEADER, 1, "Completed goal quest"),
+    id: `${LEADER}/G9/Q1`, goal_id: `${LEADER}/G9`,
+    state: "done", status: "done", group: "done",
+  };
+  const state = {
+    tokens: [TOKEN],
+    boards: {
+      [LEADER]: {
+        schema: "quest-board-snapshot/1",
+        generated_at: "2026-01-15T12:00:00Z",
+        title: "Goal-complete fixture board",
+        leader: LEADER,
+        goals: [
+          {
+            id: `${LEADER}/G9`, title: "Completed fixture goal", state: "done",
+            why: "Completed goal fixture", done_when: "Completed goal fixture done",
+            objectives: doneObjectives, quests: [doneQuest], done: [],
+          },
+          {
+            id: `${LEADER}/G1`, title: "Active fixture goal", state: "active",
+            why: "Active goal fixture", done_when: "Active goal fixture done",
+            objectives: [...manyDone, activeOpen],
+            quests: [
+              boardFirstQuest(LEADER, 1, "Active goal first quest"),
+              boardFirstQuest(LEADER, 2, "Active goal second quest"),
+            ],
+            done: [],
+          },
+        ],
+      },
+    },
+  };
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl, leader: LEADER, questToken: SECRET, tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const questSection = (html, questId) => {
+    const m = html.match(new RegExp(`<section[^>]*data-quest-key="${questId.replace(/\//g, "\\/")}"[^>]*>[\\s\\S]*?<\\/section>`));
+    assert.ok(m, `quest section ${questId} present`);
+    return m[0];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const link = `${base}/goal?leader=${LEADER}&quest=`;
+    const unique = await getPage(link + "Q2");
+    assert.ok(unique.text.includes('data-focus-quest="mara::mara/G1/Q2"'));
+    const ambiguous = await getPage(link + "Q1");
+    assert.ok(!ambiguous.text.includes("data-focus-quest="), "shared Q1 must not focus the first goal");
+    assert.ok(ambiguous.text.includes("Q1 matches multiple goals"));
+    assert.ok(!ambiguous.text.includes('action="/actions/create"'));
+    for (const goal of ["G1", "G9"]) {
+      const key = `${LEADER}::${LEADER}/${goal}/Q1`;
+      assert.ok(ambiguous.text.includes(`quest=${encodeURIComponent(key)}`));
+      const full = await getPage(link + encodeURIComponent(key));
+      assert.ok(full.text.includes(`data-focus-quest="${key}"`));
+    }
+    // A completed goal opened directly: progress and rows agree —
+    // every completed objective shows, check-by included.
+    let r = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G9`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G9/Q1`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header");
+    assert.ok(r.text.includes("7 of 7 objectives done"), "completed goal progress counts all its objectives");
+    const doneSection = questSection(r.text, `${LEADER}::${LEADER}/G9/Q1`);
+    assert.ok(!doneSection.includes("No objectives yet"), "completed goal does not claim no objectives beside a nonzero count");
+    for (let i = 1; i <= 7; i += 1) {
+      assert.ok(doneSection.includes(`Completed goal check ${i}`), `completed objective ${i} row renders on the done goal`);
+    }
+    assert.ok(doneSection.includes("2026-03-01"), "completed objective check-by renders");
+    assert.ok(/<span class="tack-badge" data-state="done">Done<\/span>/.test(doneSection), "completed objective state badge renders Done");
+    console.log("goal-complete done-goal observed: 7 of 7 progress with all seven completed rows and check-by");
+    // An active quest with more than five done objectives keeps
+    // every check, beside its open objective.
+    r = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q2`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("6 of 7 objectives done"), "active goal progress counts every completed objective");
+    const q2 = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    for (let i = 1; i <= 6; i += 1) {
+      assert.ok(q2.includes(`Active goal completed check ${i}`), `completed objective ${i} row renders beyond the journal five`);
+    }
+    assert.ok(q2.includes("Active goal open check"), "open objective renders beside the completed checks");
+    assert.ok(q2.includes("2026-03-02") && q2.includes("2026-03-03"), "check-by dates render for completed and open rows");
+    console.log("goal-complete active observed: six completed checks plus open objective in Q2, 6 of 7 progress");
+    // The public goal contract is recorded in the architecture.
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.goal.v1"), "ARCHITECTURE.md records the tack.goal.v1 contract");
+    assert.ok(arch.includes("/goal"), "ARCHITECTURE.md records the public /goal route");
+    assert.ok(arch.includes("X-Tack-Goal"), "ARCHITECTURE.md records the goal response header");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1784 repair (red-first for the [agent] criterion): the direct
+// second-quest flow on its own — the FIRST goal request names Q2,
+// an objective is created there through the scoped write, and a
+// reload reads it back in Q2 (not Q1). This is the exit predicate
+// stated without any completed-goal fixture in between.
+test("live board: tack.goal.v1 direct second-quest open creates and reads back an objective there", { timeout: 90000 }, async () => {
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara"] };
+  const state = { ...goalFirstState(), tokens: [MARA_RW, JIN_TOKEN] };
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const questSection = (html, questId) => {
+    const m = html.match(new RegExp(`<section[^>]*data-quest-key="${questId.replace(/\//g, "\\/")}"[^>]*>[\\s\\S]*?<\\/section>`));
+    assert.ok(m, `quest section ${questId} present`);
+    return m[0];
+  };
+  const postCreate = async (body, headers = {}) => {
+    const res = await fetch(`${base}/actions/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    // Direct open: the first and only goal request names Q2.
+    const goalUrl = `${base}/goal?leader=all&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q2`)}`;
+    let r = await getPage(goalUrl);
+    console.log(`direct-q2 open observed: status=${r.status} x-tack-goal=${r.headers.get("x-tack-goal")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header on the direct Q2 open");
+    const focusCount = r.text.split("data-focus-quest=").length - 1;
+    assert.equal(focusCount, 1, "exactly one quest is focused on a direct Q2 open");
+    assert.ok(r.text.includes(`data-focus-quest="${LEADER}::${LEADER}/G1/Q2"`), "the focused quest is the requested second quest");
+    const q2Before = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    assert.ok(q2Before.includes("Stuck fixture objective"), "second quest's own objective renders on the direct open");
+    assert.ok(q2Before.includes("2026-02-11"), "second quest check-by renders on the direct open");
+    assert.ok(q2Before.includes('data-run-state="waiting"'), "waiting run chip renders for the open second-quest objective");
+    assert.ok(q2Before.includes(`data-quest="${LEADER}/G1/Q2"`), "in-context New objective form is scoped to Q2");
+    assert.ok(!q2Before.includes("Direct second quest objective"), "new objective absent before creation");
+
+    // Create there: one scoped write into Q2, replay-safe.
+    const created = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`, place: "quest",
+      title: "Direct second quest objective", idempotency_key: "goal-direct-q2-1",
+    }, { "Idempotency-Key": "goal-direct-q2-1" });
+    console.log(`direct-q2 create observed: status=${created.status} ok=${created.body?.ok} quest=${created.body?.objective?.quest}`);
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.body.ok, true, created.text);
+    assert.equal(created.body.objective.quest, `${LEADER}/G1/Q2`, "created objective lands in the directly-opened second quest");
+    const dupe = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`, place: "quest",
+      title: "Direct second quest objective", idempotency_key: "goal-direct-q2-1",
+    }, { "Idempotency-Key": "goal-direct-q2-1" });
+    assert.equal(dupe.body.objective.id, created.body.objective.id, "duplicate direct-Q2 create replays the same objective");
+
+    // Reload readback: the fake serves a stored snapshot, refreshed
+    // here with the created record exactly as a serve-mode readback
+    // would surface it.
+    const refreshedState = structuredClone(state);
+    refreshedState.boards[LEADER].goals[0].objectives.push(created.body.objective);
+    refreshedState.objectives = [created.body.objective];
+    const reput = await httpJson("PUT", `${fakeUrl}/__fake/state`, refreshedState);
+    assert.equal(reput.status, 200, reput.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    const q2After = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    const q1After = questSection(r.text, `${LEADER}::${LEADER}/G1/Q1`);
+    assert.ok(q2After.includes("Direct second quest objective"), "created objective reads back in Q2 after reload");
+    assert.ok(!q1After.includes("Direct second quest objective"), "created objective does not leak into the first quest");
+    assert.ok(q2After.includes("2026-02-11"), "check-by still renders after the direct-Q2 reload");
+    console.log("direct-q2 observed: opened Q2 directly, created there, reload reads it back in Q2 only");
+
+    // Refusal without write scope persists nothing.
+    const refused = await postCreate({
+      leader: "nobody", goal_id: "nobody/G1", quest: "nobody/G1/Q2", place: "quest",
+      title: "Direct foreign objective", idempotency_key: "goal-direct-foreign-1",
+    }, { "Idempotency-Key": "goal-direct-foreign-1" });
+    assert.equal(refused.body.ok, false, refused.text);
+    assert.equal(refused.body.definitive, true, "create without write scope is definitively refused");
+    assert.equal(refused.body.code, "forbidden", "refusal names the missing write scope");
+    const list = await httpJson("GET", `${fakeUrl}/v1/leaders/${LEADER}/objectives`, undefined, SECRET);
+    assert.equal(list.status, 200, list.text);
+    assert.ok(!(list.body.items || []).some((o) => o.title === "Foreign goal objective" || o.title === "Direct foreign objective"), "refused create persisted nothing");
+    console.log("direct-q2 refusal observed: no-write-scope create refused for nobody, nothing persisted");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1784 repair: a completed objective's stored wait fields are
+// inert history (docs/status-invariants.md). Its Runs cell must read
+// "None yet" beside the Done badge — never a live Running chip from
+// a stale signal_state, nor a Waiting chip from a stale waiting_on —
+// while open objectives keep their real chips.
+test("live board: tack.goal.v1 completed objectives never show a live or waiting run chip", { timeout: 90000 }, async () => {
+  const state = boardFirstState();
+  const objectives = state.boards[LEADER].goals[0].objectives;
+  const doneLive = objectives.find((o) => o.id === `${LEADER}/O3`);
+  assert.ok(doneLive && doneLive.status === "done", "fixture completed objective present");
+  doneLive.waiting_on = "run";
+  doneLive.signal_state = "running";
+  objectives.push(boardFirstObjective(LEADER, 30, {
+    title: "Done waiting fixture objective", status: "done",
+    waiting_on: "run", signal_state: "unknown",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`,
+    check_by: "2026-02-12", done_check: "fixture record",
+  }));
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const rowFor = (html, title) => {
+    const m = html.match(new RegExp(`<tr><td data-label="Objective"><strong>${title}</strong>[\\s\\S]*?</tr>`));
+    assert.ok(m, `objective row for ${title} present`);
+    return m[0];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const r = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header");
+    const doneLiveRow = rowFor(r.text, "Done fixture objective");
+    assert.ok(doneLiveRow.includes('data-state="done">Done'), "completed objective shows the Done state badge");
+    assert.ok(!doneLiveRow.includes("tack-run-chip"), "completed objective with a stale live signal shows no run chip");
+    assert.ok(!doneLiveRow.includes("Running"), "completed objective never reads Running beside Done");
+    assert.ok(doneLiveRow.includes("None yet"), "completed objective Runs cell is honestly None yet");
+    const doneWaitingRow = rowFor(r.text, "Done waiting fixture objective");
+    assert.ok(doneWaitingRow.includes('data-state="done">Done'), "completed waiting-field objective shows the Done state badge");
+    assert.ok(!doneWaitingRow.includes("tack-run-chip"), "completed objective with a stale waiting_on shows no run chip");
+    assert.ok(!doneWaitingRow.includes("Waiting on run"), "completed objective never reads Waiting on run beside Done");
+    assert.ok(doneWaitingRow.includes("None yet"), "completed waiting-field objective Runs cell is None yet");
+    // Open objectives keep their real chips (the fix is done-first,
+    // not chip-removal).
+    const runningRow = rowFor(r.text, "Running fixture objective");
+    assert.ok(runningRow.includes('data-run-state="running">Running'), "open objective with a live signal still shows Running");
+    const stuckRow = rowFor(r.text, "Stuck fixture objective");
+    assert.ok(stuckRow.includes('data-run-state="waiting">Waiting on run'), "open objective waiting on a run still shows the waiting chip");
+    console.log("goal-done-chip observed: Done rows read None yet with no chip; open rows keep Running/Waiting chips");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+
+// NOT-1784 repair: snapshot-command mode serves ONE leader's
+// snapshot. A goal/quest selection (or ?leader= filter) naming a
+// different leader must be rejected before that snapshot renders —
+// never render mara's goal under jin's declared scope, with or
+// without a scoped (<leader>::<id>) selection.
+test("live board: tack.goal.v1 snapshot-command route rejects a selection outside the snapshot leader", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-leader-cmd.sh")}`,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd-refuse.sh")}`,
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    // The fixture snapshot's only leader is mara (LEADER, stamped on
+    // the snapshot by snapshot-leader-cmd.sh). Every foreign-leader
+    // below must degrade to the explicit unavailable page — no
+    // snapshot goal data and no New objective form, even though
+    // this board is writable (actionCmd configured).
+    for (const query of [
+      "leader=jin&goal=G1",
+      `goal=${encodeURIComponent("jin::G1")}`,
+      `leader=all&goal=${encodeURIComponent("jin::G1")}`,
+      "leader=jin&quest=G1/Q1",
+      `quest=${encodeURIComponent("jin::G1/Q1")}`,
+      `leader=all&quest=${encodeURIComponent("jin::G1/Q1")}`,
+      `leader=${LEADER}&goal=${encodeURIComponent("jin::G1")}`,
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", `goal contract header (${query})`);
+      assert.ok(r.text.includes("Unavailable"), `${query}: mismatched snapshot leader is explicitly unavailable`);
+      assert.ok(!r.text.includes("Ship the demo robot"), `${query}: snapshot goal title not rendered under a foreign leader`);
+      assert.ok(!r.text.includes("Assemble the fixture chassis"), `${query}: snapshot quest not rendered under a foreign leader`);
+      assert.ok(!r.text.includes("tack-new-objective-form"), `${query}: no New objective form under a foreign leader`);
+    }
+    console.log("goal snapshot-leader observed: foreign leader/filter/scoped selections unavailable with no snapshot goal or form");
+    // Positive controls: the snapshot leader's own selections —
+    // bare, scoped, and under leader=all — still render the goal.
+    for (const query of [
+      `leader=${LEADER}&goal=G1`,
+      "goal=G1",
+      `goal=${encodeURIComponent(`${LEADER}::G1`)}`,
+      `leader=all&goal=${encodeURIComponent(`${LEADER}::G1`)}`,
+      `leader=${LEADER}&quest=G1/Q2`,
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.ok(r.text.includes("Ship the demo robot"), `${query}: snapshot leader's own goal still renders`);
+      assert.ok(!r.text.includes("Goal unavailable"), `${query}: snapshot leader's own goal is not refused`);
+    }
+    console.log("goal snapshot-leader observed: snapshot leader's bare/scoped/all selections still render the goal");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1784 repair (round 9): a schema-valid leaderless snapshot must
+// not lend its goal to any explicit leader scope. With no snapshot
+// leader and no configured primary, every nonempty explicitLeader
+// (?leader= or its ?scope= alias), goalSel.leader and questSel.leader
+// is unverified and must refuse before rendering data or forms —
+// never infer authority from the URL. Unscoped bare reads and
+// leader=all without a scoped ID still recover.
+test("live board: tack.goal.v1 leaderless snapshot refuses explicit leader scopes, unscoped recovery renders", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-cmd.sh")}`,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    for (const query of [
+      "leader=jin&goal=G1",
+      `goal=${encodeURIComponent("jin::G1")}`,
+      `leader=all&quest=${encodeURIComponent("jin::G1/Q1")}`,
+      "scope=jin&goal=G1",
+      `quest=${encodeURIComponent("jin::G1/Q1")}`,
+      "leader=jin&quest=G1/Q1",
+      `scope=jin&quest=${encodeURIComponent("jin::G1/Q1")}`,
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", `goal contract header (${query})`);
+      assert.ok(r.text.includes("Unavailable"), `${query}: leaderless snapshot refuses explicit leader scope`);
+      assert.ok(!r.text.includes("Ship the demo robot"), `${query}: no goal text under unverified leader`);
+      assert.ok(!r.text.includes("Assemble the fixture chassis"), `${query}: no quest text under unverified leader`);
+      assert.ok(!r.text.includes("Choose the fixture paint colour"), `${query}: no focused quest text under unverified leader`);
+      assert.ok(!r.text.includes("tack-new-objective-form"), `${query}: no New objective form under unverified leader`);
+    }
+    console.log("goal leaderless observed: explicit leader/scope/scoped selections unavailable with no goal/quest text or form");
+    // Valid unscoped recovery: bare goal and leader=all without a
+    // scoped ID still render the snapshot goal.
+    for (const query of [
+      "goal=G1",
+      "leader=all&goal=G1",
+      "goal=G1&quest=G1/Q2",
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.ok(r.text.includes("Ship the demo robot"), `${query}: unscoped bare read recovers on leaderless snapshot`);
+    }
+    const chooser = await getPage(`${base}/goal?leader=all`);
+    assert.equal(chooser.status, 200);
+    assert.ok(chooser.text.includes("Ship the demo robot"), "leader=all without a scoped ID still lists the leaderless snapshot goal");
+    console.log("goal leaderless observed: unscoped bare and leader=all recovery render the snapshot goal");
+    // Generated navigation round trip (round 10): the links the
+    // Board and the leader=all chooser actually emit must resolve.
+    // Hand-built bare URLs above prove the reader; these prove the
+    // producer — extract the real G1/Q2 hrefs, decode them, follow
+    // each one, reload the quest link, and return via the goal
+    // page's own Board back-link.
+    const decodeHref = (raw) => raw.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+    const hrefBeforeText = (html, text) => {
+      const m = html.match(new RegExp(`<a[^>]*href="([^"]+)"[^>]*>${text}</a>`));
+      assert.ok(m, `generated link for "${text}"`);
+      return decodeHref(m[1]);
+    };
+    const assertQuestFocus = (html, label) => {
+      assert.equal((html.match(/data-focus-quest=/g) || []).length, 1, `${label}: exactly one focused quest`);
+      const q2 = html.match(/<section[^>]*id="q-G1\/Q2"[^>]*>/);
+      assert.ok(q2, `${label}: Q2 section present`);
+      assert.ok(q2[0].includes("tack-goal-quest-focus") && q2[0].includes("data-focus-quest="), `${label}: Q2 section carries the focus`);
+      const q1 = html.match(/<section[^>]*id="q-G1\/Q1"[^>]*>/);
+      assert.ok(q1 && !q1[0].includes("data-focus-quest="), `${label}: Q1 section is not focused`);
+    };
+    const board = await getPage(`${base}/`);
+    assert.equal(board.status, 200);
+    const generated = [
+      ["board goal", hrefBeforeText(board.text, "Ship the demo robot"), null],
+      ["board Q2", hrefBeforeText(board.text, "Choose the fixture paint colour"), "G1/Q2"],
+      ["chooser goal", hrefBeforeText(chooser.text, "Ship the demo robot"), null],
+      ["chooser Q2", hrefBeforeText(chooser.text, "Choose the fixture paint colour"), "G1/Q2"],
+    ];
+    let questGoalPage = null;
+    for (const [label, href, expectQuest] of generated) {
+      const u = new URL(href, base);
+      assert.equal(u.pathname, "/goal", `${label}: generated href targets /goal (${href})`);
+      assert.equal(u.searchParams.get("goal"), "G1", `${label}: goal selection is the bare ID on a leaderless snapshot (${href})`);
+      assert.equal(u.searchParams.get("quest"), expectQuest, `${label}: quest selection (${href})`);
+      const leaderParam = u.searchParams.get("leader");
+      assert.ok(leaderParam === null || leaderParam === "all", `${label}: no empty/foreign leader param (${href})`);
+      const r = await getPage(href.startsWith("http") ? href : `${base}${href}`);
+      assert.equal(r.status, 200, `${label}: followed generated href`);
+      assert.ok(r.text.includes("Ship the demo robot"), `${label}: followed href renders the goal`);
+      assert.ok(!r.text.includes("Goal not found"), `${label}: followed href is not Goal not found`);
+      assert.ok(!r.text.includes("Goal unavailable"), `${label}: followed href is not unavailable`);
+      if (expectQuest) {
+        assertQuestFocus(r.text, label);
+        questGoalPage = r.text;
+      }
+      console.log(`goal leaderless observed: ${label} href ${href} renders the goal${expectQuest ? " with Q2-only focus" : ""}`);
+    }
+    // Reload the Board Q2 link and return to the Board.
+    const boardQuestHref = generated[1][1];
+    const reloaded = await getPage(`${base}${boardQuestHref}`);
+    assert.ok(reloaded.text.includes("Ship the demo robot"), "reload: Board Q2 href still renders the goal");
+    assertQuestFocus(reloaded.text, "reload");
+    const backHref = hrefBeforeText(questGoalPage, "Board");
+    const backUrl = new URL(backHref, base);
+    assert.equal(backUrl.searchParams.get("goal"), "G1", `back link carries the bare goal selection (${backHref})`);
+    const returned = await getPage(backHref.startsWith("http") ? backHref : `${base}${backHref}`);
+    assert.equal(returned.status, 200, "return: Board back-link loads");
+    assert.ok(returned.text.includes("Ship the demo robot"), "return: Board back-link renders the goal card");
+    assert.ok(returned.text.includes("tack-goal-title"), "return: Board shows the goal title link again");
+    console.log("goal leaderless observed: Board and chooser G1/Q2 hrefs follow to the goal with Q2-only focus, reload holds, back-link returns to the Board");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+
+// NOT-1794: tack.tools.v1 — show local tool connections and
+// subscription readiness. One tool disconnects and reconnects
+// through the board server (audited server-side through the
+// owner's signals API with that leader's own grant); one plan is
+// exhausted (held actions), one window has reset, and local
+// agent / Orca / box health reads explicitly, with unavailable
+// distinct from disconnected. No credential ever reaches the page.
+test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect without leaking tokens", { timeout: 120000 }, async (t) => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_SIG = { ...TOKEN, scopes: ["read:mara", "write:mara", "signals"] };
+  const JIN_SIG = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin", "signals"] };
+  const PLANTED = "sk-fixture-tool-secret-9";
+  const future = new Date(Date.now() + 86400000).toISOString();
+  const past = new Date(Date.now() - 86400000).toISOString();
+  const fresh = new Date().toISOString();
+  // PT calendar dates for the date-only hold cases: the service
+  // caps a date-only until through that whole PT day, so a
+  // date-only until equal to today (PT) is held, never reset.
+  const ptParts = (d) => Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(d).map((p) => [p.type, p.value]));
+  const ptTodayDate = ptParts(new Date());
+  const ptDate = (offsetDays) => {
+    const base = Date.UTC(Number(ptTodayDate.year), Number(ptTodayDate.month) - 1, Number(ptTodayDate.day));
+    const d = new Date(base + offsetDays * 86400000);
+    const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(d.getUTCDate()).padStart(2, "0");
+    return `${d.getUTCFullYear()}-${mm}-${dd}`;
+  };
+  const ptToday = ptDate(0);
+  const ptYesterday = ptDate(-1);
+  // Seed through the real board snapshot projection: stored
+  // signals carry the full producer body (including the planted
+  // credential); the fake board serves only what the installed
+  // board's projection returns, exactly as in production.
+  const projectSignal = (sig) => {
+    assert.equal(typeof workModule.projectBoardSignal, "function",
+      "work.mjs exports projectBoardSignal (the real snapshot projection)");
+    const entry = workModule.projectBoardSignal(sig, sig.body?.state || "known");
+    assert.ok(!JSON.stringify(entry).includes(PLANTED),
+      "snapshot projection drops the planted tool credential");
+    return entry;
+  };
+  const capSignal = (key, body) => projectSignal({
+    kind: "client-cap", key, leader: null, observed_at: fresh, body,
+  });
+  const sessSignal = (key, body) => projectSignal({
+    kind: "session", key, leader: null, observed_at: fresh, body,
+  });
+  function toolsState({ jinRevoked = false, claudeDisconnected = false, claudeBody = null, geminiBody = null } = {}) {
+    const maraBoard = {
+      ...sharedBoard(LEADER, "Mara tools goal", "Mara tools quest", "Mara tools objective", null),
+      signals: [
+        // claudeBody, when given, is the exact signal body the
+        // board wrote upstream on disconnect/reconnect: feeding
+        // it back through the projection proves the round trip
+        // preserves subscription readiness instead of the test
+        // reseeding the original details by hand.
+        claudeBody
+          ? capSignal("claude-code", claudeBody)
+          : capSignal("claude-code", {
+            client: "claude-code", label: "Claude Code",
+            state: claudeDisconnected ? "disconnected" : "ready",
+            capped: claudeDisconnected, plan: "Owner subscription",
+            used: 40, limit: 100, reset_at: future, api_token: PLANTED,
+          }),
+        capSignal("codex", {
+          client: "codex", label: "Codex", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: future, until: future,
+        }),
+        // Exhausted by the numbers alone (no capped flag): the
+        // plan is spent, so its actions are held too.
+        capSignal("windsurf", {
+          client: "windsurf", label: "Windsurf", state: "ready", capped: false,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: future,
+        }),
+        // Capped with only an informational reset_at in the past
+        // and no service-recognized until: the service still holds
+        // this client, so the page must NOT call it spendable.
+        capSignal("cursor", {
+          client: "cursor", label: "Cursor", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, reset_at: past,
+        }),
+        // Reset: the service-recognized until has passed, so the
+        // service releases the client and the page may say so.
+        // geminiBody, when given, is the exact body the board
+        // wrote on disconnecting this reset tool (readback below).
+        geminiBody
+          ? capSignal("gemini-cli", geminiBody)
+          : capSignal("gemini-cli", {
+            client: "gemini-cli", label: "Gemini CLI", state: "capped", capped: true,
+            plan: "Owner subscription", used: 100, limit: 100, reset_at: past, until: past,
+          }),
+        // Valid service caps the board must also read as held:
+        // a future service-recognized until alone (no capped flag,
+        // state ready) holds the client at the service.
+        capSignal("mistral", {
+          client: "mistral", label: "Mistral", state: "ready", capped: false,
+          plan: "Owner subscription", used: 10, limit: 100, until: future,
+        }),
+        // A non-null cap fact alone holds the client at the service.
+        capSignal("aider", {
+          client: "aider", label: "Aider", state: "ready", capped: false, cap: "fixture-cap",
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        // Zero slots alone holds the client at the service.
+        capSignal("continue", {
+          client: "continue", label: "Continue", state: "ready", capped: false, slots: 0,
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        // Every non-null cap shape holds the client at the service
+        // (body.cap != null), including object and array values the
+        // snapshot projection must carry as a safe presence boolean
+        // — never the raw value — and an empty string.
+        capSignal("amp", {
+          client: "amp", label: "Amp", state: "ready", capped: false,
+          cap: { limit: 10, note: "planted-cap-value-9" },
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        capSignal("cline", {
+          client: "cline", label: "Cline", state: "ready", capped: false,
+          cap: ["planted-cap-value-9"],
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        capSignal("trae", {
+          client: "trae", label: "Trae", state: "ready", capped: false, cap: "",
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        // Date-only until equal to today (PT): the service caps
+        // through that whole day, so this is held — never reset,
+        // even though Date.parse puts the date at midnight.
+        capSignal("zed", {
+          client: "zed", label: "Zed", state: "ready", capped: false,
+          plan: "Owner subscription", used: 10, limit: 100, until: ptToday,
+        }),
+        // Date-only until yesterday (PT): the hold has expired,
+        // so a capped tool reads reset, ready to spend again.
+        capSignal("ollama", {
+          client: "ollama", label: "Ollama", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, until: ptYesterday,
+        }),
+        sessSignal("local-agent", { state: "online", label: "Local agent" }),
+        sessSignal("orca", { state: "unknown", label: "Orca" }),
+        sessSignal("box", { state: "online", label: "Box" }),
+      ],
+    };
+    const jinBoard = {
+      ...sharedBoard(JIN, "Jin tools goal", "Jin tools quest", "Jin tools objective", null),
+      signals: [
+        capSignal("claude-code", {
+          client: "claude-code", label: "Jin Claude Code", state: "ready",
+          plan: "Owner subscription", used: 5, limit: 100, reset_at: future,
+        }),
+        sessSignal("local-agent", { state: "online", label: "Local agent" }),
+      ],
+    };
+    return {
+      tokens: [MARA_SIG, { ...JIN_SIG, revoked: jinRevoked }],
+      boards: { [LEADER]: maraBoard, [JIN]: jinBoard },
+    };
+  }
+  let put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState());
+  assert.equal(put.status, 200, put.text);
+
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const postTool = async (path2, body, headers = {}) => {
+    const res = await fetch(`${base}${path2}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, headers: res.headers, body: parsed, text };
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+
+    // --- Page shape: contract, closed connect panel, status table,
+    // held / reset / unavailable / connected states, no secrets.
+    let r = await getPage(`${base}/tools?leader=mara&view=grid`);
+    console.log(`tools page: status=${r.status} toolsHeader=${r.headers.get("x-tack-tools")}`);
+    // Behaviour first: the Tools surface itself (404 on a pre-fix tree).
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-tools"), "tack.tools.v1");
+    assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1");
+    assert.ok(r.text.includes('<meta name="tack-tools" content="tack.tools.v1">'), "tools contract meta");
+    assert.ok(r.text.includes('data-route="tools"'), "tools route landmark");
+    assert.ok(r.text.includes("<h1>Tools &amp; connections</h1>") || r.text.includes("<h1>Tools & connections</h1>"), "tools heading");
+    assert.ok(r.text.includes("bring their own subscriptions") || r.text.includes("bring your own subscription") || r.text.includes("Users bring"), "users bring their own subscriptions stated");
+    for (const col of ["Tool", "Connection", "Send / spend", "Status"]) {
+      assert.ok(r.text.includes(`<th scope="col">${col}</th>`), `column ${col} present`);
+      assert.ok(r.text.includes(`data-label="${col}"`), `stacked label ${col}`);
+    }
+    // Secondary choices (connect panel) stay closed until invoked.
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "no details starts open");
+    assert.ok(r.text.includes('id="tack-tools-connect"'), "connect panel present but closed");
+    assert.ok(r.text.includes("Deck"), "connect panel names the existing Deck flow");
+    assert.ok(!/<input[^>]*(token|password|secret)/i.test(r.text), "no credential input on the page");
+    // Connected tool: login/connection ready, may send/spend within
+    // plan, Disconnect action offered.
+    assert.ok(r.text.includes("Claude Code"), "connected tool listed");
+    assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="connected"/.test(r.text), "claude-code row is connected");
+    assert.ok(r.text.includes("within plan"), "send/spend policy for a ready tool");
+    assert.ok(/data-tool-action="disconnect"[^>]*data-tool-id="claude-code"/.test(r.text)
+      || /data-tool-id="claude-code"[^>]*data-tool-action="disconnect"/.test(r.text), "disconnect action for the connected tool");
+    // Exhausted plan/codex: actions held until reset, reset shown.
+    assert.ok(/data-tool-id="codex"[^>]*data-tool-state="held"/.test(r.text), "codex row is held (plan exhausted)");
+    const codexAt = r.text.indexOf('data-tool-id="codex"');
+    const codexRow = r.text.slice(codexAt, codexAt + 1200);
+    assert.ok(codexRow.includes("Held") && /exhausted/i.test(codexRow), "held row says the plan is exhausted");
+    assert.ok(codexRow.includes("May not send or spend") || codexRow.includes("may not send"), "held row blocks send/spend");
+    assert.ok(!/data-tool-action="(disconnect|reconnect)"[^>]*data-tool-id="codex"/.test(codexRow)
+      && !/data-tool-id="codex"[^>]*data-tool-action="(disconnect|reconnect)"/.test(codexRow), "held tool offers no action that could spend");
+    // Reset window: gemini-cli's service-recognized until has passed.
+    assert.ok(/data-tool-id="gemini-cli"[^>]*data-tool-state="reset"/.test(r.text), "gemini-cli row is reset");
+    assert.ok(r.text.includes("Reset"), "reset state labelled");
+    // A reset tool is spendable again, so the owner can turn it
+    // off: its row offers Disconnect like a connected tool's.
+    assert.ok(/data-tool-action="disconnect"[^>]*data-tool-id="gemini-cli"/.test(r.text)
+      || /data-tool-id="gemini-cli"[^>]*data-tool-action="disconnect"/.test(r.text),
+      "reset tool offers Disconnect");
+    assert.ok(!r.text.includes("planted-cap-value-9"), "raw cap value never reaches the page");
+    // Real plan/usage fields survive the snapshot projection:
+    // the connected row shows its plan and counters, not Unknown.
+    const claudeAt = r.text.indexOf('data-tool-id="claude-code"');
+    const claudeRow = r.text.slice(claudeAt, claudeAt + 1200);
+    assert.ok(claudeRow.includes("Owner subscription"), "connected row shows the projected plan");
+    assert.ok(claudeRow.includes("40 of 100 used"), "connected row shows projected usage counters");
+    assert.ok(codexRow.includes("100 of 100 used"), "held row shows projected usage counters");
+    // A past informational reset_at alone does not release a
+    // capped tool: cursor stays held (the service still holds it).
+    assert.ok(/data-tool-id="cursor"[^>]*data-tool-state="held"/.test(r.text),
+      "cursor row is held, not reset, on a past reset_at with no until");
+    const cursorAt = r.text.indexOf('data-tool-id="cursor"');
+    const cursorRow = r.text.slice(cursorAt, cursorAt + 1200);
+    assert.ok(cursorRow.includes("May not send or spend"), "cursor row blocks send/spend");
+    // Exhausted by the numbers alone is held as well.
+    assert.ok(/data-tool-id="windsurf"[^>]*data-tool-state="held"/.test(r.text),
+      "windsurf row is held (used >= limit)");
+    // Every other valid service cap shape is held too, with
+    // send/spend blocked and no Disconnect offered: a future
+    // service-recognized until alone, a non-null cap fact alone
+    // (string above, plus object / array / empty-string caps),
+    // and zero slots alone all hold the client at the service.
+    for (const heldId of ["mistral", "aider", "continue", "amp", "cline", "trae"]) {
+      assert.ok(new RegExp(`data-tool-id="${heldId}"[^>]*data-tool-state="held"`).test(r.text),
+        `${heldId} row is held (service cap shape)`);
+      const heldAt = r.text.indexOf(`data-tool-id="${heldId}"`);
+      const heldRow = r.text.slice(heldAt, heldAt + 1200);
+      assert.ok(heldRow.includes("May not send or spend"), `${heldId} row blocks send/spend`);
+      assert.ok(!/data-tool-action="disconnect"[^>]*data-tool-id="${heldId}"/.test(heldRow)
+        && !/data-tool-id="${heldId}"[^>]*data-tool-action="disconnect"/.test(heldRow),
+        `${heldId} row offers no Disconnect while held`);
+    }
+    // A date-only until equal to today (PT) caps through today:
+    // held, not reset, and send/spend stays blocked.
+    assert.ok(/data-tool-id="zed"[^>]*data-tool-state="held"/.test(r.text),
+      `zed row is held on a date-only until equal to PT today (${ptToday}), not reset`);
+    const zedAt = r.text.indexOf('data-tool-id="zed"');
+    const zedRow = r.text.slice(zedAt, zedAt + 1200);
+    assert.ok(zedRow.includes("May not send or spend"), "zed row blocks send/spend on its date-only hold");
+    // A date-only until yesterday (PT) has expired: reset.
+    assert.ok(/data-tool-id="ollama"[^>]*data-tool-state="reset"/.test(r.text),
+      `ollama row is reset on a date-only until before PT today (${ptYesterday})`);
+    // Local health: local agent + box connected, Orca unavailable —
+    // unavailable is distinct from disconnected.
+    assert.ok(r.text.includes("Local agent") && r.text.includes("Orca") && r.text.includes("Box"), "health rows listed");
+    assert.ok(/data-health-id="orca"[^>]*data-tool-state="unavailable"/.test(r.text)
+      || /data-tool-state="unavailable"[^>]*Orca/.test(r.text), "orca health is unavailable, not disconnected");
+    assert.ok(/data-health-id="local-agent"[^>]*data-tool-state="connected"/.test(r.text)
+      || /data-tool-state="connected"[^>]*Local agent/.test(r.text), "local agent health connected");
+    assert.ok(r.text.includes("health"), "health section labelled");
+    // Secrets never reach HTML, in any field.
+    assert.ok(!r.text.includes(SECRET), "grant token never in the tools page");
+    assert.ok(!r.text.includes(PLANTED), "planted tool credential never in the tools page");
+    assert.ok(!r.text.includes(JIN_SECRET), "another grant's token never in the page");
+    // Scope + context survive navigation; Board back-link intact.
+    assert.ok(/href="\/tools\?[^"]*leader=mara[^"]*view=grid/.test(r.text), "tools links preserve leader + filters");
+    assert.ok(/href="\/tack\?[^"]*leader=mara/.test(r.text), "Board link preserves scope");
+    assert.ok(/href="\/routines\?[^"]*leader=mara/.test(r.text), "Routines link preserves scope");
+    const board = await getPage(`${base}/tack?leader=mara&view=grid`);
+    assert.ok(/href="\/tools\?[^"]*leader=mara[^"]*view=grid/.test(board.text), "Board nav gains Tools with scope + filters preserved");
+    const plainTools = await getPage(`${pageUrl}/tools`);
+    assert.equal(plainTools.status, 404, "without --tack /tools is unavailable");
+
+    // --- Scope: jin alone never shows mara's tools; all shows both.
+    r = await getPage(`${base}/tools?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Jin Claude Code"), "jin tool reads in jin scope");
+    assert.ok(!r.text.includes(">Codex<") && !r.text.includes("gemini-cli"), "jin scope leaks no mara tool");
+    r = await getPage(`${base}/tools?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Claude Code") && r.text.includes("Jin Claude Code"), "all scope shows both leaders' tools");
+    r = await getPage(`${base}/tools?leader=nobody`);
+    assert.equal(r.status, 200);
+    assert.ok(/data-leader="nobody"[^>]*data-unavailable="true"/.test(r.text), "unconfigured leader is unavailable");
+    assert.ok(!r.text.includes("Claude Code"), "unavailable scope leaks no other leader's tools");
+
+    // --- Disconnect one tool (audited server-side, idempotent),
+    // refresh upstream state (the serve-mode board reflects the
+    // signal write automatically; the fake serves a stored board,
+    // so refresh it as the live-create test does), then the page
+    // reads disconnected and offers Reconnect.
+    const disc = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-claude-1" });
+    console.log(`tools disconnect: status=${disc.status} ok=${disc.body?.ok} state=${disc.body?.tool?.state}`);
+    assert.equal(disc.status, 200, disc.text);
+    assert.equal(disc.body.ok, true);
+    assert.ok(!disc.text.includes(SECRET) && !disc.text.includes(PLANTED), "disconnect response leaks no credential");
+    const discDupe = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-claude-1" });
+    assert.equal(discDupe.body.ok, true, discDupe.text);
+    const recordedDisc = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    const discPuts = recordedDisc.body.requests.filter((x) => x.method === "PUT" && x.path === "/v1/signals/client-cap/claude-code");
+    assert.ok(discPuts.length >= 1, "disconnect wrote the client-cap signal upstream");
+    assert.equal(discPuts[0].body.body.state, "disconnected", "upstream signal carries the disconnected state");
+    assert.equal(discPuts[0].body.leader, LEADER, "upstream signal is scoped to the owning leader");
+    assert.ok(discPuts[0].headers.authorization === "Bearer <redacted>", "grant token stayed server-side (fake log redacts it)");
+    // The service PUT replaces the stored signal record, so the
+    // disconnect body itself must carry the subscription
+    // readiness forward — plan, usage counters and reset detail
+    // — or the write would erase them for good.
+    const discBody = discPuts[0].body.body;
+    assert.equal(discBody.plan, "Owner subscription", "disconnect PUT preserves the plan");
+    assert.equal(discBody.used, 40, "disconnect PUT preserves usage used");
+    assert.equal(discBody.limit, 100, "disconnect PUT preserves the usage limit");
+    assert.equal(discBody.reset_at, future, "disconnect PUT preserves the reset detail");
+    assert.ok(!JSON.stringify(discBody).includes(PLANTED), "disconnect PUT carries no credential");
+
+    // Read back through the exact body the board wrote (the fake
+    // replaces the stored signal with it, as the service does):
+    // still disconnected, still showing its subscription.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: discBody }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=mara`);
+    assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="disconnected"/.test(r.text), "disconnected state reads back after refresh");
+    assert.ok(/data-tool-action="reconnect"[^>]*data-tool-id="claude-code"/.test(r.text)
+      || /data-tool-id="claude-code"[^>]*data-tool-action="reconnect"/.test(r.text), "reconnect offered for the disconnected tool");
+    const discRowAt = r.text.indexOf('data-tool-id="claude-code"');
+    const discRow = r.text.slice(discRowAt, discRowAt + 1200);
+    assert.ok(discRow.includes("Owner subscription") && discRow.includes("40 of 100 used"),
+      "disconnected row still shows the preserved plan and usage after the writes replaces the record");
+    assert.ok(!r.text.includes(SECRET) && !r.text.includes(PLANTED), "no credential after disconnect");
+
+    // --- Reconnect recovers; exhausted codex stays held throughout.
+    const recon = await postTool("/tools/claude-code/reconnect", { leader: LEADER }, { "Idempotency-Key": "tools-recon-claude-1" });
+    console.log(`tools reconnect: status=${recon.status} ok=${recon.body?.ok} state=${recon.body?.tool?.state}`);
+    assert.equal(recon.status, 200, recon.text);
+    assert.equal(recon.body.ok, true);
+    const recordedRecon = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    const reconPuts = recordedRecon.body.requests.filter((x) => x.method === "PUT" && x.path === "/v1/signals/client-cap/claude-code");
+    assert.ok(reconPuts.some((x) => x.body?.body?.state === "ready"), "reconnect wrote the ready signal upstream");
+    // Reconnect replaces the record too, so its body must carry
+    // the readiness it read from the disconnected signal forward.
+    const reconBody = reconPuts.find((x) => x.body?.body?.state === "ready").body.body;
+    assert.equal(reconBody.plan, "Owner subscription", "reconnect PUT preserves the plan");
+    assert.equal(reconBody.used, 40, "reconnect PUT preserves usage used");
+    assert.equal(reconBody.limit, 100, "reconnect PUT preserves the usage limit");
+    assert.equal(reconBody.reset_at, future, "reconnect PUT preserves the reset detail");
+    assert.ok(!JSON.stringify(reconBody).includes(PLANTED), "reconnect PUT carries no credential");
+    // Read back through the exact reconnect body, as the service
+    // would serve it after replacing the stored record.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: reconBody }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=mara`);
+    assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="connected"/.test(r.text), "reconnected tool reads connected again");
+    const reconRowAt = r.text.indexOf('data-tool-id="claude-code"');
+    const reconRow = r.text.slice(reconRowAt, reconRowAt + 1200);
+    assert.ok(reconRow.includes("Owner subscription") && reconRow.includes("40 of 100 used"),
+      "reconnected row shows the preserved plan and usage, recovered without reseeding");
+    assert.ok(/data-tool-id="codex"[^>]*data-tool-state="held"/.test(r.text), "exhausted plan stays held after reconnect");
+    assert.ok(!r.text.includes(SECRET) && !r.text.includes(PLANTED), "no credential after reconnect");
+
+    // --- Disconnect a reset (spendable-again) tool: the owner can
+    // turn it off like a connected one. The write carries its
+    // plan forward, drops the expired hold-until (carrying it
+    // would release the client at the service), and reads back
+    // disconnected through the exact body the board wrote.
+    const geminiDisc = await postTool("/tools/gemini-cli/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-gemini-reset-1" });
+    console.log(`tools reset disconnect: status=${geminiDisc.status} ok=${geminiDisc.body?.ok} state=${geminiDisc.body?.tool?.state}`);
+    assert.equal(geminiDisc.status, 200, geminiDisc.text);
+    assert.equal(geminiDisc.body.ok, true);
+    assert.equal(geminiDisc.body.tool.state, "disconnected");
+    assert.ok(!geminiDisc.text.includes(SECRET) && !geminiDisc.text.includes(PLANTED), "reset disconnect leaks no credential");
+    const recordedGemini = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    const geminiPuts = recordedGemini.body.requests.filter((x) => x.method === "PUT" && x.path === "/v1/signals/client-cap/gemini-cli");
+    assert.equal(geminiPuts.length, 1, "reset disconnect wrote the client-cap signal upstream once");
+    const geminiDiscBody = geminiPuts[0].body.body;
+    assert.equal(geminiDiscBody.state, "disconnected", "reset disconnect PUT carries the disconnected state");
+    assert.equal(geminiDiscBody.capped, true, "reset disconnect PUT caps the tool at the service");
+    assert.equal(geminiDiscBody.plan, "Owner subscription", "reset disconnect PUT preserves the plan");
+    assert.ok(!("until" in geminiDiscBody), "reset disconnect PUT drops the expired hold-until");
+    assert.ok(!JSON.stringify(geminiDiscBody).includes(PLANTED), "reset disconnect PUT carries no credential");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: reconBody, geminiBody: geminiDiscBody }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=mara`);
+    assert.ok(/data-tool-id="gemini-cli"[^>]*data-tool-state="disconnected"/.test(r.text),
+      "reset tool reads disconnected after disconnect readback");
+    assert.ok(/data-tool-action="reconnect"[^>]*data-tool-id="gemini-cli"/.test(r.text)
+      || /data-tool-id="gemini-cli"[^>]*data-tool-action="reconnect"/.test(r.text),
+      "disconnected former-reset tool offers Reconnect");
+    // Restore the reset seed for the guard cases below.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: reconBody }));
+    assert.equal(put.status, 200, put.text);
+
+    // --- Server-side state guard: a direct POST cannot bypass the
+    // page's offered actions. Reconnecting a held (exhausted) or
+    // already-connected tool, or any action on an unpaired tool,
+    // is definitively refused with NO upstream signal write.
+    const putCountFor = async (tool) => {
+      const rec = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+      return rec.body.requests.filter((x) => x.method === "PUT" && x.path === `/v1/signals/client-cap/${tool}`).length;
+    };
+    const guardCases = [
+      ["/tools/codex/reconnect", "codex", "tools-recon-held-1", "reconnect a held tool"],
+      ["/tools/claude-code/reconnect", "claude-code", "tools-recon-connected-1", "reconnect an already-connected tool"],
+      ["/tools/nope-tool/reconnect", "nope-tool", "tools-recon-unpaired-1", "reconnect an unpaired tool"],
+      ["/tools/nope-tool/disconnect", "nope-tool", "tools-disc-unpaired-1", "disconnect an unpaired tool"],
+      ["/tools/codex/disconnect", "codex", "tools-disc-held-1", "disconnect a held tool"],
+    ];
+    for (const [path2, tool, key, label] of guardCases) {
+      const beforeCount = await putCountFor(tool);
+      const refusedGuard = await postTool(path2, { leader: LEADER }, { "Idempotency-Key": key });
+      console.log(`tools guard ${label}: status=${refusedGuard.status} ok=${refusedGuard.body?.ok} definitive=${refusedGuard.body?.definitive}`);
+      assert.equal(refusedGuard.body.ok, false, `${label} is refused`);
+      assert.equal(refusedGuard.body.definitive, true, `${label} refusal is definitive`);
+      assert.equal(await putCountFor(tool), beforeCount, `${label} wrote no upstream signal`);
+      assert.ok(!refusedGuard.text.includes(SECRET) && !refusedGuard.text.includes(PLANTED),
+        `${label} response leaks no credential`);
+    }
+
+    // --- Refused write: definitive, retryable after recovery;
+    // unauthorized leader refused with no upstream write.
+    const scripted = await httpJson("POST", `${fakeUrl}/__fake/script`, {
+      method: "PUT", path: "/v1/signals/client-cap/claude-code",
+      respond: { status: 403, body: { code: "forbidden", message: "signals scope required", field: null } },
+    });
+    assert.equal(scripted.status, 200, scripted.text);
+    const refused = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-refused-1" });
+    console.log(`tools refused disconnect: status=${refused.status} definitive=${refused.body?.definitive} code=${refused.body?.code}`);
+    assert.equal(refused.body.ok, false, refused.text);
+    assert.equal(refused.body.definitive, true, "upstream 403 is a definitive refusal: explicit retry is safe");
+    assert.equal(refused.body.code, "forbidden", "upstream refusal code preserved");
+    const retried = await postTool("/tools/claude-code/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-refused-1" });
+    assert.equal(retried.body.ok, true, retried.text);
+    const foreign = await postTool("/tools/claude-code/disconnect", { leader: "nobody" }, { "Idempotency-Key": "tools-disc-foreign-1" });
+    assert.equal(foreign.body.ok, false);
+    assert.equal(foreign.body.definitive, true, "unconfigured leader is definitively refused");
+    const recordedForeign = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    assert.ok(!recordedForeign.body.requests.some((x) => x.body?.leader === "nobody"), "foreign disconnect wrote nothing upstream");
+
+    // --- Partial data: jin's grant revoked upstream degrades to an
+    // explicit unavailable section beside readable mara tools.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ jinRevoked: true }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=all`);
+    console.log(`tools partial: status=${r.status} unavailable=${/data-unavailable="true"/.test(r.text)}`);
+    assert.equal(r.status, 200, "one leader down degrades to a section, not a whole-page failure");
+    assert.ok(r.text.includes("Partial data:"), "partial data stated explicitly");
+    assert.ok(/data-leader="jin"[^>]*data-unavailable="true"/.test(r.text), "jin section marked unavailable");
+    assert.ok(r.text.includes("Claude Code"), "healthy leader's tools still readable");
+    assert.ok(!r.text.includes("Jin Claude Code"), "unavailable scope shows no jin tool data");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState());
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(!/data-unavailable="true"/.test(r.text), "restored grant recovers on refresh");
+    assert.ok(r.text.includes("Jin Claude Code"), "jin tools read again after restore");
+
+    // --- Client + style contract for the actions.
+    const js = await getPage(`${base}/assets/tack.js`);
+    assert.equal(js.status, 200);
+    assert.ok(js.text.includes("tack-tool-action"), "tool row actions wired in tack.js");
+    assert.ok(js.text.includes("/tools/"), "tool actions post to the board server");
+    assert.ok(js.text.includes("definitive"), "definitive verdict drives tool retry handling");
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.equal(css.status, 200);
+    assert.ok(css.text.includes(".tack-tools"), "tools styles scoped in tack.css");
+    assert.ok(css.text.includes('[data-state="held"]'), "held badge style");
+    assert.ok(css.text.includes('[data-state="disconnected"]'), "disconnected badge style");
+    assert.ok(css.text.includes('[data-state="unavailable"]'), "unavailable badge style");
+    assert.ok(css.text.includes('[data-state="reset"]'), "reset badge style");
+    console.log("tools client: disconnect/reconnect wiring present; held/disconnected/unavailable/reset styles present");
+
+    // --- Browser segment: real page at both widths, connect panel
+    // closed until invoked, no horizontal scrolling. Skips only
+    // when no browser binary exists; CI owns screenshot proof.
+    const browser = findBrowserBinary();
+    if (!browser) {
+      t.skip("no Chrome/Chromium binary available; CI owns browser proof");
+    } else {
+      const { chrome, target } = await launchBrowser(browser, "tack-tools-browser-");
+      let cdp;
+      try {
+        const ws = new WebSocket(target.webSocketDebuggerUrl);
+        await new Promise((resolve) => ws.addEventListener("open", resolve, { once: true }));
+        cdp = new Cdp(ws);
+        await cdp.send("Page.enable");
+        await cdp.send("Runtime.enable");
+        const evaluate = async (expression) => {
+          const out = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+          if (out.exceptionDetails) throw new Error(out.exceptionDetails.exception?.description || "evaluate failed");
+          return out.result.value;
+        };
+        const waitFor2 = async (expression, label, timeoutMs = 10000) => {
+          const end = Date.now() + timeoutMs;
+          let last;
+          while (Date.now() < end) {
+            last = await evaluate(expression);
+            if (last) return last;
+            await new Promise((res2) => setTimeout(res2, 150));
+          }
+          throw new Error(`timed out waiting for ${label}; last=${JSON.stringify(last)}`);
+        };
+        for (const [w, h, mobile] of [[1440, 900, false], [390, 844, true]]) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile });
+          await cdp.send("Page.navigate", { url: `${base}/tools?leader=mara` });
+          await waitFor2(`!!document.querySelector('[data-route="tools"]') && document.readyState === 'complete'`, `tools page at ${w}px`);
+          const state = await evaluate(`({
+            innerWidth,
+            doc: document.documentElement.scrollWidth,
+            body: document.body.scrollWidth,
+            connectOpen: document.getElementById('tack-tools-connect')?.open,
+            held: !!document.querySelector('[data-tool-state="held"]'),
+          })`);
+          console.log(`tools browser ${w}x${h}: ${JSON.stringify(state)}`);
+          assert.equal(state.connectOpen, false, "connect panel starts closed");
+          assert.equal(state.held, true, "held state renders in the browser");
+          assert.ok(state.doc <= state.innerWidth && state.body <= state.innerWidth, `no horizontal scroll at ${w}px`);
+        }
+        await evaluate(`document.querySelector('#tack-tools-connect summary').click()`);
+        const opened = await evaluate(`document.getElementById('tack-tools-connect').open`);
+        assert.equal(opened, true, "connect panel opens when invoked");
+        console.log("tools browser: both widths render without clipping; connect panel closed until invoked");
+      } finally {
+        try { if (cdp) cdp.ws.close(); } catch { /* already gone */ }
+        chrome.kill("SIGTERM");
+      }
+    }
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1785: tack.run.v1 — inspect a checked result by objective and
+// run. The objective page reads one scoped grant server-side (board
+// snapshot for breadcrumbs/state, the owner's objective-context read
+// for attempts/evidence/grades, and the stored run result for the
+// selected run): breadcrumbs, status and decision, run tabs, brief,
+// result, passed/failed check, evidence, timeline and execution
+// details. Switching the run in the deep link switches evidence,
+// account/session and duration with it; reload restores the same
+// run. No runs, a waiting run and an unavailable result are explicit
+// states, never fabricated.
+function runFirstState() {
+  const state = boardFirstState();
+  const maraBoard = state.boards[LEADER];
+  const goal = maraBoard.goals[0];
+  const checked = goal.objectives.find((o) => o.id === `${LEADER}/O1`);
+  checked.title = "Checked fixture objective";
+  checked.run = "run-check-passed";
+  checked.done_check = "fixture jig record passes";
+  checked.detail = "Calibrate with the fixture jig";
+  const noRuns = boardFirstObjective(LEADER, 5, {
+    title: "No-runs fixture objective", status: "active", waiting_on: "none",
+    signal_state: "unknown", check_by: "2026-02-05", done_check: "later record",
+  });
+  const waiting = boardFirstObjective(LEADER, 6, {
+    title: "Waiting fixture objective", status: "active", waiting_on: "run",
+    signal_state: "unknown", check_by: "2026-02-06", done_check: "waiting record",
+    run: "run-check-waiting",
+  });
+  goal.objectives.push(noRuns, waiting);
+  const misc = maraBoard.goals[1].objectives[0];
+  misc.title = "Misc checked objective";
+  misc.run = "run-misc-passed";
+  const repoChecked = boardFirstObjective(LEADER, 1, {
+    title: "Checked fixture objective", status: "active", waiting_on: "run",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q1`,
+    done_check: "fixture jig record passes", detail: "Calibrate with the fixture jig",
+    check_by: "2026-02-01",
+    extra: {
+      interrupted_grades: {
+        [`${LEADER}/O1/A1`]: {
+          state: "unmet", tier: "verified", detail: "jig reading stayed red",
+          graded_at: "2026-01-15T10:13:00Z",
+        },
+        [`${LEADER}/O1/A2`]: {
+          state: "pass", tier: "verified", detail: "jig reading turned green",
+          graded_at: "2026-01-15T11:06:00Z",
+        },
+      },
+    },
+  });
+  const repoNoRuns = boardFirstObjective(LEADER, 5, {
+    title: "No-runs fixture objective", status: "active", waiting_on: "none",
+    done_check: "later record", check_by: "2026-02-05",
+  });
+  const repoWaiting = boardFirstObjective(LEADER, 6, {
+    title: "Waiting fixture objective", status: "active", waiting_on: "run",
+    done_check: "waiting record", check_by: "2026-02-06",
+  });
+  const repoMisc = boardFirstObjective(LEADER, 9, {
+    title: "Misc checked objective", status: "active", waiting_on: "none",
+    goal_id: null, quest: "misc", done_check: "misc fixture record",
+  });
+  // Superseded ask: a stored owner ask with a newer recorded answer.
+  // The board's shared status rules suppress it (ask_superseded), so
+  // the inspector must not revive it as "Needs you" from the raw ask.
+  const repoSuperseded = boardFirstObjective(LEADER, 7, {
+    title: "Superseded fixture objective", status: "active", waiting_on: "owner",
+    signal_state: "unknown", ask: "Fixture owner ask?", asked_at: "2026-01-10T10:00:00Z",
+    check_by: "2999-01-20", done_check: "superseded record",
+  });
+  state.objectives = [repoChecked, repoNoRuns, repoWaiting, repoMisc, repoSuperseded];
+  state.attempts = [
+    {
+      id: `${LEADER}/O1/A1`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "automatic", state: "failed", run: "run-check-failed",
+      created_at: "2026-01-15T10:00:00Z", updated_at: "2026-01-15T10:12:00Z",
+      version: 1,
+      extra: { session: "claude:session-failed-1", skill: "fixture-check", skill_version: "1.2.0" },
+    },
+    {
+      id: `${LEADER}/O1/A2`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "automatic", state: "complete", run: "run-check-passed",
+      created_at: "2026-01-15T11:00:00Z", updated_at: "2026-01-15T11:05:00Z",
+      version: 1,
+      extra: { session: "claude:session-passed-2", skill: "fixture-check", skill_version: "1.3.0" },
+    },
+    {
+      id: `${LEADER}/O1/A3`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "manual", state: "failed", run: "run-check-missing-result",
+      created_at: "2026-01-15T12:00:00Z", updated_at: "2026-01-15T12:03:00Z",
+      version: 1,
+      extra: { session: "claude:session-missing-3" },
+    },
+    {
+      id: `${LEADER}/O6/A1`, objective_id: `${LEADER}/O6`, leader: LEADER,
+      kind: "automatic", state: "pending", run: "run-check-waiting",
+      created_at: "2026-01-15T12:30:00Z", updated_at: "2026-01-15T12:30:00Z",
+      version: 1,
+      extra: { session: "claude:session-waiting-1" },
+    },
+    {
+      id: `${LEADER}/O9/A1`, objective_id: `${LEADER}/O9`, leader: LEADER,
+      kind: "manual", state: "complete", run: "run-misc-passed",
+      created_at: "2026-01-15T09:00:00Z", updated_at: "2026-01-15T09:04:00Z",
+      version: 1,
+      extra: { session: "claude:session-misc-1" },
+    },
+  ];
+  state.results = [
+    {
+      run: "run-check-failed", leader: LEADER, revision: 1,
+      received_at: "2026-01-15T10:12:30Z",
+      result: {
+        schema: "agent-result/1", run: "run-check-failed", status: "failed",
+        summary: "Fixture check failed on the jig",
+        detail: "The fixture arm missed the jig mark.",
+        evidence: ["Failed run jig reading"],
+        ledger: `${LEADER}/O1`,
+        verified: [],
+        unverified: [{ claim: "the fixture arm reaches the mark", because: "jig reading stayed red" }],
+      },
+    },
+    {
+      run: "run-check-passed", leader: LEADER, revision: 1,
+      received_at: "2026-01-15T11:05:30Z",
+      result: {
+        schema: "agent-result/1", run: "run-check-passed", status: "complete",
+        summary: "Fixture check passed on the jig",
+        detail: "The fixture arm reached the mark.",
+        evidence: ["Passed run jig reading"],
+        // Bare ledger format: the service accepts and preserves a
+        // result ledger naming the objective without its leader
+        // prefix (session-label.mjs ledgerMatchesObjective) — the
+        // board must read it as this objective's result, exactly
+        // like the qualified `${LEADER}/O1` on the failed result.
+        ledger: "O1",
+        verified: [{ claim: "the fixture arm reaches the mark", failed_first: "jig reading stayed red", passes_now: "jig reading turned green" }],
+        unverified: [],
+      },
+    },
+    {
+      run: "run-misc-passed", leader: LEADER, revision: 1,
+      received_at: "2026-01-15T09:04:30Z",
+      result: {
+        schema: "agent-result/1", run: "run-misc-passed", status: "complete",
+        summary: "Misc fixture check passed",
+        evidence: ["Misc run jig reading"],
+        ledger: `${LEADER}/O9`,
+        verified: [{ claim: "the misc fixture reaches its mark", failed_first: "misc reading stayed red", passes_now: "misc reading turned green" }],
+        unverified: [],
+      },
+    },
+  ];
+  state.evidence = [
+    {
+      id: `${LEADER}/O1/E1`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence", body: "Failed attempt source note",
+      at: "2026-01-15T10:11:00Z",
+      extra: { run: "run-check-failed", attempt_id: `${LEADER}/O1/A1`, source: "fixture-source-failed" },
+    },
+    {
+      id: `${LEADER}/O1/E2`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence", body: "Passed attempt source note",
+      at: "2026-01-15T11:04:00Z",
+      extra: { run: "run-check-passed", attempt_id: `${LEADER}/O1/A2`, source: "https://example.invalid/fixture-passed" },
+    },
+    {
+      id: `${LEADER}/O1/E3`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence", body: "Unlinked objective note",
+      at: "2026-01-15T09:30:00Z", extra: {},
+    },
+    // Prose-only mentions: these bodies name runs/attempts in text
+    // but carry no recorded linkage fields. They belong to the
+    // objective history only — never to a selected run's evidence
+    // or timeline (a substring match would also conflate
+    // run-check-failed-<n>-style ids sharing a prefix).
+    {
+      id: `${LEADER}/O1/E4`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence",
+      body: "Prose-only note naming run-check-failed and run-check-passed",
+      at: "2026-01-15T09:45:00Z", extra: {},
+    },
+    {
+      id: `${LEADER}/O1/E5`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence",
+      body: `Prose-only note naming ${LEADER}/O1/A1 and ${LEADER}/O1/A2`,
+      at: "2026-01-15T09:50:00Z", extra: {},
+    },
+    // Recorded linkage at top level (the shape grade records
+    // carry): attempt_id names the passed attempt directly.
+    {
+      id: `${LEADER}/O1/E6`, objective_id: `${LEADER}/O1`, leader: LEADER,
+      kind: "evidence", body: "Passed top-level linked note",
+      at: "2026-01-15T11:03:00Z",
+      attempt_id: `${LEADER}/O1/A2`, extra: {},
+    },
+    // The answer that supersedes O7's stored ask (newer than asked_at).
+    {
+      id: `${LEADER}/O7/E1`, objective_id: `${LEADER}/O7`, leader: LEADER,
+      kind: "answer", body: "Fixture owner answer",
+      at: "2026-01-12T10:00:00Z", extra: {},
+    },
+  ];
+  return state;
+}
+
+test("live board: tack.run.v1 switch failed to passed attempt by deep link; evidence, account and duration follow; no runs, waiting and unavailable explicit", { timeout: 90000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const state = runFirstState();
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const objKey = encodeURIComponent(`${LEADER}::${LEADER}/O1`);
+  const objUrl = (run) => `${base}/objective?leader=all&objective=${objKey}${run ? `&run=${encodeURIComponent(run)}` : ""}`;
+  const runSection = (html) => {
+    const m = html.match(/<section[^>]*data-route-slot="objective-run"[^>]*>([\s\S]*?)<\/section>\s*<section[^>]*data-route-slot="objective-evidence"/);
+    assert.ok(m, "selected-run section present");
+    return m[0];
+  };
+  const historySection = (html) => {
+    const m = html.match(/<section[^>]*data-route-slot="objective-evidence"[^>]*>([\s\S]*?)<\/section>/);
+    assert.ok(m, "objective evidence history section present");
+    return m[1];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+
+    // --- Failed attempt first (deep link names its run).
+    let r = await getPage(objUrl("run-check-failed"));
+    console.log(`run-first failed attempt: status=${r.status} runHeader=${r.headers.get("x-tack-run")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-run"), "tack.run.v1", "run contract header");
+    assert.ok(r.text.includes('<meta name="tack-run" content="tack.run.v1">'), "run contract meta");
+    assert.ok(r.text.includes('data-tack-run="tack.run.v1"'), "run contract on shell");
+    assert.equal(boardServer.TACK_RUN_CONTRACT, "tack.run.v1", "run contract export");
+    assert.ok(r.text.includes("Checked fixture objective"), "objective title renders");
+    // Breadcrumbs: Board > goal (focused quest) > quest > objective.
+    assert.ok(/href="\/goal\?[^"]*goal=mara%3A%3Amara%2FG1[^"]*quest=mara%3A%3Amara%2FG1%2FQ1"/.test(r.text)
+      || /href="\/goal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ1[^"]*goal=mara%3A%3Amara%2FG1"/.test(r.text),
+    "breadcrumb links the goal page focused on the objective's quest");
+    assert.ok(r.text.includes('aria-label="Breadcrumb"'), "breadcrumbs present");
+    // Status and decision follow the selected (failed) attempt.
+    assert.ok(r.text.includes("Decision"), "decision label present");
+    assert.ok(/data-decision="failed"[^>]*>\s*Failed/.test(r.text), "failed attempt decision reads Failed");
+    assert.ok(r.text.includes("Fixture check failed on the jig"), "failed run result summary renders");
+    assert.ok(r.text.includes("jig reading stayed red"), "failed check detail renders");
+    // Run tabs: every attempt/run, selected marked current.
+    for (const run of ["run-check-failed", "run-check-passed", "run-check-missing-result"]) {
+      assert.ok(r.text.includes(`run=${encodeURIComponent(run)}`), `run tab links ${run}`);
+      assert.ok(r.text.includes(`data-run-tab="${run}"`), `run tab for ${run} present`);
+    }
+    assert.ok(/data-run-tab="run-check-failed"[^>]*aria-current="true"/.test(r.text)
+      || /aria-current="true"[^>]*data-run-tab="run-check-failed"/.test(r.text),
+    "failed run tab is the current one");
+    // Brief carries the objective's own brief/done-check.
+    assert.ok(r.text.includes("Calibrate with the fixture jig"), "brief detail renders");
+    assert.ok(r.text.includes("fixture jig record passes"), "done-check brief renders");
+    // Evidence follows the failed attempt only (run section).
+    const failedSection = runSection(r.text);
+    assert.ok(failedSection.includes('data-decision="failed"'), "selected failed run section carries its own decision");
+    assert.ok(!failedSection.includes('data-decision="passed"'), "failed run section carries no passed decision");
+    assert.ok(failedSection.includes("Failed attempt source note"), "failed run evidence note renders");
+    assert.ok(failedSection.includes("Failed run jig reading"), "failed result evidence line renders");
+    assert.ok(!failedSection.includes("Passed attempt source note"), "passed evidence does not leak into the failed run");
+    assert.ok(!failedSection.includes("Passed run jig reading"), "passed result evidence does not leak into the failed run");
+    // Prose-only mentions carry no recorded linkage: never the
+    // selected run's evidence or timeline, on either run.
+    assert.ok(!failedSection.includes("Prose-only note naming run-check-failed"), "prose-only run mention is not failed-run evidence");
+    assert.ok(!failedSection.includes("Prose-only note naming"), "prose-only attempt mention is not failed-run evidence");
+    assert.ok(!failedSection.includes("2026-01-15T09:45:00Z"), "prose-only mention stays out of the failed run timeline");
+    assert.ok(!failedSection.includes("Passed top-level linked note"), "passed linked evidence does not leak into the failed run");
+    // ...but the prose-only events stay in objective history.
+    const failedHistory = historySection(r.text);
+    assert.ok(failedHistory.includes("Prose-only note naming run-check-failed"), "prose-only note remains in objective history");
+    assert.ok(failedHistory.includes("Unlinked objective note"), "unlinked note remains in objective history");
+    assert.ok(r.text.includes("fixture-source-failed"), "cited source recorded ID renders");
+    assert.ok(r.text.includes("1.2.0"), "recorded skill version for the failed attempt renders");
+    // Navigable by recorded ID: the non-URL cited source links to
+    // the evidence record that recorded it (stable anchor in the
+    // objective evidence history), and the skill/version links to
+    // the run record that recorded them — never plain code text.
+    assert.ok(/<a [^>]*data-source-id="fixture-source-failed"[^>]*><code>fixture-source-failed<\/code><\/a>/.test(r.text)
+      || /<a [^>]*><code>fixture-source-failed<\/code><\/a>/.test(r.text),
+    "cited source ID is a link, not plain code");
+    assert.ok(r.text.includes('id="evidence-mara-O1-E1"'), "evidence record carrying the source has a stable anchor");
+    assert.ok(/<a [^>]*data-skill-version="1\.2\.0"[^>]*>[\s\S]*?fixture-check@1\.2\.0[\s\S]*?<\/a>/.test(r.text),
+    "recorded skill version is a link by recorded ID, not plain code");
+    // Execution details follow the failed attempt: account + duration.
+    assert.ok(r.text.includes("claude:session-failed-1"), "failed attempt account/session renders");
+    assert.ok(r.text.includes("12m"), "failed attempt duration is 12m");
+    assert.ok(r.text.includes("run-check-failed"), "failed run id renders in execution details");
+    // Timeline records the attempt's own events only.
+    assert.ok(r.text.includes("2026-01-15T10:00:00Z"), "timeline carries the failed attempt start");
+    console.log("run-first failed observed: breadcrumbs, Failed decision, failed evidence/account/duration/skill 1.2.0");
+
+    // --- Switch to the passed attempt; evidence, account and
+    // duration follow it, then reload the same deep link.
+    r = await getPage(objUrl("run-check-passed"));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-run"), "tack.run.v1", "run contract header on switch");
+    assert.ok(/data-decision="passed"[^>]*>\s*Passed/.test(r.text), "passed attempt decision reads Passed");
+    assert.ok(r.text.includes("Fixture check passed on the jig"), "passed run result summary renders");
+    assert.ok(r.text.includes("jig reading turned green"), "passed check detail renders");
+    const passedSection = runSection(r.text);
+    assert.ok(passedSection.includes('data-decision="passed"'), "selected passed run section carries its own decision");
+    assert.ok(!passedSection.includes('data-decision="failed"'), "passed run section carries no failed decision");
+    assert.ok(passedSection.includes("Passed attempt source note"), "passed run evidence note renders");
+    assert.ok(passedSection.includes("Passed run jig reading"), "passed result evidence line renders");
+    assert.ok(!passedSection.includes("Failed attempt source note"), "failed evidence does not leak into the passed run");
+    // The passed result's bare ledger ("O1") is this objective's
+    // own under the service's comparison rule — its summary and
+    // check render above, never as another objective's result.
+    assert.ok(!r.text.includes("belongs to another objective"), "bare-ledger result is not refused as another objective's");
+    assert.ok(!passedSection.includes("Prose-only note naming"), "prose-only mentions are not passed-run evidence");
+    assert.ok(!passedSection.includes("2026-01-15T09:50:00Z"), "prose-only attempt mention stays out of the passed timeline");
+    assert.ok(passedSection.includes("Passed top-level linked note"), "top-level attempt_id linkage counts as recorded linkage");
+    assert.ok(r.text.includes("https://example.invalid/fixture-passed"), "passed cited source link renders");
+    assert.ok(r.text.includes("1.3.0"), "recorded skill version for the passed attempt renders");
+    assert.ok(/<a [^>]*data-skill-version="1\.3\.0"[^>]*>[\s\S]*?fixture-check@1\.3\.0[\s\S]*?<\/a>/.test(r.text),
+    "passed recorded skill version is a link by recorded ID");
+    assert.ok(!r.text.includes('data-skill-version="1.2.0"'), "failed skill version link does not leak into the passed view");
+    assert.ok(r.text.includes("claude:session-passed-2"), "passed attempt account/session renders");
+    assert.ok(r.text.includes("5m"), "passed attempt duration is 5m");
+    assert.ok(!r.text.includes("claude:session-failed-1") || r.text.includes("claude:session-passed-2"), "passed view leads with the passed account");
+    assert.ok(/data-run-tab="run-check-passed"[^>]*aria-current="true"/.test(r.text)
+      || /aria-current="true"[^>]*data-run-tab="run-check-passed"/.test(r.text),
+    "passed run tab is current after the switch");
+    const reloaded = await getPage(objUrl("run-check-passed"));
+    assert.equal(reloaded.status, 200);
+    assert.ok(reloaded.text.includes("claude:session-passed-2"), "deep link reload restores the passed attempt account");
+    assert.ok(/data-decision="passed"/.test(reloaded.text), "deep link reload restores the passed decision");
+    console.log("run-first passed observed: switched failed->passed, evidence/account/duration follow, deep link reload stable");
+
+    // --- Unavailable result: a resolved attempt whose stored
+    // result is missing reads explicitly unavailable (with retry),
+    // never a fabricated summary.
+    r = await getPage(objUrl("run-check-missing-result"));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("Result unavailable"), "missing stored result is explicit");
+    assert.ok(r.text.includes("run-check-missing-result"), "unavailable result names its run");
+    assert.ok(!r.text.includes("Fixture check passed on the jig"), "unavailable result fabricates no passed summary");
+    assert.ok(!r.text.includes("Fixture check failed on the jig"), "unavailable result borrows no other run's summary");
+    assert.ok(/data-decision="unavailable"/.test(r.text), "decision reads unavailable without a stored result");
+    assert.ok(r.text.includes("Retry"), "unavailable result offers retry without replaying writes");
+    console.log("run-first unavailable observed: missing result explicit with retry, no fabricated summary");
+
+    // --- Unknown run: explicit notice, latest attempt shown.
+    r = await getPage(objUrl("run-nope-404"));
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("run-nope-404"), "unknown run notice names the requested run");
+    assert.ok(r.text.includes("not found for this objective"), "unknown run is explicit, not silently selected");
+    console.log("run-first unknown-run observed: explicit notice for run-nope-404");
+
+    // --- Waiting: a pending attempt with no result yet.
+    r = await getPage(`${base}/objective?leader=${LEADER}&objective=${encodeURIComponent(`${LEADER}::${LEADER}/O6`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("Waiting fixture objective"), "waiting objective renders");
+    assert.ok(/data-decision="waiting"/.test(r.text), "pending attempt decision reads waiting");
+    assert.ok(r.text.includes("Waiting — no result recorded yet"), "waiting result state is explicit");
+    assert.ok(r.text.includes("claude:session-waiting-1"), "waiting attempt account renders");
+    console.log("run-first waiting observed: pending attempt reads waiting with no result yet");
+
+    // --- No runs: an objective with no attempts at all.
+    r = await getPage(`${base}/objective?leader=${LEADER}&objective=${encodeURIComponent(`${LEADER}::${LEADER}/O5`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("No-runs fixture objective"), "no-runs objective renders");
+    assert.ok(r.text.includes("No runs recorded yet"), "no-runs state is explicit");
+    assert.ok(!r.text.includes("data-run-tab="), "no run tabs without runs");
+    assert.ok(!/data-decision="(passed|failed)"/.test(r.text), "no fabricated decision without runs");
+    // Status follows the board/journal rules: an active objective
+    // waiting on nothing reads Planned here, exactly as on the
+    // board — never a hardcoded Open.
+    assert.ok(r.text.includes('data-state="planned"'), "planned objective reads Planned on the inspector, matching the board");
+    assert.ok(!r.text.includes('data-state="open"'), "planned objective is not mislabeled Open");
+    console.log("run-first no-runs observed: explicit empty state, no tabs, no fabricated decision");
+
+    // --- Superseded ask: the stored ask is history once a newer
+    // answer is recorded. The board suppresses it (ask_superseded);
+    // the inspector derives its badge through the same rules, so it
+    // never revives "Needs you" from the raw stored ask.
+    r = await getPage(`${base}/objective?leader=${LEADER}&objective=${encodeURIComponent(`${LEADER}::${LEADER}/O7`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("Superseded fixture objective"), "superseded-ask objective renders");
+    assert.ok(!r.text.includes('data-state="needs-you"'), "superseded ask does not read Needs you on the inspector");
+    assert.ok(!r.text.includes(">Needs you<"), "superseded ask badge label is not Needs you");
+    assert.ok(r.text.includes('data-state="open"'), "superseded-ask objective reads Open, matching the board");
+    console.log("run-first superseded observed: newer answer suppresses the stored ask on the inspector, badge Open");
+
+    // --- Misc preserved: a goal-less objective's breadcrumbs say
+    // Misc and its run still inspects normally.
+    r = await getPage(`${base}/objective?leader=${LEADER}&objective=${encodeURIComponent(`${LEADER}::${LEADER}/O9`)}&run=run-misc-passed`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("Misc checked objective"), "misc objective renders");
+    assert.ok(r.text.includes("Misc"), "misc breadcrumb preserved");
+    assert.ok(r.text.includes("Misc fixture check passed"), "misc run result renders");
+    console.log("run-first misc observed: goal-less objective keeps Misc breadcrumb and inspects its run");
+
+    // --- Scope: a selection outside the filter (or for a leader
+    // with no grant) is explicit unavailable with no other data.
+    r = await getPage(`${base}/objective?leader=${JIN}&objective=${objKey}&run=run-check-passed`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Unavailable"), "cross-scope objective selection is unavailable");
+    assert.ok(!r.text.includes("Fixture check passed on the jig"), "cross-scope selection leaks no result");
+    assert.ok(!r.text.includes("Passed attempt source note"), "cross-scope selection leaks no evidence");
+    r = await getPage(`${base}/objective?objective=${encodeURIComponent("nobody::nobody/O1")}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Unavailable"), "unconfigured leader's objective is unavailable");
+    assert.ok(!r.text.includes("Fixture check passed on the jig"), "unconfigured leader leaks no other scope's result");
+    console.log("run-first scope observed: foreign selections unavailable with no leaked result or evidence");
+
+    // --- Goal page objective rows open the objective inspector.
+    const goal = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q1`)}`);
+    assert.equal(goal.status, 200, goal.text.slice(0, 300));
+    assert.ok(/href="\/objective\?[^"]*objective=mara%3A%3Amara%2FO1[^"]*run=run-check-passed/.test(goal.text)
+      || /href="\/objective\?[^"]*run=run-check-passed[^"]*objective=mara%3A%3Amara%2FO1/.test(goal.text),
+    "goal objective row links the objective inspector at its latest run");
+    console.log("run-first goal-link observed: goal row opens the objective inspector at run-check-passed");
+
+    // --- Assets carry the run view styles; architecture records it.
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.equal(css.status, 200);
+    assert.ok(css.text.includes(".tack-run-tab"), "run tabs styled");
+    assert.ok(css.text.includes(".tack-objective-timeline"), "timeline styled");
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.run.v1"), "ARCHITECTURE.md records the tack.run.v1 contract");
+    assert.ok(arch.includes("/objective"), "ARCHITECTURE.md records the public /objective route");
+    assert.ok(arch.includes("X-Tack-Run"), "ARCHITECTURE.md records the run response header");
+    console.log("run-first observed: failed->passed switch + deep-link reload, evidence/account/duration follow, no-runs/waiting/unavailable explicit");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1789: tack.knowledge.v1 — browse local sources and inspect
+// what each run cited. The Knowledge page reads, per configured
+// grant and with that leader's own token, the board snapshot plus
+// every objective context (attempts/evidence) and stored run
+// result in scope: Sources (uploaded local files plus recorded
+// cited sources), Items most cited (distinct runs per cited
+// source, so uploads and replays cannot inflate it), and What a
+// run cited with run tabs — only the citing run's pack shows its
+// recorded reference. Uploading a local file registers it under
+// the chosen objective through the owner's objective update with
+// the grant token, the client's Idempotency-Key and the current
+// version (If-Match): a failed ingest is a structured definitive
+// refusal the owner can retry, and a duplicate submission replays
+// without writing twice. Private sources stay scoped to their
+// leader; a foreign or unconfigured leader shows no other data.
+test("live board: tack.knowledge.v1 upload a file, switch runs with per-run citations, failed ingest retry without inflating counts", { timeout: 120000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara"] };
+  const JIN_RW = { ...JIN_TOKEN, scopes: ["read:jin", "write:jin"] };
+  const state = runFirstState();
+  state.tokens = [MARA_RW, JIN_RW];
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const knowledgeUrl = (qs) => `${base}/knowledge?${qs}`;
+  // The "What a run cited" pack for the selected run: from its
+  // section marker to the end of the pack card. Citations are
+  // asserted inside this section only — the Items table above it
+  // legitimately lists every cited source at once.
+  const packSection = (html) => {
+    const m = html.match(/<section[^>]*data-route-slot="knowledge-pack"[^>]*>([\s\S]*?)<\/section>/);
+    assert.ok(m, "knowledge run pack section present");
+    return m[0];
+  };
+  const postIngest = async (body, headers = {}) => {
+    const res = await fetch(`${base}/knowledge/ingest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+
+    // --- Knowledge page: contract, Sources, Items most cited.
+    let r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    console.log(`knowledge page: status=${r.status} knowledgeHeader=${r.headers.get("x-tack-knowledge")}`);
+    assert.equal(r.status, 200, `knowledge page serves tack.knowledge.v1 (local-source upload, per-run citation packs, failed-ingest retry): ${r.text.slice(0, 300)}`);
+    assert.equal(r.headers.get("x-tack-knowledge"), "tack.knowledge.v1", "knowledge contract header");
+    assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1", "shell contract header");
+    assert.ok(r.text.includes('<meta name="tack-knowledge" content="tack.knowledge.v1">'), "knowledge contract meta");
+    assert.ok(r.text.includes('data-tack-knowledge="tack.knowledge.v1"'), "knowledge contract on shell");
+    assert.equal(boardServer.TACK_KNOWLEDGE_CONTRACT, "tack.knowledge.v1", "knowledge contract export");
+    assert.ok(r.text.includes('data-route="knowledge"'), "knowledge route landmark");
+    assert.ok(r.text.includes("<h1>Knowledge</h1>"), "knowledge heading");
+    assert.ok(r.text.includes("Sources"), "sources section renders");
+    assert.ok(r.text.includes("Items most cited"), "most-cited section renders");
+    assert.ok(r.text.includes("What a run cited"), "run pack heading renders");
+    // Secondary choices (the upload panel) stay closed until invoked.
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "no details starts open");
+    assert.ok(r.text.includes("tack-knowledge-upload"), "upload panel present but closed");
+    assert.ok(r.text.includes("fixture-source-failed"), "recorded cited source appears");
+    assert.ok(r.text.includes("1 run"), "most-cited count is one citing run");
+    console.log("knowledge observed: contract headers/meta, closed upload panel, recorded sources and counts");
+
+    // --- Switch runs: only the citing run shows its reference.
+    let pack = packSection(r.text);
+    assert.ok(pack.includes("fixture-source-failed"), "failed run pack shows its recorded citation");
+    assert.ok(!pack.includes("example.invalid/fixture-passed"), "failed run pack does not show the passed run's citation");
+    assert.ok(pack.includes('data-run-tab="run-check-failed"'), "failed run tab present");
+    assert.ok(pack.includes('data-run-tab="run-check-passed"'), "passed run tab present");
+    // The pack line must only claim what the records show: sources
+    // recorded for the run (from its stored result), never that a
+    // context pack was handed to the run before it started.
+    assert.ok(pack.includes("Sources recorded for run run-check-failed"), "pack line names the recorded sources for this run");
+    assert.ok(!pack.includes("handed to run"), "pack must not claim citations were handed to the run");
+    assert.ok(!pack.includes("before it started"), "pack must not claim pre-start delivery unsupported by the records");
+    console.log("knowledge run switch (failed): pack shows fixture-source-failed only");
+
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-passed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    pack = packSection(r.text);
+    assert.ok(pack.includes("example.invalid/fixture-passed"), "passed run pack shows its recorded citation");
+    assert.ok(!pack.includes("fixture-source-failed"), "passed run pack does not show the failed run's citation");
+    // The pack returns to the objective inspector at this exact run.
+    assert.ok(/href="\/objective\?[^"]*objective=mara%3A%3Amara%2FO1[^"]*run=run-check-passed/.test(pack)
+      || /href="\/objective\?[^"]*run=run-check-passed[^"]*objective=mara%3A%3Amara%2FO1/.test(pack),
+    "knowledge pack links back to the objective inspector at the exact run");
+    // Reload restores the same run (deep link is the state).
+    const reloaded = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-passed`));
+    assert.ok(packSection(reloaded.text).includes("example.invalid/fixture-passed"), "reload restores the passed run pack");
+    console.log("knowledge run switch (passed): pack shows its citation only, links to /objective at that run, reload-stable");
+
+    // The objective inspector links back to this run's knowledge pack.
+    const obj = await getPage(`${base}/objective?leader=${LEADER}&objective=${encodeURIComponent(`${LEADER}::${LEADER}/O1`)}&run=run-check-passed`);
+    assert.equal(obj.status, 200, obj.text.slice(0, 300));
+    assert.ok(/href="\/knowledge\?[^"]*run=run-check-passed/.test(obj.text), "objective inspector links to the knowledge pack for its run");
+    console.log("knowledge observed: objective inspector returns to the exact run pack");
+
+    // --- Failed ingest: empty file name is a definitive refusal,
+    // retryable, and it changes no counts.
+    let ingest = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "", size: 0 },
+      { "Idempotency-Key": "knowledge-fixture-empty-1" },
+    );
+    console.log(`knowledge failed ingest (empty): status=${ingest.status} body=${ingest.text.slice(0, 200)}`);
+    assert.equal(ingest.status, 422);
+    assert.equal(ingest.body?.ok, false);
+    assert.equal(ingest.body?.definitive, true, "empty ingest is definitive (nothing written, safe explicit retry)");
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.ok(r.text.includes("fixture-source-failed"), "recorded source still listed after failed ingest");
+    assert.ok(!r.text.includes("fixture-upload.csv"), "failed ingest registered no source");
+    console.log("knowledge failed ingest observed: 422 definitive, counts and sources unchanged");
+
+    // --- Oversize ingest fails definitively too; retrying the
+    // same idempotency key with a corrected size succeeds once.
+    ingest = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-upload.csv", size: 100 * 1024 * 1024 + 1 },
+      { "Idempotency-Key": "knowledge-fixture-upload-1" },
+    );
+    assert.equal(ingest.status, 422, ingest.text);
+    assert.equal(ingest.body?.definitive, true, "oversize ingest is definitive");
+    ingest = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-upload.csv", size: 1234 },
+      { "Idempotency-Key": "knowledge-fixture-upload-1" },
+    );
+    console.log(`knowledge ingest retry: status=${ingest.status} body=${ingest.text.slice(0, 200)}`);
+    assert.equal(ingest.status, 200, ingest.text);
+    assert.equal(ingest.body?.ok, true);
+    assert.equal(ingest.body?.source?.name, "fixture-upload.csv");
+    assert.equal(ingest.body?.source?.leader, LEADER);
+
+    // Duplicate submission (same key, same body) replays without a
+    // second write: the source is listed exactly once and the
+    // citation counts do not move.
+    const dup = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-upload.csv", size: 1234 },
+      { "Idempotency-Key": "knowledge-fixture-upload-1" },
+    );
+    assert.equal(dup.status, 200, dup.text);
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    const sourceCardCount = (r.text.match(/data-source-name="fixture-upload\.csv"/g) || []).length;
+    assert.equal(sourceCardCount, 1, "uploaded source listed exactly once after retry + duplicate");
+    assert.ok(r.text.includes("fixture-source-failed"), "recorded citation still listed");
+    // An upload is a source, not a citation: no run pack claims it
+    // and Items most cited still counts the failed source once.
+    pack = packSection(r.text);
+    assert.ok(!pack.includes("fixture-upload.csv"), "no run claims the upload as a citation");
+    assert.ok(r.text.includes("1 run"), "citation counts unchanged by upload/replay");
+    console.log("knowledge upload observed: retry succeeds once, duplicate replays, source listed once, counts uninflated");
+
+    // --- Concurrent uploads: two writers registering distinct files
+    // against the same objective at the same time must both succeed
+    // and both survive readback. Neither may receive success while
+    // its registration was overwritten by the other's replacement
+    // knowledge_uploads array.
+    const concurrent = await Promise.all([
+      postIngest(
+        { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-concurrent-a.csv", size: 111 },
+        { "Idempotency-Key": "knowledge-fixture-concurrent-a" },
+      ),
+      postIngest(
+        { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-concurrent-b.csv", size: 222 },
+        { "Idempotency-Key": "knowledge-fixture-concurrent-b" },
+      ),
+    ]);
+    for (const c of concurrent) {
+      assert.equal(c.status, 200, c.text);
+      assert.equal(c.body?.ok, true, c.text);
+    }
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    for (const name of ["fixture-concurrent-a.csv", "fixture-concurrent-b.csv"]) {
+      const n = (r.text.match(new RegExp(`data-source-name="${name.replace(/\./g, "\\.")}"`, "g")) || []).length;
+      assert.equal(n, 1, `${name} listed exactly once after concurrent uploads`);
+    }
+    assert.ok(r.text.includes("1 run"), "citation counts unchanged by concurrent uploads");
+    console.log("knowledge concurrent uploads observed: both registrations succeed and survive readback exactly once");
+
+    // --- Zero-byte upload: a known size of 0 renders as "0 bytes",
+    // never as unknown size.
+    const emptyFile = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O1`, filename: "fixture-empty.csv", size: 0 },
+      { "Idempotency-Key": "knowledge-fixture-zero-byte-1" },
+    );
+    assert.equal(emptyFile.status, 200, emptyFile.text);
+    assert.equal(emptyFile.body?.source?.size, 0, emptyFile.text);
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    const emptyCard = r.text.match(/data-source-name="fixture-empty\.csv"[\s\S]*?<\/article>/)?.[0] || "";
+    assert.ok(emptyCard.includes("0 bytes"), "zero-byte upload renders its known size as 0 bytes");
+    assert.ok(!emptyCard.includes("size unknown"), "zero-byte upload is not rendered as unknown size");
+    assert.ok(!r.text.includes("size unknown"), "no uploaded source on the page has unknown size");
+    console.log("knowledge zero-byte observed: 0-byte upload renders 0 bytes, not size unknown");
+
+    // Filename uniqueness is local to the selected objective.
+    const second = await postIngest(
+      { leader: LEADER, objective_id: `${LEADER}/O5`, filename: "fixture-upload.csv", size: 5678 },
+      { "Idempotency-Key": "knowledge-fixture-upload-o5" },
+    );
+    assert.equal(second.status, 200, second.text);
+    r = await getPage(knowledgeUrl(`leader=${LEADER}&run=run-check-failed`));
+    assert.equal(r.status, 200);
+    const cards = r.text.match(/<article [^>]*data-source-name="fixture-upload\.csv"[^>]*>.*?<\/article>/gs) || [];
+    assert.equal(cards.length, 2, "one registration per objective for the same filename");
+    assert.ok(cards.some((card) => card.includes("Checked fixture objective") && card.includes("1234 bytes")));
+    assert.ok(cards.some((card) => card.includes("No-runs fixture objective") && card.includes("5678 bytes")));
+    assert.ok(!packSection(r.text).includes("fixture-upload.csv"));
+    console.log("knowledge observed: same filename listed once each under O1 and O5");
+
+    // --- Scope: another leader's knowledge never leaks into this
+    // scope, and an unconfigured leader is explicit unavailable.
+    r = await getPage(knowledgeUrl(`leader=${JIN}&run=run-check-failed`));
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(!r.text.includes("fixture-source-failed"), "jin scope shows no mara citations");
+    assert.ok(!r.text.includes("fixture-upload.csv"), "jin scope shows no mara uploads");
+    assert.ok(!packSection(r.text).includes("fixture-source-failed"), "jin pack shows no mara citation");
+    r = await getPage(knowledgeUrl("leader=nobody&run=run-check-failed"));
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Unavailable"), "unconfigured leader is unavailable");
+    assert.ok(!r.text.includes("fixture-source-failed"), "unconfigured leader leaks no mara citations");
+    assert.ok(!r.text.includes("fixture-upload.csv"), "unconfigured leader leaks no mara uploads");
+    console.log("knowledge scope observed: foreign/unconfigured leaders unavailable with no source leak");
+
+    // --- Assets carry the knowledge styles; architecture records it.
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.equal(css.status, 200);
+    assert.ok(css.text.includes(".tack-knowledge-upload-form"), "knowledge upload form styled");
+    assert.ok(css.text.includes(".tack-knowledge-pack"), "knowledge pack styled");
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.knowledge.v1"), "ARCHITECTURE.md records the tack.knowledge.v1 contract");
+    assert.ok(arch.includes("/knowledge"), "ARCHITECTURE.md records the public /knowledge route");
+    assert.ok(arch.includes("X-Tack-Knowledge"), "ARCHITECTURE.md records the knowledge response header");
+    console.log("knowledge observed: upload + per-run packs, failed ingest retryable without inflation, scope sealed");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1786: tack.review.v1 — resolve Needs you beside Stuck and
+// Finished. The Review page reads scoped boards server-side per
+// grant: Needs-you decisions first (answer / change / defer an ask
+// in place, secondary choices closed until invoked), Stuck with its
+// reason and a retry, Finished with its check evidence. Writes go
+// through the owner's scoped objective answer/ask operations with
+// that leader's grant token and a stale-ask guard: a refused answer
+// stays actionable (definitive refusal, retry succeeds once),
+// a confirmed answer survives reload and updates the selected
+// leader's counts, and a stale decision form cannot modify a new
+// ask. State is seeded as repo records (no scripted board
+// override), so the fake generates the board from the same records
+// the writes mutate — reload readback is the real counterpart.
+test("live board: tack.review.v1 needs-you beside stuck and finished; refused answer retries once, stale decision cannot modify a new ask", { timeout: 120000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  // Real counterpart: the installed quest service in serve mode
+  // (fake mode stubs answer/ask with 501). Seed it through its own
+  // owner API, then point the live Node board at it.
+  const MARA_RW_SECRET = "qs-fixture-review-mara";
+  const JIN_RW_SECRET = "qs-fixture-review-jin";
+  const scratch = mkdtempSync(path.join(tmpdir(), "tack-review-"));
+  const tokenFile = path.join(scratch, "tokens.json");
+  writeFileSync(tokenFile, JSON.stringify([
+    { id: "tok-review-admin", secret: "qs-fixture-review-admin", leader: null, label: "review admin", scopes: ["admin"], session: null, run: null, revoked: false, version: 1 },
+    { id: "tok-review-mara", secret: MARA_RW_SECRET, leader: LEADER, label: "mara review writer", scopes: ["read:mara", "write:mara"], session: "claude:review-fixture-1", run: null, revoked: false, version: 1 },
+    { id: "tok-review-jin", secret: JIN_RW_SECRET, leader: JIN, label: "jin review writer", scopes: ["read:jin", "write:jin"], session: "claude:review-fixture-2", run: null, revoked: false, version: 1 },
+  ]));
+  const servePort = await freePort();
+  const serveUrl = `http://127.0.0.1:${servePort}`;
+  const serveChild = spawnNodeBin("bin/quest-service.mjs", [
+    "serve", "--host", "127.0.0.1", "--port", String(servePort),
+    "--db", path.join(scratch, "quest.db"), "--token-file", tokenFile,
+  ]);
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      const ready = await fetch(`${serveUrl}/v1/leaders/${LEADER}/board`);
+      console.log(`review serve ready: status=${ready.status}`);
+      break;
+    } catch (e) {
+      if (attempt === 19) throw e;
+      await new Promise((r2) => setTimeout(r2, 250));
+    }
+  }
+  let idemN = 0;
+  const serveJson = async (method, pathName, body, { token = MARA_RW_SECRET, ifMatch = null } = {}) => {
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
+    if (method !== "GET") headers["Idempotency-Key"] = `review-seed-${++idemN}`;
+    if (ifMatch !== null) headers["If-Match"] = String(ifMatch);
+    const res = await fetch(`${serveUrl}${pathName}`, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  const seedGoal = async (leader, token, title) => {
+    const r = await serveJson("POST", `/v1/leaders/${leader}/goals`, {
+      title, why: "Review fixture goal", owner_quote: "fixture review seeding", source: "live-board test",
+    }, { token });
+    assert.equal(r.status, 201, r.text);
+    return r.body.id;
+  };
+  const seedQuest = async (leader, token, goalId, title) => {
+    const r = await serveJson("POST", `/v1/leaders/${leader}/quests`, { goal_id: goalId, title }, { token });
+    assert.equal(r.status, 201, r.text);
+    return r.body.id;
+  };
+  const seedObjective = async (leader, token, body) => {
+    const r = await serveJson("POST", `/v1/leaders/${leader}/objectives`, { form: "new", ...body }, { token });
+    assert.equal(r.status, 201, r.text);
+    return r.body;
+  };
+  const seedAsk = async (leader, token, objective, ask) => {
+    const r = await serveJson("POST", `/v1/leaders/${leader}/objectives/${objective.id}/ask`,
+      { ask }, { token, ifMatch: objective.version });
+    assert.equal(r.status, 200, r.text);
+    return r.body;
+  };
+  const maraGoal = await seedGoal(LEADER, MARA_RW_SECRET, "Mara review goal");
+  const maraQ1 = await seedQuest(LEADER, MARA_RW_SECRET, maraGoal, "Mara review quest");
+  const maraQ2 = await seedQuest(LEADER, MARA_RW_SECRET, maraGoal, "Mara stuck quest");
+  const jinGoal = await seedGoal(JIN, JIN_RW_SECRET, "Jin review goal");
+  const jinQ1 = await seedQuest(JIN, JIN_RW_SECRET, jinGoal, "Jin review quest");
+  const askSeed = async (leader, token, goalId, quest, n, title, ask) => {
+    const created = await seedObjective(leader, token, {
+      id: `${leader}/O${n}`, title, goal_id: goalId, quest,
+      check_by: "2999-02-01", done_check: "fixture record",
+    });
+    return seedAsk(leader, token, created, ask);
+  };
+  await askSeed(LEADER, MARA_RW_SECRET, maraGoal, maraQ1, 2, "Ask fixture objective", "Mara board ask?");
+  await askSeed(LEADER, MARA_RW_SECRET, maraGoal, maraQ1, 5, "Defer fixture objective", "Defer fixture ask?");
+  await askSeed(LEADER, MARA_RW_SECRET, maraGoal, maraQ1, 6, "Change fixture objective", "Change fixture ask?");
+  await askSeed(LEADER, MARA_RW_SECRET, maraGoal, maraQ1, 7, "Stale fixture objective", "Stale fixture ask?");
+  await askSeed(JIN, JIN_RW_SECRET, jinGoal, jinQ1, 2, "Jin ask fixture objective", "Jin board ask?");
+  const doneCreated = await seedObjective(LEADER, MARA_RW_SECRET, {
+    id: `${LEADER}/O3`, title: "Done fixture objective", goal_id: maraGoal, quest: maraQ1,
+    check_by: "2999-02-01", done_check: "fixture record passes", status: "done",
+  });
+  const ev = await serveJson("POST", `/v1/leaders/${LEADER}/objectives/${doneCreated.id}/evidence`,
+    { body: "Fixture jig record verified" }, { token: MARA_RW_SECRET, ifMatch: doneCreated.version });
+  assert.equal(ev.status, 200, ev.text);
+  // Repair round 3: six more evidence lines on O3 (seven total).
+  // The Finished render must show every recorded line — or mark
+  // any omission explicitly — never silently stop after five.
+  for (let ln = 2; ln <= 7; ln++) {
+    const ctxNow = await serveJson("GET", `/v1/leaders/${LEADER}/objectives/${doneCreated.id}/context`, undefined, { token: MARA_RW_SECRET });
+    assert.equal(ctxNow.status, 200, ctxNow.text);
+    const evRow = await serveJson("POST", `/v1/leaders/${LEADER}/objectives/${doneCreated.id}/evidence`,
+      { body: `Fixture jig evidence line 0${ln}` }, { token: MARA_RW_SECRET, ifMatch: ctxNow.body.objective.version });
+    assert.equal(evRow.status, 200, evRow.text);
+  }
+
+  const stuckCreated = await seedObjective(LEADER, MARA_RW_SECRET, {
+    id: `${LEADER}/O4`, title: "Stuck fixture objective", goal_id: maraGoal, quest: maraQ2,
+    check_by: "2999-02-01", done_check: "stuck record",
+  });
+  const stuckNow = await serveJson("POST", `/v1/leaders/${LEADER}/objectives/${stuckCreated.id}/update`,
+    { waiting_on: "run" }, { token: MARA_RW_SECRET, ifMatch: stuckCreated.version });
+  assert.equal(stuckNow.status, 200, stuckNow.text);
+  // Bulk Finished seed (repair round 2): 30 done objectives across
+  // six quests (five each, the per-quest Finished render cap), each
+  // with its own recorded evidence line. With the O3 done objective
+  // the Finished section renders 31 items — past the old 25-item
+  // evidence-read limit — so every rendered item must carry its
+  // evidence or an explicit omission, never silence.
+  for (let qi = 0; qi < 6; qi++) {
+    const bulkQuest = await seedQuest(LEADER, MARA_RW_SECRET, maraGoal, `Mara bulk finished quest ${qi + 1}`);
+    for (let oi = 0; oi < 5; oi++) {
+      const n = qi * 5 + oi + 1;
+      const created = await seedObjective(LEADER, MARA_RW_SECRET, {
+        id: `${LEADER}/O${9 + n}`, title: `Bulk done fixture objective ${String(n).padStart(2, "0")}`,
+        goal_id: maraGoal, quest: bulkQuest,
+        check_by: "2999-02-01", done_check: `bulk fixture record ${String(n).padStart(2, "0")} passes`, status: "done",
+      });
+      const evRow = await serveJson("POST", `/v1/leaders/${LEADER}/objectives/${created.id}/evidence`,
+        { body: `Fixture bulk evidence ${String(n).padStart(2, "0")}` }, { token: MARA_RW_SECRET, ifMatch: created.version });
+      assert.equal(evRow.status, 200, evRow.text);
+    }
+  }
+  console.log(`review seed observed: serve goals/quests/objectives created; mara asks O2/O5/O6/O7, done O3 with evidence, stuck O4, 30 bulk done with evidence`);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: serveUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: MARA_RW_SECRET },
+      { leader: JIN, token: JIN_RW_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const postReview = async (body, headers = {}) => {
+    const res = await fetch(`${base}/review/answer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  const upstreamContext = async (leader, id, secret) => {
+    const r = await httpJson("GET", `${serveUrl}/v1/leaders/${leader}/objectives/${id}/context`, undefined, secret);
+    assert.equal(r.status, 200, r.text);
+    return r.body;
+  };
+  const sectionOf = (html, slot) => {
+    const m = html.match(new RegExp(`<section[^>]*data-route-slot="${slot}"[^>]*>([\\s\\S]*?)</section>`));
+    assert.ok(m, `review section ${slot} present`);
+    return m[1];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+
+    // --- Review page for the selected leader: Needs you first,
+    // then Stuck, then Finished, under the tack.review.v1 contract.
+    let r = await getPage(`${base}/review?leader=${LEADER}`);
+    console.log(`review page: status=${r.status} reviewHeader=${r.headers.get("x-tack-review")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-review"), "tack.review.v1", "review contract header");
+    assert.ok(r.text.includes('<meta name="tack-review" content="tack.review.v1">'), "review contract meta");
+    assert.ok(r.text.includes('data-tack-review="tack.review.v1"'), "review contract on shell");
+    assert.equal(boardServer.TACK_REVIEW_CONTRACT, "tack.review.v1", "review contract export");
+    const needs = sectionOf(r.text, "review-needs");
+    const stuck = sectionOf(r.text, "review-stuck");
+    const finished = sectionOf(r.text, "review-finished");
+    assert.ok(r.text.indexOf('data-route-slot="review-needs"') < r.text.indexOf('data-route-slot="review-stuck"')
+      && r.text.indexOf('data-route-slot="review-stuck"') < r.text.indexOf('data-route-slot="review-finished"'),
+    "Needs you decisions come first, beside Stuck and Finished");
+    // Selected leader's counts: four mara asks pending.
+    assert.ok(/Needs you[\s\S]*?>\s*4\s*</.test(needs) || needs.includes("4"), "needs count badge reads 4 for mara");
+    assert.ok(needs.includes("Mara board ask?"), "needs section carries the ask text");
+    assert.ok(needs.includes("Ask fixture objective"), "needs section carries the objective label");
+    assert.ok(needs.includes('data-ask="Mara board ask?"'), "answer form pins the ask it was rendered for (stale guard)");
+    assert.ok(needs.includes("tack-review-answer-form"), "in-place answer form present");
+    assert.ok(needs.includes('value="answer"') && needs.includes('value="change"') && needs.includes('value="defer"'),
+      "answer, change and defer are offered in place");
+    assert.ok(/<details[^>]*class="tack-review-item"/.test(needs), "each ask decision sits in a details item");
+    assert.ok(!/<details[^>]*class="tack-review-item"[^>]*\sopen[\s>]/.test(needs), "secondary choices stay closed until invoked");
+    assert.ok(/href="\/objective\?[^"]*objective=mara%3A%3Amara%2FO2/.test(needs), "each ask reopens its objective");
+    assert.ok(!needs.includes("Jin board ask?"), "selected-leader review leaks no other scope's ask");
+    // Stuck beside it, with reason and retry.
+    assert.ok(stuck.includes("Stuck fixture objective"), "stuck section carries the stuck objective");
+    assert.ok(stuck.includes("waiting on a run with no live signal"), "stuck shows its reason");
+    assert.ok(/href="\/review\?[^"]*leader=mara[^"]*">Retry/.test(stuck), "stuck offers a retry refresh");
+    // Finished with check evidence.
+    assert.ok(finished.includes("Done fixture objective"), "finished section carries the done objective");
+    assert.ok(finished.includes("fixture record passes"), "finished shows the done check");
+    assert.ok(finished.includes("Fixture jig record verified"), "finished shows recorded check evidence");
+    // Repair round 3: all seven recorded evidence lines on O3 are
+    // shown — the render no longer silently stops after five.
+    for (let ln = 2; ln <= 7; ln++) {
+      assert.ok(finished.includes(`Fixture jig evidence line 0${ln}`), `finished evidence past the old five-line slice is shown: line ${ln}`);
+    }
+    assert.ok(/href="\/objective\?[^"]*objective=mara%3A%3Amara%2FO3/.test(finished), "finished reopens its objective");
+    // Every rendered Finished item past the old 25-item evidence
+    // read limit keeps its recorded evidence — no silent omission.
+    for (let n = 1; n <= 30; n++) {
+      const line = `Fixture bulk evidence ${String(n).padStart(2, "0")}`;
+      assert.ok(finished.includes(line), `finished evidence beyond the 25-item limit is read: ${line}`);
+    }
+    assert.ok(!finished.includes("Check evidence unavailable"), "no finished item's evidence is silently omitted or failed here");
+    // Board nav gains Review with scope preserved.
+    const board = await getPage(`${base}/tack?leader=${LEADER}`);
+    assert.ok(/href="\/review\?[^"]*leader=mara/.test(board.text), "Board nav carries Review for the selected leader");
+    console.log("review observed: Needs you first (4, closed in-place forms), Stuck with reason+retry, Finished with check evidence");
+
+    // --- All leaders: both scopes render, counts follow scope.
+    r = await getPage(`${base}/review?leader=all`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("Jin board ask?"), "all-leaders review carries jin's ask under jin");
+    assert.ok(r.text.includes("Mara board ask?"), "all-leaders review carries mara's ask under mara");
+    // Unconfigured leader: explicit unavailable, no leak.
+    r = await getPage(`${base}/review?leader=nobody`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("not authorized"), "unconfigured leader reads unavailable on review");
+    assert.ok(!r.text.includes("Mara board ask?"), "unconfigured leader leaks no other scope's ask");
+    console.log("review scope observed: all-leaders sections coexist; unconfigured leader unavailable with no leak");
+
+    // --- A refused answer stays actionable: a multiline answer is
+    // definitively refused upstream (nothing stored), then the
+    // retry under a fresh key succeeds exactly once.
+    let w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O2`, mode: "answer",
+      answer: "first line\nsecond line", ask: "Mara board ask?",
+    }, { "Idempotency-Key": "review-refused-1" });
+    console.log(`review refused: status=${w.status} definitive=${w.body?.definitive} code=${w.body?.code} error=${w.body?.error}`);
+    assert.equal(w.body?.ok, false, w.text);
+    assert.equal(w.body?.definitive, true, "upstream refusal is definitive: the form stays actionable for retry");
+    let ctx = await upstreamContext(LEADER, `${LEADER}/O2`, MARA_RW_SECRET);
+    assert.equal(ctx.objective.ask, "Mara board ask?", "refused answer stored nothing: ask stands");
+    assert.equal((ctx.answers || []).length, 0, "refused answer recorded no answer event");
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O2`, mode: "answer",
+      answer: "Use the matte fixture finish", ask: "Mara board ask?",
+    }, { "Idempotency-Key": "review-retry-1" });
+    console.log(`review retry: status=${w.status} ok=${w.body?.ok}`);
+    assert.equal(w.status, 200, w.text);
+    assert.equal(w.body?.ok, true, "retry after definitive refusal succeeds");
+    // Duplicate submission under the same key replays the recorded
+    // success instead of writing twice.
+    const dupe = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O2`, mode: "answer",
+      answer: "Use the matte fixture finish", ask: "Mara board ask?",
+    }, { "Idempotency-Key": "review-retry-1" });
+    assert.equal(dupe.body?.ok, true, "duplicate submission replays the recorded success");
+    ctx = await upstreamContext(LEADER, `${LEADER}/O2`, MARA_RW_SECRET);
+    assert.equal((ctx.answers || []).length, 1, "exactly one answer recorded after retry + duplicate");
+    assert.equal(ctx.answers[0].body, "Use the matte fixture finish", "recorded answer is the retried text");
+    assert.ok(!ctx.objective.ask, "answered ask is cleared upstream");
+    // Survives reload and updates the selected leader's counts.
+    r = await getPage(`${base}/review?leader=${LEADER}`);
+    const needsAfter = sectionOf(r.text, "review-needs");
+    assert.ok(!needsAfter.includes("Mara board ask?"), "answered ask leaves Needs you after reload");
+    assert.ok(needsAfter.includes("Defer fixture ask?"), "unanswered asks remain after reload");
+    assert.ok(/Needs you[\s\S]*?>\s*3\s*</.test(needsAfter) || needsAfter.includes(">3<"), "needs count drops 4 -> 3 for the selected leader after reload");
+    console.log("review retry observed: refused (nothing stored) -> retry succeeded once, duplicate replayed, reload shows 3 needs");
+
+    // --- Defer and change in place.
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O5`, mode: "defer",
+      answer: "Decide next week", ask: "Defer fixture ask?",
+    }, { "Idempotency-Key": "review-defer-1" });
+    assert.equal(w.body?.ok, true, w.text);
+    ctx = await upstreamContext(LEADER, `${LEADER}/O5`, MARA_RW_SECRET);
+    assert.equal((ctx.answers || []).length, 1, "defer records exactly one answer upstream");
+    assert.equal(ctx.answers[0].extra?.deferred, true, "defer is recorded as deferred upstream");
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O6`, mode: "change",
+      answer: "Changed fixture ask?", ask: "Change fixture ask?",
+    }, { "Idempotency-Key": "review-change-1" });
+    assert.equal(w.body?.ok, true, w.text);
+    ctx = await upstreamContext(LEADER, `${LEADER}/O6`, MARA_RW_SECRET);
+    assert.equal(ctx.objective.ask, "Changed fixture ask?", "change rewrites the ask in place upstream");
+    assert.equal(ctx.objective.waiting_on, "owner", "changed ask still waits on the owner");
+    console.log("review defer/change observed: deferred answer recorded; changed ask waits on owner with new wording");
+
+    // --- A stale decision cannot modify a new ask. The rendered
+    // form for O7 pins "Stale fixture ask?"; upstream the ask is
+    // answered and a new ask raised. Submitting the stale form
+    // must be definitively refused and leave the new ask intact.
+    const directWrite = async (verb, body, key) => {
+      const before = await upstreamContext(LEADER, `${LEADER}/O7`, MARA_RW_SECRET);
+      const res = await fetch(`${serveUrl}/v1/leaders/${LEADER}/objectives/${LEADER}/O7/${verb}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${MARA_RW_SECRET}`,
+          "Idempotency-Key": key,
+          "If-Match": String(before.objective.version),
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      return { status: res.status, text };
+    };
+    const direct = await directWrite("answer", { body: "Direct fixture answer" }, "review-direct-answer-1");
+    assert.equal(direct.status, 200, direct.text);
+    const reask = await directWrite("ask", { ask: "Brand new fixture ask?" }, "review-direct-ask-1");
+    assert.equal(reask.status, 200, reask.text);
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O7`, mode: "answer",
+      answer: "Stale decision text", ask: "Stale fixture ask?",
+    }, { "Idempotency-Key": "review-stale-1" });
+    console.log(`review stale: status=${w.status} definitive=${w.body?.definitive} code=${w.body?.code}`);
+    assert.equal(w.body?.ok, false, w.text);
+    assert.equal(w.body?.definitive, true, "stale decision is a definitive refusal, nothing written");
+    assert.equal(w.body?.code, "stale_ask", "stale refusal names the stale ask");
+    ctx = await upstreamContext(LEADER, `${LEADER}/O7`, MARA_RW_SECRET);
+    assert.equal(ctx.objective.ask, "Brand new fixture ask?", "stale decision did not modify the new ask");
+    assert.equal((ctx.answers || []).length, 1, "stale decision recorded no answer (only the direct one)");
+    // Recovery: reload shows the new ask actionable, and answering
+    // it through the board succeeds.
+    r = await getPage(`${base}/review?leader=${LEADER}`);
+    assert.ok(sectionOf(r.text, "review-needs").includes("Brand new fixture ask?"), "reload shows the new ask in Needs you");
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O7`, mode: "answer",
+      answer: "Fresh fixture answer", ask: "Brand new fixture ask?",
+    }, { "Idempotency-Key": "review-stale-recovery-1" });
+    assert.equal(w.body?.ok, true, w.text);
+    ctx = await upstreamContext(LEADER, `${LEADER}/O7`, MARA_RW_SECRET);
+    assert.equal((ctx.answers || []).length, 2, "fresh answer recorded after reload recovery");
+    console.log("review stale observed: stale form refused (stale_ask, new ask intact); reload recovery answers the new ask");
+
+    // --- Repair round 3: the form pins the ask INSTANCE by a value
+    // that changes for EVERY ask instance, not only its wording or
+    // its whole-second asked_at stamp. O8's ask is answered upstream
+    // and re-raised with identical wording IMMEDIATELY (no wait for
+    // the next second): the new instance may carry the very same
+    // asked_at second, but its objective version has moved, so the
+    // old form (same text, old asked_at, old version) must still
+    // refuse stale_ask and leave the new ask untouched, while the
+    // reloaded form (new version) answers it.
+    const o8Created = await seedObjective(LEADER, MARA_RW_SECRET, {
+      id: `${LEADER}/O8`, title: "Repeated ask fixture objective", goal_id: maraGoal, quest: maraQ1,
+      check_by: "2999-02-01", done_check: "repeated ask fixture record",
+    });
+    await seedAsk(LEADER, MARA_RW_SECRET, o8Created, "Repeated fixture ask?");
+    let o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
+    const o8FirstAskedAt = o8Ctx.objective.asked_at;
+    const o8FirstVersion = o8Ctx.objective.version;
+    assert.ok(o8FirstAskedAt, "seeded ask carries its recorded asked_at");
+    assert.ok(o8FirstVersion !== null && o8FirstVersion !== undefined, "seeded ask carries its objective version");
+    r = await getPage(`${base}/review?leader=${LEADER}`);
+    const o8Needs = sectionOf(r.text, "review-needs");
+    const o8Form = o8Needs.match(new RegExp(`<form class="tack-review-answer-form"[^>]*data-objective="mara/O8"[^>]*>`));
+    assert.ok(o8Form, "O8 in-place form rendered");
+    assert.ok(o8Form[0].includes(`data-ask-at="${o8FirstAskedAt}"`), "form pins the ask instance by its recorded asked_at, not only its wording");
+    assert.ok(o8Form[0].includes(`data-ask-version="${o8FirstVersion}"`), "form pins the ask instance by its objective version, which changes for every ask instance");
+    // Answer upstream and re-raise the identical wording with NO
+    // wait for a new wall-clock second: asked_at (whole-second
+    // precision) may collide with the first instance's stamp, but
+    // the version must move.
+    const o8Write = async (verb, body, key) => {
+      const before = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
+      const res = await fetch(`${serveUrl}/v1/leaders/${LEADER}/objectives/${LEADER}/O8/${verb}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${MARA_RW_SECRET}`,
+          "Idempotency-Key": key,
+          "If-Match": String(before.objective.version),
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      assert.equal(res.status, 200, text);
+      return text;
+    };
+    await o8Write("answer", { body: "Direct repeated-ask answer" }, "review-o8-direct-answer-1");
+    await o8Write("ask", { ask: "Repeated fixture ask?" }, "review-o8-direct-ask-1");
+    o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
+    const o8SecondAskedAt = o8Ctx.objective.asked_at;
+    const o8SecondVersion = o8Ctx.objective.version;
+    assert.ok(o8SecondAskedAt, "re-raised identical ask carries a recorded asked_at");
+    assert.ok(o8SecondVersion !== o8FirstVersion, "re-raised identical ask is a new instance (new objective version)");
+    // The stale form: identical wording, superseded asked_at AND
+    // superseded objective version. Even when the re-raise landed
+    // in the same wall-clock second (same asked_at), the version
+    // pin alone must refuse it.
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O8`, mode: "answer",
+      answer: "Stale repeated-ask decision", ask: "Repeated fixture ask?", ask_at: o8FirstAskedAt, ask_version: String(o8FirstVersion),
+    }, { "Idempotency-Key": "review-o8-stale-1" });
+    console.log(`review o8 stale-same-wording: status=${w.status} definitive=${w.body?.definitive} code=${w.body?.code} sameSecond=${o8SecondAskedAt === o8FirstAskedAt}`);
+    assert.equal(w.body?.ok, false, w.text);
+    assert.equal(w.body?.definitive, true, "same-wording stale decision is a definitive refusal");
+    assert.equal(w.body?.code, "stale_ask", "same-wording stale decision refused by ask instance, not wording");
+    o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
+    assert.equal(o8Ctx.objective.ask, "Repeated fixture ask?", "stale same-wording decision did not modify the new ask");
+    assert.equal((o8Ctx.answers || []).length, 1, "stale same-wording decision recorded no answer (only the direct one)");
+    assert.equal(o8Ctx.objective.asked_at, o8SecondAskedAt, "new ask instance untouched by the stale decision");
+    assert.equal(o8Ctx.objective.version, o8SecondVersion, "stale decision did not bump the new ask instance");
+    // Recovery: the reloaded form pins the new instance and answers.
+    r = await getPage(`${base}/review?leader=${LEADER}`);
+    const o8NeedsAfter = sectionOf(r.text, "review-needs");
+    assert.ok(o8NeedsAfter.includes(`data-ask-at="${o8SecondAskedAt}"`), "reload pins the new ask instance by asked_at");
+    assert.ok(o8NeedsAfter.includes(`data-ask-version="${o8SecondVersion}"`), "reload pins the new ask instance by objective version");
+    w = await postReview({
+      leader: LEADER, objective_id: `${LEADER}/O8`, mode: "answer",
+      answer: "Fresh repeated-ask answer", ask: "Repeated fixture ask?", ask_at: o8SecondAskedAt, ask_version: String(o8SecondVersion),
+    }, { "Idempotency-Key": "review-o8-recovery-1" });
+    assert.equal(w.body?.ok, true, w.text);
+    o8Ctx = await upstreamContext(LEADER, `${LEADER}/O8`, MARA_RW_SECRET);
+    assert.equal((o8Ctx.answers || []).length, 2, "fresh answer recorded for the new ask instance after reload");
+    console.log(`review o8 observed: identical-wording re-ask refused stale by version pin (sameSecond=${o8SecondAskedAt === o8FirstAskedAt}); reload recovery answers the new instance`);
+
+    // --- Foreign leader write refused definitively, nothing stored.
+    w = await postReview({
+      leader: "nobody", objective_id: "nobody/O2", mode: "answer",
+      answer: "Foreign fixture answer", ask: "Mara board ask?",
+    }, { "Idempotency-Key": "review-foreign-1" });
+    assert.equal(w.body?.ok, false, w.text);
+    assert.equal(w.body?.definitive, true, "unconfigured leader write is definitively refused");
+    // Without --tack the review surface does not exist.
+    const plainPort = await freePort();
+    const plain = createBoardServer({ questUrl: serveUrl, leader: LEADER, host: "127.0.0.1", port: plainPort });
+    try {
+      await new Promise((resolve) => plain.listen(plainPort, "127.0.0.1", resolve));
+      const off = await getPage(`http://127.0.0.1:${plainPort}/review`);
+      assert.equal(off.status, 404, "without --tack /review is unavailable");
+    } finally {
+      await new Promise((resolve) => plain.close(resolve));
+    }
+    // Assets carry the review handler/styles; architecture records it.
+    const js = await getPage(`${base}/assets/tack.js`);
+    assert.ok(js.text.includes("/review/answer"), "review answers post to the board server");
+    assert.ok(js.text.includes("tack-review-answer-form"), "review answer protection wired in tack.js");
+    assert.ok(js.text.includes("ask_at"), "review and board answer forms send the pinned ask instance (ask_at) with the decision");
+    assert.ok(js.text.includes("ask_version"), "review and board answer forms send the pinned ask instance version (ask_version) with the decision");
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.ok(css.text.includes(".tack-review"), "review styles scoped in tack.css");
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.review.v1"), "ARCHITECTURE.md records the tack.review.v1 contract");
+    assert.ok(arch.includes("/review"), "ARCHITECTURE.md records the public /review route");
+    assert.ok(arch.includes("X-Tack-Review"), "ARCHITECTURE.md records the review response header");
+    console.log("review observed: refused->retry once + reload counts, defer/change recorded, stale refused with recovery, foreign refused");
+  } finally {
+    serveChild.kill("SIGTERM");
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1786 repair round 2: snapshot-command mode serves ONE
+// leader's snapshot. GET /review?leader=<other> must return the
+// explicit unavailable state for the requested leader — never
+// render the loaded snapshot under its actual leader as if that
+// were the requested scope. Snapshot-mode Finished items carry no
+// objective-context evidence reads, so their evidence absence is
+// explicit per item, and the snapshot ask form pins its recorded
+// asked_at like the live form.
+test("live board: tack.review.v1 snapshot-command mode rejects a requested leader outside the snapshot", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-review-cmd.sh")}`,
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    // Foreign requested leader: explicit unavailable, no snapshot
+    // items, no answer form.
+    let r = await getPage(`${base}/review?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-review"), "tack.review.v1", "review contract header on the unavailable state");
+    assert.ok(r.text.includes("not authorized"), "foreign leader reads unavailable on snapshot-mode review");
+    assert.ok(r.text.includes('data-leader="jin"'), "unavailable section names the requested leader");
+    assert.ok(r.text.includes('data-unavailable="true"'), "foreign leader section is explicitly unavailable");
+    assert.ok(!r.text.includes("Snapshot fixture ask?"), "foreign leader sees none of the snapshot's asks");
+    assert.ok(!r.text.includes("tack-review-answer-form"), "foreign leader gets no answer form");
+    assert.ok(!r.text.includes("Snapshot done fixture objective"), "foreign leader sees none of the snapshot's finished items");
+    console.log("review snapshot-leader observed: /review?leader=jin unavailable with no snapshot items or forms");
+    // Positive controls: the snapshot leader's own scope, the
+    // unscoped read, and leader=all all render the one snapshot.
+    for (const query of [`leader=${LEADER}`, "", "leader=all"]) {
+      r = await getPage(`${base}/review${query ? `?${query}` : ""}`);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("x-tack-review"), "tack.review.v1", `review contract header (${query})`);
+      assert.ok(r.text.includes('data-available="true"'), `snapshot renders available (${query || "unscoped"})`);
+      assert.ok(r.text.includes("Snapshot fixture ask?"), `snapshot ask renders (${query || "unscoped"})`);
+      assert.ok(r.text.includes('data-ask-at="2026-01-02T03:04:05.000Z"'), "snapshot ask form pins its recorded asked_at");
+      assert.ok(r.text.includes('data-ask-version="2"'), "snapshot ask form pins its recorded objective version");
+      assert.ok(r.text.includes("Snapshot done fixture objective"), `snapshot finished item renders (${query || "unscoped"})`);
+      assert.ok(r.text.includes("Check evidence unavailable"), "snapshot-mode finished evidence absence is explicit per item, never silent");
+      assert.ok(!r.text.includes("not authorized"), `snapshot leader is not refused (${query || "unscoped"})`);
+    }
+    console.log("review snapshot-leader observed: snapshot leader, unscoped and all reads render the snapshot; finished evidence explicitly unavailable");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1792: tack.leaders.v1 — switch projects from Leaders. The
+// Leaders page lists every configured leader (the box leader list)
+// as a project card with its purpose, Needs-you / running / goals /
+// routines counts and goal group chips, read server-side per grant.
+// "Show on board" opens that project's filtered board and the
+// Review link its scoped review; returning to All restores both
+// projects on board, review and this page. A missing leader (expired
+// grant or unconfigured name) is an explicit unavailable card with
+// retry and no other scope's data. State is seeded as scripted
+// boards + routine records on the real fake counterpart.
+function leadersState({ jinRevoked = false, maraDiagnostics = false } = {}) {
+  const maraRunning = boardFirstObjective(LEADER, 1, {
+    title: "Mara leaders running objective", status: "active",
+    waiting_on: "run", signal_state: "running",
+  });
+  const maraAsk = boardFirstObjective(LEADER, 2, {
+    title: "Mara leaders ask objective", status: "waiting",
+    waiting_on: "owner", signal_state: "unknown",
+    ask: "Mara leaders ask?", asked_at: "2026-01-15T12:00:00-08:00",
+  });
+  const jinAsk = boardFirstObjective(JIN, 1, {
+    title: "Jin leaders ask objective", status: "waiting",
+    waiting_on: "owner", signal_state: "unknown",
+    ask: "Jin leaders ask?", asked_at: "2026-01-15T12:00:00-08:00",
+  });
+  const boardFor = (leader, goals, diagnostics) => ({
+    schema: "quest-board-snapshot/1",
+    generated_at: "2026-01-15T12:00:00Z",
+    title: `${leader} leaders board`,
+    leader,
+    goals,
+    ...(diagnostics ? { diagnostics } : {}),
+  });
+  return {
+    tokens: [TOKEN, { ...JIN_TOKEN, revoked: jinRevoked }],
+    boards: {
+      [LEADER]: boardFor(LEADER, [
+        {
+          id: `${LEADER}/G1`, title: "Mara leaders goal", state: "active",
+          why: "Mara leaders fixture purpose", done_when: "Mara leaders fixture done",
+          objectives: [maraRunning, maraAsk],
+          quests: [boardFirstQuest(LEADER, 1, "Mara leaders quest")],
+          done: [],
+        },
+        {
+          id: `${LEADER}/G2`, title: "Mara second leaders goal", state: "active",
+          done_when: "Mara second leaders fixture done",
+          objectives: [], quests: [], done: [],
+        },
+      ], maraDiagnostics
+        ? [{ code: "objective_events_unreadable", objective_id: `${LEADER}/O9` }]
+        : null),
+      [JIN]: boardFor(JIN, [
+        {
+          id: `${JIN}/G1`, title: "Jin leaders goal", state: "active",
+          why: "Jin leaders fixture purpose", done_when: "Jin leaders fixture done",
+          objectives: [jinAsk],
+          quests: [boardFirstQuest(JIN, 1, "Jin leaders quest")],
+          done: [],
+        },
+      ]),
+    },
+    routines: [{
+      id: "leaders-check", leader: LEADER, title: "Mara leaders fixture check",
+      label: null, schedule: "daily 06:00", timezone: "America/Los_Angeles",
+      instructions: "Run the mara leaders fixture check.",
+      enabled: true, hosted_scheduler: false,
+      goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q1`, no_goal_reason: null,
+      action_class: "internal", done_tier: "verified",
+      done_check: "the check run is verified by a stored result",
+      owner: `leader:${LEADER}`, created_at: "2026-01-15T05:00:00-08:00",
+      last_fired_at: null, last_objective_id: null, version: 1,
+      extra: { enabled_at: "2026-01-15T05:00:00-08:00" },
+    }],
+  };
+}
+
+test("live board: tack.leaders.v1 two projects open distinct board and review filters, missing leader unavailable, All restores both", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const cardOf = (html, leader) => {
+    const m = html.match(new RegExp(`<section class="tack-card tack-leader-card" data-leader="${leader}"[\\s\\S]*?</section>`));
+    assert.ok(m, `leaders card for ${leader} present`);
+    return m[0];
+  };
+  const hrefOf = (html, text) => {
+    const m = html.match(new RegExp(`<a[^>]*href="([^"]+)"[^>]*>${text}</a>`));
+    assert.ok(m, `link "${text}" present`);
+    return m[1].replace(/&amp;/g, "&");
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    let put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState());
+    assert.equal(put.status, 200, put.text);
+
+    // --- Leaders page, All leaders: two distinct project cards.
+    let r = await getPage(`${base}/leaders?leader=all`);
+    console.log(`leaders page: status=${r.status} leadersHeader=${r.headers.get("x-tack-leaders")} scopeHeader=${r.headers.get("x-tack-scope")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-leaders"), "tack.leaders.v1", "leaders contract header");
+    assert.equal(r.headers.get("x-tack-contract"), "tack.shell.v1");
+    assert.equal(r.headers.get("x-tack-scope"), "tack.scope.v1");
+    assert.ok(r.text.includes('<meta name="tack-leaders" content="tack.leaders.v1">'), "leaders contract meta");
+    assert.ok(r.text.includes('data-tack-leaders="tack.leaders.v1"'), "leaders contract on shell");
+    assert.ok(r.text.includes('data-route="leaders"'), "leaders route landmark");
+    assert.equal(boardServer.TACK_LEADERS_CONTRACT, "tack.leaders.v1", "leaders contract export");
+    assert.ok(r.text.includes('<option value="all" selected>All leaders</option>'), "shared selector present with All selected");
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "secondary choices stay closed until invoked");
+
+    const maraCard = cardOf(r.text, LEADER);
+    assert.ok(/data-available="true"/.test(maraCard), "mara card marked available");
+    assert.ok(!maraCard.includes("Partial data") && !/data-partial="true"/.test(maraCard), "clean mara card carries no partial-data marker");
+    assert.ok(maraCard.includes("Mara leaders fixture purpose"), "mara card carries its purpose");
+    assert.ok(/Needs you[\s\S]*?<strong>1<\/strong>/.test(maraCard), "mara card Needs you count 1");
+    assert.ok(/Running[\s\S]*?<strong>1<\/strong>/.test(maraCard), "mara card running count 1");
+    assert.ok(/Goals[\s\S]*?<strong>2<\/strong>/.test(maraCard), "mara card goals count 2");
+    assert.ok(/Routines[\s\S]*?<strong>1<\/strong>/.test(maraCard), "mara card routines count 1");
+    assert.ok(maraCard.includes('data-goal-key="mara::mara/G1"') && maraCard.includes("Mara leaders goal"), "mara goal group chip links its goal");
+    assert.ok(maraCard.includes('data-goal-key="mara::mara/G2"') && maraCard.includes("Mara second leaders goal"), "mara second goal group chip present");
+    assert.ok(!maraCard.includes("Jin leaders fixture purpose"), "mara card leaks no jin purpose");
+    const maraBoardHref = hrefOf(maraCard, "Show on board");
+    const maraReviewHref = hrefOf(maraCard, "Review");
+    assert.ok(/^\/tack\?[^"]*leader=mara/.test(maraBoardHref), `mara Show on board opens her filtered board: ${maraBoardHref}`);
+    assert.ok(/^\/review\?[^"]*leader=mara/.test(maraReviewHref), `mara Review opens her scoped review: ${maraReviewHref}`);
+
+    const jinCard = cardOf(r.text, JIN);
+    assert.ok(/data-available="true"/.test(jinCard), "jin card marked available");
+    assert.ok(jinCard.includes("Jin leaders fixture purpose"), "jin card carries its purpose");
+    assert.ok(/Needs you[\s\S]*?<strong>1<\/strong>/.test(jinCard), "jin card Needs you count 1");
+    assert.ok(/Running[\s\S]*?<strong>0<\/strong>/.test(jinCard), "jin card running count 0");
+    assert.ok(/Goals[\s\S]*?<strong>1<\/strong>/.test(jinCard), "jin card goals count 1");
+    assert.ok(/Routines[\s\S]*?<strong>0<\/strong>/.test(jinCard), "jin card routines count 0");
+    assert.ok(jinCard.includes('data-goal-key="jin::jin/G1"') && jinCard.includes("Jin leaders goal"), "jin goal group chip links its goal");
+    assert.ok(!jinCard.includes("Mara leaders fixture purpose"), "jin card leaks no mara purpose");
+    const jinBoardHref = hrefOf(jinCard, "Show on board");
+    const jinReviewHref = hrefOf(jinCard, "Review");
+    assert.ok(/^\/tack\?[^"]*leader=jin/.test(jinBoardHref), `jin Show on board opens his filtered board: ${jinBoardHref}`);
+    assert.ok(/^\/review\?[^"]*leader=jin/.test(jinReviewHref), `jin Review opens his scoped review: ${jinReviewHref}`);
+    console.log(`leaders all observed: mara board=${maraBoardHref} review=${maraReviewHref}; jin board=${jinBoardHref} review=${jinReviewHref}`);
+
+    // --- The two projects open distinct board and review filters.
+    r = await getPage(`${base}${maraBoardHref}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Mara leaders goal"), "mara Show on board renders mara's goal");
+    assert.ok(!r.text.includes("Jin leaders goal"), "mara board leaks no jin goal");
+    r = await getPage(`${base}${jinBoardHref}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Jin leaders goal"), "jin Show on board renders jin's goal");
+    assert.ok(!r.text.includes("Mara leaders goal"), "jin board leaks no mara goal");
+    r = await getPage(`${base}${jinReviewHref}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Jin leaders ask?"), "jin scoped review carries jin's ask");
+    assert.ok(!r.text.includes("Mara leaders ask?"), "jin review leaks no mara ask");
+    r = await getPage(`${base}${maraReviewHref}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Mara leaders ask?"), "mara scoped review carries mara's ask");
+    assert.ok(!r.text.includes("Jin leaders ask?"), "mara review leaks no jin ask");
+    console.log("leaders distinct observed: each Show on board / Review opens only its own project");
+
+    // --- Returning to All restores both, on board, review and here.
+    r = await getPage(`${base}/tack?leader=all`);
+    assert.ok(r.text.includes("Mara leaders goal") && r.text.includes("Jin leaders goal"), "All board restores both projects");
+    assert.ok(/href="\/leaders\?[^"]*leader=all/.test(r.text), "Board nav gains Leaders with scope preserved");
+    r = await getPage(`${base}/review?leader=all`);
+    assert.ok(r.text.includes("Mara leaders ask?") && r.text.includes("Jin leaders ask?"), "All review restores both projects");
+    r = await getPage(`${base}/leaders?leader=all`);
+    assert.ok(cardOf(r.text, LEADER).includes("Mara leaders fixture purpose")
+      && cardOf(r.text, JIN).includes("Jin leaders fixture purpose"), "All leaders restores both cards");
+    console.log("leaders all-restore observed: board, review and leaders page all show both projects again");
+
+    // --- A missing leader (expired grant) is marked unavailable:
+    // explicit card with retry, healthy project intact, no leak.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState({ jinRevoked: true }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/leaders?leader=all`);
+    console.log(`leaders expired-jin: status=${r.status} unavailable=${/data-unavailable="true"/.test(r.text)}`);
+    assert.equal(r.status, 200, "one expired grant degrades to a card, not a whole-page failure");
+    assert.ok(r.text.includes("Partial data: 1 of 2 leaders unavailable"), "partial data explicit at top");
+    const jinDown = cardOf(r.text, JIN);
+    assert.ok(/data-unavailable="true"/.test(jinDown), "missing leader card is marked unavailable");
+    assert.ok(jinDown.includes("Unavailable"), "unavailable stated explicitly on the card");
+    assert.ok(/href="\/leaders\?leader=all"[^>]*>Retry — refresh/.test(jinDown), "unavailable card offers a refresh retry preserving scope");
+    assert.ok(!jinDown.includes("Jin leaders fixture purpose") && !jinDown.includes("Jin leaders goal"), "unavailable card shows no jin data");
+    assert.ok(!jinDown.includes("Show on board"), "unavailable card offers no board switch into a missing project");
+    const maraOk = cardOf(r.text, LEADER);
+    assert.ok(maraOk.includes("Mara leaders fixture purpose"), "healthy project card intact beside the unavailable one");
+
+    // Selecting the missing leader alone, and an unconfigured
+    // leader, are likewise explicit unavailable cards — never
+    // another scope's data substituted.
+    r = await getPage(`${base}/leaders?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.ok(/data-leader="jin"[^>]*data-unavailable="true"/.test(r.text), "missing leader alone is unavailable");
+    assert.ok(!r.text.includes("Mara leaders fixture purpose"), "unavailable scope never falls back to another leader's data");
+    r = await getPage(`${base}/leaders?leader=nobody`);
+    assert.equal(r.status, 200);
+    assert.ok(/data-leader="nobody"[^>]*data-unavailable="true"/.test(r.text), "unconfigured leader is marked unavailable, not leaked");
+    assert.ok(!r.text.includes("Mara leaders fixture purpose") && !r.text.includes("Jin leaders fixture purpose"), "unconfigured leader leaks no project's data");
+    console.log("leaders unavailable observed: expired jin and unconfigured leader marked unavailable with retry, no scope leak");
+
+    // Restore the grant and refresh: jin's card recovers.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState());
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/leaders?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(!/data-unavailable="true"/.test(r.text), "restored grant no longer unavailable");
+    assert.ok(cardOf(r.text, JIN).includes("Jin leaders fixture purpose"), "restored leader's card reads again after refresh");
+    console.log("leaders restored observed: jin card available again after grant restore + refresh");
+
+    // --- Partial snapshot diagnostics surface ON the affected
+    // card: mara's board read carries an unreadable-record
+    // diagnostic, so her definitive-looking counts are qualified
+    // as partial on her card (with a refresh retry), while jin's
+    // clean card stays unmarked. Clearing the diagnostic and
+    // refreshing removes the marker.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState({ maraDiagnostics: true }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/leaders?leader=all`);
+    assert.equal(r.status, 200);
+    const maraPartial = cardOf(r.text, LEADER);
+    console.log(`leaders mara-diagnostics: partial=${/data-partial="true"/.test(maraPartial)} diagnostics=${(maraPartial.match(/data-diagnostics="(\d+)"/) || [])[1] || "none"}`);
+    assert.ok(/data-available="true"/.test(maraPartial), "partial mara card still renders its available data");
+    assert.ok(/data-partial="true"/.test(maraPartial), "diagnostic mara card is marked partial");
+    assert.ok(/data-diagnostics="1"/.test(maraPartial), "diagnostic mara card carries the unreadable-record count");
+    assert.ok(maraPartial.includes("Partial data: 1 record could not be read in full"), "partial-data diagnostic stated explicitly on the affected card");
+    assert.ok(maraPartial.includes("counts on this card may be incomplete"), "card counts are qualified as possibly incomplete, not definitive");
+    assert.ok(/href="\/leaders\?leader=all"[^>]*>Retry — refresh/.test(maraPartial), "partial card offers a refresh retry preserving scope");
+    assert.ok(/Needs you[\s\S]*?<strong>1<\/strong>/.test(maraPartial), "partial mara card still shows its readable counts, qualified");
+    const jinClean = cardOf(r.text, JIN);
+    assert.ok(!jinClean.includes("Partial data") && !/data-partial="true"/.test(jinClean), "clean jin card is not marked partial by mara's diagnostic");
+    console.log("leaders partial observed: mara card marked partial with qualified counts and retry; jin card clean");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, leadersState());
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/leaders?leader=all`);
+    assert.ok(!cardOf(r.text, LEADER).includes("Partial data"), "cleared diagnostic no longer marks mara's card partial after refresh");
+    console.log("leaders partial-recovery observed: diagnostic cleared, mara card clean again after refresh");
+
+    // Without --tack the surface stays unavailable.
+    const plainLeaders = await getPage(`${pageUrl}/leaders`);
+    assert.equal(plainLeaders.status, 404, "without --tack /leaders is unavailable");
+
+    // Assets carry the leaders styles; architecture records it.
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.ok(css.text.includes(".tack-leader-card"), "leaders styles scoped in tack.css");
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.leaders.v1"), "ARCHITECTURE.md records the tack.leaders.v1 contract");
+    assert.ok(arch.includes("/leaders"), "ARCHITECTURE.md records the public /leaders route");
+    assert.ok(arch.includes("X-Tack-Leaders"), "ARCHITECTURE.md records the leaders response header");
+    console.log("leaders observed: two projects distinct on board+review, missing leader unavailable with recovery, All restores both");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// Snapshot-command mode serves ONE leader's snapshot: the Leaders
+// page renders that leader's card (routines and any unrecorded
+// purpose explicitly unavailable, never fabricated zeros), and a
+// ?leader= filter naming anyone else degrades to the explicit
+// unavailable card — never the snapshot rendered under a foreign
+// scope (mirrors tack.review.v1 snapshot mode).
+test("live board: tack.leaders.v1 snapshot-command mode rejects a requested leader outside the snapshot", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-review-cmd.sh")}`,
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    let r = await getPage(`${base}/leaders?leader=jin`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("x-tack-leaders"), "tack.leaders.v1", "leaders contract header on the unavailable state");
+    assert.ok(r.text.includes("not authorized"), "foreign leader reads unavailable on snapshot-mode leaders");
+    assert.ok(r.text.includes('data-leader="jin"'), "unavailable card names the requested leader");
+    assert.ok(r.text.includes('data-unavailable="true"'), "foreign leader card is explicitly unavailable");
+    assert.ok(!r.text.includes('data-available="true"'), "foreign leader gets no available project card");
+    assert.ok(!r.text.includes("Show on board"), "foreign leader gets no board switch");
+    assert.ok(!r.text.includes("Ship the demo robot"), "foreign leader sees none of the snapshot's goals");
+    console.log("leaders snapshot-leader observed: /leaders?leader=jin unavailable with no snapshot card or goals");
+    for (const query of [`leader=${LEADER}`, "", "leader=all"]) {
+      r = await getPage(`${base}/leaders${query ? `?${query}` : ""}`);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("x-tack-leaders"), "tack.leaders.v1", `leaders contract header (${query})`);
+      assert.ok(r.text.includes('data-available="true"'), `snapshot renders available (${query || "unscoped"})`);
+      assert.ok(r.text.includes("Ship the demo robot"), `snapshot goal chip renders (${query || "unscoped"})`);
+      assert.ok(r.text.includes("No purpose recorded"), "unrecorded purpose is explicit, never fabricated");
+      assert.ok(r.text.includes("Routines unavailable"), "snapshot-mode routines absence is explicit, never a fabricated zero");
+      assert.ok(!r.text.includes("not authorized"), `snapshot leader is not refused (${query || "unscoped"})`);
+    }
+    console.log("leaders snapshot-leader observed: snapshot leader, unscoped and all reads render the card; purpose/routines absence explicit");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+>>>>>>> origin/main
   }
 });

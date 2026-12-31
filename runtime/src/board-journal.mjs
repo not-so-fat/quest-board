@@ -117,7 +117,17 @@ function visibleTasks(objectives, { openOnly = false } = {}) {
   return [...open, ...done].map(({ rev: _r, ...t }) => t);
 }
 
-export function journalModel(snapshot) {
+// Complete variant for the goal detail page (tack.goal.v1): every
+// non-canceled objective, with no DONE_SHOWN cap. Detail rows must
+// agree with the snapshot's progress counts, so a quest with more
+// than five completed objectives keeps every check.
+function completeTasks(objectives) {
+  const shown = objectives.filter((o) => o && o.status !== 'canceled');
+  const tasks = sortTasks(shown.map((o) => task(o)));
+  return tasks.map(({ rev: _r, ...t }) => t);
+}
+
+export function journalModel(snapshot, { complete = false } = {}) {
   // Keep owner metadata separate from the second-person ask label.
   const named = str(snapshot && snapshot.owner && snapshot.owner.name);
   const owner = named && named !== str(snapshot && snapshot.leader) ? named : 'You';
@@ -147,6 +157,12 @@ export function journalModel(snapshot) {
     const objectives = goal.objectives || [];
     const banner = str(goal.banner) || str(goal.title);
     const listed = goal.id !== 'none' && goal.state !== 'done' && banner;
+    // Complete (goal detail) mode keeps the quests of done goals
+    // too: opening a completed goal from the snapshot must show
+    // its quests and checks, not an empty section beside a
+    // nonzero progress count. The goals map (board listing)
+    // keeps the journal's listed semantics in both modes.
+    const questListed = complete ? (Boolean(goal.id) && goal.id !== 'none') : listed;
     if (listed) goals[goal.id] = [banner, colourOf(goal, colourIndex++), str(goal.title)];
     const byQuest = new Map();
     for (const o of objectives) {
@@ -156,7 +172,7 @@ export function journalModel(snapshot) {
     }
     const questIds = new Set();
     for (const q of goal.quests || []) {
-      if (!listed) continue;
+      if (!questListed) continue;
       questIds.add(String(q.id));
       const mine = byQuest.get(String(q.id)) || [];
       const state = q.state || q.status;
@@ -166,7 +182,7 @@ export function journalModel(snapshot) {
         summary: str(q.summary),
         goal: goal.id,
         done: state === 'done' || q.group === 'done',
-        tasks: visibleTasks(mine),
+        tasks: complete ? completeTasks(mine) : visibleTasks(mine),
         updated: str(q.updated) || str(q.done),
       });
     }
@@ -176,7 +192,7 @@ export function journalModel(snapshot) {
       // when one is named (explicit goal_id, else the snapshot
       // nesting under a listed goal): the Board renders them on
       // that goal's card and keeps them out of Board Misc.
-      const goalId = listed ? goal.id : null;
+      const goalId = questListed ? goal.id : null;
       for (const o of list) {
         if (questIds.has(key)) continue;
         const gid = (o && o.goal_id && goals[String(o.goal_id)])
@@ -197,7 +213,7 @@ export function journalModel(snapshot) {
     goals,
     quests: ordered,
     goalTasks: Object.fromEntries(
-      [...goalDirect.entries()].map(([gid, list]) => [gid, visibleTasks(list)]),
+      [...goalDirect.entries()].map(([gid, list]) => [gid, complete ? completeTasks(list) : visibleTasks(list)]),
     ),
     misc: {
       id: 'misc',

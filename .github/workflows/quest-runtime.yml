@@ -62,12 +62,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Run runtime suite (Node 22, node:sqlite)
-        run: |
-          node --version
-          npm --prefix runtime test
-          node --test tests/live-board.test.mjs
-          node --test tests/board-screenshots.test.mjs
+      # Install the pinned Chrome BEFORE the runtime suite: the
+      # browser segments of tests/live-board.test.mjs honour
+      # CHROME_BIN, so they use this known-good headless binary
+      # instead of the runner's preinstalled Chrome, which hung
+      # looping dbus "Could not parse server address" errors and
+      # never exposed a DevTools page target (node-tests @f498f00).
       - name: Install headless Chrome (board screenshots)
         run: |
           npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/chrome"
@@ -75,6 +75,12 @@ jobs:
           test -n "$chrome_bin"
           echo "CHROME_BIN=$chrome_bin" >> "$GITHUB_ENV"
           "$chrome_bin" --version
+      - name: Run runtime suite (Node 22, node:sqlite)
+        run: |
+          node --version
+          npm --prefix runtime test
+          node --test tests/live-board.test.mjs
+          node --test tests/board-screenshots.test.mjs
       - name: Capture Tack board screenshots (1440x900, 390x844)
         run: |
           node runtime/scripts/board-screenshots.mjs --out-dir board-screenshots \
@@ -87,6 +93,93 @@ jobs:
         with:
           name: tack-board-screenshots
           path: board-screenshots/*.png
+          if-no-files-found: warn
+      # NOT-1784 (tack.goal.v1): the same real-serve seed (mara/G1
+      # with quests Q1/Q2) opens the second quest directly on the
+      # goal page, paired with the mock's #/goal/G1/Q2 at the same
+      # viewports, in a separate artifact. Because --path is /goal,
+      # the capture script also runs its goal counterpart proof on
+      # this step (proveGoalCounterpart): direct focused-quest open,
+      # scoped objective create + goal-page readback, no-write-scope
+      # refusal, and recovery against the real serve service — the
+      # generic /board readback alone never counts for this slice.
+      - name: Capture Tack goal screenshots (1440x900, 390x844)
+        run: |
+          node runtime/scripts/board-screenshots.mjs --out-dir goal-screenshots \
+            --path "/goal?leader=all&goal=mara::mara/G1&quest=mara::mara/G1/Q2" \
+            --mock-route "#/goal/G1/Q2" \
+            --selector ".tack-goal-quest-focus" \
+            --mock-selector ".quest.focus"
+      - name: Upload goal screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tack-goal-screenshots
+          path: goal-screenshots/*.png
+          if-no-files-found: warn
+      # NOT-1785 (tack.run.v1): the same real-serve seed opens the
+      # checked objective's passed run (mara/O2, run-check-passed)
+      # on the objective inspector, paired with the mock's
+      # #/objective/O1/r02 (its passed run) at the same viewports,
+      # in a separate artifact. Because --path is /objective, the
+      # capture script also runs its objective counterpart proof on
+      # this step (proveObjectiveCounterpart): passed-run deep link
+      # with decision/account/evidence, explicit unknown-run
+      # notice, no-scope refusal, and recovery against the real
+      # serve service.
+      - name: Capture Tack objective screenshots (1440x900, 390x844)
+        run: |
+          node runtime/scripts/board-screenshots.mjs --out-dir objective-screenshots \
+            --path "/objective?leader=all&objective=mara::mara/O2&run=run-check-passed" \
+            --mock-route "#/objective/O1/r02" \
+            --selector ".tack-objective-run" \
+            --mock-selector ".runtabs"
+      - name: Upload objective screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tack-objective-screenshots
+          path: objective-screenshots/*.png
+          if-no-files-found: warn
+      # NOT-1789 (tack.knowledge.v1): the packed candidate — not
+      # this source tree — opens the passed run's knowledge pack
+      # (run-check-passed, citing fixture-timings.csv) on the
+      # Knowledge page, paired with the mock's #/knowledge/r03 at
+      # the same viewports, in a separate artifact. This step packs
+      # runtime/, installs the tarball offline into a fresh prefix,
+      # and passes --installed-prefix so board-screenshots spawns
+      # the installed quest-service + quest-board binaries as the
+      # real counterpart and component under proof. Because --path
+      # is /knowledge, that installed run also executes its
+      # knowledge counterpart proof (proveKnowledgeCounterpart):
+      # per-run citation isolation, unknown-run notice, one
+      # successful local-file ingest beside a definitive failed
+      # ingest, no-scope refusal, and recovery.
+      - name: Capture Tack knowledge screenshots (1440x900, 390x844)
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/quest-knowledge-installed"
+          rm -rf "$work"
+          mkdir -p "$work/pack"
+          (cd runtime && npm pack --pack-destination "$work/pack")
+          tarball="$(ls "$work"/pack/not-so-fat-quest-service-*.tgz | head -n 1)"
+          test -n "$tarball"
+          echo "packed candidate: $tarball"
+          npm install --prefix "$work/install" --ignore-scripts --offline "$tarball"
+          "$work/install/node_modules/.bin/quest-service" --version
+          "$work/install/node_modules/.bin/quest-board" --version
+          node runtime/scripts/board-screenshots.mjs --out-dir knowledge-screenshots \
+            --path "/knowledge?leader=mara&run=run-check-passed" \
+            --mock-route "#/knowledge/r03" \
+            --selector ".tack-knowledge-pack" \
+            --mock-selector ".kgrid" \
+            --installed-prefix "$work/install"
+      - name: Upload knowledge screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tack-knowledge-screenshots
+          path: knowledge-screenshots/*.png
           if-no-files-found: warn
 
   screenshots-unreachable-mock:

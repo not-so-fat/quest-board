@@ -452,6 +452,16 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       if (obj.leader !== ctx.params.l) {
         throw new ApiError(404, 'not_found', `objective ${ctx.params.id} not found`, 'id');
       }
+      // A presented If-Match is a conditional write, re-checked here
+      // against the row read inside the dispatch transaction (the
+      // HTTP pre-check races a concurrent commit), matching the
+      // serve-mode lifecycle update: a stale replacement patch must
+      // never overwrite the winning writer's fields.
+      const ifMatchHeader = ctx.headers?.['if-match'];
+      if (ifMatchHeader != null && String(ifMatchHeader).trim() !== ''
+        && parseIfMatchHeader(ifMatchHeader) !== obj.version) {
+        throw new ApiError(409, 'version_conflict', 'Objective version changed', 'If-Match');
+      }
       const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       const merged = mergeObjectiveFields(obj, body);
       // HF-1: explicit label restamps the chat, absent preserves it;

@@ -1347,3 +1347,46 @@ test('legacy asked_at values cannot break objective lists or poison updates', as
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// NOT-1789 repair: the owner update must enforce a presented If-Match
+// inside its transaction for every patch, not only lead-bearing ones.
+// Knowledge ingest writes a replacement knowledge_uploads array under
+// If-Match; two writers that read the same version must not both
+// succeed, or the later array silently overwrites the earlier
+// registration while its caller was told success.
+test('updateObjective enforces a presented If-Match inside the transaction (stale replacement cannot overwrite)', () => {
+  const repo = new MemoryRepository();
+  seed(repo);
+  const handlers = createServeLifecycleHandlers(repo, new FixedClock(CLOCK_ISO));
+  const update = (uploads, ifMatch) => handlers.updateObjective({
+    params: { l: 'mara', id: 'mara/O1' }, query: {},
+    headers: ifMatch == null ? {} : { 'if-match': String(ifMatch) },
+    body: { knowledge_uploads: uploads },
+    token: { session: 'claude:s1', scopes: ['write:mara'] },
+  });
+  const first = [{ name: 'writer-one.csv', size: 10, at: CLOCK_ISO }];
+  const [status, saved] = update(first, 1);
+  assert.equal(status, 200);
+  assert.equal(saved.version, 2);
+  assert.deepEqual(repo.getObjective('mara/O1').extra.knowledge_uploads, first);
+
+  // A second writer holding the same version-1 read sends its own
+  // replacement array. If-Match enforcement must refuse it inside
+  // the transaction and leave writer one's registration intact.
+  const stale = [{ name: 'writer-two.csv', size: 20, at: CLOCK_ISO }];
+  assert.throws(() => update(stale, 1), (e) => {
+    assert.equal(e.status, 409);
+    assert.equal(e.code, 'version_conflict');
+    assert.equal(e.field, 'If-Match');
+    return true;
+  });
+  const after = repo.getObjective('mara/O1');
+  assert.equal(after.version, 2, 'stale writer stored nothing');
+  assert.deepEqual(after.extra.knowledge_uploads, first, 'first registration survives the stale replacement');
+
+  // The same writer at the current version still commits.
+  const [retryStatus, retried] = update([...first, ...stale], 2);
+  assert.equal(retryStatus, 200);
+  assert.equal(retried.version, 3);
+  assert.deepEqual(repo.getObjective('mara/O1').extra.knowledge_uploads, [...first, ...stale]);
+});
