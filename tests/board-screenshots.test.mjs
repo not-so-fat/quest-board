@@ -541,3 +541,76 @@ test('goal counterpart proof rejects when the scoped create is refused', { timeo
   }
 });
 
+// NOT-1785: on an /objective capture the script must prove the run
+// slice itself against its counterpart — the seeded passed run
+// opens on its deep link with Passed decision, account and
+// evidence, an unknown run is explicit, a foreign selection is
+// refused without leaking, and the passed run recovers. Driven
+// here against a scripted local board (real HTTP), so a proof
+// that accepted a fabricated passed run would fail.
+test('objective counterpart proof opens the passed run by deep link, with unknown-run notice, refusal and recovery', { timeout: 10000 }, async () => {
+  assert.equal(typeof boardShots.proveObjectiveCounterpart, 'function', 'proveObjectiveCounterpart exported by board-screenshots.mjs');
+  const seen = { gets: [] };
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/objective') {
+      seen.gets.push(url.searchParams.get('run') || url.searchParams.get('objective') || '');
+      if ((url.searchParams.get('objective') || '').startsWith('nobody::')) {
+        res.writeHead(200, { 'x-tack-run': 'tack.run.v1', 'content-type': 'text/html' });
+        res.end('<p>Unavailable — this objective could not be read for nobody</p>');
+        return;
+      }
+      res.writeHead(200, { 'x-tack-run': 'tack.run.v1', 'content-type': 'text/html' });
+      if (url.searchParams.get('run') === 'run-counterpart-unknown') {
+        res.end('<p>Run run-counterpart-unknown was not found for this objective — showing the latest run.</p>');
+        return;
+      }
+      res.end('<span data-decision="passed">Passed</span><p>Fixture run reached the mark</p><p>claude:screenshot-session-1</p>');
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const summary = await boardShots.proveObjectiveCounterpart({
+      base,
+      objectivePath: '/objective?leader=all&objective=mara%3A%3Amara%2FO2&run=run-check-passed',
+    });
+    assert.equal(summary.leader, 'mara');
+    assert.equal(summary.objectiveId, 'mara/O2');
+    assert.equal(summary.run, 'run-check-passed');
+    assert.equal(seen.gets.filter((g) => g === 'run-check-passed').length, 2, 'deep link opened, then recovered');
+    assert.ok(seen.gets.includes('run-counterpart-unknown'), 'unknown run case exercised');
+    assert.ok(seen.gets.some((g) => g.startsWith('nobody::')), 'foreign selection case exercised');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('objective counterpart proof rejects when the passed run does not read back', { timeout: 10000 }, async () => {
+  assert.equal(typeof boardShots.proveObjectiveCounterpart, 'function', 'proveObjectiveCounterpart exported by board-screenshots.mjs');
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/objective') {
+      res.writeHead(200, { 'x-tack-run': 'tack.run.v1', 'content-type': 'text/html' });
+      res.end('<span data-decision="failed">Failed</span>');
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    await assert.rejects(
+      boardShots.proveObjectiveCounterpart({
+        base,
+        objectivePath: '/objective?leader=all&objective=mara%3A%3Amara%2FO2&run=run-check-passed',
+      }),
+      /objective counterpart passed-run open failed/,
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+

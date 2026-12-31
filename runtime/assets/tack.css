@@ -254,15 +254,19 @@
 .tack-decision[data-decision="unavailable"]{background:#f3e2b8;color:#6b4e00}
 .tack-decision[data-decision="none"]{background:#e3ecf6;color:var(--tack-muted)}
 .tack-decision-detail{font-size:13px;color:var(--tack-muted);font-weight:600}
-.tack-run-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
-.tack-run-tab{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;font-weight:700;color:var(--tack-navy);background:#fff;border:1.5px solid var(--tack-navy-soft);border-radius:999px;padding:6px 12px;text-decoration:none;font-size:13px;overflow-wrap:anywhere}
-.tack-run-tab span{font-size:11px;font-weight:800;color:var(--tack-muted)}
-.tack-run-tab[data-run-state="failed"]{border-color:#d9534f}
-.tack-run-tab[data-run-state="complete"]{border-color:#33512f}
-.tack-run-tab[aria-current="true"]{background:var(--tack-navy);color:var(--tack-lemon);border-color:var(--tack-navy)}
-.tack-run-tab[aria-current="true"] span{color:var(--tack-lemon)}
-.tack-objective-run h2{font-size:16px;margin:16px 0 8px}
-.tack-objective-run h2:first-child{margin-top:0}
+.tack-run-tabs{display:flex;flex-wrap:wrap;gap:4px 18px;margin:0 0 14px;border-bottom:1px solid var(--tack-line)}
+.tack-run-tab{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;font-weight:700;color:var(--tack-navy);text-decoration:none;padding:6px 2px;border-bottom:3px solid transparent;overflow-wrap:anywhere}
+.tack-run-tab span{font-size:11px;font-weight:800;border-radius:999px;padding:1px 8px;background:#e3ecf6;color:var(--tack-navy-soft)}
+.tack-run-tab[data-run-state="failed"] span{background:#fdecea;color:#a12b27}
+.tack-run-tab[data-run-state="complete"] span{background:#dce8dc;color:#33512f}
+.tack-run-tab[aria-current="true"]{border-bottom-color:var(--tack-sky-deep)}
+.tack-objective-ogrid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px}
+.tack-objective-ogrid .tack-card{margin:0;min-width:0}
+.tack-objective-ogrid h2{font-size:16px;margin:0 0 10px}
+.tack-rungrid{display:grid;grid-template-columns:1.2fr 1fr;gap:20px}
+.tack-rungrid>div{min-width:0}
+.tack-objective-run h3{font-size:15px;margin:14px 0 8px}
+.tack-objective-run h3:first-child{margin-top:0}
 .tack-objective-run p{overflow-wrap:anywhere}
 .tack-objective-evidence{margin:0;padding-left:18px}
 .tack-objective-evidence li{margin-bottom:6px;overflow-wrap:anywhere}
@@ -274,6 +278,12 @@
 .tack-execution-details div{min-width:0}
 .tack-execution-details dt{font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;color:var(--tack-muted)}
 .tack-execution-details dd{margin:2px 0 0;font-weight:700;overflow-wrap:anywhere}
+/* Mock kv rows: muted label left, plain value right (Brief card
+   and the run record). */
+.tack-kv-rows{margin:0}
+.tack-kv-rows>div{display:flex;gap:12px;padding:5px 0}
+.tack-kv-rows dt{flex:0 0 34%;color:var(--tack-muted);font-weight:600}
+.tack-kv-rows dd{margin:0;min-width:0;overflow-wrap:anywhere}
 @media (max-width:1100px){.tack-layout{grid-template-columns:200px minmax(0,1fr)}.tack-rail{grid-column:1/-1;padding:0 24px 24px}}
 @media (max-width:760px){
   .tack-menu{display:inline-block}
@@ -315,4 +325,6 @@
   .tack-run-tabs{flex-direction:column;align-items:stretch}
   .tack-run-tab{width:100%}
   .tack-execution-details{grid-template-columns:1fr}
+  .tack-objective-ogrid{grid-template-columns:1fr}
+  .tack-rungrid{grid-template-columns:1fr}
 }

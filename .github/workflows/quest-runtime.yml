@@ -111,6 +111,30 @@ jobs:
           name: tack-goal-screenshots
           path: goal-screenshots/*.png
           if-no-files-found: warn
+      # NOT-1785 (tack.run.v1): the same real-serve seed opens the
+      # checked objective's passed run (mara/O2, run-check-passed)
+      # on the objective inspector, paired with the mock's
+      # #/objective/O1/r02 (its passed run) at the same viewports,
+      # in a separate artifact. Because --path is /objective, the
+      # capture script also runs its objective counterpart proof on
+      # this step (proveObjectiveCounterpart): passed-run deep link
+      # with decision/account/evidence, explicit unknown-run
+      # notice, no-scope refusal, and recovery against the real
+      # serve service.
+      - name: Capture Tack objective screenshots (1440x900, 390x844)
+        run: |
+          node runtime/scripts/board-screenshots.mjs --out-dir objective-screenshots \
+            --path "/objective?leader=all&objective=mara::mara/O2&run=run-check-passed" \
+            --mock-route "#/objective/O1/r02" \
+            --selector ".tack-objective-run" \
+            --mock-selector ".runtabs"
+      - name: Upload objective screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tack-objective-screenshots
+          path: objective-screenshots/*.png
+          if-no-files-found: warn
 
   screenshots-unreachable-mock:
     # Negative evidence for NOT-1812, in the same run as the paired

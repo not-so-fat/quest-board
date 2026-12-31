@@ -2226,9 +2226,11 @@ function evidenceLinkedToAttempt(ev, attempt) {
 function attemptAccount(attempt, claims, result) {
   const fromClaim = (claims || []).find((c) => c && attempt.id && String(c.attempt_id) === String(attempt.id));
   const candidates = [
-    attempt.extra?.session, attempt.extra?.account, attempt.session, attempt.account,
-    fromClaim?.extra?.session, fromClaim?.extra?.account,
-    result?.extra?.session, result?.extra?.account, result?.session, result?.account,
+    attempt.extra?.session, attempt.extra?.account, attempt.extra?.session_override,
+    attempt.session, attempt.account,
+    fromClaim?.extra?.session, fromClaim?.extra?.account, fromClaim?.extra?.session_override,
+    result?.extra?.session, result?.extra?.account, result?.extra?.session_override,
+    result?.session, result?.account,
   ];
   for (const c of candidates) {
     const text = scalarText(c);
@@ -2461,28 +2463,39 @@ export function renderObjectivePage(ctx = {}) {
         : 'No runs recorded yet for this objective.'}</p>`;
     }
 
-    // Brief (the objective's own recorded brief/check), then the
-    // selected run's result, check and evidence.
+    // Brief card (mock shape): the objective's recorded placement
+    // and check, as key/value rows — Goal, Quest (with its
+    // done-when), Objective, Skill, Routine, Check by.
+    const briefSkill = scalarText(objective.skill || objective.extra?.skill)
+      || recordedSkill(selected, result);
+    const briefRows = [
+      ['Goal', goal ? String(goal.title || goal.id) : 'Misc'],
+      ['Quest', quest
+        ? `${quest.title || quest.id}${scalarText(quest.done_when) ? ` · done when ${quest.done_when}` : ''}`
+        : '—'],
+      ['Objective', pageTitle],
+      ['Skill', briefSkill || 'Not recorded'],
+      ...(scalarText(objective.routine_id) ? [['Routine', String(objective.routine_id)]] : []),
+      ['Check by', scalarText((rawBoard || objective).check_by) || 'No check set'],
+    ];
     const briefHtml = '<h2>Brief</h2>'
-      + (scalarText(objective.detail)
-        ? `<p>${esc(objective.detail)}</p>`
-        : '<p>No brief recorded for this objective.</p>')
-      + (objective.done_check ? `<p><strong>Done check:</strong> ${esc(objective.done_check)}</p>` : '')
-      + `<p>${goalCheckCellHtml(rawBoard || objective)}</p>`;
+      + (scalarText(objective.detail) ? `<p>${esc(objective.detail)}</p>` : '')
+      + `<dl class="tack-kv-rows">${briefRows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`
+      + (objective.done_check ? `<p><strong>Done check:</strong> ${esc(objective.done_check)}</p>` : '');
 
     let resultHtml = '';
     let checkHtml = '';
     let evidenceHtml = '';
     if (selected) {
       if (ctx.resultState === 'ok' && result) {
-        resultHtml = '<h2>Result</h2>'
+        resultHtml = '<h3>Result</h3>'
           + `<p><strong>${esc(result.summary || 'Result recorded')}</strong></p>`
           + (scalarText(result.detail) ? `<p>${esc(result.detail)}</p>` : '')
           + `<p>Result status: ${esc(result.status || 'unknown')}`
           + (scalarText(resultRec.received_at) ? ` · received ${esc(resultRec.received_at)}` : '')
           + '</p>';
       } else if (ctx.resultState === 'missing' || ctx.resultState === 'unavailable') {
-        resultHtml = '<h2>Result</h2>'
+        resultHtml = '<h3>Result</h3>'
           + `<p class="tack-unavailable" role="status">Result unavailable — ${ctx.resultState === 'missing'
             ? `no stored result for run ${esc(selected.run || selected.id)}`
             : `the stored result for run ${esc(selected.run || selected.id)} could not be read${ctx.resultError ? `: ${esc(ctx.resultError)}` : ''}`}. `
@@ -2516,15 +2529,22 @@ export function renderObjectivePage(ctx = {}) {
         ...resultEvidence.map((e) => `<li>${esc(e)}</li>`),
         ...resultArtifacts.map((a) => `<li>${sourceChipHtml(a)}</li>`),
       ];
-      evidenceHtml = '<h2>Evidence</h2>'
+      evidenceHtml = '<h3>Evidence</h3>'
         + (evidenceItems.length
           ? `<ul class="tack-objective-evidence">${evidenceItems.join('')}</ul>`
           : '<p>No evidence recorded for this run.</p>');
     }
 
-    const runSection = `<section class="tack-card tack-objective-run" data-route-slot="objective-run" data-leader="${esc(leader)}" data-objective="${esc(objectiveId)}"${selected ? ` data-run="${esc(attemptTabId(selected))}"` : ''}>`
-      + briefHtml + resultHtml + checkHtml + evidenceHtml
-      + '</section>';
+    // Mock hierarchy: Check and Brief cards side by side, then the
+    // Runs card (tabs, run record, result, timeline). The Check
+    // card always renders — with no selected run it says so.
+    const checkCardHtml = checkHtml
+      || ('<h2>Check</h2>'
+        + `<p><span class="tack-decision" data-decision="${esc(decision.state)}">${esc(decision.label)}</span></p>`
+        + (objective.done_check ? `<p><strong>${esc(objective.done_check)}</strong></p>` : '')
+        + '<p>No check recorded yet for this objective.</p>');
+    const ogridHtml = `<div class="tack-objective-ogrid"><section class="tack-card">${checkCardHtml}</section>`
+      + `<section class="tack-card">${briefHtml}</section></div>`;
 
     // Objective evidence history: every recorded evidence event,
     // labelled with the run it was recorded for when it names one.
@@ -2561,11 +2581,11 @@ export function renderObjectivePage(ctx = {}) {
         seen.add(k);
         return true;
       });
-      timelineSection = `<section class="tack-card" data-route-slot="objective-timeline"><h2>Timeline</h2>`
+      timelineSection = `<div data-route-slot="objective-timeline"><h3>Timeline</h3>`
         + (unique.length
           ? `<ol class="tack-objective-timeline">${unique.map((i) => `<li><time datetime="${esc(i.at)}">${esc(i.at)}</time> ${esc(i.label)}</li>`).join('')}</ol>`
           : '<p>No timeline events recorded for this run.</p>')
-        + '</section>';
+        + '</div>';
     }
 
     // Execution details for the selected attempt.
@@ -2576,26 +2596,37 @@ export function renderObjectivePage(ctx = {}) {
       const resolvedAttempt = ['failed', 'complete'].includes(selected.state);
       const skill = recordedSkill(selected, result);
       const sources = recordedSources(selected, result, linkedEvidence);
+      const worker = scalarText(selected.extra?.runtime || result?.client || selected.client);
       const rows = [
         ['Run', scalarText(selected.run) || 'Not recorded'],
         ['Attempt', String(selected.id || '')],
         ['Kind', scalarText(selected.kind) || 'Not recorded'],
         ['State', RUN_ATTEMPT_STATE_LABELS[selected.state] || scalarText(selected.state) || 'Not recorded'],
-        ['Account', account || 'Not recorded'],
+        ...(worker ? [['Worker', worker]] : []),
+        ['AI account', account || 'Not recorded'],
         ['Duration', duration || (resolvedAttempt ? 'Not recorded' : 'Not finished yet')],
         ['Started', scalarText(selected.created_at) || 'Not recorded'],
         ['Finished', resolvedAttempt ? (scalarText(selected.updated_at) || 'Not recorded') : 'Not finished yet'],
         ['Leader', leader || 'Not recorded'],
       ];
-      executionSection = `<section class="tack-card" data-route-slot="objective-execution"><h2>Execution details</h2>`
-        + `<dl class="tack-execution-details">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`
+      executionSection = `<div data-route-slot="objective-execution"><h3>Run record · run ${esc(attemptTabId(selected))}</h3>`
+        + `<dl class="tack-kv-rows">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`
         + (skill ? `<p>Skill: <code>${esc(skill)}</code></p>` : '')
         + (sources.length ? `<p>Cited sources: ${sources.map(sourceChipHtml).join(' · ')}</p>` : '')
-        + '</section>';
+        + '</div>';
     }
 
-    body = partialNotice + runNotice + statusLine + tabsHtml + runSection
-      + evidenceSection + timelineSection + executionSection;
+    // Runs card (mock shape): tabs, then the run grid — record,
+    // result and evidence on the left, timeline on the right.
+    const runSection = `<section class="tack-card tack-objective-run" data-route-slot="objective-run" data-leader="${esc(leader)}" data-objective="${esc(objectiveId)}"${selected ? ` data-run="${esc(attemptTabId(selected))}"` : ''}>`
+      + `<h2>Runs <span class="tack-count-badge">${attempts.length}</span></h2>`
+      + tabsHtml
+      + (selected
+        ? `<div class="tack-rungrid"><div>${executionSection}${resultHtml}${evidenceHtml}</div><div>${timelineSection}</div></div>`
+        : '')
+      + '</section>';
+
+    body = partialNotice + runNotice + statusLine + ogridHtml + runSection + evidenceSection;
     railExtra = `<section class="tack-card" data-route-slot="objective-summary"><h2>Objective</h2>`
       + `<p><span class="tack-leader-chip" data-leader-chip="${esc(leader)}">${esc(leader)}</span></p>`
       + (selected ? `<p>Run ${esc(attemptTabId(selected))}</p>` : '<p>No runs recorded yet</p>')
