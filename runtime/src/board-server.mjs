@@ -46,6 +46,7 @@ import {
 // same parser and due-instant computation the scheduler fires
 // with, so the board never invents a cadence of its own.
 import { parseSchedule, latestDue, isValidTimeZone } from './routines.mjs';
+import { ptDateOfTimestamp } from './clock.mjs';
 
 import { RUNTIME_VERSION } from './version.mjs';
 
@@ -389,6 +390,30 @@ export function sanitizeToolSignal(entry, leader = '') {
   // cap or writes a recognized until in the past.
   const holdRaw = pickStr('until', 'capped_until', 'until_at', 'blocked_until');
   const holdMs = holdRaw ? Date.parse(holdRaw) : null;
+  // The service's cap rule also reads facts this projection used
+  // to drop: a non-null `cap`, zero `slots`, and the mere
+  // presence of a recognized hold-until field (a future until
+  // holds the client by itself, whatever the flags say). Carry
+  // only booleans/numbers for those — never the raw cap value,
+  // which must not reach the page.
+  const hasFact = (...names) => names.some((name) => {
+    const value = body[name] ?? entry[name];
+    return value !== null && value !== undefined
+      && !(typeof value === 'string' && !value.trim());
+  });
+  const slots = pickNum('slots');
+  // A numeric hold-until is epoch seconds (the service's parseDt
+  // convention); pickStr drops numbers, so read it directly.
+  let holdEpochMs = Number.isFinite(holdMs) ? holdMs : null;
+  if (holdEpochMs === null) {
+    for (const name of ['until', 'capped_until', 'until_at', 'blocked_until']) {
+      const value = body[name] ?? entry[name];
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        holdEpochMs = value * 1000;
+        break;
+      }
+    }
+  }
   const stateRaw = String(pickStr('state', 'status', 'phase') || entry.state || '').toLowerCase() || null;
   return {
     kind: String(entry.kind || ''),
@@ -401,7 +426,11 @@ export function sanitizeToolSignal(entry, leader = '') {
     resetAtRaw: resetRaw,
     resetAtMs: Number.isFinite(resetMs) ? resetMs : null,
     holdUntilRaw: holdRaw,
-    holdUntilMs: Number.isFinite(holdMs) ? holdMs : null,
+    holdUntilMs: holdEpochMs,
+    holdPresent: hasFact('until', 'capped_until', 'until_at', 'blocked_until'),
+    capPresent: hasFact('cap'),
+    slots,
+    slotsZero: slots === 0 || body.slots === 0 || entry.slots === 0,
     stateRaw,
     capped: body.capped === true || entry.capped === true
       || body.disabled === true || entry.disabled === true,
@@ -411,22 +440,79 @@ export function sanitizeToolSignal(entry, leader = '') {
   };
 }
 
-// One tool's readiness state. Disconnected wins first (the owner
-// turned it off, whatever the cap says); a capped tool whose
-// service-recognized hold-until has passed is reset — the
-// service's cap rule releases it at that same instant, so the
-// page may call it spendable; a capped tool before its hold-until
-// (or with only an informational reset_at) is held; an
-// unknown/unavailable reading is unavailable, distinct from both;
-// anything else is connected.
+// One tool's readiness state, mirroring the service's cap rule
+// (work.mjs/attempt.mjs cappedClients) exactly, so the page never
+// calls a tool spendable while the service still holds it:
+// - disconnected wins first (the owner turned it off, whatever
+//   the cap says);
+// - when a service-recognized hold-until field is present, it
+//   alone decides: a future instant holds, and a date-only until
+//   holds through that whole PT calendar day (equal to PT today
+//   is still held — never reset — even though Date.parse puts a
+//   date-only value at midnight). An expired/unparseable hold
+//   releases at the service, so a cap fact beside it reads reset;
+// - with no hold-until, any cap fact holds: capped/disabled, a
+//   held state, used >= limit, a non-null `cap`, or zero `slots`;
+// - an unknown/unavailable reading is unavailable, distinct from
+//   both; anything else is connected.
+const TOOL_HOLD_FIELDS = ['until', 'capped_until', 'until_at', 'blocked_until'];
+const TOOL_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function toolHoldRawOf(tool) {
+  if (typeof tool.holdUntilRaw === 'string' && tool.holdUntilRaw) return tool.holdUntilRaw;
+  if (typeof tool.holdRaw === 'string' && tool.holdRaw) return tool.holdRaw;
+  for (const name of TOOL_HOLD_FIELDS) {
+    const value = tool[name];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
 export function toolStateOf(tool, nowMs = Date.now()) {
-  if (tool.disconnected || TOOL_DISCONNECTED_STATES.has(tool.stateRaw)) return 'disconnected';
-  const exhaustedByNumbers = tool.used !== null && tool.limit !== null
-    && tool.limit > 0 && tool.used >= tool.limit;
-  const capped = tool.capped || exhaustedByNumbers || TOOL_HELD_STATES.has(tool.stateRaw);
-  if (capped && tool.holdUntilMs !== null && tool.holdUntilMs !== undefined
-    && tool.holdUntilMs <= nowMs) return 'reset';
-  if (capped) return 'held';
+  if (!tool || typeof tool !== 'object') return 'unavailable';
+  if (tool.disconnected || TOOL_DISCONNECTED_STATES.has(tool.stateRaw)
+    || TOOL_DISCONNECTED_STATES.has(tool.state)) return 'disconnected';
+  const exhaustedByNumbers = tool.used !== null && tool.used !== undefined
+    && tool.limit !== null && tool.limit !== undefined
+    && Number(tool.limit) > 0 && Number(tool.used) >= Number(tool.limit);
+  const slotsZero = tool.slotsZero === true || tool.slots === 0
+    || (typeof tool.slots === 'string' && tool.slots.trim() !== '' && Number(tool.slots) === 0);
+  const capPresent = tool.capPresent === true
+    || (tool.cap !== null && tool.cap !== undefined);
+  const cappedFact = tool.capped === true || exhaustedByNumbers
+    || TOOL_HELD_STATES.has(tool.stateRaw) || capPresent || slotsZero;
+  const holdRaw = toolHoldRawOf(tool);
+  const holdPresent = tool.holdPresent === true || holdRaw !== null
+    || TOOL_HOLD_FIELDS.some((name) => tool[name] !== null && tool[name] !== undefined
+      && !(typeof tool[name] === 'string' && !tool[name].trim()))
+    || (typeof tool.holdUntilMs === 'number' && Number.isFinite(tool.holdUntilMs));
+  if (holdPresent) {
+    let holdMs = typeof tool.holdUntilMs === 'number' && Number.isFinite(tool.holdUntilMs)
+      ? tool.holdUntilMs : null;
+    if (holdMs === null && typeof holdRaw === 'number' && Number.isFinite(holdRaw)) {
+      holdMs = holdRaw * 1000;
+    }
+    if (holdMs === null && typeof holdRaw === 'string') {
+      const parsed = Date.parse(holdRaw);
+      holdMs = Number.isNaN(parsed) ? null : parsed;
+    }
+    let heldByHold = false;
+    if (typeof holdRaw === 'string' && TOOL_DATE_ONLY_RE.test(holdRaw)
+      && ptDateOfTimestamp(holdRaw) === holdRaw) {
+      const todayPt = ptDateOfTimestamp(new Date(nowMs));
+      heldByHold = todayPt !== null
+        ? holdRaw >= todayPt
+        : holdMs !== null && holdMs > nowMs;
+    } else {
+      heldByHold = holdMs !== null && holdMs > nowMs;
+    }
+    if (heldByHold) return 'held';
+    if (cappedFact || tool.stateRaw === 'reset') return 'reset';
+    if (TOOL_UNAVAILABLE_STATES.has(tool.stateRaw)) return 'unavailable';
+    return 'connected';
+  }
+  if (cappedFact) return 'held';
   if (tool.stateRaw === 'reset') return 'reset';
   if (TOOL_UNAVAILABLE_STATES.has(tool.stateRaw)) return 'unavailable';
   return 'connected';
@@ -2380,11 +2466,13 @@ export function createBoardServer({
           // create a signal for a tool this leader has not
           // paired. The read uses this grant's own snapshot, so
           // another scope's tool state never adjudicates here.
+          let currentTool = null;
           let currentState = null;
           try {
             const snapshot = await loadSnapshotFor(grant);
             const { tools } = deriveTools(snapshot?.signals || [], grant.leader);
-            currentState = tools.find((tool) => tool.id === toolId)?.state ?? null;
+            currentTool = tools.find((tool) => tool.id === toolId) ?? null;
+            currentState = currentTool?.state ?? null;
           } catch (err) {
             if (!(err instanceof SnapshotError)) throw err;
             sendToolError(502, `tool request failed: could not read current tool state: ${err.message}`, false);
@@ -2400,9 +2488,39 @@ export function createBoardServer({
             true, { code: 'tool_state_conflict', field: 'tool' });
             return;
           }
+          // The service PUT replaces the stored signal record
+          // wholesale, so the write must carry the tool's
+          // subscription readiness forward from the signal just
+          // read — plan, usage counters and reset detail —
+          // or disconnecting would erase them and reconnect
+          // could never restore them. Only the sanitized fields
+          // above are carried (never a raw producer body field,
+          // so no credential can ride along). The reset instant
+          // is carried as the informational reset_at; a
+          // service-recognized hold-until is carried only on
+          // reconnect, because on disconnect an expired until
+          // would release the client at the service despite the
+          // disconnect cap (the service decides on the until
+          // alone when one is present).
+          const preserved = {};
+          if (currentTool) {
+            if (currentTool.label) preserved.label = currentTool.label;
+            if (currentTool.plan) preserved.plan = currentTool.plan;
+            if (currentTool.used !== null && currentTool.used !== undefined) {
+              preserved.used = currentTool.used;
+            }
+            if (currentTool.limit !== null && currentTool.limit !== undefined) {
+              preserved.limit = currentTool.limit;
+            }
+            const resetDetail = currentTool.resetAtRaw || currentTool.holdUntilRaw;
+            if (resetDetail) preserved.reset_at = resetDetail;
+            if (verb === 'reconnect' && currentTool.holdUntilRaw) {
+              preserved.until = currentTool.holdUntilRaw;
+            }
+          }
           const signalBody = verb === 'disconnect'
-            ? { client: toolId, state: 'disconnected', capped: true }
-            : { client: toolId, state: 'ready', capped: false, disabled: false };
+            ? { ...preserved, client: toolId, state: 'disconnected', capped: true }
+            : { ...preserved, client: toolId, state: 'ready', capped: false, disabled: false };
           let upstream;
           try {
             upstream = await questSignalWrite(grant, 'client-cap', toolId, {

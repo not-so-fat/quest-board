@@ -2522,6 +2522,22 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
   const future = new Date(Date.now() + 86400000).toISOString();
   const past = new Date(Date.now() - 86400000).toISOString();
   const fresh = new Date().toISOString();
+  // PT calendar dates for the date-only hold cases: the service
+  // caps a date-only until through that whole PT day, so a
+  // date-only until equal to today (PT) is held, never reset.
+  const ptParts = (d) => Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(d).map((p) => [p.type, p.value]));
+  const ptTodayDate = ptParts(new Date());
+  const ptDate = (offsetDays) => {
+    const base = Date.UTC(Number(ptTodayDate.year), Number(ptTodayDate.month) - 1, Number(ptTodayDate.day));
+    const d = new Date(base + offsetDays * 86400000);
+    const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(d.getUTCDate()).padStart(2, "0");
+    return `${d.getUTCFullYear()}-${mm}-${dd}`;
+  };
+  const ptToday = ptDate(0);
+  const ptYesterday = ptDate(-1);
   // Seed through the real board snapshot projection: stored
   // signals carry the full producer body (including the planted
   // credential); the fake board serves only what the installed
@@ -2540,16 +2556,23 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
   const sessSignal = (key, body) => projectSignal({
     kind: "session", key, leader: null, observed_at: fresh, body,
   });
-  function toolsState({ jinRevoked = false, claudeDisconnected = false } = {}) {
+  function toolsState({ jinRevoked = false, claudeDisconnected = false, claudeBody = null } = {}) {
     const maraBoard = {
       ...sharedBoard(LEADER, "Mara tools goal", "Mara tools quest", "Mara tools objective", null),
       signals: [
-        capSignal("claude-code", {
-          client: "claude-code", label: "Claude Code",
-          state: claudeDisconnected ? "disconnected" : "ready",
-          capped: claudeDisconnected, plan: "Owner subscription",
-          used: 40, limit: 100, reset_at: future, api_token: PLANTED,
-        }),
+        // claudeBody, when given, is the exact signal body the
+        // board wrote upstream on disconnect/reconnect: feeding
+        // it back through the projection proves the round trip
+        // preserves subscription readiness instead of the test
+        // reseeding the original details by hand.
+        claudeBody
+          ? capSignal("claude-code", claudeBody)
+          : capSignal("claude-code", {
+            client: "claude-code", label: "Claude Code",
+            state: claudeDisconnected ? "disconnected" : "ready",
+            capped: claudeDisconnected, plan: "Owner subscription",
+            used: 40, limit: 100, reset_at: future, api_token: PLANTED,
+          }),
         capSignal("codex", {
           client: "codex", label: "Codex", state: "capped", capped: true,
           plan: "Owner subscription", used: 100, limit: 100, reset_at: future, until: future,
@@ -2572,6 +2595,36 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
         capSignal("gemini-cli", {
           client: "gemini-cli", label: "Gemini CLI", state: "capped", capped: true,
           plan: "Owner subscription", used: 100, limit: 100, reset_at: past, until: past,
+        }),
+        // Valid service caps the board must also read as held:
+        // a future service-recognized until alone (no capped flag,
+        // state ready) holds the client at the service.
+        capSignal("mistral", {
+          client: "mistral", label: "Mistral", state: "ready", capped: false,
+          plan: "Owner subscription", used: 10, limit: 100, until: future,
+        }),
+        // A non-null cap fact alone holds the client at the service.
+        capSignal("aider", {
+          client: "aider", label: "Aider", state: "ready", capped: false, cap: "fixture-cap",
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        // Zero slots alone holds the client at the service.
+        capSignal("continue", {
+          client: "continue", label: "Continue", state: "ready", capped: false, slots: 0,
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        // Date-only until equal to today (PT): the service caps
+        // through that whole day, so this is held — never reset,
+        // even though Date.parse puts the date at midnight.
+        capSignal("zed", {
+          client: "zed", label: "Zed", state: "ready", capped: false,
+          plan: "Owner subscription", used: 10, limit: 100, until: ptToday,
+        }),
+        // Date-only until yesterday (PT): the hold has expired,
+        // so a capped tool reads reset, ready to spend again.
+        capSignal("ollama", {
+          client: "ollama", label: "Ollama", state: "capped", capped: true,
+          plan: "Owner subscription", used: 100, limit: 100, until: ptYesterday,
         }),
         sessSignal("local-agent", { state: "online", label: "Local agent" }),
         sessSignal("orca", { state: "unknown", label: "Orca" }),
@@ -2678,6 +2731,30 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
     // Exhausted by the numbers alone is held as well.
     assert.ok(/data-tool-id="windsurf"[^>]*data-tool-state="held"/.test(r.text),
       "windsurf row is held (used >= limit)");
+    // Every other valid service cap shape is held too, with
+    // send/spend blocked and no Disconnect offered: a future
+    // service-recognized until alone, a non-null cap fact alone,
+    // and zero slots alone all hold the client at the service.
+    for (const heldId of ["mistral", "aider", "continue"]) {
+      assert.ok(new RegExp(`data-tool-id="${heldId}"[^>]*data-tool-state="held"`).test(r.text),
+        `${heldId} row is held (service cap shape)`);
+      const heldAt = r.text.indexOf(`data-tool-id="${heldId}"`);
+      const heldRow = r.text.slice(heldAt, heldAt + 1200);
+      assert.ok(heldRow.includes("May not send or spend"), `${heldId} row blocks send/spend`);
+      assert.ok(!/data-tool-action="disconnect"[^>]*data-tool-id="${heldId}"/.test(heldRow)
+        && !/data-tool-id="${heldId}"[^>]*data-tool-action="disconnect"/.test(heldRow),
+        `${heldId} row offers no Disconnect while held`);
+    }
+    // A date-only until equal to today (PT) caps through today:
+    // held, not reset, and send/spend stays blocked.
+    assert.ok(/data-tool-id="zed"[^>]*data-tool-state="held"/.test(r.text),
+      `zed row is held on a date-only until equal to PT today (${ptToday}), not reset`);
+    const zedAt = r.text.indexOf('data-tool-id="zed"');
+    const zedRow = r.text.slice(zedAt, zedAt + 1200);
+    assert.ok(zedRow.includes("May not send or spend"), "zed row blocks send/spend on its date-only hold");
+    // A date-only until yesterday (PT) has expired: reset.
+    assert.ok(/data-tool-id="ollama"[^>]*data-tool-state="reset"/.test(r.text),
+      `ollama row is reset on a date-only until before PT today (${ptYesterday})`);
     // Local health: local agent + box connected, Orca unavailable —
     // unavailable is distinct from disconnected.
     assert.ok(r.text.includes("Local agent") && r.text.includes("Orca") && r.text.includes("Box"), "health rows listed");
@@ -2730,13 +2807,30 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
     assert.equal(discPuts[0].body.body.state, "disconnected", "upstream signal carries the disconnected state");
     assert.equal(discPuts[0].body.leader, LEADER, "upstream signal is scoped to the owning leader");
     assert.ok(discPuts[0].headers.authorization === "Bearer <redacted>", "grant token stayed server-side (fake log redacts it)");
+    // The service PUT replaces the stored signal record, so the
+    // disconnect body itself must carry the subscription
+    // readiness forward — plan, usage counters and reset detail
+    // — or the write would erase them for good.
+    const discBody = discPuts[0].body.body;
+    assert.equal(discBody.plan, "Owner subscription", "disconnect PUT preserves the plan");
+    assert.equal(discBody.used, 40, "disconnect PUT preserves usage used");
+    assert.equal(discBody.limit, 100, "disconnect PUT preserves the usage limit");
+    assert.equal(discBody.reset_at, future, "disconnect PUT preserves the reset detail");
+    assert.ok(!JSON.stringify(discBody).includes(PLANTED), "disconnect PUT carries no credential");
 
-    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeDisconnected: true }));
+    // Read back through the exact body the board wrote (the fake
+    // replaces the stored signal with it, as the service does):
+    // still disconnected, still showing its subscription.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: discBody }));
     assert.equal(put.status, 200, put.text);
     r = await getPage(`${base}/tools?leader=mara`);
     assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="disconnected"/.test(r.text), "disconnected state reads back after refresh");
     assert.ok(/data-tool-action="reconnect"[^>]*data-tool-id="claude-code"/.test(r.text)
       || /data-tool-id="claude-code"[^>]*data-tool-action="reconnect"/.test(r.text), "reconnect offered for the disconnected tool");
+    const discRowAt = r.text.indexOf('data-tool-id="claude-code"');
+    const discRow = r.text.slice(discRowAt, discRowAt + 1200);
+    assert.ok(discRow.includes("Owner subscription") && discRow.includes("40 of 100 used"),
+      "disconnected row still shows the preserved plan and usage after the writes replaces the record");
     assert.ok(!r.text.includes(SECRET) && !r.text.includes(PLANTED), "no credential after disconnect");
 
     // --- Reconnect recovers; exhausted codex stays held throughout.
@@ -2747,10 +2841,24 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
     const recordedRecon = await httpJson("GET", `${fakeUrl}/__fake/requests`);
     const reconPuts = recordedRecon.body.requests.filter((x) => x.method === "PUT" && x.path === "/v1/signals/client-cap/claude-code");
     assert.ok(reconPuts.some((x) => x.body?.body?.state === "ready"), "reconnect wrote the ready signal upstream");
-    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState());
+    // Reconnect replaces the record too, so its body must carry
+    // the readiness it read from the disconnected signal forward.
+    const reconBody = reconPuts.find((x) => x.body?.body?.state === "ready").body.body;
+    assert.equal(reconBody.plan, "Owner subscription", "reconnect PUT preserves the plan");
+    assert.equal(reconBody.used, 40, "reconnect PUT preserves usage used");
+    assert.equal(reconBody.limit, 100, "reconnect PUT preserves the usage limit");
+    assert.equal(reconBody.reset_at, future, "reconnect PUT preserves the reset detail");
+    assert.ok(!JSON.stringify(reconBody).includes(PLANTED), "reconnect PUT carries no credential");
+    // Read back through the exact reconnect body, as the service
+    // would serve it after replacing the stored record.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: reconBody }));
     assert.equal(put.status, 200, put.text);
     r = await getPage(`${base}/tools?leader=mara`);
     assert.ok(/data-tool-id="claude-code"[^>]*data-tool-state="connected"/.test(r.text), "reconnected tool reads connected again");
+    const reconRowAt = r.text.indexOf('data-tool-id="claude-code"');
+    const reconRow = r.text.slice(reconRowAt, reconRowAt + 1200);
+    assert.ok(reconRow.includes("Owner subscription") && reconRow.includes("40 of 100 used"),
+      "reconnected row shows the preserved plan and usage, recovered without reseeding");
     assert.ok(/data-tool-id="codex"[^>]*data-tool-state="held"/.test(r.text), "exhausted plan stays held after reconnect");
     assert.ok(!r.text.includes(SECRET) && !r.text.includes(PLANTED), "no credential after reconnect");
 
