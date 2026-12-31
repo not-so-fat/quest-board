@@ -2203,6 +2203,35 @@
               "string",
               "null"
             ]
+          },
+          "cost_usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "usage": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "input_tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "output_tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cache_read_input_tokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cache_creation_input_tokens": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
           }
         }
       },
