@@ -2501,3 +2501,284 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+// NOT-1791: tack.skills.v1 — inspect skill groups and adopt a version
+// for future runs through the live Node board. A stub quest service
+// stands in for the installed owner API (scoped GET
+// /v1/leaders/{l}/skills plus import/adopt/undo writes): the board
+// reads and writes server-side with the scoped grant's own token,
+// the in-flight pin never moves, unknown stats stay "Unknown", a
+// stale adopt is a definitive refusal, and an unavailable read is
+// explicit with recovery — never another leader's skills.
+test("live board: tack.skills.v1 import, compare, adopt, reload and undo keeps in-flight pin", { timeout: 60000 }, async () => {
+  const bodyV1 = "Review the fixture.\nReport one finding.";
+  const bodyV2 = "Review the fixture.\nCheck the evidence.\nReport one finding.";
+  const bodyV3 = "Review the fixture.\nCheck the evidence twice.\nReport one finding.\nName the risk.\nCite the line.";
+  let skill = {
+    id: "fixture-review", leader: "mara", title: "Fixture review",
+    group: "Review", tools: ["grep", "diff"], leaders: ["mara", "jin"],
+    current: { version: 2, body: bodyV2 }, proposed: null,
+    versions: [{ version: 1, body: bodyV1 }, { version: 2, body: bodyV2 }],
+    stats: { uses: 12, worked: 9, misfired: null },
+    pinned: { version: 2, run_id: "run-fixture-1" }, can_undo: false,
+  };
+  let previousCurrent = null;
+  let skillsDown = false;
+  let importPosts = 0;
+  const recorded = [];
+  const idem = new Map();
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+  const port = await freePort();
+  const stub = createHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    let reqBody = null;
+    try { reqBody = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); } catch { reqBody = {}; }
+    recorded.push({
+      method: req.method, url: req.url,
+      auth: req.headers.authorization || "", idem: req.headers["idempotency-key"] || "",
+    });
+    const parts = String(req.url || "").split(/[/?]/).filter(Boolean).map(decodeURIComponent);
+    const leader = parts[2] || "";
+    const tail = parts.slice(3);
+    const sendJson = (status, obj) => {
+      res.statusCode = status;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(obj));
+    };
+    if (leader !== "mara") { sendJson(404, {}); return; }
+    if (req.method === "GET" && tail.length === 1 && tail[0] === "skills") {
+      if (skillsDown) { sendJson(503, { message: "skills unavailable in stub" }); return; }
+      sendJson(200, {
+        leader: "mara", revision: 5,
+        groups: [{ name: "Review", tools: ["grep", "diff"], leaders: ["mara", "jin"] }],
+        items: [clone(skill), {
+          id: "jin-secret-skill", leader: "jin", title: "Jin leaked skill",
+          group: "Review", current: { version: 1, body: "leaked" },
+        }],
+      });
+      return;
+    }
+    if (req.method === "POST" && tail.length === 2 && tail[0] === "skills" && tail[1] === "import") {
+      const key = req.headers["idempotency-key"] || "";
+      if (key && idem.has(key)) { sendJson(idem.get(key).status, idem.get(key).body); return; }
+      importPosts += 1;
+      skill.proposed = { version: skill.current.version + 1, body: String(reqBody.body || "") };
+      const stored = { status: 201, body: { skill: clone(skill) } };
+      if (key) idem.set(key, stored);
+      sendJson(stored.status, stored.body);
+      return;
+    }
+    if (req.method === "POST" && tail.length === 3 && tail[0] === "skills" && tail[2] === "adopt") {
+      const key = req.headers["idempotency-key"] || "";
+      if (key && idem.has(key)) { sendJson(idem.get(key).status, idem.get(key).body); return; }
+      if (!skill.proposed) { sendJson(409, { code: "nothing_proposed", message: "no proposed version to adopt", field: "version" }); return; }
+      if (reqBody.version !== undefined && Number(reqBody.version) !== skill.proposed.version) {
+        sendJson(409, { code: "version_conflict", message: "proposed version changed — reload and compare again", field: "version" });
+        return;
+      }
+      previousCurrent = skill.current;
+      skill.versions.push(clone(skill.proposed));
+      skill.current = skill.proposed;
+      skill.proposed = null;
+      skill.can_undo = true;
+      const stored = { status: 200, body: { skill: clone(skill) } };
+      if (key) idem.set(key, stored);
+      sendJson(stored.status, stored.body);
+      return;
+    }
+    if (req.method === "POST" && tail.length === 3 && tail[0] === "skills" && tail[2] === "undo") {
+      if (!skill.can_undo || !previousCurrent) {
+        sendJson(409, { code: "nothing_to_undo", message: "no adoption to undo", field: "version" });
+        return;
+      }
+      skill.proposed = skill.current;
+      skill.current = previousCurrent;
+      previousCurrent = null;
+      skill.can_undo = false;
+      sendJson(200, { skill: clone(skill) });
+      return;
+    }
+    sendJson(404, {});
+  });
+  const boardPort = await freePort();
+  const srv = typeof createBoardServer === "function"
+    ? createBoardServer({
+      questUrl: `http://127.0.0.1:${port}`,
+      leader: "mara",
+      leaders: [
+        { leader: "mara", token: "skills-stub-mara" },
+        { leader: "jin", token: "skills-stub-jin" },
+      ],
+      tack: true, host: "127.0.0.1", port: boardPort,
+    })
+    : null;
+  const plainPort = await freePort();
+  const plainSrv = typeof createBoardServer === "function"
+    ? createBoardServer({
+      questUrl: `http://127.0.0.1:${port}`, leader: "mara", questToken: "skills-stub-mara",
+      tack: false, host: "127.0.0.1", port: plainPort,
+    })
+    : null;
+  try {
+    await new Promise((resolve) => stub.listen(port, "127.0.0.1", resolve));
+    assert.ok(srv, "createBoardServer exported by board-server.mjs");
+    await new Promise((resolve) => srv.listen(boardPort, "127.0.0.1", resolve));
+    if (plainSrv) await new Promise((resolve) => plainSrv.listen(plainPort, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${boardPort}`;
+    const postBoard = async (p, body, headers = {}) => {
+      const res = await fetch(base + p, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch { /* keep null */ }
+      return { status: res.status, headers: res.headers, body: parsed, text };
+    };
+    const skillsPage = async (qs = "") => getPage(`${base}/skills?leader=mara${qs}`);
+
+    // --- Initial read: group, tools, assigned leaders, stats with
+    // misfired unknown, in-flight pin, next-run selection, closed
+    // import/detail surfaces, and no jin skill leaked into mara.
+    let r = await skillsPage();
+    console.log(`skills initial: status=${r.status} header=${r.headers.get("x-tack-skills")} pinnedV2=${r.text.includes("pinned to v2")} unknownMisfired=${/Misfired[^<]*Unknown/.test(r.text)}`);
+    assert.equal(r.status, 200, "skills page renders");
+    assert.equal(r.headers.get("x-tack-skills"), "tack.skills.v1", "skills contract header");
+    assert.ok(r.text.includes('<meta name="tack-skills" content="tack.skills.v1">'), "skills contract meta");
+    assert.ok(r.text.includes('data-route="skills"'), "skills route landmark");
+    assert.ok(r.text.includes("Fixture review"), "seeded skill renders");
+    assert.ok(r.text.includes("Review"), "skill group renders");
+    assert.ok(r.text.includes("grep") && r.text.includes("diff"), "group tools render");
+    assert.ok(/Uses[^<]*12/.test(r.text), "known uses count renders");
+    assert.ok(/Worked[^<]*9/.test(r.text), "known worked count renders");
+    assert.ok(/Misfired[^<]*Unknown/.test(r.text), "unknown misfired stays Unknown, never 0");
+    assert.ok(r.text.includes("In-flight run pinned to v2"), "in-flight pin shown");
+    assert.ok(r.text.includes("run-fixture-1"), "pinned run named");
+    assert.ok(r.text.includes("Next runs use v2"), "next-run selection is current v2 before adoption");
+    assert.ok(r.text.includes('id="tack-skill-import"'), "local import surface present");
+    assert.ok(!/<details[^>]*id="tack-skill-import"[^>]*\sopen/.test(r.text), "import stays closed until invoked");
+    assert.ok(r.text.includes('class="tack-skill-detail"'), "skill detail present behind closed details");
+    assert.ok(!/<details[^>]*class="tack-skill-detail"[^>]*\sopen/.test(r.text), "skill detail stays closed until invoked");
+    assert.ok(r.text.includes("Version 1") && r.text.includes("Version 2"), "version history present");
+    assert.ok(!r.text.includes("Jin leaked skill"), "jin skill in mara-scoped response never renders");
+    assert.ok(!r.text.includes("jin-secret-skill"), "jin skill id never renders");
+    assert.ok(/href="\/tack\?leader=mara"/.test(r.text), "Board nav preserves leader scope");
+    assert.ok(/href="\/routines\?leader=mara"/.test(r.text), "Routines nav preserves leader scope");
+    const plain = await getPage(`http://127.0.0.1:${plainPort}/skills?leader=mara`);
+    assert.equal(plain.status, 404, "without --tack /skills is unavailable");
+
+    // --- Preview writes nothing.
+    const preview = await postBoard("/skills/preview", {
+      leader: "mara", id: "fixture-review", title: "Fixture review",
+      group: "Review", tools: "grep, diff", body: bodyV3,
+    });
+    assert.equal(preview.status, 200, `import preview validates: ${preview.text}`);
+    assert.equal(preview.body.preview.id, "fixture-review");
+    assert.equal(importPosts, 0, "preview reached no import write upstream");
+
+    // --- Import a new proposed version from the user's agent.
+    const imported = await postBoard("/skills/import", {
+      leader: "mara", id: "fixture-review", title: "Fixture review",
+      group: "Review", tools: ["grep", "diff"], body: bodyV3,
+    }, { "Idempotency-Key": "skills-import-fixture-1" });
+    console.log(`skills import: status=${imported.status} proposed=${imported.body?.skill?.proposed?.version}`);
+    assert.equal(imported.status, 201, `import lands upstream: ${imported.text}`);
+    assert.equal(imported.body.skill.proposed.version, 3, "import stages proposed v3");
+    assert.equal(importPosts, 1);
+    const importReq = recorded.find((x) => x.url.includes("/skills/import"));
+    assert.equal(importReq?.auth, "Bearer skills-stub-mara", "board forwards the scoped grant token server-side");
+    assert.equal(importReq?.idem, "skills-import-fixture-1", "board forwards the idempotency key");
+
+    // --- Reload: compare proposed v3 against current v2.
+    r = await skillsPage();
+    assert.ok(r.text.includes("data-skill-compare"), "compare surface renders proposed vs current");
+    assert.ok(r.text.includes("Current v2") && r.text.includes("Proposed v3"), "compare names both versions");
+    assert.ok(r.text.includes("Check the evidence."), "current body line shown in compare");
+    assert.ok(r.text.includes("Check the evidence twice."), "proposed body line shown in compare");
+    assert.ok(r.text.includes("Cite the line."), "proposed-only line shown in compare");
+    assert.ok(r.text.includes('data-skill-action="adopt"'), "adopt action offered for proposed version");
+    assert.ok(r.text.includes('data-version="3"'), "adopt carries the proposed version");
+    assert.ok(r.text.includes("Next runs use v2"), "next runs still use v2 until adoption");
+
+    // --- Refused stale adopt is definitive and changes nothing.
+    const stale = await postBoard("/skills/fixture-review/adopt",
+      { leader: "mara", version: 99 }, { "Idempotency-Key": "skills-adopt-stale-1" });
+    console.log(`skills stale adopt: status=${stale.status} definitive=${stale.body?.definitive} error=${stale.body?.error}`);
+    assert.equal(stale.status, 409, "stale adopt refused upstream");
+    assert.equal(stale.body.definitive, true, "stale adopt is a definitive refusal (safe explicit retry)");
+    assert.equal(stale.body.field, "version");
+    r = await skillsPage();
+    assert.ok(r.text.includes("Next runs use v2"), "refused adopt leaves next-run selection unchanged");
+
+    // --- Unauthorized leader is refused before any upstream write.
+    const foreign = await postBoard("/skills/import", {
+      leader: "nobody", id: "foreign-skill", title: "Foreign", body: "x",
+    }, { "Idempotency-Key": "skills-import-foreign-1" });
+    assert.equal(foreign.status, 403, "unapproved leader refused");
+    assert.equal(foreign.body.definitive, true);
+    assert.equal(importPosts, 1, "foreign import wrote nothing upstream");
+
+    // --- Adopt proposed v3; a duplicate submit under one key replays.
+    const adopted = await postBoard("/skills/fixture-review/adopt",
+      { leader: "mara", version: 3 }, { "Idempotency-Key": "skills-adopt-v3-1" });
+    console.log(`skills adopt: status=${adopted.status} current=${adopted.body?.skill?.current?.version} pinned=${adopted.body?.skill?.pinned?.version}`);
+    assert.equal(adopted.status, 200, `adopt lands: ${adopted.text}`);
+    assert.equal(adopted.body.skill.current.version, 3, "adopted version becomes current");
+    assert.equal(adopted.body.skill.pinned.version, 2, "in-flight pin unchanged by adoption");
+    const adoptedDup = await postBoard("/skills/fixture-review/adopt",
+      { leader: "mara", version: 3 }, { "Idempotency-Key": "skills-adopt-v3-1" });
+    assert.equal(adoptedDup.status, 200, "duplicate adopt under one key replays upstream");
+    assert.equal(skill.versions.filter((v) => v.version === 3).length, 1, "duplicate adopt did not add a second v3");
+
+    // --- Reload after adoption: next runs use v3, pin still v2, undo offered.
+    r = await skillsPage();
+    assert.ok(r.text.includes("Current v3"), "reloaded page reads back adopted v3");
+    assert.ok(r.text.includes("Next runs use v3"), "next-run selection moves to adopted v3");
+    assert.ok(r.text.includes("In-flight run pinned to v2"), "in-flight pin still v2 after adoption");
+    assert.ok(r.text.includes("unchanged"), "page states the in-flight pin is unchanged");
+    assert.ok(/Misfired[^<]*Unknown/.test(r.text), "unknown stats still unknown after adoption");
+    assert.ok(r.text.includes('data-skill-action="undo"'), "undo adoption offered");
+
+    // --- Undo returns next runs to v2 and restages the proposal.
+    const undone = await postBoard("/skills/fixture-review/undo",
+      { leader: "mara" }, { "Idempotency-Key": "skills-undo-v3-1" });
+    console.log(`skills undo: status=${undone.status} current=${undone.body?.skill?.current?.version} proposed=${undone.body?.skill?.proposed?.version}`);
+    assert.equal(undone.status, 200, `undo lands: ${undone.text}`);
+    assert.equal(undone.body.skill.current.version, 2, "undo restores previous current v2");
+    assert.equal(undone.body.skill.proposed.version, 3, "undo restages proposed v3 for re-review");
+    assert.equal(undone.body.skill.pinned.version, 2, "pin unchanged by undo");
+    r = await skillsPage();
+    assert.ok(r.text.includes("Next runs use v2"), "next runs back on v2 after undo");
+    assert.ok(r.text.includes("Current v2") && r.text.includes("Proposed v3"), "compare available again after undo");
+
+    // --- Unavailable read is explicit (no fabricated empty/skills
+    // from another scope), then recovers on refresh.
+    skillsDown = true;
+    r = await skillsPage();
+    console.log(`skills down: status=${r.status} unavailable=${r.text.includes("Unavailable")} leakedSkill=${r.text.includes('data-skill-id="fixture-review"')}`);
+    assert.equal(r.status, 200, "skills page renders an explicit unavailable section");
+    assert.ok(r.text.includes("Unavailable"), "failed skills read is explicit");
+    assert.ok(!r.text.includes('data-skill-id="fixture-review"'), "no stale/fabricated skill while unavailable");
+    skillsDown = false;
+    r = await skillsPage();
+    assert.ok(r.text.includes('data-skill-id="fixture-review"'), "skills recover on refresh");
+
+    // --- Whole-board escape: unconfigured leader scope leaks nothing.
+    r = await getPage(`${base}/skills?leader=nobody`);
+    assert.ok(!r.text.includes('data-skill-id="fixture-review"'), "unconfigured scope shows no other leader's skills");
+    assert.ok(r.text.includes("Unavailable") || r.text.includes("not authorized"), "unconfigured scope is explicit");
+
+    // --- Client wiring ships with the page assets.
+    const js = await (await fetch(`${base}/assets/tack.js`)).text();
+    assert.ok(js.includes("/skills/import"), "import form posts server-side");
+    assert.ok(js.includes("/skills/preview"), "import previews before writing");
+    assert.ok(js.includes("tack-skill-action"), "adopt/undo actions wired");
+    console.log("skills observed: import -> compare v2/v3 -> stale refuse -> adopt v3 (pin v2) -> undo v2; misfired Unknown throughout");
+  } finally {
+    if (srv) await new Promise((resolve) => srv.close(resolve));
+    if (plainSrv) await new Promise((resolve) => plainSrv.close(resolve));
+    await new Promise((resolve) => stub.close(resolve));
+  }
+});

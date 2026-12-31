@@ -182,6 +182,51 @@
 .tack-routine-preview p{margin:6px 0}
 .tack-routine-preview ol{margin:4px 0;padding-left:22px}
 .tack-routine-preview-stale{opacity:.65;border-style:dashed}
+/* tack.skills.v1: Skills surface — groups with tools and assigned
+   leaders, skill cards with stats/pin/next-run, proposed-vs-
+   current compare, closed version history, and the closed local
+   import form. Scoped under .tack-shell like every Tack rule. */
+.tack-skill-group{margin-bottom:24px;min-width:0}
+.tack-skill-group>h3{font-size:17px;margin:0 0 8px;overflow-wrap:anywhere}
+.tack-skill-group-meta{margin:4px 0;font-size:14px;color:var(--tack-muted);overflow-wrap:anywhere}
+.tack-skill-tool{display:inline-block;font-size:12px;font-weight:800;background:#eef6fd;border:1px solid var(--tack-sky-deep);color:var(--tack-navy);border-radius:999px;padding:2px 9px;margin-right:4px;white-space:nowrap}
+.tack-skill-card{margin:0 0 12px}
+.tack-skill-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px}
+.tack-skill-head h3{font-size:16px;margin:0;overflow-wrap:anywhere}
+.tack-skill-id{color:var(--tack-muted);font-size:13px;font-weight:600;margin:4px 0 10px;overflow-wrap:anywhere}
+.tack-skill-stats{font-weight:700;font-size:14px;margin:10px 0 6px;overflow-wrap:anywhere}
+.tack-skill-pin,.tack-skill-next{margin:6px 0;font-size:14px;overflow-wrap:anywhere}
+.tack-skill-pin{font-weight:700;color:var(--tack-navy)}
+.tack-skill-note{color:var(--tack-muted);font-size:14px;margin:8px 0;overflow-wrap:anywhere}
+.tack-skill-compare{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}
+.tack-skill-compare-pane{min-width:0}
+.tack-skill-compare-pane h4{font-size:14px;margin:0 0 6px;color:var(--tack-navy)}
+.tack-skill-compare-pane pre,.tack-skill-history-list pre{background:#eef6fd;border:1px solid var(--tack-line);border-radius:10px;padding:10px 12px;font:inherit;font-size:13px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+.tack-skill-diff{list-style:none;margin:0 0 10px;padding:10px 12px;background:#fff;border:1px solid var(--tack-line);border-radius:10px;font-size:13px;line-height:1.6}
+.tack-skill-diff li{overflow-wrap:anywhere;white-space:pre-wrap}
+.tack-skill-diff-add{background:#e6f4e6;color:#23512a}
+.tack-skill-diff-del{background:#fdecec;color:#7c2424}
+.tack-skill-history{margin-top:10px}
+.tack-skill-history-list{margin:8px 0;padding-left:18px}
+.tack-skill-history-list li{margin-bottom:10px;overflow-wrap:anywhere}
+.tack-skill-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+.tack-skill-action{font:inherit;font-weight:800;background:var(--tack-lemon);color:var(--tack-navy);border:2px solid var(--tack-navy);border-radius:8px;padding:7px 14px;cursor:pointer}
+.tack-skill-action-undo{background:#fff}
+.tack-skill-action:disabled{opacity:.55;cursor:default}
+.tack-skill-action-status{font-size:14px;font-weight:700;overflow-wrap:anywhere}
+.tack-skill-import-form{display:flex;flex-direction:column;gap:12px;margin-top:12px}
+.tack-skill-import-form label{display:flex;flex-direction:column;gap:4px;font-weight:700;font-size:14px}
+.tack-skill-import-form input,.tack-skill-import-form select,.tack-skill-import-form textarea{font:inherit;font-weight:600;padding:8px 10px;border:1.5px solid var(--tack-navy-soft);border-radius:8px;color:var(--tack-ink);background:#fff;min-width:0;width:100%}
+.tack-skill-import-form textarea{resize:vertical}
+.tack-skill-buttons{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.tack-skill-buttons button{font:inherit;font-weight:800;background:var(--tack-lemon);color:var(--tack-navy);border:2px solid var(--tack-navy);border-radius:8px;padding:7px 14px;cursor:pointer}
+.tack-skill-buttons button:disabled{opacity:.55;cursor:default}
+.tack-skill-import-status{font-size:14px;font-weight:700;overflow-wrap:anywhere}
+.tack-skill-preview{background:#eef6fd;border:1.5px solid var(--tack-sky-deep);border-radius:10px;padding:12px 14px;overflow-wrap:anywhere}
+.tack-skill-preview[hidden]{display:none}
+.tack-skill-preview-title{font-weight:800;margin-top:0}
+.tack-skill-preview pre{background:#fff;border:1px solid var(--tack-line);border-radius:10px;padding:10px 12px;font:inherit;font-size:13px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.tack-skill-preview-stale{opacity:.65;border-style:dashed}
 @media (max-width:1100px){.tack-layout{grid-template-columns:200px minmax(0,1fr)}.tack-rail{grid-column:1/-1;padding:0 24px 24px}}
 @media (max-width:760px){
   .tack-menu{display:inline-block}
@@ -209,4 +254,7 @@
   .tack-new-task-details{position:static}
   .tack-new-task-panel{left:16px;right:16px;width:auto}
   .tack-goal-count{white-space:normal}
+  .tack-skill-compare{grid-template-columns:minmax(0,1fr)}
+  .tack-skill-actions{flex-direction:column;align-items:stretch}
+  .tack-skill-action{width:100%;text-align:center}
 }

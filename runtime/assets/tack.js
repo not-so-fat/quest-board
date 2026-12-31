@@ -614,4 +614,206 @@
       button.textContent = 'Check status';
     }
   });
+  // tack.skills.v1: local skill import. Paste a skill from your
+  // agent, preview it (the preview endpoint writes nothing), then
+  // import the exact previewed words as a proposed version. Edits
+  // after a preview mark it stale and disable Import until the new
+  // wording is previewed. A definitive refusal keeps the draft in
+  // the fields for an explicit retry under the same idempotency
+  // key; an ambiguous outcome locks the form into a read-only
+  // Check status reload so a committed import is never replayed.
+  var skillForm = document.getElementById('tack-skill-import-form');
+  if (skillForm) {
+    var skillPreviewBtn = document.getElementById('tack-skill-preview-btn');
+    var skillImportBtn = document.getElementById('tack-skill-import-btn');
+    var skillStatus = document.getElementById('tack-skill-import-status');
+    var skillPreviewPanel = document.getElementById('tack-skill-preview');
+    var skillPreviewedHash = null;
+    var pendingImport = null; // { hash, key }
+    function skillField(name) { return skillForm.querySelector('[name="' + name + '"]'); }
+    function collectSkillDraft() {
+      return {
+        leader: skillField('leader') ? skillField('leader').value : '',
+        title: skillField('title') ? skillField('title').value.trim() : '',
+        id: skillField('id') ? skillField('id').value.trim() : '',
+        group: skillField('group') ? skillField('group').value.trim() : '',
+        tools: skillField('tools') ? skillField('tools').value.trim() : '',
+        body: skillField('body') ? skillField('body').value.trim() : '',
+      };
+    }
+    function skillDraftHash(draft) { return JSON.stringify(draft); }
+    function setSkillStatus(text) { if (skillStatus) skillStatus.textContent = text; }
+    function markSkillStale() {
+      if (skillPreviewedHash && skillDraftHash(collectSkillDraft()) !== skillPreviewedHash) {
+        if (skillImportBtn) skillImportBtn.disabled = true;
+        if (skillPreviewPanel && !skillPreviewPanel.hidden) {
+          skillPreviewPanel.classList.add('tack-skill-preview-stale');
+          var note = skillPreviewPanel.querySelector('.tack-skill-preview-note');
+          if (note) note.textContent = 'Edited since preview — preview again to import these exact words.';
+        }
+      }
+    }
+    skillForm.addEventListener('input', markSkillStale);
+    skillForm.addEventListener('change', markSkillStale);
+    var skillIdInput = skillField('id');
+    var skillTitleInput = skillField('title');
+    if (skillTitleInput && skillIdInput) {
+      skillTitleInput.addEventListener('input', function () {
+        if (skillIdInput.dataset.touched !== 'true') {
+          skillIdInput.value = String(skillTitleInput.value || '').toLowerCase().replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/g, '');
+        }
+      });
+      skillIdInput.addEventListener('input', function () { skillIdInput.dataset.touched = 'true'; });
+    }
+    function renderSkillPreview(preview) {
+      if (!skillPreviewPanel) return;
+      skillPreviewPanel.hidden = false;
+      skillPreviewPanel.classList.remove('tack-skill-preview-stale');
+      while (skillPreviewPanel.firstChild) skillPreviewPanel.removeChild(skillPreviewPanel.firstChild);
+      var heading = document.createElement('p');
+      heading.className = 'tack-skill-preview-title';
+      heading.textContent = 'Preview — nothing is imported yet';
+      skillPreviewPanel.appendChild(heading);
+      var meta = document.createElement('p');
+      meta.appendChild(document.createTextNode(
+        (preview.title || '') + ' · ' + (preview.id || '') + ' · group ' + (preview.group || 'Ungrouped')
+        + ((preview.tools && preview.tools.length) ? ' · tools ' + preview.tools.join(', ') : ''),
+      ));
+      skillPreviewPanel.appendChild(meta);
+      var bodyPre = document.createElement('pre');
+      bodyPre.textContent = preview.body || '';
+      skillPreviewPanel.appendChild(bodyPre);
+      var note = document.createElement('p');
+      note.className = 'tack-skill-preview-note';
+      note.textContent = 'Importing stages this as a proposed version. Compare it with the current version, then adopt it for future runs.';
+      skillPreviewPanel.appendChild(note);
+    }
+    function runSkillPreview() {
+      var draft = collectSkillDraft();
+      if (skillPreviewBtn) skillPreviewBtn.disabled = true;
+      setSkillStatus('Previewing…');
+      return fetch('/skills/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(draft),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (skillPreviewBtn) skillPreviewBtn.disabled = false;
+          if (r.ok && data && data.ok && data.preview) {
+            renderSkillPreview(data.preview);
+            skillPreviewedHash = skillDraftHash(draft);
+            if (skillImportBtn) skillImportBtn.disabled = false;
+            setSkillStatus('');
+          } else if (data && data.definitive === true && Array.isArray(data.errors)) {
+            setSkillStatus('Not ready: ' + data.errors.map(function (e) { return e.field + ' — ' + e.message; }).join('; '));
+          } else {
+            setSkillStatus("Couldn't preview — fix the draft and preview again");
+          }
+          return null;
+        }, function () {
+          if (skillPreviewBtn) skillPreviewBtn.disabled = false;
+          setSkillStatus("Couldn't preview — fix the draft and preview again");
+          return null;
+        });
+      }).catch(function () {
+        if (skillPreviewBtn) skillPreviewBtn.disabled = false;
+        setSkillStatus("Couldn't preview — fix the draft and preview again");
+        return null;
+      });
+    }
+    if (skillPreviewBtn) skillPreviewBtn.addEventListener('click', runSkillPreview);
+    function unconfirmedImport() {
+      skillForm.dataset.tackUnconfirmed = 'true';
+      setSkillStatus("Couldn't confirm whether that skill was imported — check status before importing again");
+      skillForm.querySelectorAll('input,select,textarea').forEach(function (el) { el.disabled = true; });
+      if (skillPreviewBtn) skillPreviewBtn.disabled = true;
+      if (skillImportBtn) {
+        skillImportBtn.disabled = false;
+        skillImportBtn.type = 'button';
+        skillImportBtn.textContent = 'Check status';
+        skillImportBtn.addEventListener('click', function () { location.reload(); });
+      }
+    }
+    skillForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (skillForm.dataset.tackUnconfirmed === 'true') return;
+      var draft = collectSkillDraft();
+      var hash = skillDraftHash(draft);
+      if (!skillPreviewedHash || skillPreviewedHash !== hash) {
+        setSkillStatus('Preview this import first — then import the exact words you previewed');
+        return;
+      }
+      if (!pendingImport || pendingImport.hash !== hash) {
+        pendingImport = { hash: hash, key: newIdempotencyKey() };
+      }
+      if (skillImportBtn) skillImportBtn.disabled = true;
+      setSkillStatus('Importing…');
+      fetch('/skills/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingImport.key },
+        body: JSON.stringify(Object.assign({}, draft, { idempotency_key: pendingImport.key })),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok) {
+            setSkillStatus('Imported as a proposed version');
+            location.reload();
+          } else if (data && typeof data === 'object' && data.definitive === true) {
+            setSkillStatus('Failed — not imported: ' + (data.error || 'refused') + '. Your draft is kept — fix it and import again.');
+            if (skillImportBtn) skillImportBtn.disabled = false;
+          } else {
+            unconfirmedImport();
+          }
+          return null;
+        }, function () { unconfirmedImport(); });
+      }).catch(function () { unconfirmedImport(); });
+    });
+  }
+  // tack.skills.v1 row actions: adopt a proposed version for
+  // future runs, or undo an adoption. One idempotency key per
+  // button intent: a double-click replays upstream instead of
+  // adopting twice; a definitive refusal (e.g. the proposed
+  // version changed under you) re-enables an explicit retry; an
+  // ambiguous outcome locks the button into a read-only Check
+  // status reload instead of a blind replay.
+  document.querySelectorAll('.tack-skill-action').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      if (btn.dataset.tackUnconfirmed === 'true') { location.reload(); return; }
+      var status = null;
+      var card = btn.closest('.tack-skill-card');
+      if (card) status = card.querySelector('.tack-skill-action-status');
+      if (!btn.dataset.idemKey) btn.dataset.idemKey = newIdempotencyKey();
+      var version = btn.getAttribute('data-version');
+      btn.disabled = true;
+      if (status) status.textContent = 'Working…';
+      fetch('/skills/' + encodeURIComponent(btn.getAttribute('data-skill-id') || '') + '/' + btn.getAttribute('data-skill-action'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': btn.dataset.idemKey },
+        body: JSON.stringify({
+          leader: btn.getAttribute('data-leader') || '',
+          version: version ? Number(version) : undefined,
+          idempotency_key: btn.dataset.idemKey,
+        }),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok) {
+            if (status) status.textContent = 'Done';
+            location.reload();
+          } else if (data && typeof data === 'object' && data.definitive === true) {
+            if (status) status.textContent = 'Failed — ' + (data.error || 'refused') + '. Reload to compare the current proposal again.';
+            btn.disabled = false;
+          } else {
+            unconfirmedSkillAction(btn, status);
+          }
+          return null;
+        }, function () { unconfirmedSkillAction(btn, status); });
+      }).catch(function () { unconfirmedSkillAction(btn, status); });
+    });
+    function unconfirmedSkillAction(button, status) {
+      button.dataset.tackUnconfirmed = 'true';
+      if (status) status.textContent = "Couldn't confirm — check status before trying again";
+      button.disabled = false;
+      button.textContent = 'Check status';
+    }
+  });
 })();

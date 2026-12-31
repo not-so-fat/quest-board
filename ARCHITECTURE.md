@@ -59,6 +59,7 @@ Provides
 | quest-service | CLI | [Server commands](runtime/bin/quest-service.mjs) | runtime 0.2.0 |
 | quest-board | CLI | [Node](runtime/src/board-cli.mjs), [Python](src/quest_board/cli.py) | runtime 0.2.0, npm renderer 0.1.1 |
 | Board page and actions | HTTP | [Node routes](runtime/src/board-server.mjs) | runtime 0.2.0 |
+| Tack Skills (`tack.skills.v1`) | HTTP | [Node routes](runtime/src/board-server.mjs) | runtime 0.2.0 |
 
 Uses
 
