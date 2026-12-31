@@ -402,6 +402,12 @@ export function sanitizeToolSignal(entry, leader = '') {
       && !(typeof value === 'string' && !value.trim());
   });
   const slots = pickNum('slots');
+  // The service holds a client whenever body.cap is non-null —
+  // an empty string counts too (hasFact would treat it as
+  // absent), as do object/array values on an entry that bypassed
+  // the snapshot projection. Presence only; never the raw value.
+  const capValue = body.cap ?? entry.cap;
+  const capPresent = capValue !== null && capValue !== undefined;
   // A numeric hold-until is epoch seconds (the service's parseDt
   // convention); pickStr drops numbers, so read it directly.
   let holdEpochMs = Number.isFinite(holdMs) ? holdMs : null;
@@ -428,7 +434,7 @@ export function sanitizeToolSignal(entry, leader = '') {
     holdUntilRaw: holdRaw,
     holdUntilMs: holdEpochMs,
     holdPresent: hasFact('until', 'capped_until', 'until_at', 'blocked_until'),
-    capPresent: hasFact('cap'),
+    capPresent,
     slots,
     slotsZero: slots === 0 || body.slots === 0 || entry.slots === 0,
     stateRaw,
@@ -1708,8 +1714,9 @@ ${sections}
 // only sanitized tool fields reach the page (see
 // sanitizeToolSignal). Held, disconnected, unavailable and reset
 // are distinct states; a held tool offers no action that could
-// spend, a disconnected one offers Reconnect, a connected one
-// Disconnect. Secondary choices (the connect panel) stay closed
+// spend, a disconnected one offers Reconnect, a connected or
+// reset (spendable again) one Disconnect. Secondary choices
+// (the connect panel) stay closed
 // until invoked, and scope/filter context rides every link so
 // returning to the same project loses nothing.
 export function renderToolsPage(entries, { grants = [], scope = 'all', params = null, scoped = false, nowMs = Date.now() } = {}) {
@@ -1768,7 +1775,7 @@ export function renderToolsPage(entries, { grants = [], scope = 'all', params = 
     const reset = tool.resetAtRaw
       ? `<br>${tool.state === 'reset' ? 'Reset' : 'Resets'} ${esc(tool.resetAtRaw)}` : '';
     const plan = tool.plan ? `${esc(tool.plan)}${usage}${reset}` : `Unknown${usage}${reset}`;
-    const action = tool.state === 'connected'
+    const action = tool.state === 'connected' || tool.state === 'reset'
       ? `<button type="button" class="tack-tool-action" data-tool-action="disconnect" data-tool-id="${esc(tool.id)}" data-leader="${esc(leader)}">Disconnect</button>`
       : tool.state === 'disconnected'
         ? `<button type="button" class="tack-tool-action" data-tool-action="reconnect" data-tool-id="${esc(tool.id)}" data-leader="${esc(leader)}">Reconnect</button>`
@@ -2458,14 +2465,15 @@ export function createBoardServer({
             return;
           }
           // Server-side state guard: the page only offers
-          // Disconnect on a connected tool and Reconnect on a
-          // disconnected one, and the route enforces the same —
-          // a direct POST can neither reconnect a held
-          // (exhausted) or connected tool (which would write a
-          // ready signal and release its held actions) nor
-          // create a signal for a tool this leader has not
-          // paired. The read uses this grant's own snapshot, so
-          // another scope's tool state never adjudicates here.
+          // Disconnect on a connected or reset (spendable again)
+          // tool and Reconnect on a disconnected one, and the
+          // route enforces the same — a direct POST can neither
+          // reconnect a held (exhausted) or connected tool (which
+          // would write a ready signal and release its held
+          // actions) nor disconnect a held one, nor create a
+          // signal for a tool this leader has not paired. The
+          // read uses this grant's own snapshot, so another
+          // scope's tool state never adjudicates here.
           let currentTool = null;
           let currentState = null;
           try {
@@ -2478,13 +2486,15 @@ export function createBoardServer({
             sendToolError(502, `tool request failed: could not read current tool state: ${err.message}`, false);
             return;
           }
-          const allowedFrom = verb === 'disconnect' ? 'connected' : 'disconnected';
-          if (currentState !== allowedFrom) {
+          const allowed = verb === 'disconnect'
+            ? currentState === 'connected' || currentState === 'reset'
+            : currentState === 'disconnected';
+          if (!allowed) {
             sendToolError(409, currentState === null
               ? `tool ${toolId} is not paired on this board`
               : verb === 'reconnect'
                 ? `tool ${toolId} is not disconnected (state: ${currentState}); only a disconnected tool can reconnect`
-                : `tool ${toolId} is not connected (state: ${currentState}); only a connected tool can disconnect`,
+                : `tool ${toolId} is not connected or reset (state: ${currentState}); only a connected or reset tool can disconnect`,
             true, { code: 'tool_state_conflict', field: 'tool' });
             return;
           }

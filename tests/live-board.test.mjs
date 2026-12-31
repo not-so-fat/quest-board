@@ -2556,7 +2556,7 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
   const sessSignal = (key, body) => projectSignal({
     kind: "session", key, leader: null, observed_at: fresh, body,
   });
-  function toolsState({ jinRevoked = false, claudeDisconnected = false, claudeBody = null } = {}) {
+  function toolsState({ jinRevoked = false, claudeDisconnected = false, claudeBody = null, geminiBody = null } = {}) {
     const maraBoard = {
       ...sharedBoard(LEADER, "Mara tools goal", "Mara tools quest", "Mara tools objective", null),
       signals: [
@@ -2592,10 +2592,14 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
         }),
         // Reset: the service-recognized until has passed, so the
         // service releases the client and the page may say so.
-        capSignal("gemini-cli", {
-          client: "gemini-cli", label: "Gemini CLI", state: "capped", capped: true,
-          plan: "Owner subscription", used: 100, limit: 100, reset_at: past, until: past,
-        }),
+        // geminiBody, when given, is the exact body the board
+        // wrote on disconnecting this reset tool (readback below).
+        geminiBody
+          ? capSignal("gemini-cli", geminiBody)
+          : capSignal("gemini-cli", {
+            client: "gemini-cli", label: "Gemini CLI", state: "capped", capped: true,
+            plan: "Owner subscription", used: 100, limit: 100, reset_at: past, until: past,
+          }),
         // Valid service caps the board must also read as held:
         // a future service-recognized until alone (no capped flag,
         // state ready) holds the client at the service.
@@ -2611,6 +2615,24 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
         // Zero slots alone holds the client at the service.
         capSignal("continue", {
           client: "continue", label: "Continue", state: "ready", capped: false, slots: 0,
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        // Every non-null cap shape holds the client at the service
+        // (body.cap != null), including object and array values the
+        // snapshot projection must carry as a safe presence boolean
+        // — never the raw value — and an empty string.
+        capSignal("amp", {
+          client: "amp", label: "Amp", state: "ready", capped: false,
+          cap: { limit: 10, note: "planted-cap-value-9" },
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        capSignal("cline", {
+          client: "cline", label: "Cline", state: "ready", capped: false,
+          cap: ["planted-cap-value-9"],
+          plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
+        }),
+        capSignal("trae", {
+          client: "trae", label: "Trae", state: "ready", capped: false, cap: "",
           plan: "Owner subscription", used: 10, limit: 100, reset_at: future,
         }),
         // Date-only until equal to today (PT): the service caps
@@ -2714,6 +2736,12 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
     // Reset window: gemini-cli's service-recognized until has passed.
     assert.ok(/data-tool-id="gemini-cli"[^>]*data-tool-state="reset"/.test(r.text), "gemini-cli row is reset");
     assert.ok(r.text.includes("Reset"), "reset state labelled");
+    // A reset tool is spendable again, so the owner can turn it
+    // off: its row offers Disconnect like a connected tool's.
+    assert.ok(/data-tool-action="disconnect"[^>]*data-tool-id="gemini-cli"/.test(r.text)
+      || /data-tool-id="gemini-cli"[^>]*data-tool-action="disconnect"/.test(r.text),
+      "reset tool offers Disconnect");
+    assert.ok(!r.text.includes("planted-cap-value-9"), "raw cap value never reaches the page");
     // Real plan/usage fields survive the snapshot projection:
     // the connected row shows its plan and counters, not Unknown.
     const claudeAt = r.text.indexOf('data-tool-id="claude-code"');
@@ -2733,9 +2761,10 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
       "windsurf row is held (used >= limit)");
     // Every other valid service cap shape is held too, with
     // send/spend blocked and no Disconnect offered: a future
-    // service-recognized until alone, a non-null cap fact alone,
+    // service-recognized until alone, a non-null cap fact alone
+    // (string above, plus object / array / empty-string caps),
     // and zero slots alone all hold the client at the service.
-    for (const heldId of ["mistral", "aider", "continue"]) {
+    for (const heldId of ["mistral", "aider", "continue", "amp", "cline", "trae"]) {
       assert.ok(new RegExp(`data-tool-id="${heldId}"[^>]*data-tool-state="held"`).test(r.text),
         `${heldId} row is held (service cap shape)`);
       const heldAt = r.text.indexOf(`data-tool-id="${heldId}"`);
@@ -2861,6 +2890,38 @@ test("live board: tack.tools.v1 connections, held plan, disconnect and reconnect
       "reconnected row shows the preserved plan and usage, recovered without reseeding");
     assert.ok(/data-tool-id="codex"[^>]*data-tool-state="held"/.test(r.text), "exhausted plan stays held after reconnect");
     assert.ok(!r.text.includes(SECRET) && !r.text.includes(PLANTED), "no credential after reconnect");
+
+    // --- Disconnect a reset (spendable-again) tool: the owner can
+    // turn it off like a connected one. The write carries its
+    // plan forward, drops the expired hold-until (carrying it
+    // would release the client at the service), and reads back
+    // disconnected through the exact body the board wrote.
+    const geminiDisc = await postTool("/tools/gemini-cli/disconnect", { leader: LEADER }, { "Idempotency-Key": "tools-disc-gemini-reset-1" });
+    console.log(`tools reset disconnect: status=${geminiDisc.status} ok=${geminiDisc.body?.ok} state=${geminiDisc.body?.tool?.state}`);
+    assert.equal(geminiDisc.status, 200, geminiDisc.text);
+    assert.equal(geminiDisc.body.ok, true);
+    assert.equal(geminiDisc.body.tool.state, "disconnected");
+    assert.ok(!geminiDisc.text.includes(SECRET) && !geminiDisc.text.includes(PLANTED), "reset disconnect leaks no credential");
+    const recordedGemini = await httpJson("GET", `${fakeUrl}/__fake/requests`);
+    const geminiPuts = recordedGemini.body.requests.filter((x) => x.method === "PUT" && x.path === "/v1/signals/client-cap/gemini-cli");
+    assert.equal(geminiPuts.length, 1, "reset disconnect wrote the client-cap signal upstream once");
+    const geminiDiscBody = geminiPuts[0].body.body;
+    assert.equal(geminiDiscBody.state, "disconnected", "reset disconnect PUT carries the disconnected state");
+    assert.equal(geminiDiscBody.capped, true, "reset disconnect PUT caps the tool at the service");
+    assert.equal(geminiDiscBody.plan, "Owner subscription", "reset disconnect PUT preserves the plan");
+    assert.ok(!("until" in geminiDiscBody), "reset disconnect PUT drops the expired hold-until");
+    assert.ok(!JSON.stringify(geminiDiscBody).includes(PLANTED), "reset disconnect PUT carries no credential");
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: reconBody, geminiBody: geminiDiscBody }));
+    assert.equal(put.status, 200, put.text);
+    r = await getPage(`${base}/tools?leader=mara`);
+    assert.ok(/data-tool-id="gemini-cli"[^>]*data-tool-state="disconnected"/.test(r.text),
+      "reset tool reads disconnected after disconnect readback");
+    assert.ok(/data-tool-action="reconnect"[^>]*data-tool-id="gemini-cli"/.test(r.text)
+      || /data-tool-id="gemini-cli"[^>]*data-tool-action="reconnect"/.test(r.text),
+      "disconnected former-reset tool offers Reconnect");
+    // Restore the reset seed for the guard cases below.
+    put = await httpJson("PUT", `${fakeUrl}/__fake/state`, toolsState({ claudeBody: reconBody }));
+    assert.equal(put.status, 200, put.text);
 
     // --- Server-side state guard: a direct POST cannot bypass the
     // page's offered actions. Reconnecting a held (exhausted) or

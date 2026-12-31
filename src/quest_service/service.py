@@ -839,6 +839,13 @@ class ServiceHandlers(FakeHandlers):
                     if isinstance(sig_body.get(name), (str, bool, int, float))
                     and sig_body.get(name) is not None
                 }
+                # Mirror work.mjs projectBoardSignal: the service
+                # holds a client whenever body.cap is non-null,
+                # including object/array/empty values the scalar
+                # projection drops; carry only its presence as a
+                # safe boolean, never the raw cap value.
+                if sig.get("kind") == "client-cap" and sig_body.get("cap") is not None:
+                    projected["cap"] = True
                 if projected:
                     entry["body"] = projected
                 body["signals"].append(entry)

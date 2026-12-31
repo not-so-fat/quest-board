@@ -1211,7 +1211,13 @@ export function projectBoardSignal(sig, state) {
   const b = sig.body && typeof sig.body === 'object' && !Array.isArray(sig.body) ? sig.body : {};
   if (sig.kind === 'client-cap') {
     const projected = scalarBodyFields(b, CLIENT_CAP_BODY_FIELDS);
-    if (projected) entry.body = projected;
+    // The service holds a client whenever body.cap is non-null —
+    // including object, array and empty-string values the scalar
+    // projection drops or keeps verbatim. Carry only the fact's
+    // presence as a safe boolean, never the raw cap value.
+    const withCap = b.cap !== null && b.cap !== undefined
+      ? { ...(projected || {}), cap: true } : projected;
+    if (withCap) entry.body = withCap;
   }
   if (sig.kind === 'session') {
     // Session rows on the journal show memory alongside lifecycle
