@@ -2,10 +2,14 @@
 
 Reviewed: 2026-12-30 at 0191ad0
 
+Changes to **Owns** or **Does not own** require Yusuke’s approval.
+The leader decides changes to every other section.
+
 ## Purpose
 
 Leaders track work from Goal → Quest → Objective → run in the quest service.
 The board lets people see progress and respond to requests for input.
+The board page and quest service share one repository and this architecture document.
 
 ## Owns
 
@@ -40,6 +44,9 @@ The board lets people see progress and respond to requests for input.
 - No browser sign-in or protection for a publicly exposed board.
 
 ## Contracts
+
+A module names another module only in its **Uses** table.
+Only `agent-box` knows the internals of two modules.
 
 Provides
 
@@ -83,7 +90,3 @@ Uses
 - Before upgrading, run `quest-service backup --db quest.db --out before.db`.
   To roll back, stop the servers, reinstall the prior version and use a compatible
   database. Restoring a backup omits writes made after that backup.
-
-## Open questions
-
-- 2026-12-30: One repo, two modules (the page and the quest service). One `ARCHITECTURE.md` with two Owns lists, or split or rename the repo?
