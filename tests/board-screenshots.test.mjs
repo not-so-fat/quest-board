@@ -24,6 +24,11 @@ import {
   urlsMatch,
   verifyRoute,
 } from '../runtime/scripts/board-screenshots.mjs';
+// Namespace import for the NOT-1784 goal counterpart proof: tolerant
+// of a missing export on a pre-fix tree, so the test below fails on
+// its behaviour assertion rather than at module link time.
+import * as boardShots from '../runtime/scripts/board-screenshots.mjs';
+import { createServer as createHttpServer } from 'node:http';
 
 const REAL_URL = 'http://127.0.0.1:8765/tack?leader=all';
 const MOCK_URL = 'https://tack-mock.example/app/#/board';
@@ -438,5 +443,101 @@ test('verifyRoute rejects when the route-check evaluate never resolves', { timeo
       return true;
     },
   );
+});
+
+// NOT-1784: on a /goal capture the script must prove the goal slice
+// itself against its counterpart — direct focused-quest open,
+// scoped objective create + goal-page readback, no-write-scope
+// refusal, recovery — instead of only the generic /board read.
+// Driven here against a scripted local board (real HTTP), so a
+// proof that skipped the create/readback or accepted a fabricated
+// refusal would fail.
+test('goal counterpart proof creates in the focused quest and reads back, with refusal and recovery', { timeout: 10000 }, async () => {
+  assert.equal(typeof boardShots.proveGoalCounterpart, 'function', 'proveGoalCounterpart exported by board-screenshots.mjs');
+  const seen = { creates: [], goalGets: 0 };
+  let createdTitle = null;
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/goal') {
+      seen.goalGets += 1;
+      if ((url.searchParams.get('goal') || '').startsWith('nobody::')) {
+        res.writeHead(200, { 'x-tack-goal': 'tack.goal.v1', 'content-type': 'text/html' });
+        res.end('<p>Unavailable — this goal could not be read for nobody</p>');
+        return;
+      }
+      res.writeHead(200, { 'x-tack-goal': 'tack.goal.v1', 'content-type': 'text/html' });
+      res.end(`<section data-focus-quest="mara::mara/G1/Q2">${createdTitle ?? ''}</section>`);
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/actions/create') {
+      let raw = '';
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        const body = JSON.parse(raw);
+        seen.creates.push(body);
+        if (body.leader === 'nobody') {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, definitive: true, code: 'forbidden', error: 'leader is not authorized on this board' }));
+          return;
+        }
+        createdTitle = body.title;
+        res.writeHead(201, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          objective: { id: 'mara/O99', title: body.title, quest: body.quest, goal_id: body.goal_id },
+        }));
+      });
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const summary = await boardShots.proveGoalCounterpart({
+      base,
+      goalPath: '/goal?leader=all&goal=mara%3A%3Amara%2FG1&quest=mara%3A%3Amara%2FG1%2FQ2',
+    });
+    assert.equal(summary.objectiveId, 'mara/O99');
+    assert.equal(summary.questId, 'mara/G1/Q2');
+    assert.equal(seen.creates.length, 2, 'one scoped create plus the refused nobody create');
+    assert.equal(seen.creates[0].quest, 'mara/G1/Q2', 'create targets the directly-opened second quest');
+    assert.equal(seen.creates[0].place, 'quest');
+    assert.equal(seen.creates[1].leader, 'nobody');
+    assert.ok(seen.goalGets >= 4, `goal path opened, read back, refused page, recovered (saw ${seen.goalGets})`);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('goal counterpart proof rejects when the scoped create is refused', { timeout: 10000 }, async () => {
+  assert.equal(typeof boardShots.proveGoalCounterpart, 'function', 'proveGoalCounterpart exported by board-screenshots.mjs');
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/goal') {
+      res.writeHead(200, { 'x-tack-goal': 'tack.goal.v1', 'content-type': 'text/html' });
+      res.end('<section data-focus-quest="mara::mara/G1/Q2"></section>');
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/actions/create') {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, definitive: true, code: 'forbidden', error: 'refused' }));
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    await assert.rejects(
+      boardShots.proveGoalCounterpart({
+        base,
+        goalPath: '/goal?leader=all&goal=mara%3A%3Amara%2FG1&quest=mara%3A%3Amara%2FG1%2FQ2',
+      }),
+      /goal counterpart create failed/,
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 

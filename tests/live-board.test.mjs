@@ -1573,9 +1573,9 @@ test("live board: tack.board.v1 goals and running work first; filter counts/rail
     assert.ok(maraCard[0].includes("tack-pip"), "quest state pips present");
     assert.ok(maraCard[0].includes('data-state="running"'), "running pip for the live objective");
     assert.ok(maraCard[0].includes('data-state="needs-you"'), "needs-you pip for the ask");
-    assert.ok(/href="\/journal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ1[^"]*goal=mara%2FG1/.test(maraCard[0])
-      || /href="\/journal\?[^"]*goal=mara%2FG1[^"]*quest=mara%3A%3Amara%2FG1%2FQ1/.test(maraCard[0]),
-    "goal-card quest link opens the Journal quest with parent goal focused");
+    assert.ok(/href="\/goal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ1[^"]*goal=mara%3A%3Amara%2FG1/.test(maraCard[0])
+      || /href="\/goal\?[^"]*goal=mara%3A%3Amara%2FG1[^"]*quest=mara%3A%3Amara%2FG1%2FQ1/.test(maraCard[0]),
+    "goal-card quest link opens the goal page at that quest (tack.goal.v1)");
     const misc = sectionOf(r.text, "misc");
     assert.ok(misc.includes("Misc fixture objective"), "Misc below goals lists the goal-less objective");
     // Rail: Running, Stuck, upcoming Routines.
@@ -2506,6 +2506,740 @@ test("live board: tack.routine.v1 preview writes nothing, one of each trigger sa
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+// NOT-1784: tack.goal.v1 — open a goal with its focused quest and
+// objective checks. The goal page reads one scoped grant server-side:
+// crumbs + Owner/Why/Limits/Progress summary, ordered quests with
+// Done-when lines, and Objective/Check/State/Runs rows (check-by date
+// and run chips from the objective's live signals). Opening the second
+// quest directly focuses only that quest section; a New objective in
+// that quest posts through the scoped Quest write (/actions/create)
+// and reads back after reload; a leader with no grant on this board
+// gets an explicit unavailable page with no form and no data, and its
+// create is refused definitively without persisting anything.
+function goalFirstState() {
+  const state = boardFirstState();
+  const mara = state.boards[LEADER];
+  const goal = mara.goals[0];
+  goal.priority = 2;
+  goal.done_when = "Mara board goal is done and verified";
+  const q2Objective = goal.objectives.find((o) => o.id === `${LEADER}/O4`);
+  assert.ok(q2Objective, "fixture second-quest objective present");
+  q2Objective.check_by = "2026-02-11";
+  mara.diagnostics = [{ code: "objective_events_unreadable", objective_id: `${LEADER}/O9` }];
+  return state;
+}
+
+test("live board: tack.goal.v1 open second quest directly, add objective there, check-by and run chips, refuse without write scope", { timeout: 90000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara"] };
+  const state = { ...goalFirstState(), tokens: [MARA_RW, JIN_TOKEN] };
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    // Deliberately no actionCmd: New objective goes through the
+    // installed owner API like the Board's goal-first create.
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const countOf = (haystack, needle) => haystack.split(needle).length - 1;
+  const questSection = (html, questId) => {
+    const m = html.match(new RegExp(`<section[^>]*data-quest-key="${questId.replace(/\//g, "\\/")}"[^>]*>[\\s\\S]*?<\\/section>`));
+    assert.ok(m, `quest section ${questId} present`);
+    return m[0];
+  };
+  const postCreate = async (body, headers = {}) => {
+    const res = await fetch(`${base}/actions/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  const listUpstream = async () => {
+    const r = await httpJson("GET", `${fakeUrl}/v1/leaders/${LEADER}/objectives`, undefined, SECRET);
+    assert.equal(r.status, 200, r.text);
+    return r.body.items || [];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const goalUrl = `${base}/goal?leader=all&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q2`)}`;
+
+    // --- Open the second quest directly: focused goal page, summary
+    // cards, ordered quests, objective checks for Q2 only focused.
+    let r = await getPage(goalUrl);
+    console.log(`goal-first direct Q2: status=${r.status} goalHeader=${r.headers.get("x-tack-goal")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header");
+    assert.ok(r.text.includes('<meta name="tack-goal" content="tack.goal.v1">'), "goal contract meta");
+    assert.ok(r.text.includes('data-tack-goal="tack.goal.v1"'), "goal contract on shell");
+    assert.equal(boardServer.TACK_GOAL_CONTRACT, "tack.goal.v1", "goal contract export");
+    assert.ok(r.text.includes("Mara board goal"), "goal title renders");
+    assert.ok(r.text.includes('data-leader-chip="mara"'), "goal page carries the leader chip without leaking jin rows");
+    assert.ok(!r.text.includes("Jin planned objective"), "scoped goal read never leaks another leader's objectives");
+    assert.ok(!r.text.includes('aria-current="page">Journal'), "goal page does not mark Journal as the current nav item");
+    assert.ok(r.text.includes('href="/tools?leader='), "goal page nav carries the Tools link (merged tool connections surface)");
+    // Summary cards: Owner / Measure / Why / Limits / Progress.
+    for (const label of ["Owner", "Measure", "Why", "Limits", "Progress"]) {
+      assert.ok(r.text.includes(`>${label}<`), `goal summary card ${label} present`);
+    }
+    assert.ok(r.text.includes("Mara board goal is done and verified"), "Measure card shows the goal done_when");
+    assert.ok(r.text.includes("Board-first fixture"), "Why card shows the goal why");
+    assert.ok(r.text.includes("Priority 2"), "Limits card shows the recorded limit (priority)");
+    assert.ok(r.text.includes("1 of 4 objectives done"), "Progress card counts objectives done across the goal's quests");
+    assert.ok(r.text.includes("Partial data"), "partial-data diagnostic is explicit on the goal page");
+    // Measure with no stored done_when reads explicitly as missing.
+    const noMeasureState = structuredClone(state);
+    noMeasureState.boards[LEADER].goals[0].done_when = null;
+    const noMeasurePut = await httpJson("PUT", `${fakeUrl}/__fake/state`, noMeasureState);
+    assert.equal(noMeasurePut.status, 200, noMeasurePut.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes(">Measure<"), "Measure card present when no measure is recorded");
+    assert.ok(r.text.includes("No measure recorded"), "missing goal measure is explicit, not omitted");
+    assert.ok(!r.text.includes("Mara board goal is done and verified"), "missing measure does not fabricate a value");
+    const restorePut = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+    assert.equal(restorePut.status, 200, restorePut.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Mara board goal is done and verified"), "Measure card restored with the stored done_when");
+    // Ordered quests with Done-when; focus only on the requested quest.
+    const q1At = r.text.indexOf("Mara running quest");
+    const q2At = r.text.indexOf("Mara stuck quest");
+    assert.ok(q1At > -1 && q2At > q1At, "quests render in goal order (first, then second)");
+    assert.ok(r.text.includes("<strong>Done when</strong> Mara stuck quest is done and verified"), "second quest shows its Done-when line");
+    assert.equal(countOf(r.text, "data-focus-quest="), 1, "exactly one quest is the direct-open focus");
+    assert.ok(r.text.includes(`data-focus-quest="${LEADER}::${LEADER}/G1/Q2"`), "focus marker names the requested second quest");
+    // Only a quest-only link may infer its parent goal.
+    const selection = new URL(goalUrl);
+    selection.searchParams.set("goal", `${LEADER}::${LEADER}/G999`);
+    const stale = await getPage(selection.href);
+    assert.ok(stale.text.includes('data-not-found="true"'), "a stale explicit goal must not open Q2's parent");
+    assert.ok(!stale.text.includes("data-focus-quest="), "no quest is focused for a missing goal");
+    selection.searchParams.delete("goal");
+    const questOnly = await getPage(selection.href);
+    assert.ok(questOnly.text.includes(`data-focus-quest="${LEADER}::${LEADER}/G1/Q2"`), "quest alone still opens its parent and focuses Q2");
+
+    const q1 = questSection(r.text, `${LEADER}::${LEADER}/G1/Q1`);
+    const q2 = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    assert.ok(!q1.includes("data-focus-quest="), "first quest is not focused when the second is opened directly");
+    assert.ok(q2.includes("tack-goal-quest-focus") || q2.includes("tack-selected"), "focused quest section is marked");
+    // Objective / Check / State / Runs rows in the second quest.
+    for (const head of ["Objective", "Check", "State", "Runs"]) {
+      assert.ok(new RegExp(`<th scope="col">${head}</th>`).test(q2), `objective table column ${head} present`);
+    }
+    assert.ok(q2.includes("Stuck fixture objective"), "second-quest objective row renders");
+    assert.ok(q2.includes("2026-02-11"), "check-by date renders in the Check cell");
+    assert.ok(q2.includes("Check by"), "check-by is labelled");
+    assert.ok(q2.includes("tack-run-chip"), "run chip renders for the waiting-on-run objective");
+    assert.ok(q2.includes("Waiting"), "run chip names the waiting-on-run state");
+    assert.ok(/<span class="tack-badge" data-state="stuck">Stuck<\/span>/.test(q2), "state badge renders Stuck");
+    // New objective in context: closed per-quest form scoped to Q2.
+    assert.ok(q2.includes("tack-new-objective-form"), "second quest exposes a New objective form");
+    assert.ok(q2.includes(`data-quest="${LEADER}/G1/Q2"`), "form is scoped to the second quest");
+    assert.ok(q2.includes(`data-goal="${LEADER}/G1"`), "form is scoped to the goal");
+    assert.ok(!/<details[^>]*\sopen[\s>]/.test(r.text), "secondary choices (new objective) stay closed until invoked");
+    // Return to the same project: back link preserves scope + goal.
+    assert.ok(r.text.includes(`href="/tack?leader=all&amp;goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}`)
+      || r.text.includes(`href="/tack?leader=all&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}`),
+    "back link returns to the Board with the same scope and goal");
+    // Board quest rows open the goal page at that quest.
+    const board = await getPage(`${base}/tack?leader=all`);
+    assert.equal(board.status, 200);
+    const maraCard = board.text.match(/<section class="tack-card tack-goal-card" data-leader="mara" data-goal="mara\/G1"[\s\S]*?<\/section>/);
+    assert.ok(maraCard, "mara goal card present on Board");
+    assert.ok(/href="\/goal\?[^"]*quest=mara%3A%3Amara%2FG1%2FQ2/.test(maraCard[0]), "Board second-quest row opens the goal page focused on Q2");
+    console.log("goal-first direct observed: Q2 focused only, summary cards, Check/State/Runs rows, closed in-context form, Board link opens Q2");
+
+    // --- Add an objective in the second quest through the scoped
+    // Quest write; a duplicate under one key creates once.
+    const created = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`, place: "quest",
+      title: "Second quest new objective", idempotency_key: "goal-first-q2-new-1",
+    }, { "Idempotency-Key": "goal-first-q2-new-1" });
+    console.log(`goal-first create observed: status=${created.status} ok=${created.body?.ok} objective=${created.body?.objective?.id}`);
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.body.ok, true, created.text);
+    assert.equal(created.body.objective.title, "Second quest new objective");
+    assert.equal(created.body.objective.quest, `${LEADER}/G1/Q2`, "created objective lands in the second quest");
+    assert.equal(created.body.objective.goal_id, `${LEADER}/G1`, "created objective carries the goal");
+    const dupe = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`, place: "quest",
+      title: "Second quest new objective", idempotency_key: "goal-first-q2-new-1",
+    }, { "Idempotency-Key": "goal-first-q2-new-1" });
+    assert.equal(dupe.body.ok, true, dupe.text);
+    assert.equal(dupe.body.objective.id, created.body.objective.id, "duplicate create replays the same objective");
+    let upstream = await listUpstream();
+    assert.equal(upstream.filter((o) => o.title === "Second quest new objective").length, 1, "exactly one new objective after duplicate submission");
+
+    // --- Reload: the new objective reads back in Q2 after refresh
+    // (the fake serves a stored board snapshot, refreshed here with
+    // the created record exactly as a serve-mode readback would).
+    const refreshedState = structuredClone(state);
+    refreshedState.boards[LEADER].goals[0].objectives.push(created.body.objective);
+    refreshedState.objectives = [created.body.objective];
+    const reput = await httpJson("PUT", `${fakeUrl}/__fake/state`, refreshedState);
+    assert.equal(reput.status, 200, reput.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    const q2After = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    assert.ok(q2After.includes("Second quest new objective"), "new objective reads back in Q2 after reload");
+    assert.ok(q2After.includes("2026-02-11"), "check-by still renders after reload");
+    console.log("goal-first reload observed: new Q2 objective present after refresh, check-by intact");
+
+    // Both grants exist, but a deep link cannot override a single-leader filter.
+    for (const query of [
+      "leader=jin&goal=mara::mara/G1",
+      "scope=jin&quest=mara::mara/G1/Q2",
+      "leader=jin&goal=jin::jin/G1&quest=mara::mara/G1/Q2",
+      "leader=jin&quest=mara::mara/G1/Q2",
+      "scope=mara&goal=jin::jin/G1",
+      // Goal and quest selections naming different leaders conflict
+      // even without a leader filter (or under leader=all): neither
+      // leader's goal may be picked silently.
+      "goal=mara::mara/G1&quest=jin::jin/G1/Q2",
+      "leader=all&goal=jin::jin/G1&quest=mara::mara/G1/Q2",
+    ]) {
+      const conflict = await getPage(`${base}/goal?${query}`);
+      assert.equal(conflict.status, 200);
+      assert.ok(conflict.text.includes("Unavailable"), query);
+      assert.doesNotMatch(conflict.text, /Mara board goal|Jin board goal|Mara stuck quest|Second quest new objective|Jin planned objective|tack-new-objective-form/);
+    }
+
+    // --- Refusal without write scope: an unconfigured leader has no
+    // grant here — its goal page is an explicit unavailable page with
+    // no form and no other scope's data, and creates are refused
+    // definitively with nothing persisted.
+    r = await getPage(`${base}/goal?goal=${encodeURIComponent("nobody::nobody/G1")}`);
+    assert.equal(r.status, 200, "unavailable goal page still renders explicitly");
+    assert.ok(r.text.includes("Unavailable"), "unconfigured leader's goal is explicitly unavailable");
+    assert.ok(!r.text.includes("tack-new-objective-form"), "no New objective form without write scope");
+    assert.ok(!r.text.includes("Mara board goal") && !r.text.includes("Second quest new objective"), "unavailable goal shows no other scope's data");
+    const refused = await postCreate({
+      leader: "nobody", goal_id: "nobody/G1", quest: "nobody/G1/Q2", place: "quest",
+      title: "Foreign goal objective", idempotency_key: "goal-first-foreign-1",
+    }, { "Idempotency-Key": "goal-first-foreign-1" });
+    console.log(`goal-first refused observed: status=${refused.status} definitive=${refused.body?.definitive} code=${refused.body?.code}`);
+    assert.equal(refused.body.ok, false, refused.text);
+    assert.equal(refused.body.definitive, true, "create without write scope is definitively refused");
+    assert.equal(refused.body.code, "forbidden", "refusal names the missing write scope");
+    upstream = await listUpstream();
+    assert.ok(!upstream.some((o) => o.title === "Foreign goal objective"), "refused create persisted nothing");
+
+    // --- Unknown quest in a known goal: explicit notice, no focus.
+    r = await getPage(`${base}/goal?leader=mara&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q404`)}`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("not part of this goal"), "unknown requested quest is explicit, not silently focused");
+    assert.equal(countOf(r.text, "data-focus-quest="), 0, "no quest focused for an unknown requested quest");
+
+    // --- Chooser: no goal requested lists goals (and unavailable
+    // leaders explicitly) across the scope.
+    r = await getPage(`${base}/goal?leader=all`);
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes("Mara board goal") && r.text.includes("Jin board goal"), "chooser lists every in-scope goal");
+    assert.ok(/href="\/goal\?[^"]*goal=jin%3A%3Ajin%2FG1/.test(r.text), "chooser links open each leader's goal scoped");
+    console.log("goal-first chooser observed: all leaders' goals listed with scoped links");
+
+    // --- Client contract: in-context form posts through the action
+    // proxy and direct-open scrolls only to the requested quest.
+    const js = await getPage(`${base}/assets/tack.js`);
+    assert.equal(js.status, 200);
+    assert.ok(js.text.includes("tack-new-objective-form"), "tack.js handles the in-context New objective form");
+    assert.ok(js.text.includes("/actions/create"), "new objective posts through the scoped Quest write");
+    assert.ok(js.text.includes("data-focus-quest") && js.text.includes("scrollIntoView"), "direct open scrolls only to the requested quest");
+    const css = await getPage(`${base}/assets/tack.css`);
+    assert.ok(css.text.includes(".tack-run-chip"), "run chips styled");
+    assert.ok(css.text.includes(".tack-goal-summary"), "goal summary styled");
+    assert.ok(css.text.includes(".tack-goal-quest-focus"), "focused quest styled");
+    console.log("goal-first observed: second quest direct-open + objective added + reload readback + check-by/run chips + scoped refusal");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1784 repair: goal detail rows come from the full scoped
+// snapshot, not the journal model. The journal model skips every
+// quest of a done goal and shows at most five done objectives per
+// quest, so a completed goal could read "No objectives yet" beside
+// a nonzero progress count, and an active quest with more than five
+// completed objectives lost checks. The goal page must show every
+// non-canceled objective of the snapshot goal instead.
+test("live board: tack.goal.v1 goal rows are complete for a done goal and a quest with more than five done objectives", { timeout: 90000 }, async () => {
+  const doneObjectives = Array.from({ length: 7 }, (_, i) => boardFirstObjective(LEADER, 20 + i, {
+    title: `Completed goal check ${i + 1}`, status: "done",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: `${LEADER}/G9`, quest: `${LEADER}/G9/Q1`,
+    check_by: "2026-03-01", done_check: `record ${i + 1}`,
+  }));
+  const manyDone = Array.from({ length: 6 }, (_, i) => boardFirstObjective(LEADER, 40 + i, {
+    title: `Active goal completed check ${i + 1}`, status: "done",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`,
+    check_by: "2026-03-02", done_check: `record ${i + 1}`,
+  }));
+  const activeOpen = boardFirstObjective(LEADER, 50, {
+    title: "Active goal open check", status: "active",
+    waiting_on: "none", signal_state: "unknown",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`,
+    check_by: "2026-03-03",
+  });
+  const doneQuest = {
+    ...boardFirstQuest(LEADER, 1, "Completed goal quest"),
+    id: `${LEADER}/G9/Q1`, goal_id: `${LEADER}/G9`,
+    state: "done", status: "done", group: "done",
+  };
+  const state = {
+    tokens: [TOKEN],
+    boards: {
+      [LEADER]: {
+        schema: "quest-board-snapshot/1",
+        generated_at: "2026-01-15T12:00:00Z",
+        title: "Goal-complete fixture board",
+        leader: LEADER,
+        goals: [
+          {
+            id: `${LEADER}/G9`, title: "Completed fixture goal", state: "done",
+            why: "Completed goal fixture", done_when: "Completed goal fixture done",
+            objectives: doneObjectives, quests: [doneQuest], done: [],
+          },
+          {
+            id: `${LEADER}/G1`, title: "Active fixture goal", state: "active",
+            why: "Active goal fixture", done_when: "Active goal fixture done",
+            objectives: [...manyDone, activeOpen],
+            quests: [
+              boardFirstQuest(LEADER, 1, "Active goal first quest"),
+              boardFirstQuest(LEADER, 2, "Active goal second quest"),
+            ],
+            done: [],
+          },
+        ],
+      },
+    },
+  };
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl, leader: LEADER, questToken: SECRET, tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const questSection = (html, questId) => {
+    const m = html.match(new RegExp(`<section[^>]*data-quest-key="${questId.replace(/\//g, "\\/")}"[^>]*>[\\s\\S]*?<\\/section>`));
+    assert.ok(m, `quest section ${questId} present`);
+    return m[0];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const link = `${base}/goal?leader=${LEADER}&quest=`;
+    const unique = await getPage(link + "Q2");
+    assert.ok(unique.text.includes('data-focus-quest="mara::mara/G1/Q2"'));
+    const ambiguous = await getPage(link + "Q1");
+    assert.ok(!ambiguous.text.includes("data-focus-quest="), "shared Q1 must not focus the first goal");
+    assert.ok(ambiguous.text.includes("Q1 matches multiple goals"));
+    assert.ok(!ambiguous.text.includes('action="/actions/create"'));
+    for (const goal of ["G1", "G9"]) {
+      const key = `${LEADER}::${LEADER}/${goal}/Q1`;
+      assert.ok(ambiguous.text.includes(`quest=${encodeURIComponent(key)}`));
+      const full = await getPage(link + encodeURIComponent(key));
+      assert.ok(full.text.includes(`data-focus-quest="${key}"`));
+    }
+    // A completed goal opened directly: progress and rows agree —
+    // every completed objective shows, check-by included.
+    let r = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G9`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G9/Q1`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header");
+    assert.ok(r.text.includes("7 of 7 objectives done"), "completed goal progress counts all its objectives");
+    const doneSection = questSection(r.text, `${LEADER}::${LEADER}/G9/Q1`);
+    assert.ok(!doneSection.includes("No objectives yet"), "completed goal does not claim no objectives beside a nonzero count");
+    for (let i = 1; i <= 7; i += 1) {
+      assert.ok(doneSection.includes(`Completed goal check ${i}`), `completed objective ${i} row renders on the done goal`);
+    }
+    assert.ok(doneSection.includes("2026-03-01"), "completed objective check-by renders");
+    assert.ok(/<span class="tack-badge" data-state="done">Done<\/span>/.test(doneSection), "completed objective state badge renders Done");
+    console.log("goal-complete done-goal observed: 7 of 7 progress with all seven completed rows and check-by");
+    // An active quest with more than five done objectives keeps
+    // every check, beside its open objective.
+    r = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q2`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.ok(r.text.includes("6 of 7 objectives done"), "active goal progress counts every completed objective");
+    const q2 = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    for (let i = 1; i <= 6; i += 1) {
+      assert.ok(q2.includes(`Active goal completed check ${i}`), `completed objective ${i} row renders beyond the journal five`);
+    }
+    assert.ok(q2.includes("Active goal open check"), "open objective renders beside the completed checks");
+    assert.ok(q2.includes("2026-03-02") && q2.includes("2026-03-03"), "check-by dates render for completed and open rows");
+    console.log("goal-complete active observed: six completed checks plus open objective in Q2, 6 of 7 progress");
+    // The public goal contract is recorded in the architecture.
+    const { readFileSync } = await import("node:fs");
+    const arch = readFileSync(path.join(ROOT, "ARCHITECTURE.md"), "utf8");
+    assert.ok(arch.includes("tack.goal.v1"), "ARCHITECTURE.md records the tack.goal.v1 contract");
+    assert.ok(arch.includes("/goal"), "ARCHITECTURE.md records the public /goal route");
+    assert.ok(arch.includes("X-Tack-Goal"), "ARCHITECTURE.md records the goal response header");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1784 repair (red-first for the [agent] criterion): the direct
+// second-quest flow on its own — the FIRST goal request names Q2,
+// an objective is created there through the scoped write, and a
+// reload reads it back in Q2 (not Q1). This is the exit predicate
+// stated without any completed-goal fixture in between.
+test("live board: tack.goal.v1 direct second-quest open creates and reads back an objective there", { timeout: 90000 }, async () => {
+  const MARA_RW = { ...TOKEN, scopes: ["read:mara", "write:mara"] };
+  const state = { ...goalFirstState(), tokens: [MARA_RW, JIN_TOKEN] };
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const questSection = (html, questId) => {
+    const m = html.match(new RegExp(`<section[^>]*data-quest-key="${questId.replace(/\//g, "\\/")}"[^>]*>[\\s\\S]*?<\\/section>`));
+    assert.ok(m, `quest section ${questId} present`);
+    return m[0];
+  };
+  const postCreate = async (body, headers = {}) => {
+    const res = await fetch(`${base}/actions/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsed, text };
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    // Direct open: the first and only goal request names Q2.
+    const goalUrl = `${base}/goal?leader=all&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}&quest=${encodeURIComponent(`${LEADER}::${LEADER}/G1/Q2`)}`;
+    let r = await getPage(goalUrl);
+    console.log(`direct-q2 open observed: status=${r.status} x-tack-goal=${r.headers.get("x-tack-goal")}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header on the direct Q2 open");
+    const focusCount = r.text.split("data-focus-quest=").length - 1;
+    assert.equal(focusCount, 1, "exactly one quest is focused on a direct Q2 open");
+    assert.ok(r.text.includes(`data-focus-quest="${LEADER}::${LEADER}/G1/Q2"`), "the focused quest is the requested second quest");
+    const q2Before = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    assert.ok(q2Before.includes("Stuck fixture objective"), "second quest's own objective renders on the direct open");
+    assert.ok(q2Before.includes("2026-02-11"), "second quest check-by renders on the direct open");
+    assert.ok(q2Before.includes('data-run-state="waiting"'), "waiting run chip renders for the open second-quest objective");
+    assert.ok(q2Before.includes(`data-quest="${LEADER}/G1/Q2"`), "in-context New objective form is scoped to Q2");
+    assert.ok(!q2Before.includes("Direct second quest objective"), "new objective absent before creation");
+
+    // Create there: one scoped write into Q2, replay-safe.
+    const created = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`, place: "quest",
+      title: "Direct second quest objective", idempotency_key: "goal-direct-q2-1",
+    }, { "Idempotency-Key": "goal-direct-q2-1" });
+    console.log(`direct-q2 create observed: status=${created.status} ok=${created.body?.ok} quest=${created.body?.objective?.quest}`);
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.body.ok, true, created.text);
+    assert.equal(created.body.objective.quest, `${LEADER}/G1/Q2`, "created objective lands in the directly-opened second quest");
+    const dupe = await postCreate({
+      leader: LEADER, goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`, place: "quest",
+      title: "Direct second quest objective", idempotency_key: "goal-direct-q2-1",
+    }, { "Idempotency-Key": "goal-direct-q2-1" });
+    assert.equal(dupe.body.objective.id, created.body.objective.id, "duplicate direct-Q2 create replays the same objective");
+
+    // Reload readback: the fake serves a stored snapshot, refreshed
+    // here with the created record exactly as a serve-mode readback
+    // would surface it.
+    const refreshedState = structuredClone(state);
+    refreshedState.boards[LEADER].goals[0].objectives.push(created.body.objective);
+    refreshedState.objectives = [created.body.objective];
+    const reput = await httpJson("PUT", `${fakeUrl}/__fake/state`, refreshedState);
+    assert.equal(reput.status, 200, reput.text);
+    r = await getPage(goalUrl);
+    assert.equal(r.status, 200);
+    const q2After = questSection(r.text, `${LEADER}::${LEADER}/G1/Q2`);
+    const q1After = questSection(r.text, `${LEADER}::${LEADER}/G1/Q1`);
+    assert.ok(q2After.includes("Direct second quest objective"), "created objective reads back in Q2 after reload");
+    assert.ok(!q1After.includes("Direct second quest objective"), "created objective does not leak into the first quest");
+    assert.ok(q2After.includes("2026-02-11"), "check-by still renders after the direct-Q2 reload");
+    console.log("direct-q2 observed: opened Q2 directly, created there, reload reads it back in Q2 only");
+
+    // Refusal without write scope persists nothing.
+    const refused = await postCreate({
+      leader: "nobody", goal_id: "nobody/G1", quest: "nobody/G1/Q2", place: "quest",
+      title: "Direct foreign objective", idempotency_key: "goal-direct-foreign-1",
+    }, { "Idempotency-Key": "goal-direct-foreign-1" });
+    assert.equal(refused.body.ok, false, refused.text);
+    assert.equal(refused.body.definitive, true, "create without write scope is definitively refused");
+    assert.equal(refused.body.code, "forbidden", "refusal names the missing write scope");
+    const list = await httpJson("GET", `${fakeUrl}/v1/leaders/${LEADER}/objectives`, undefined, SECRET);
+    assert.equal(list.status, 200, list.text);
+    assert.ok(!(list.body.items || []).some((o) => o.title === "Foreign goal objective" || o.title === "Direct foreign objective"), "refused create persisted nothing");
+    console.log("direct-q2 refusal observed: no-write-scope create refused for nobody, nothing persisted");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1784 repair: a completed objective's stored wait fields are
+// inert history (docs/status-invariants.md). Its Runs cell must read
+// "None yet" beside the Done badge — never a live Running chip from
+// a stale signal_state, nor a Waiting chip from a stale waiting_on —
+// while open objectives keep their real chips.
+test("live board: tack.goal.v1 completed objectives never show a live or waiting run chip", { timeout: 90000 }, async () => {
+  const state = boardFirstState();
+  const objectives = state.boards[LEADER].goals[0].objectives;
+  const doneLive = objectives.find((o) => o.id === `${LEADER}/O3`);
+  assert.ok(doneLive && doneLive.status === "done", "fixture completed objective present");
+  doneLive.waiting_on = "run";
+  doneLive.signal_state = "running";
+  objectives.push(boardFirstObjective(LEADER, 30, {
+    title: "Done waiting fixture objective", status: "done",
+    waiting_on: "run", signal_state: "unknown",
+    goal_id: `${LEADER}/G1`, quest: `${LEADER}/G1/Q2`,
+    check_by: "2026-02-12", done_check: "fixture record",
+  }));
+  const put = await httpJson("PUT", `${fakeUrl}/__fake/state`, state);
+  assert.equal(put.status, 200, put.text);
+  const port = await freePort();
+  const srv = createBoardServer({
+    questUrl: fakeUrl,
+    leader: LEADER,
+    leaders: [
+      { leader: LEADER, token: SECRET },
+      { leader: JIN, token: JIN_SECRET },
+    ],
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const rowFor = (html, title) => {
+    const m = html.match(new RegExp(`<tr><td data-label="Objective"><strong>${title}</strong>[\\s\\S]*?</tr>`));
+    assert.ok(m, `objective row for ${title} present`);
+    return m[0];
+  };
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    const r = await getPage(`${base}/goal?leader=${LEADER}&goal=${encodeURIComponent(`${LEADER}::${LEADER}/G1`)}`);
+    assert.equal(r.status, 200, r.text.slice(0, 300));
+    assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", "goal contract header");
+    const doneLiveRow = rowFor(r.text, "Done fixture objective");
+    assert.ok(doneLiveRow.includes('data-state="done">Done'), "completed objective shows the Done state badge");
+    assert.ok(!doneLiveRow.includes("tack-run-chip"), "completed objective with a stale live signal shows no run chip");
+    assert.ok(!doneLiveRow.includes("Running"), "completed objective never reads Running beside Done");
+    assert.ok(doneLiveRow.includes("None yet"), "completed objective Runs cell is honestly None yet");
+    const doneWaitingRow = rowFor(r.text, "Done waiting fixture objective");
+    assert.ok(doneWaitingRow.includes('data-state="done">Done'), "completed waiting-field objective shows the Done state badge");
+    assert.ok(!doneWaitingRow.includes("tack-run-chip"), "completed objective with a stale waiting_on shows no run chip");
+    assert.ok(!doneWaitingRow.includes("Waiting on run"), "completed objective never reads Waiting on run beside Done");
+    assert.ok(doneWaitingRow.includes("None yet"), "completed waiting-field objective Runs cell is None yet");
+    // Open objectives keep their real chips (the fix is done-first,
+    // not chip-removal).
+    const runningRow = rowFor(r.text, "Running fixture objective");
+    assert.ok(runningRow.includes('data-run-state="running">Running'), "open objective with a live signal still shows Running");
+    const stuckRow = rowFor(r.text, "Stuck fixture objective");
+    assert.ok(stuckRow.includes('data-run-state="waiting">Waiting on run'), "open objective waiting on a run still shows the waiting chip");
+    console.log("goal-done-chip observed: Done rows read None yet with no chip; open rows keep Running/Waiting chips");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+
+// NOT-1784 repair: snapshot-command mode serves ONE leader's
+// snapshot. A goal/quest selection (or ?leader= filter) naming a
+// different leader must be rejected before that snapshot renders —
+// never render mara's goal under jin's declared scope, with or
+// without a scoped (<leader>::<id>) selection.
+test("live board: tack.goal.v1 snapshot-command route rejects a selection outside the snapshot leader", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-leader-cmd.sh")}`,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd-refuse.sh")}`,
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    // The fixture snapshot's only leader is mara (LEADER, stamped on
+    // the snapshot by snapshot-leader-cmd.sh). Every foreign-leader
+    // below must degrade to the explicit unavailable page — no
+    // snapshot goal data and no New objective form, even though
+    // this board is writable (actionCmd configured).
+    for (const query of [
+      "leader=jin&goal=G1",
+      `goal=${encodeURIComponent("jin::G1")}`,
+      `leader=all&goal=${encodeURIComponent("jin::G1")}`,
+      "leader=jin&quest=G1/Q1",
+      `quest=${encodeURIComponent("jin::G1/Q1")}`,
+      `leader=all&quest=${encodeURIComponent("jin::G1/Q1")}`,
+      `leader=${LEADER}&goal=${encodeURIComponent("jin::G1")}`,
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", `goal contract header (${query})`);
+      assert.ok(r.text.includes("Unavailable"), `${query}: mismatched snapshot leader is explicitly unavailable`);
+      assert.ok(!r.text.includes("Ship the demo robot"), `${query}: snapshot goal title not rendered under a foreign leader`);
+      assert.ok(!r.text.includes("Assemble the fixture chassis"), `${query}: snapshot quest not rendered under a foreign leader`);
+      assert.ok(!r.text.includes("tack-new-objective-form"), `${query}: no New objective form under a foreign leader`);
+    }
+    console.log("goal snapshot-leader observed: foreign leader/filter/scoped selections unavailable with no snapshot goal or form");
+    // Positive controls: the snapshot leader's own selections —
+    // bare, scoped, and under leader=all — still render the goal.
+    for (const query of [
+      `leader=${LEADER}&goal=G1`,
+      "goal=G1",
+      `goal=${encodeURIComponent(`${LEADER}::G1`)}`,
+      `leader=all&goal=${encodeURIComponent(`${LEADER}::G1`)}`,
+      `leader=${LEADER}&quest=G1/Q2`,
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.ok(r.text.includes("Ship the demo robot"), `${query}: snapshot leader's own goal still renders`);
+      assert.ok(!r.text.includes("Goal unavailable"), `${query}: snapshot leader's own goal is not refused`);
+    }
+    console.log("goal snapshot-leader observed: snapshot leader's bare/scoped/all selections still render the goal");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// NOT-1784 repair (round 9): a schema-valid leaderless snapshot must
+// not lend its goal to any explicit leader scope. With no snapshot
+// leader and no configured primary, every nonempty explicitLeader
+// (?leader= or its ?scope= alias), goalSel.leader and questSel.leader
+// is unverified and must refuse before rendering data or forms —
+// never infer authority from the URL. Unscoped bare reads and
+// leader=all without a scoped ID still recover.
+test("live board: tack.goal.v1 leaderless snapshot refuses explicit leader scopes, unscoped recovery renders", { timeout: 60000 }, async () => {
+  assert.equal(typeof createBoardServer, "function", "createBoardServer exported by board-server.mjs");
+  const port = await freePort();
+  const srv = createBoardServer({
+    snapshotCmd: `bash ${path.join(ROOT, "tests", "fixtures", "snapshot-cmd.sh")}`,
+    actionCmd: `bash ${path.join(ROOT, "tests", "fixtures", "action-cmd.sh")}`,
+    tack: true,
+    host: "127.0.0.1", port,
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await new Promise((resolve) => srv.listen(port, "127.0.0.1", resolve));
+    for (const query of [
+      "leader=jin&goal=G1",
+      `goal=${encodeURIComponent("jin::G1")}`,
+      `leader=all&quest=${encodeURIComponent("jin::G1/Q1")}`,
+      "scope=jin&goal=G1",
+      `quest=${encodeURIComponent("jin::G1/Q1")}`,
+      "leader=jin&quest=G1/Q1",
+      `scope=jin&quest=${encodeURIComponent("jin::G1/Q1")}`,
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.equal(r.headers.get("x-tack-goal"), "tack.goal.v1", `goal contract header (${query})`);
+      assert.ok(r.text.includes("Unavailable"), `${query}: leaderless snapshot refuses explicit leader scope`);
+      assert.ok(!r.text.includes("Ship the demo robot"), `${query}: no goal text under unverified leader`);
+      assert.ok(!r.text.includes("Assemble the fixture chassis"), `${query}: no quest text under unverified leader`);
+      assert.ok(!r.text.includes("Choose the fixture paint colour"), `${query}: no focused quest text under unverified leader`);
+      assert.ok(!r.text.includes("tack-new-objective-form"), `${query}: no New objective form under unverified leader`);
+    }
+    console.log("goal leaderless observed: explicit leader/scope/scoped selections unavailable with no goal/quest text or form");
+    // Valid unscoped recovery: bare goal and leader=all without a
+    // scoped ID still render the snapshot goal.
+    for (const query of [
+      "goal=G1",
+      "leader=all&goal=G1",
+      "goal=G1&quest=G1/Q2",
+    ]) {
+      const r = await getPage(`${base}/goal?${query}`);
+      assert.equal(r.status, 200, query);
+      assert.ok(r.text.includes("Ship the demo robot"), `${query}: unscoped bare read recovers on leaderless snapshot`);
+    }
+    const chooser = await getPage(`${base}/goal?leader=all`);
+    assert.equal(chooser.status, 200);
+    assert.ok(chooser.text.includes("Ship the demo robot"), "leader=all without a scoped ID still lists the leaderless snapshot goal");
+    console.log("goal leaderless observed: unscoped bare and leader=all recovery render the snapshot goal");
+    // Generated navigation round trip (round 10): the links the
+    // Board and the leader=all chooser actually emit must resolve.
+    // Hand-built bare URLs above prove the reader; these prove the
+    // producer — extract the real G1/Q2 hrefs, decode them, follow
+    // each one, reload the quest link, and return via the goal
+    // page's own Board back-link.
+    const decodeHref = (raw) => raw.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+    const hrefBeforeText = (html, text) => {
+      const m = html.match(new RegExp(`<a[^>]*href="([^"]+)"[^>]*>${text}</a>`));
+      assert.ok(m, `generated link for "${text}"`);
+      return decodeHref(m[1]);
+    };
+    const assertQuestFocus = (html, label) => {
+      assert.equal((html.match(/data-focus-quest=/g) || []).length, 1, `${label}: exactly one focused quest`);
+      const q2 = html.match(/<section[^>]*id="q-G1\/Q2"[^>]*>/);
+      assert.ok(q2, `${label}: Q2 section present`);
+      assert.ok(q2[0].includes("tack-goal-quest-focus") && q2[0].includes("data-focus-quest="), `${label}: Q2 section carries the focus`);
+      const q1 = html.match(/<section[^>]*id="q-G1\/Q1"[^>]*>/);
+      assert.ok(q1 && !q1[0].includes("data-focus-quest="), `${label}: Q1 section is not focused`);
+    };
+    const board = await getPage(`${base}/`);
+    assert.equal(board.status, 200);
+    const generated = [
+      ["board goal", hrefBeforeText(board.text, "Ship the demo robot"), null],
+      ["board Q2", hrefBeforeText(board.text, "Choose the fixture paint colour"), "G1/Q2"],
+      ["chooser goal", hrefBeforeText(chooser.text, "Ship the demo robot"), null],
+      ["chooser Q2", hrefBeforeText(chooser.text, "Choose the fixture paint colour"), "G1/Q2"],
+    ];
+    let questGoalPage = null;
+    for (const [label, href, expectQuest] of generated) {
+      const u = new URL(href, base);
+      assert.equal(u.pathname, "/goal", `${label}: generated href targets /goal (${href})`);
+      assert.equal(u.searchParams.get("goal"), "G1", `${label}: goal selection is the bare ID on a leaderless snapshot (${href})`);
+      assert.equal(u.searchParams.get("quest"), expectQuest, `${label}: quest selection (${href})`);
+      const leaderParam = u.searchParams.get("leader");
+      assert.ok(leaderParam === null || leaderParam === "all", `${label}: no empty/foreign leader param (${href})`);
+      const r = await getPage(href.startsWith("http") ? href : `${base}${href}`);
+      assert.equal(r.status, 200, `${label}: followed generated href`);
+      assert.ok(r.text.includes("Ship the demo robot"), `${label}: followed href renders the goal`);
+      assert.ok(!r.text.includes("Goal not found"), `${label}: followed href is not Goal not found`);
+      assert.ok(!r.text.includes("Goal unavailable"), `${label}: followed href is not unavailable`);
+      if (expectQuest) {
+        assertQuestFocus(r.text, label);
+        questGoalPage = r.text;
+      }
+      console.log(`goal leaderless observed: ${label} href ${href} renders the goal${expectQuest ? " with Q2-only focus" : ""}`);
+    }
+    // Reload the Board Q2 link and return to the Board.
+    const boardQuestHref = generated[1][1];
+    const reloaded = await getPage(`${base}${boardQuestHref}`);
+    assert.ok(reloaded.text.includes("Ship the demo robot"), "reload: Board Q2 href still renders the goal");
+    assertQuestFocus(reloaded.text, "reload");
+    const backHref = hrefBeforeText(questGoalPage, "Board");
+    const backUrl = new URL(backHref, base);
+    assert.equal(backUrl.searchParams.get("goal"), "G1", `back link carries the bare goal selection (${backHref})`);
+    const returned = await getPage(backHref.startsWith("http") ? backHref : `${base}${backHref}`);
+    assert.equal(returned.status, 200, "return: Board back-link loads");
+    assert.ok(returned.text.includes("Ship the demo robot"), "return: Board back-link renders the goal card");
+    assert.ok(returned.text.includes("tack-goal-title"), "return: Board shows the goal title link again");
+    console.log("goal leaderless observed: Board and chooser G1/Q2 hrefs follow to the goal with Q2-only focus, reload holds, back-link returns to the Board");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
 
 // NOT-1794: tack.tools.v1 — show local tool connections and
 // subscription readiness. One tool disconnects and reconnects

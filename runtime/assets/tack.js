@@ -54,6 +54,17 @@
     leaderSelect.addEventListener('change', function () {
       var url = new URL(location.href);
       url.searchParams.set('leader', leaderSelect.value);
+      // tack.goal.v1: a scoped goal/quest selection belongs to its
+      // own leader. Switching the filter to a different single
+      // leader drops that selection (the goal page then shows the
+      // chooser) instead of silently resolving another leader's
+      // goal under the new filter.
+      var goalParam = url.searchParams.get('goal') || '';
+      var goalLeader = goalParam.indexOf('::') > 0 ? goalParam.slice(0, goalParam.indexOf('::')) : '';
+      if (goalLeader && leaderSelect.value !== 'all' && leaderSelect.value !== goalLeader) {
+        url.searchParams.delete('goal');
+        url.searchParams.delete('quest');
+      }
       location.assign(url.toString());
     });
   }
@@ -149,6 +160,13 @@
     });
   }
   applyGoalFocus();
+  // tack.goal.v1: opening a goal at a requested quest scrolls only
+  // to that quest section (the server marks exactly one section
+  // with data-focus-quest); with no requested quest nothing scrolls.
+  var focusQuest = document.querySelector('[data-focus-quest]');
+  if (focusQuest && typeof focusQuest.scrollIntoView === 'function') {
+    focusQuest.scrollIntoView({ block: 'start' });
+  }
   function newIdempotencyKey() {
     if (window.crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
     return 'answer-' + Date.now() + '-' + Math.random().toString(16).slice(2);
@@ -315,6 +333,71 @@
         }
         if (titleInput) titleInput.disabled = true;
         if (goalSelect) goalSelect.disabled = true;
+        if (button) {
+          button.disabled = false;
+          button.type = 'button';
+          button.textContent = 'Check status';
+          button.addEventListener('click', function () { location.reload(); });
+        }
+      }
+    });
+  });
+  // tack.goal.v1: New objective in context. Each quest section on
+  // the goal page carries a closed form scoped to that quest
+  // (data-leader/goal/quest from the server render); submitting
+  // posts through the same scoped Quest write as Board new work
+  // (/actions/create, place "quest") under the same outcome rules:
+  // a confirmed create reloads the goal page (focus preserved by
+  // the URL, so the new row reads back in its quest), a definitive
+  // refusal keeps the title for an explicit retry under the same
+  // idempotency key, and an ambiguous failure locks the form into
+  // a read-only Check status reload instead of replaying the write.
+  document.querySelectorAll('.tack-new-objective-form').forEach(function (form) {
+    var pending = null; // { intent, key } for the in-flight/retried create
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (form.dataset.tackUnconfirmed === 'true') return;
+      var titleInput = form.querySelector('input[name="title"]');
+      var button = form.querySelector('button[type="submit"]');
+      var status = form.querySelector('.tack-new-objective-status');
+      var title = titleInput ? titleInput.value.trim() : '';
+      if (!title) { if (status) status.textContent = 'Write an objective title first'; return; }
+      var intent = [form.dataset.leader || '', form.dataset.goal || '', form.dataset.quest || '', title].join('|');
+      if (!pending || pending.intent !== intent) {
+        pending = { intent: intent, key: newIdempotencyKey() };
+      }
+      if (button) button.disabled = true;
+      if (status) status.textContent = 'Creating…';
+      fetch('/actions/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pending.key },
+        body: JSON.stringify({
+          leader: form.dataset.leader || '',
+          goal_id: form.dataset.goal || '',
+          quest: form.dataset.quest || '',
+          place: 'quest',
+          title: title, idempotency_key: pending.key,
+        }),
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (r.ok && data && data.ok !== false) {
+            if (status) status.textContent = 'Created';
+            location.reload();
+          } else if (!data || typeof data !== 'object' || data.definitive !== true) {
+            unconfirmed();
+          } else {
+            if (status) status.textContent = 'Failed — not created: ' + (data.error || 'refused') + '. Retry when ready';
+            if (button) { button.disabled = false; button.textContent = 'Retry objective'; }
+          }
+          return null;
+        }, function () { unconfirmed(); });
+      }).catch(function () { unconfirmed(); });
+      function unconfirmed() {
+        form.dataset.tackUnconfirmed = 'true';
+        if (status) {
+          status.textContent = "Couldn't confirm whether that objective was created — check status before creating it again";
+        }
+        if (titleInput) titleInput.disabled = true;
         if (button) {
           button.disabled = false;
           button.type = 'button';

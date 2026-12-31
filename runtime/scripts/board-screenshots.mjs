@@ -15,6 +15,10 @@
 // fabricated success. Dependency-free CDP (Node 22 global
 // WebSocket + fetch), same pattern as browser-perf.mjs. Mock files
 // are never vendored into the repo: they are fetched live here.
+// On a /goal capture path (NOT-1784) the same run additionally
+// proves the goal slice on this counterpart: direct focused-quest
+// open, a scoped objective create + goal-page readback, a
+// no-write-scope refusal, and recovery (proveGoalCounterpart).
 //
 // Capture is gated on the NEW document committing for the target
 // URL (new main-frame loaderId, then load, then a location.href +
@@ -39,7 +43,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createBoardServer } from '../src/board-server.mjs';
+import { createBoardServer, parseGoalSelection } from '../src/board-server.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RUNTIME_ROOT = resolve(HERE, '..');
@@ -280,6 +284,104 @@ async function seedViaOwnerApi(serviceUrl) {
   });
   console.log(`seeded via owner API: ${JSON.stringify(created)}`);
   return created;
+}
+
+// tack.goal.v1 real-counterpart proof (NOT-1784): when the capture
+// path is a goal page, exercise THAT path — not only the generic
+// board read — against the real serve counterpart. Opens the
+// requested quest directly (focus marker + contract header),
+// creates an objective there through the board's scoped write
+// (/actions/create; the board server holds the leader's own write
+// grant, no token reaches the page), reads it back on a reload of
+// the goal page, then proves the no-write-scope refusal (explicit
+// unavailable goal page with no form, definitive create refusal)
+// and recovery on the goal path. Any mismatch throws, so CI can
+// never pass on a fabricated goal success. Runs after the captures
+// so the proof objective never alters the paired screenshots; the
+// seeded service is throwaway temp state either way. Exported for
+// tests/board-screenshots.test.mjs.
+export async function proveGoalCounterpart({ base, goalPath, fetchFn = fetch }) {
+  const root = String(base).replace(/\/+$/, '');
+  const parsed = new URL(goalPath, `${root}/`);
+  const goalSel = parseGoalSelection(parsed.searchParams.get('goal') ?? '');
+  const questSel = parseGoalSelection(parsed.searchParams.get('quest') ?? '');
+  const leader = goalSel.leader || questSel.leader || '';
+  const goalId = goalSel.id || '';
+  const questId = questSel.id || '';
+  if (!leader || !goalId || !questId) {
+    throw new Error(`goal counterpart proof needs leader/goal/quest selections in ${goalPath}`);
+  }
+  const title = 'Goal counterpart fixture objective';
+  const getGoal = async (path) => {
+    const res = await fetchFn(`${root}${path.startsWith('/') ? path : `/${path}`}`);
+    return { status: res.status, headers: res.headers, text: await res.text() };
+  };
+  const postCreate = async (body) => {
+    const res = await fetchFn(`${root}/actions/create`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': body.idempotency_key,
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsedBody = null;
+    try { parsedBody = JSON.parse(text); } catch { /* keep null */ }
+    return { status: res.status, body: parsedBody, text };
+  };
+  const focusMarker = `data-focus-quest="${leader}::${questId}"`;
+
+  // Direct open of the requested quest on the goal path.
+  const opened = await getGoal(parsed.pathname + parsed.search);
+  console.log(`real-counterpart goal open: GET ${goalPath} status=${opened.status} x-tack-goal=${opened.headers.get('x-tack-goal')}`);
+  if (opened.status !== 200 || opened.headers.get('x-tack-goal') !== 'tack.goal.v1'
+    || !opened.text.includes(focusMarker)) {
+    throw new Error(`goal counterpart direct open failed: status=${opened.status} focus=${opened.text.includes(focusMarker)}`);
+  }
+
+  // Create in that quest through the scoped board write.
+  const created = await postCreate({
+    leader, goal_id: goalId, quest: questId, place: 'quest',
+    title, idempotency_key: 'goal-counterpart-objective-1',
+  });
+  console.log(`real-counterpart goal create: POST /actions/create status=${created.status} ok=${created.body?.ok} quest=${created.body?.objective?.quest}`);
+  if (created.status !== 201 || created.body?.ok !== true
+    || created.body?.objective?.quest !== questId || created.body?.objective?.title !== title) {
+    throw new Error(`goal counterpart create failed: status=${created.status} body=${created.text.slice(0, 300)}`);
+  }
+
+  // Readback on a reload of the goal path.
+  const readback = await getGoal(parsed.pathname + parsed.search);
+  console.log(`real-counterpart goal readback: GET ${goalPath} status=${readback.status} objective=${created.body.objective.id}`);
+  if (readback.status !== 200 || !readback.text.includes(title)) {
+    throw new Error(`goal counterpart readback missing created objective: status=${readback.status}`);
+  }
+
+  // Refusal without write scope: an unconfigured leader's goal is an
+  // explicit unavailable page with no form, and its create is refused
+  // definitively (nothing persists, no other scope leaks).
+  const unavailable = await getGoal(`/goal?goal=${encodeURIComponent('nobody::nobody/G1')}`);
+  const refused = await postCreate({
+    leader: 'nobody', goal_id: 'nobody/G1', quest: 'nobody/G1/Q2', place: 'quest',
+    title: 'Goal counterpart foreign objective', idempotency_key: 'goal-counterpart-foreign-1',
+  });
+  console.log(`real-counterpart goal refused: unavailable page=${unavailable.text.includes('Unavailable')} create status=${refused.status} code=${refused.body?.code}`);
+  if (!unavailable.text.includes('Unavailable') || unavailable.text.includes('tack-new-objective-form')
+    || refused.body?.ok !== false || refused.body?.definitive !== true) {
+    throw new Error(`goal counterpart refusal case failed: unavailable=${unavailable.text.includes('Unavailable')} refused=${JSON.stringify(refused.body)}`);
+  }
+
+  // Recovery: the goal path still reads back after the refusal.
+  const recovered = await getGoal(parsed.pathname + parsed.search);
+  console.log(`real-counterpart goal recovery: GET ${goalPath} status=${recovered.status}`);
+  if (recovered.status !== 200 || !recovered.text.includes(title)) {
+    throw new Error(`goal counterpart readback did not recover: status=${recovered.status}`);
+  }
+  return {
+    leader, goalId, questId, title,
+    objectiveId: created.body.objective.id,
+  };
 }
 
 // Minimal CDP client over the Node 22 global WebSocket (flatten
@@ -651,10 +753,23 @@ async function main() {
         selector: mockSelector, outDir,
       }));
     }
+    // tack.goal.v1 counterpart proof, only on a goal capture path:
+    // direct quest open, scoped objective create/readback, refusal
+    // without write scope, and recovery — all on /goal against the
+    // real serve service (see proveGoalCounterpart). After the
+    // captures so the proof objective cannot alter the screenshots.
+    let goalCounterpart = null;
+    if (new URL(pageUrl).pathname === '/goal') {
+      goalCounterpart = await proveGoalCounterpart({
+        base: `http://127.0.0.1:${boardPort}`,
+        goalPath: realPath,
+      });
+    }
     console.log(JSON.stringify({
       pass: true, service: 'quest-service serve (real counterpart)',
       url: pageUrl, mockUrl: MOCK_URL, path: realPath, mockRoute,
       screenshots: written,
+      goalCounterpart,
     }, null, 2));
   } finally {
     try { ws?.close(); } catch { /* gone */ }

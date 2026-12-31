@@ -88,6 +88,29 @@ jobs:
           name: tack-board-screenshots
           path: board-screenshots/*.png
           if-no-files-found: warn
+      # NOT-1784 (tack.goal.v1): the same real-serve seed (mara/G1
+      # with quests Q1/Q2) opens the second quest directly on the
+      # goal page, paired with the mock's #/goal/G1/Q2 at the same
+      # viewports, in a separate artifact. Because --path is /goal,
+      # the capture script also runs its goal counterpart proof on
+      # this step (proveGoalCounterpart): direct focused-quest open,
+      # scoped objective create + goal-page readback, no-write-scope
+      # refusal, and recovery against the real serve service — the
+      # generic /board readback alone never counts for this slice.
+      - name: Capture Tack goal screenshots (1440x900, 390x844)
+        run: |
+          node runtime/scripts/board-screenshots.mjs --out-dir goal-screenshots \
+            --path "/goal?leader=all&goal=mara::mara/G1&quest=mara::mara/G1/Q2" \
+            --mock-route "#/goal/G1/Q2" \
+            --selector ".tack-goal-quest-focus" \
+            --mock-selector ".quest.focus"
+      - name: Upload goal screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tack-goal-screenshots
+          path: goal-screenshots/*.png
+          if-no-files-found: warn
 
   screenshots-unreachable-mock:
     # Negative evidence for NOT-1812, in the same run as the paired
