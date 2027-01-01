@@ -32,8 +32,9 @@ import { RESOLVED_ATTEMPT_STATES, TERMINAL_RUN_STATES, runEndedByAttemptEvidence
 // traversal, status reviews) live in one invariant table; this
 // module only scopes rows and renders them.
 import {
-  computeStatusReviews, depReasonsFromSnapshot, hasDueWait, isAskUnverifiable,
-  isCheckDue, isOwnerRequest, isPastCheckBy, normalizeStatusSnapshot,
+  askTimeOf, computeStatusReviews, depReasonsFromSnapshot, hasConcreteAsk,
+  hasDueWait, isAskUnverifiable, isCheckDue, isNewerThanAsk, isOwnerRequest,
+  isPastCheckBy, linkedResultsFor, normalizeStatusSnapshot,
   hasNewerAnswer, reviewCodesByObjective, waitingOnOf,
 } from './status-invariants.mjs';
 import { nextPtMidnightMs } from './clock.mjs';
@@ -176,9 +177,20 @@ export function captureReadSnapshot(repo, leader = null, boardOnly = false) {
     const focusRec = leader ? repo.getFocus(leader) : null;
     const autoStartRec = leader ? repo.getSetting('auto_start', leader) : null;
     const focusHistoryRec = leader ? repo.getSetting('focus_history', leader) : null;
+    // NOT-1913: journal events ride the same captured snapshot so
+    // finished_open can see leader writes (objective.updated /
+    // objective.recorded / quest.updated) and quest creation without
+    // a second read. Adapters without listEvents read as empty.
+    let journalEvents = [];
+    try {
+      journalEvents = typeof repo.listEvents === 'function' ? (repo.listEvents() ?? []) : [];
+    } catch {
+      journalEvents = [];
+    }
     return {
       revision, objectives, goals, quests, attempts, claims, results,
       signals, objectiveEvents, eventErrors, focusRec, autoStartRec, focusHistoryRec,
+      journalEvents,
     };
   });
 }
@@ -233,6 +245,7 @@ class WorkCtx {
     this.runSignals = new Map((this.signalsByKind.get('run') ?? []).map((s) => [s.key, s]));
     this.sessionSignals = new Map((this.signalsByKind.get('session') ?? []).map((s) => [s.key, s]));
     this.objectiveEvents = snap.objectiveEvents;
+    this.journalEvents = snap.journalEvents ?? [];
     this.eventErrors = snap.eventErrors ?? [];
     this.focusRec = snap.focusRec;
     this.autoStartSetting = snap.autoStartRec;
@@ -539,6 +552,305 @@ class WorkCtx {
       (e) => e.objective_id === objectiveId && (kind == null || e.kind === kind),
     );
   }
+
+  // ----- NOT-1913: finished-but-open -----
+  // Read-only union of facts the work view already derives. Signal
+  // freshness (the 3600s dispatch horizon) deliberately does not
+  // apply here: a terminal signal observed hours ago is exactly a
+  // missed completion the leader must still see, with `since` taken
+  // from the stored fact itself. `since` is the newest qualifying
+  // fact time, so a leader write after it clears the row and a
+  // later fact can put it back with a later since.
+  finishedRunEndMs(obj) {
+    const cands = [];
+    const push = (v) => { const ms = finishedInstantMs(v); if (ms != null) cands.push(ms); };
+    const last = obj.extra?.last_run_end;
+    if (last && typeof last === 'object') push(last.at);
+    for (const run of this.linkedRuns(obj)) {
+      const sig = this.runSignals.get(run);
+      if (sig && TERMINAL_RUN_STATES.has(signalStateOf(sig))) push(sig.observed_at);
+      const rec = this.resultForRun(run);
+      if (rec) { const ms = finishedResultMs(rec); if (ms != null) cands.push(ms); }
+    }
+    for (const rec of linkedResultsFor(obj, this.statusSnapshot())) {
+      const ms = finishedResultMs(rec);
+      if (ms != null) cands.push(ms);
+    }
+    return cands.length ? Math.max(...cands) : null;
+  }
+
+  runEndedFinished(run, obj) {
+    if (!run) return false;
+    const last = obj.extra?.last_run_end;
+    if (last && typeof last === 'object' && last.run === run) return true;
+    const sig = this.runSignals.get(run);
+    if (sig && TERMINAL_RUN_STATES.has(signalStateOf(sig))) return true;
+    return this.resultForRun(run) != null;
+  }
+
+  liveAttemptFinished(obj) {
+    for (const a of this.attemptsByObj.get(obj.id) ?? []) {
+      if (['pending', 'uncertain'].includes(a.state) && !this.attemptExpired(a)) return true;
+      if (a.state === 'accepted') {
+        if (!a.run || !this.runEndedFinished(a.run, obj)) return true;
+      }
+    }
+    return false;
+  }
+
+  dealerDoneMs(obj) {
+    const cands = [];
+    for (const s of this.dealerInfo(obj).signals) {
+      if (!['done', 'merged'].includes(signalStateOf(s))) continue;
+      const body = signalBody(s);
+      for (const v of [s.observed_at, body.done_at, body.merged_at, body.completed_at, body.at]) {
+        const ms = finishedInstantMs(v);
+        if (ms != null) { cands.push(ms); break; }
+      }
+    }
+    return cands.length ? Math.max(...cands) : null;
+  }
+
+  ownerAnswerMs(obj) {
+    // Fail closed when events could not be read (the diagnostics
+    // note names the objective): no answer is guessed from a
+    // partial history, matching the status invariants.
+    if (this.eventErrors.some((e) => e.objective_id === obj.id)) return null;
+    if (!hasConcreteAsk(obj)) return null;
+    const asked = askTimeOf(obj);
+    if (asked == null) return null;
+    const raws = [];
+    for (const ev of this.objectiveEventsFor(obj.id, 'answer')) {
+      raws.push(ev.at || ev.created_at || ev.extra?.date || ev.date);
+    }
+    for (const source of [obj.extra?.answers, obj.answers]) {
+      for (const ans of source ?? []) {
+        raws.push(typeof ans === 'string' ? ans
+          : (ans?.at || ans?.created_at || ans?.extra?.date || ans?.date));
+      }
+    }
+    const cands = raws
+      .filter((raw) => raw != null && isNewerThanAsk(asked, raw))
+      .map((raw) => finishedInstantMs(raw))
+      .filter((ms) => ms != null);
+    return cands.length ? Math.max(...cands) : null;
+  }
+
+  leaderTouchMs(obj, includeAnswers = true) {
+    const cands = [];
+    const push = (v) => { const ms = finishedInstantMs(v); if (ms != null) cands.push(ms); };
+    for (const ev of this.objectiveEventsFor(obj.id)) {
+      if (ev.kind === 'evidence' && !isSystemEvidenceLine(ev.body)) {
+        const ms = finishedEventMs(ev);
+        if (ms != null) cands.push(ms);
+      } else if (ev.kind === 'answer' && includeAnswers) {
+        const ms = finishedEventMs(ev);
+        if (ms != null) cands.push(ms);
+      }
+    }
+    for (const je of this.journalEvents) {
+      if (je.entity_id !== obj.id) continue;
+      if (['objective.updated', 'objective.recorded'].includes(je.type)) push(je.at);
+      else if (je.type === 'objective.answer' && includeAnswers) push(je.at);
+    }
+    push(obj.updated_at);
+    push(obj.extra?.updated_at);
+    return cands.length ? Math.max(...cands) : null;
+  }
+
+  touchedAtOrAfter(obj, sinceMs, includeAnswers = true) {
+    const touch = this.leaderTouchMs(obj, includeAnswers);
+    return touch != null && touch >= sinceMs;
+  }
+
+  finishedObjectiveRows(obj) {
+    if (['done', 'canceled'].includes(obj.status)) return [];
+    const rows = [];
+    const add = (reason, ms, detail) => rows.push({
+      kind: 'objective', id: obj.id, reason, _ms: ms, detail,
+    });
+    const runMs = this.finishedRunEndMs(obj);
+    if (runMs != null && !this.touchedAtOrAfter(obj, runMs)) {
+      add('run_ended', runMs, `a run ended for ${obj.id} and it is still open`);
+    }
+    const dealerMs = this.dealerDoneMs(obj);
+    if (dealerMs != null && !this.touchedAtOrAfter(obj, dealerMs)) {
+      add('dealer_done', dealerMs, `dealer signal says done or merged for ${obj.id} and it is still open`);
+    }
+    // The triggering answer is the fact, not a leader touch, so
+    // answers never clear this row; evidence, a record or an
+    // update at/after the answer do.
+    const answerMs = this.ownerAnswerMs(obj);
+    if (answerMs != null && !this.touchedAtOrAfter(obj, answerMs, false)) {
+      add('owner_answered', answerMs, `owner answered ${obj.id} and it is still open`);
+    }
+    const checkDate = parseDateStr(obj.check_by);
+    if (checkDate && checkDate <= this.today) {
+      const ms = Date.parse(`${checkDate}T00:00:00Z`);
+      if (!Number.isNaN(ms) && !this.touchedAtOrAfter(obj, ms)) {
+        add('wait_date_passed', ms, `check_by passed for ${obj.id} and it is still open`);
+      }
+    }
+    return rows;
+  }
+
+  questCloseMs(obj) {
+    const cands = [];
+    const push = (v) => { const ms = finishedInstantMs(v); if (ms != null) cands.push(ms); };
+    const extra = obj.extra ?? {};
+    for (const v of [extra.done_date, extra.done_at, extra.closed_at,
+      extra.canceled_at, extra.cancelled_at, obj.updated_at, extra.updated_at]) {
+      push(v);
+    }
+    for (const je of this.journalEvents) {
+      if (je.entity_id !== obj.id) continue;
+      if (je.type === 'objective.recorded'
+        && ['done', 'canceled'].includes(je.body?.status)) push(je.at);
+      else if (je.type === 'objective.interrupted_grade' && je.body?.outcome === 'done') push(je.at);
+    }
+    return cands.length ? Math.max(...cands) : null;
+  }
+
+  questCreationMs(quest) {
+    const preferred = [];
+    const push = (list, v) => { const ms = finishedInstantMs(v); if (ms != null) list.push(ms); };
+    push(preferred, quest.created_at);
+    push(preferred, quest.extra?.created_at);
+    push(preferred, quest.extra?.date);
+    for (const je of this.journalEvents) {
+      if (je.entity_id === quest.id && je.type === 'quest.created') push(preferred, je.at);
+    }
+    for (const h of quest.extra?.history ?? []) push(preferred, h?.at);
+    if (preferred.length) return Math.min(...preferred);
+    const rest = [];
+    push(rest, quest.updated_at);
+    push(rest, quest.extra?.updated_at);
+    return rest.length ? Math.min(...rest) : null;
+  }
+
+  questTouchMs(quest) {
+    const cands = [];
+    for (const je of this.journalEvents) {
+      if (je.entity_id !== quest.id || je.type !== 'quest.updated') continue;
+      const ms = finishedInstantMs(je.at);
+      if (ms != null) cands.push(ms);
+    }
+    return cands.length ? Math.max(...cands) : null;
+  }
+
+  finishedQuestRows(quest) {
+    const state = quest.state ?? 'active';
+    if (state !== 'active') return [];
+    const rows = [];
+    const inQuest = this.objectives.filter(
+      (o) => o.leader === quest.leader && o.quest === quest.id,
+    );
+    const openObjs = inQuest.filter((o) => !['done', 'canceled'].includes(o.status));
+    const namedWait = (o) => {
+      const w = waitingOnOf(o);
+      return (w != null && w !== 'none') || Boolean(parseDateStr(o.check_by) || o.check_by);
+    };
+    const idle = openObjs.length === 0
+      || openObjs.every((o) => !this.liveAttemptFinished(o) && !namedWait(o));
+    if (idle) {
+      const cands = [];
+      for (const o of inQuest) {
+        if (['done', 'canceled'].includes(o.status)) {
+          const cm = this.questCloseMs(o);
+          if (cm != null) cands.push(cm);
+        }
+        const rm = this.finishedRunEndMs(o);
+        if (rm != null) cands.push(rm);
+      }
+      let sinceMs = cands.length ? Math.max(...cands) : this.questCreationMs(quest);
+      if (sinceMs == null) {
+        const acts = [];
+        for (const o of inQuest) {
+          for (const v of [o.updated_at, o.extra?.updated_at]) {
+            const ms = finishedInstantMs(v);
+            if (ms != null) acts.push(ms);
+          }
+          for (const a of this.attemptsByObj.get(o.id) ?? []) {
+            for (const v of [a.created_at, a.updated_at]) {
+              const ms = finishedInstantMs(v);
+              if (ms != null) acts.push(ms);
+            }
+          }
+        }
+        sinceMs = acts.length ? Math.min(...acts)
+          : (this.nowDt ? this.nowDt.getTime() : null);
+      }
+      if (sinceMs != null) {
+        const touch = this.questTouchMs(quest);
+        if (touch == null || touch < sinceMs) {
+          rows.push({
+            kind: 'quest', id: quest.id, reason: 'quest_idle', _ms: sinceMs,
+            detail: `quest ${quest.id} is idle and still open`,
+          });
+        }
+      }
+    }
+    const byDate = parseDateStr(quest.by);
+    if (byDate && byDate < this.today) {
+      const sinceMs = Date.parse(`${byDate}T00:00:00Z`) + 86400000;
+      const touch = this.questTouchMs(quest);
+      if (touch == null || touch < sinceMs) {
+        rows.push({
+          kind: 'quest', id: quest.id, reason: 'quest_past_date', _ms: sinceMs,
+          detail: `quest ${quest.id} is past its by date and still open`,
+        });
+      }
+    }
+    return rows;
+  }
+
+  finishedOpen(visibleObjs, leader) {
+    const rows = [];
+    for (const o of visibleObjs) rows.push(...this.finishedObjectiveRows(o));
+    for (const q of this.quests.values()) {
+      if (q.leader === leader) rows.push(...this.finishedQuestRows(q));
+    }
+    rows.sort((a, b) => (a._ms - b._ms)
+      || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      || (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0));
+    return rows.map(({ _ms, ...row }) => ({ ...row, since: finishedFmtUtc(_ms) }))
+      .map(({ kind, id, reason, since, detail }) => ({ kind, id, reason, since, detail }));
+  }
+}
+
+// NOT-1913 time helpers: instants in epoch ms, rendered as
+// whole-second ISO-8601 UTC (the Python mirror renders identically).
+function finishedInstantMs(value) {
+  const d = parseDt(value);
+  return d && !Number.isNaN(d.getTime()) ? d.getTime() : null;
+}
+
+function finishedFmtUtc(ms) {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+function finishedEventMs(ev) {
+  return finishedInstantMs(ev.at || ev.created_at || ev.extra?.date || ev.date);
+}
+
+function finishedResultMs(rec) {
+  const result = rec?.result && typeof rec.result === 'object' ? rec.result : {};
+  const extra = rec?.extra && typeof rec.extra === 'object' ? rec.extra : {};
+  return finishedInstantMs(
+    rec?.received_at || rec?.stored_at || rec?.created_at || rec?.at
+    || result.received_at || result.completed_at || result.at
+    || extra.received_at || extra.date,
+  );
+}
+
+// Evidence lines settlement itself appends (run-end, record and
+// interrupted-grade lines) are system facts, not a leader saying
+// why the row stays open, so they never clear a finished_open row.
+function isSystemEvidenceLine(body) {
+  if (typeof body !== 'string') return false;
+  const text = body.trim()
+    .replace(/^\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\s*PT)?\s+/, '');
+  return /^(run-end |automated |interrupted done check |done check )/.test(text);
 }
 
 function eventErrorDiagnostics(eventErrors) {
@@ -1035,6 +1347,7 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(cleanRecord),
     returned,
     due_checks: dueChecks,
+    finished_open: ectx.finishedOpen(visibleObjs, leader),
     status_reviews: statusReviews,
     candidates: candidateEntries,
     blocked,
