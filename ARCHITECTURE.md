@@ -64,7 +64,7 @@ Provides
 
 | id | kind | definition | version |
 | --- | --- | --- | --- |
-| Quest service | HTTP | [OpenAPI](openapi/quest-service.openapi.json): a `done` record is never refused because of its done check; it closes, stores its grade, and the record response carries a plain `warning` — "checked and false" for a graded `unmet`, "not checked: <why>" for `ungraded`/`invalid`/`missing`; `pass` grades and Dealer-linked closes carry no warning | 1.0.0 |
+| Quest service | HTTP | [OpenAPI](openapi/quest-service.openapi.json): a `done` record is never refused because of its done check; it closes, stores its grade, and the record response carries a plain `warning` — "checked and false" for a graded `unmet`, "not checked: <why>" for `ungraded`/`invalid`/`missing`; `pass` grades and Dealer-linked closes carry no warning; `GET /v1/leaders/{l}/work` also carries read-only `finished_open` rows (finished-but-open objectives and quests, see [status invariants](docs/status-invariants.md)) that never refuse or delay a write | 1.0.0 |
 | agent-result/1 | JSON | [Run result](schema/agent-result-1.schema.json) | 1 |
 | quest-board-snapshot/1 | JSON | [Board snapshot](schema/quest-board-snapshot-1.schema.json): objective and quest entries carry `cost` (`usd` null when no run has a known cost, plus known/unknown run counts) summed from attempt costs recorded at run-end | 1 |
 | quest | CLI | [Client commands](runtime/src/cli.mjs) | runtime 0.2.0 |

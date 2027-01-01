@@ -92,9 +92,13 @@ function objectiveOr404(repo, oid) {
 
 function appendEvidence(repo, clock, obj, text, kind = 'evidence') {
   const existing = repo.listObjectiveEvents(obj.id);
+  // Recorded origin: settlement writes this line, so the work view
+  // can tell a system fact from a leader evidence line without
+  // judging the (user-controlled) wording of either.
   const ev = {
     id: `${obj.id}/E${existing.length + 1}`, objective_id: obj.id,
     leader: obj.leader ?? null, kind, body: text, at: clock.nowIso(),
+    origin: 'settlement',
   };
   repo.appendEvent({
     type: `objective.${kind}`, leader: obj.leader ?? null,

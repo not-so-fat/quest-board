@@ -126,6 +126,76 @@ async function makeCase() {
   return api;
 }
 
+// NOT-1913 finished_open fixture: one objective per objective reason
+// (all signal/answer times are older than the 3600s signal TTL, so a
+// fresh-only read would miss them) plus one quest per quest reason.
+// Expected rows, in (since, id) order, are asserted by the tests
+// below. NOW is 2026-01-20T12:00:00-08:00 (20:00Z) in this file.
+function finishedOpenFixture(c) {
+  c.addGoal('mara/G1');
+  // run_ended: terminal run signal observed 2026-01-19T09:00-08:00.
+  c.addObj('mara/O-run', { title: 'Run ended fixture' });
+  c.addAttempt('mara/O-run', 'mara/O-run/A1', 'run-ended-1', 'accepted');
+  c.repo.putSignal({
+    kind: 'run', key: 'run-ended-1', leader: 'mara', body: { state: 'complete' },
+    observed_at: '2026-01-19T09:00:00-08:00', version: 1, extra: {},
+  });
+  // dealer_done: dealer signal done observed 2026-01-18T09:00-08:00.
+  c.addObj('mara/O-dealer', { title: 'Dealer done fixture', dealer_issue: 'dealer-1' });
+  c.repo.putSignal({
+    kind: 'dealer-issue', key: 'dealer-1', leader: 'mara', body: { state: 'done' },
+    observed_at: '2026-01-18T09:00:00-08:00', version: 1, extra: {},
+  });
+  // owner_answered: answer 2026-01-18T10:00-08:00 newer than the ask.
+  c.addObj('mara/O-answered', {
+    title: 'Owner answered fixture', waiting_on: 'owner', check_by: '2026-02-01',
+    ask: 'Fixture question?', asked_at: '2026-01-17T09:00:00-08:00',
+  });
+  c.repo.putObjectiveEvent({
+    id: 'mara/O-answered/A1', objective_id: 'mara/O-answered', leader: 'mara',
+    kind: 'answer', body: 'fixture answer', at: '2026-01-18T10:00:00-08:00',
+    extra: { date: '2026-01-18' },
+  });
+  // wait_date_passed: check_by 2026-01-19 is before today (01-20 PT).
+  c.addObj('mara/O-wait', { title: 'Wait passed fixture', waiting_on: 'other', check_by: '2026-01-19' });
+  // quest_idle: newest close/cancel among its objectives is the
+  // cancel at 2026-01-16T09:00-08:00; its open objective has a failed
+  // attempt (no live attempt) and no named wait.
+  c.addQuest('mara/G1/Q-idle', { by: '2026-03-01' });
+  c.addObj('mara/O-idle-done', {
+    goal_id: 'mara/G1', quest: 'mara/G1/Q-idle', status: 'done', title: 'Idle done',
+    extra: { done_date: '2026-01-15' },
+  });
+  c.addObj('mara/O-idle-canceled', {
+    goal_id: 'mara/G1', quest: 'mara/G1/Q-idle', status: 'canceled', title: 'Idle canceled',
+    extra: { canceled_at: '2026-01-16T09:00:00-08:00' },
+  });
+  c.addObj('mara/O-idle-open', {
+    goal_id: 'mara/G1', quest: 'mara/G1/Q-idle', title: 'Idle open',
+  });
+  c.addAttempt('mara/O-idle-open', 'mara/O-idle-open/A1', 'idle-run', 'failed');
+  // quest_past_date: by 2026-01-10 has passed; its open objective has
+  // a named future wait, so the quest is not also idle.
+  c.addQuest('mara/G1/Q-past', { by: '2026-01-10' });
+  c.addObj('mara/O-past-open', {
+    goal_id: 'mara/G1', quest: 'mara/G1/Q-past', title: 'Past open',
+    waiting_on: 'other', check_by: '2026-02-01',
+  });
+}
+
+const FINISHED_OPEN_SIX = [
+  { kind: 'quest', id: 'mara/G1/Q-past', reason: 'quest_past_date', since: '2026-01-11T00:00:00Z' },
+  { kind: 'quest', id: 'mara/G1/Q-idle', reason: 'quest_idle', since: '2026-01-16T17:00:00Z' },
+  { kind: 'objective', id: 'mara/O-dealer', reason: 'dealer_done', since: '2026-01-18T17:00:00Z' },
+  { kind: 'objective', id: 'mara/O-answered', reason: 'owner_answered', since: '2026-01-18T18:00:00Z' },
+  { kind: 'objective', id: 'mara/O-wait', reason: 'wait_date_passed', since: '2026-01-19T00:00:00Z' },
+  { kind: 'objective', id: 'mara/O-run', reason: 'run_ended', since: '2026-01-19T17:00:00Z' },
+];
+
+const finishedRows = (w) => (w.finished_open ?? []).map(
+  ({ kind, id, reason, since }) => ({ kind, id, reason, since }),
+);
+
 test('1 candidates: eligible auto/client/tier, missing and non-internal action class, shape', async () => {
   const c = await makeCase();
   try {
@@ -1131,4 +1201,323 @@ test('SQLite projections reuse validated reads but respect filters, expiry, auth
   assert.equal((await get('board')).body.goals[0].objectives.length, 2);
   repo.putToken({ ...token, revoked: true });
   assert.equal((await get('board')).status, 401);
+});
+
+test('16 finished_open: one row per reason with right kind and since (NOT-1913)', async () => {
+  const c = await makeCase();
+  try {
+    finishedOpenFixture(c);
+    const w = await c.work();
+    assert.ok(Array.isArray(w.finished_open), 'work view carries finished_open');
+    assert.deepEqual(finishedRows(w), FINISHED_OPEN_SIX);
+    for (const row of w.finished_open) {
+      assert.equal(typeof row.detail, 'string', row.reason);
+      assert.ok(row.detail.length > 0 && !row.detail.includes('\n'), row.reason);
+    }
+  } finally { await c.svc.close(); }
+});
+
+test('17 finished_open: rows leave on close, cancel, and a leader evidence line at/after since (NOT-1913)', async () => {
+  const c = await makeCase();
+  try {
+    finishedOpenFixture(c);
+    const write = async (path, body, oid) => {
+      const res = await c.svc.request('POST', path, {
+        body, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo-${oid}-${Math.random()}`,
+          'If-Match': String(c.repo.getObjective(oid).version),
+        },
+      });
+      assert.ok(res.status < 400, `${path}: ${JSON.stringify(res.body)}`);
+      return res;
+    };
+    // An evidence line dated before the row's since (run ended
+    // 2026-01-19T17:00Z; this line is 16:00Z) does not clear it.
+    c.repo.putObjectiveEvent({
+      id: 'mara/O-run/E-before', objective_id: 'mara/O-run', leader: 'mara',
+      kind: 'evidence', body: 'earlier fixture note', at: '2026-01-19T08:00:00-08:00',
+    });
+    let w = await c.work();
+    assert.deepEqual(finishedRows(w), FINISHED_OPEN_SIX);
+
+    // One leader evidence line written at NOW (after O-dealer's
+    // since) saying why it stays open clears that row.
+    await write(
+      '/v1/leaders/mara/objectives/mara/O-dealer/evidence',
+      { body: 'fixture: stays open, awaiting review' }, 'mara/O-dealer',
+    );
+    w = await c.work();
+    assert.ok(!finishedRows(w).some((r) => r.id === 'mara/O-dealer'), 'evidence at/after since clears');
+
+    // A done close and a cancel each remove their row.
+    const closed = await write(
+      '/v1/leaders/mara/objectives/mara/O-wait/record',
+      { status: 'done', source: 'fixture-close', summary: 'fixture close' }, 'mara/O-wait',
+    );
+    assert.equal(closed.body.status, 'done');
+    await write(
+      '/v1/leaders/mara/objectives/mara/O-run/record',
+      { status: 'canceled', source: 'fixture-cancel', summary: 'fixture cancel' }, 'mara/O-run',
+    );
+    w = await c.work();
+    assert.deepEqual(finishedRows(w), [
+      FINISHED_OPEN_SIX[0], // quest_past_date
+      FINISHED_OPEN_SIX[1], // quest_idle
+      FINISHED_OPEN_SIX[3], // owner_answered (earlier evidence did not clear the list)
+    ]);
+  } finally { await c.svc.close(); }
+});
+
+test('19 finished_open repairs: leader wording clears, settlement does not, unrelated dealer signal ignored, journal failure diagnosed (NOT-1913)', async () => {
+  const c = await makeCase();
+  try {
+    finishedOpenFixture(c);
+    // A done dealer signal keyed by the objective id (and one naming
+    // it in its body) for an objective with no dealer_issue is not
+    // that objective's dealer signal and must not create a row.
+    c.addObj('mara/O-dealer-unrelated', { title: 'Unrelated dealer fixture' });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'mara/O-dealer-unrelated', leader: 'mara',
+      body: { state: 'done' }, observed_at: '2026-01-18T09:00:00-08:00',
+      version: 1, extra: {},
+    });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'dealer-unrelated-2', leader: 'mara',
+      body: { state: 'merged', objective_id: 'mara/O-dealer-unrelated' },
+      observed_at: '2026-01-18T09:00:00-08:00', version: 1, extra: {},
+    });
+    let w = await c.work();
+    assert.deepEqual(finishedRows(w), FINISHED_OPEN_SIX,
+      'unrelated dealer signals create no dealer_done row');
+
+    const post = async (path, body, oid) => {
+      const res = await c.svc.request('POST', path, {
+        body, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo19-${oid}-${Math.random()}`,
+          'If-Match': String(c.repo.getObjective(oid).version),
+        },
+      });
+      assert.ok(res.status < 400, `${path}: ${JSON.stringify(res.body)}`);
+      return res;
+    };
+
+    // Settlement's own run-end evidence (recorded origin settlement)
+    // does not clear the row it creates: since moves to the run end.
+    await post(
+      '/v1/leaders/mara/objectives/mara/O-run/run-end',
+      { run: 'run-ended-1', state: 'complete' }, 'mara/O-run',
+    );
+    w = await c.work();
+    assert.deepEqual(
+      finishedRows(w).find((r) => r.id === 'mara/O-run'),
+      {
+        kind: 'objective', id: 'mara/O-run', reason: 'run_ended',
+        since: '2026-01-20T20:00:00Z',
+      },
+      'settlement evidence does not clear its own row',
+    );
+
+    // A leader evidence line whose wording starts like a settlement
+    // line clears the row: the wording is the leader's, the origin
+    // (leader endpoint) is what counts.
+    await post(
+      '/v1/leaders/mara/objectives/mara/O-run/evidence',
+      { body: 'run-end review pending: stays open for a fixture reason' },
+      'mara/O-run',
+    );
+    w = await c.work();
+    assert.ok(!finishedRows(w).some((r) => r.id === 'mara/O-run'),
+      'leader evidence clears regardless of its wording');
+
+    // A failed journal read is diagnosed with its cause and the
+    // unaffected rows still return (the list is partial, not silent).
+    const repo = c.repo;
+    const original = repo.listEvents.bind(repo);
+    repo.listEvents = () => { throw new Error('fixture journal unreadable'); };
+    try {
+      w = await c.work();
+    } finally {
+      repo.listEvents = original;
+    }
+    assert.ok(
+      (w.diagnostics ?? []).some(
+        (d) => d.code === 'journal_events_unreadable'
+          && String(d.message).includes('fixture journal unreadable'),
+      ),
+      JSON.stringify(w.diagnostics),
+    );
+    assert.ok(finishedRows(w).some((r) => r.id === 'mara/O-dealer'),
+      'unaffected rows still return when the journal cannot be read');
+    assert.ok(finishedRows(w).some((r) => r.reason === 'quest_past_date'),
+      'quest rows still return when the journal cannot be read');
+  } finally { await c.svc.close(); }
+});
+
+test('20 finished_open: a normal answer through the endpoint still rows owner_answered (NOT-1913)', async () => {
+  const c = await makeCase();
+  try {
+    // A normal owner answer stores an answer event and clears the
+    // stored ask (state.test.mjs test 9). The owner_answered row
+    // must survive that: the ask time remains as asked_at (and the
+    // ask_updated stamp), so the answer is still newer than the ask.
+    c.addObj('mara/O-normal-answer', {
+      title: 'Normal answer fixture', waiting_on: 'owner', check_by: '2026-02-01',
+      ask: 'Fixture question?', asked_at: '2026-01-17T09:00:00-08:00',
+    });
+    let w = await c.work();
+    assert.deepEqual(finishedRows(w), [], 'no row before the answer');
+    const ans = await c.svc.request(
+      'POST', '/v1/leaders/mara/objectives/mara/O-normal-answer/answer',
+      {
+        body: { body: 'fixture normal answer' }, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo20-${Math.random()}`,
+          'If-Match': String(c.repo.getObjective('mara/O-normal-answer').version),
+        },
+      },
+    );
+    assert.equal(ans.status, 200, JSON.stringify(ans.body));
+    const stored = c.repo.getObjective('mara/O-normal-answer');
+    assert.equal(stored.ask, null, 'the answer endpoint clears the stored ask');
+    assert.equal(stored.waiting_on, 'none');
+    w = await c.work();
+    assert.deepEqual(finishedRows(w), [{
+      kind: 'objective', id: 'mara/O-normal-answer', reason: 'owner_answered',
+      since: '2026-01-20T20:00:00Z',
+    }], 'the triggering answer does not clear its own row');
+    // A leader evidence line at/after the answer still clears it.
+    const ev = await c.svc.request(
+      'POST', '/v1/leaders/mara/objectives/mara/O-normal-answer/evidence',
+      {
+        body: { body: 'fixture: stays open after the normal answer' },
+        token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo20-ev-${Math.random()}`,
+          'If-Match': String(c.repo.getObjective('mara/O-normal-answer').version),
+        },
+      },
+    );
+    assert.equal(ev.status, 200, JSON.stringify(ev.body));
+    w = await c.work();
+    assert.deepEqual(finishedRows(w), [], 'leader evidence at/after since clears');
+  } finally { await c.svc.close(); }
+});
+
+test('18 finished_open: unreadable events are diagnosed, other rows return, start and done close still succeed (NOT-1913)', async () => {
+  const c = await makeCase();
+  try {
+    finishedOpenFixture(c);
+    // A startable listed objective: its run ended fresh at NOW.
+    c.addObj('mara/O-startable', { title: 'Startable listed fixture' });
+    c.addAttempt('mara/O-startable', 'mara/O-startable/A1', 'start-run', 'complete');
+    c.signal('run', 'start-run', { state: 'complete' });
+    c.addResult('start-run');
+    let w = await c.work();
+    const startableRow = finishedRows(w).find((r) => r.id === 'mara/O-startable');
+    assert.deepEqual(startableRow, {
+      kind: 'objective', id: 'mara/O-startable', reason: 'run_ended',
+      since: '2026-01-20T20:00:00Z',
+    });
+
+    // Events that cannot be read: named under diagnostics, and
+    // every other row still returns.
+    const repo = c.repo;
+    const original = repo.listObjectiveEvents.bind(repo);
+    repo.listObjectiveEvents = (oid, kind) => {
+      if (oid === 'mara/O-run') throw new Error('fixture unreadable');
+      return original(oid, kind);
+    };
+    try {
+      w = await c.work();
+    } finally {
+      repo.listObjectiveEvents = original;
+    }
+    assert.ok(
+      (w.diagnostics ?? []).some(
+        (d) => d.objective_id === 'mara/O-run' && d.code === 'objective_events_unreadable',
+      ),
+      JSON.stringify(w.diagnostics),
+    );
+    assert.ok(finishedRows(w).some((r) => r.id === 'mara/O-dealer'), 'other rows still return');
+    assert.ok(finishedRows(w).some((r) => r.reason === 'quest_idle'), 'quest rows still return');
+
+    // The list never refuses or delays a write: a start and then a
+    // done close on the listed objective both succeed.
+    const start = await c.svc.request(
+      'POST', '/v1/leaders/mara/objectives/mara/O-startable/attempts',
+      {
+        body: {}, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo-start-${Math.random()}`,
+          'If-Match': String(repo.getObjective('mara/O-startable').version),
+        },
+      },
+    );
+    assert.equal(start.status, 201, JSON.stringify(start.body));
+    const close = await c.svc.request(
+      'POST', '/v1/leaders/mara/objectives/mara/O-startable/record',
+      {
+        body: { status: 'done', source: 'start-run' }, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo-close-${Math.random()}`,
+          'If-Match': String(repo.getObjective('mara/O-startable').version),
+        },
+      },
+    );
+    assert.equal(close.status, 200, JSON.stringify(close.body));
+    assert.equal(close.body.status, 'done');
+    w = await c.work();
+    assert.ok(!finishedRows(w).some((r) => r.id === 'mara/O-startable'), 'closed row leaves the list');
+  } finally { await c.svc.close(); }
+});
+
+// Clearance-first counterpart to test 17: every clearance write runs
+// before the first finished_open assertion, so the assertion that
+// fails without the feature is the clearance assertion itself (the
+// expected list contains only the uncleared rows), not a row-presence
+// check earlier in the test.
+test('21 finished_open clearance: close, cancel and at/after evidence remove rows; before-since evidence does not (NOT-1913)', async () => {
+  const c = await makeCase();
+  try {
+    finishedOpenFixture(c);
+    const write = async (path, body, oid) => {
+      const res = await c.svc.request('POST', path, {
+        body, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo21-${oid}-${Math.random()}`,
+          'If-Match': String(c.repo.getObjective(oid).version),
+        },
+      });
+      assert.ok(res.status < 400, `${path}: ${JSON.stringify(res.body)}`);
+      return res;
+    };
+    // Before-since evidence on O-answered (17:00Z, before its 18:00Z
+    // answer): must not clear its row.
+    c.repo.putObjectiveEvent({
+      id: 'mara/O-answered/E-before', objective_id: 'mara/O-answered', leader: 'mara',
+      kind: 'evidence', body: 'earlier fixture note', at: '2026-01-18T09:00:00-08:00',
+    });
+    // At/after-since leader evidence clears O-dealer; a done close
+    // removes O-wait; a cancel removes O-run.
+    await write(
+      '/v1/leaders/mara/objectives/mara/O-dealer/evidence',
+      { body: 'fixture: stays open, awaiting review' }, 'mara/O-dealer',
+    );
+    await write(
+      '/v1/leaders/mara/objectives/mara/O-wait/record',
+      { status: 'done', source: 'fixture-close', summary: 'fixture close' }, 'mara/O-wait',
+    );
+    await write(
+      '/v1/leaders/mara/objectives/mara/O-run/record',
+      { status: 'canceled', source: 'fixture-cancel', summary: 'fixture cancel' }, 'mara/O-run',
+    );
+    const w = await c.work();
+    assert.deepEqual(finishedRows(w), [
+      FINISHED_OPEN_SIX[0], // quest_past_date
+      FINISHED_OPEN_SIX[1], // quest_idle
+      FINISHED_OPEN_SIX[3], // owner_answered: before-since evidence did not clear it
+    ], 'rows leave on close, cancel and at/after evidence; before-since evidence does not clear');
+  } finally { await c.svc.close(); }
 });
