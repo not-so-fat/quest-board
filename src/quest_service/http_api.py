@@ -22,7 +22,9 @@ from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
 from .errors import ApiError
 from .repository import InMemoryRepository, merge_objective_fields
 from .routines import RoutineHandlers
-from .settle import ServiceHandlers as SettleHandlers, quest_close_rows, validate_merged_check
+from .settle import (ServiceHandlers as SettleHandlers, normalize_owner_yes,
+                     quest_close_rows, quest_readable, validate_merged_check,
+                     validate_quest_stances, validate_quest_why)
 from .validation import Validator
 from .work import ServeHandlers
 
@@ -475,6 +477,14 @@ class FakeHandlers:
                "summary": body.get("summary"), "state": "active",
                "done_when": body.get("done_when"), "by": body.get("by"), "done": None,
                "version": 1, "extra": {}}
+        # NOT-1932: clarification fields stamped only when supplied
+        # (mirrors handlers.mjs, both modes).
+        if "why" in body:
+            rec["why"] = validate_quest_why(body["why"])
+        if "owner_yes" in body:
+            rec["owner_yes"] = normalize_owner_yes(body["owner_yes"], body, self.clock)
+        if "stances" in body:
+            rec["stances"] = validate_quest_stances(body["stances"])
         saved = self.repo.upsert_quest(rec)
         return 201, _clean_record(saved), {}
 
@@ -482,9 +492,30 @@ class FakeHandlers:
         quest = self.repo.get_quest(ctx["params"]["id"])
         if quest is None:
             raise ApiError(404, "not_found", "quest not found", "id")
+        # NOT-1932 (fake mode, mirrors handlers.mjs): the
+        # clarification fields normalize the same way as serve;
+        # pause needs its reason and resume clears it. The
+        # owner-word reopen gate is a serve rule.
+        body = dict(ctx["body"] or {})
+        if "why" in body:
+            body["why"] = validate_quest_why(body["why"])
+        if "owner_yes" in body:
+            body["owner_yes"] = normalize_owner_yes(body["owner_yes"], body, self.clock)
+        if "stances" in body:
+            body["stances"] = validate_quest_stances(body["stances"])
+        body.pop("owner_quote", None)  # reopening words, not quest fields
+        body.pop("source", None)
+        if body.get("state") == "paused":
+            reason = body.get("pause_reason", quest.get("pause_reason"))
+            if not quest_readable(reason):
+                raise ApiError(422, "validation_failed",
+                               "a paused quest needs a reason", "pause_reason")
+            body["pause_reason"] = reason
+        if body.get("state") == "active" and (quest.get("state") or "active") == "paused":
+            body["pause_reason"] = None
         rec = copy.deepcopy(quest)
         extra = dict(rec.get("extra") or {})
-        for k, v in (ctx["body"] or {}).items():
+        for k, v in body.items():
             if k in QUEST_FIELDS and k not in ("id", "leader", "version", "revision"):
                 rec[k] = v
             elif k not in ("id", "leader", "version", "revision"):

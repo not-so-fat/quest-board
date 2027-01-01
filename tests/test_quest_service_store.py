@@ -491,6 +491,127 @@ def test_quests_create_and_update_rules(self):
         version=self.repo.get_quest(qid)["version"]), ("immutable_field",))
     self.assertEqual("state", body["field"])
 
+def test_not1932_quest_clarification_round_trip(self):
+    # Python mirror of the NOT-1932 Node regressions: why, finish
+    # line, date and the recorded owner yes round-trip; stance
+    # entries carry only a link and a one-line position.
+    st, body, _ = self.call("POST", "/v1/leaders/mara/quests",
+                            {"goal_id": "mara/G1", "title": "Clarify quest",
+                             "why": "agents keep losing context",
+                             "done_when": "a fresh reader can plan from it",
+                             "by": "2026-01-10"})
+    self.assertEqual(201, st, body)
+    qid = body["id"]
+    self.assertEqual("agents keep losing context", body["why"])
+    self.assertIsNone(body.get("owner_yes"))
+    st, wbody, _ = self.call("GET", "/v1/leaders/mara/work", token=WRITE)
+    self.assertEqual(200, st, wbody)
+    self.assertTrue(any(r["quest_id"] == qid and r["reason"] == "owner_yes_missing"
+                        for r in wbody.get("missing_owner_yes") or []), wbody.get("missing_owner_yes"))
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{qid}/update",
+                            {"owner_yes": {"answer": "Yes, build it", "source": "owner chat"}},
+                            version=self.repo.get_quest(qid)["version"])
+    self.assertEqual(200, st, body)
+    self.assertEqual("Yes, build it", body["owner_yes"]["answer"])
+    self.assertEqual("owner chat", body["owner_yes"]["source"])
+    self.assertTrue(str(body["owner_yes"]["at"]).startswith("2026-01-15"))
+    self.assertEqual("active", body["state"], "recording the yes changes no state")
+    stances = [
+        {"link": "knowledge:stances/context-loss", "position": "context loss is the main failure"},
+        {"link": "knowledge:stances/clarify-first", "position": "clarify before work starts"},
+    ]
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{qid}/update",
+                            {"stances": stances},
+                            version=self.repo.get_quest(qid)["version"])
+    self.assertEqual(200, st, body)
+    edited = [dict(stances[0], position="context loss, measured weekly"), stances[1]]
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{qid}/update",
+                            {"stances": edited},
+                            version=self.repo.get_quest(qid)["version"])
+    self.assertEqual(200, st, body)
+    self.assertEqual(edited, body["stances"], "editing one stance leaves the other intact")
+    rev = self.repo.revision
+    body2 = self.assert_refused(self.call(
+        "POST", f"/v1/leaders/mara/quests/{qid}/update",
+        {"stances": [{"link": "knowledge:stances/context-loss", "position": "x",
+                      "text": "the full stance text"}]},
+        version=self.repo.get_quest(qid)["version"]), ("validation_failed",))
+    self.assertTrue(str(body2.get("field", "")).startswith("stances")
+                    or "/stances" in str(body2.get("field", "")), body2)
+    self.assertEqual(rev, self.repo.revision)
+    st, wbody, _ = self.call("GET", "/v1/leaders/mara/work", token=WRITE)
+    self.assertEqual(200, st, wbody)
+    self.assertFalse(any(r["quest_id"] == qid
+                         for r in wbody.get("missing_owner_yes") or []),
+                     "recording the yes clears the notice")
+
+def test_not1932_pause_drop_and_reopen(self):
+    # Python mirror: pause needs a reason and stays off
+    # finished-but-open even overdue; resume restores it. Drop
+    # needs the owner-agreed reason, leaves open objectives alone
+    # and rows them quest_closed; the owner word reopens.
+    st, body, _ = self.call("POST", "/v1/leaders/mara/quests",
+                            {"goal_id": "mara/G1", "title": "Pause quest",
+                             "done_when": "parked then resumed", "by": "2026-01-10"})
+    self.assertEqual(201, st, body)
+    qid = body["id"]
+    rev = self.repo.revision
+    self.assert_refused(self.call(
+        "POST", f"/v1/leaders/mara/quests/{qid}/update", {"state": "paused"},
+        version=self.repo.get_quest(qid)["version"]), ("validation_failed",))
+    self.assertEqual(rev, self.repo.revision)
+    st, wbody, _ = self.call("GET", "/v1/leaders/mara/work", token=WRITE)
+    self.assertTrue(any(r["id"] == qid and r["reason"] == "quest_past_date"
+                        for r in wbody.get("finished_open") or []), wbody.get("finished_open"))
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{qid}/update",
+                            {"state": "paused", "pause_reason": "owner asked to park it"},
+                            version=self.repo.get_quest(qid)["version"])
+    self.assertEqual(200, st, body)
+    self.assertEqual("paused", body["state"])
+    st, wbody, _ = self.call("GET", "/v1/leaders/mara/work", token=WRITE)
+    self.assertFalse(any(r["id"] == qid for r in wbody.get("finished_open") or []))
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{qid}/update",
+                            {"state": "active"},
+                            version=self.repo.get_quest(qid)["version"])
+    self.assertEqual(200, st, body)
+    self.assertIsNone(body["pause_reason"], "resume clears the pause reason")
+    st, wbody, _ = self.call("GET", "/v1/leaders/mara/work", token=WRITE)
+    self.assertTrue(any(r["id"] == qid and r["reason"] == "quest_past_date"
+                        for r in wbody.get("finished_open") or []),
+                    "resume restores finished-but-open eligibility")
+    # Drop mara/G1/Q1 (mara/O1 open on it): owner agreement required.
+    q1 = "mara/G1/Q1"
+    self.assert_refused(self.call(
+        "POST", f"/v1/leaders/mara/quests/{q1}/close",
+        {"outcome": "dropped", "reason": "superseded by the new quest"},
+        version=self.repo.get_quest(q1)["version"]), ("owner_quote_required",))
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{q1}/close",
+                            {"outcome": "dropped", "reason": "superseded by the new quest",
+                             "owner_quote": "drop it, the new quest covers it",
+                             "source": "owner chat"},
+                            version=self.repo.get_quest(q1)["version"])
+    self.assertEqual(200, st, body)
+    self.assertEqual("dropped", body["state"])
+    self.assertEqual("dropped", body["outcome"])
+    self.assertEqual("superseded by the new quest", body["drop_reason"])
+    self.assertEqual("active", self.repo.get_objective("mara/O1")["status"],
+                     "open objective unchanged by the drop")
+    st, wbody, _ = self.call("GET", "/v1/leaders/mara/work", token=WRITE)
+    self.assertTrue(any(r["id"] == "mara/O1" and r["reason"] == "quest_closed"
+                        for r in wbody.get("finished_open") or []),
+                    wbody.get("finished_open"))
+    self.assert_refused(self.call(
+        "POST", f"/v1/leaders/mara/quests/{q1}/update", {"state": "active"},
+        version=self.repo.get_quest(q1)["version"]), ("owner_quote_required",))
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{q1}/update",
+                            {"state": "active", "owner_quote": "bring it back",
+                             "source": "owner chat"},
+                            version=self.repo.get_quest(q1)["version"])
+    self.assertEqual(200, st, body)
+    self.assertEqual("active", body["state"])
+    self.assertIsNone(body["outcome"])
+    self.assertIsNone(body["drop_reason"])
+
 def test_owner_only_goal_transitions(self):
     body = self.assert_refused(self.call("POST", "/v1/leaders/mara/goals", {"title": "No quote"}),
                                ("owner_quote_required",))

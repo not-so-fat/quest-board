@@ -51,11 +51,17 @@ class Quest:
     goal_id: str = ""
     title: str = ""
     summary: object = None
+    why: object = None
     state: str = "active"
     done_when: object = None
     by: object = None
     done: object = None
     lead: object = None
+    owner_yes: object = None
+    stances: object = field(default_factory=list)
+    pause_reason: object = None
+    drop_reason: object = None
+    outcome: object = None
     version: int = 1
     revision: int = 0
     extra: dict = field(default_factory=dict)
