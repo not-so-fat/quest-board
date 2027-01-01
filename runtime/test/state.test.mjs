@@ -1539,3 +1539,45 @@ test('22 NOT-1932 quest pause/resume, drop with owner agreement, and owner reope
     assert.equal(reopened.body.drop_reason, null);
   } finally { await svc.close(); }
 });
+
+// NOT-1932 stance-specific proof: this test writes only stances, so
+// its first stance assertion is the failure point before the fix
+// (no earlier why/owner-yes assertion can mask it). Two open
+// stances round-trip with one link and one line of position each;
+// editing one leaves the other intact; stance text stays in the
+// knowledge store and is refused here.
+test('23 NOT-1932 stance links round-trip and edit independently', async () => {
+  const { svc, repo, call } = await serve();
+  try {
+    const qid = 'mara/G1/Q2';
+    const stances = [
+      { link: 'knowledge:stances/context-loss', position: 'context loss is the main failure' },
+      { link: 'knowledge:stances/clarify-first', position: 'clarify before work starts' },
+    ];
+    const written = await call('POST', `/v1/leaders/mara/quests/${qid}/update`, { stances },
+      { version: repo.getQuest(qid).version });
+    assert.equal(written.status, 200, JSON.stringify(written.body));
+    assert.deepEqual(written.body.stances, stances,
+      'two stance links with one line of position each round-trip');
+
+    const edited = await call('POST', `/v1/leaders/mara/quests/${qid}/update`, {
+      stances: [
+        { link: 'knowledge:stances/context-loss', position: 'context loss, measured weekly' },
+        stances[1],
+      ],
+    }, { version: repo.getQuest(qid).version });
+    assert.equal(edited.status, 200, JSON.stringify(edited.body));
+    assert.deepEqual(edited.body.stances, [
+      { link: 'knowledge:stances/context-loss', position: 'context loss, measured weekly' },
+      stances[1],
+    ], 'editing one stance leaves the other intact');
+
+    const rev = repo.revision;
+    assertRefused(await call('POST', `/v1/leaders/mara/quests/${qid}/update`, {
+      stances: [{ link: 'knowledge:stances/context-loss', position: 'x', text: 'the full stance text' }],
+    }, { version: repo.getQuest(qid).version }), 422, 'validation_failed');
+    assert.equal(repo.revision, rev, 'text-carrying stance stores nothing');
+    assert.deepEqual(repo.getQuest(qid).stances, edited.body.stances,
+      'stance text stays in the knowledge store, not on the quest');
+  } finally { await svc.close(); }
+});

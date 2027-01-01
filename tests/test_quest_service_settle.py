@@ -598,10 +598,15 @@ class TestQuestClose(ServeCase):
                    headers={"Idempotency-Key": self.key("qc"),
                             "If-Match": str(q["version"])})
 
-    def test_refused_with_open_objective(self):
-        st, body = self._close("mara/G1/Q1", {"evidence": "all shipped"})
-        self.assertEqual(409, st, body)
-        self.assertEqual("open_objectives", body["code"])
+    def test_done_close_with_open_objective_succeeds_and_leaves_it_open(self):
+        # NOT-1932: closing a quest never refuses for open objectives
+        # and never touches them; they surface for leader action.
+        st, body = self._close("mara/G1/Q1", {"evidence": "all shipped",
+                                              "outcome": "done"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["state"])
+        self.assertEqual("done", body["outcome"])
+        self.assertEqual("active", self.repo.get_objective("mara/O1")["status"])
 
     def test_refused_with_no_done_when(self):
         self.repo.upsert_quest(quest("mara/G1/Q2", done_when=None))

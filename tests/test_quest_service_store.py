@@ -612,6 +612,83 @@ def test_not1932_pause_drop_and_reopen(self):
     self.assertIsNone(body["outcome"])
     self.assertIsNone(body["drop_reason"])
 
+def test_not1932_stance_links_only(self):
+    # Stance-specific mirror: writes only stances, so the first
+    # stance assertion is the pre-fix failure point.
+    qid = "mara/G1/Q2"
+    stances = [
+        {"link": "knowledge:stances/context-loss", "position": "context loss is the main failure"},
+        {"link": "knowledge:stances/clarify-first", "position": "clarify before work starts"},
+    ]
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{qid}/update",
+                            {"stances": stances},
+                            version=self.repo.get_quest(qid)["version"])
+    self.assertEqual(200, st, body)
+    self.assertEqual(stances, body["stances"],
+                     "two stance links with one line of position each round-trip")
+    edited = [dict(stances[0], position="context loss, measured weekly"), stances[1]]
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{qid}/update",
+                            {"stances": edited},
+                            version=self.repo.get_quest(qid)["version"])
+    self.assertEqual(200, st, body)
+    self.assertEqual(edited, body["stances"],
+                     "editing one stance leaves the other intact")
+
+def test_not1932_done_close_open_objectives_and_closed_since(self):
+    # Done mirrors drop: closing as done with evidence succeeds with
+    # open objectives, leaves them unchanged and rows them
+    # quest_closed. The row's since is the actual close: a leader
+    # touch after close dismisses it, and a later unrelated quest
+    # edit must not restore it from the quest's updated_at.
+    qid = "mara/G1/Q1"
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{qid}/close",
+                            {"evidence": "finish line met", "outcome": "done"},
+                            version=self.repo.get_quest(qid)["version"])
+    self.assertEqual(200, st, body)
+    self.assertEqual("done", body["state"])
+    self.assertEqual("active", self.repo.get_objective("mara/O1")["status"],
+                     "open objective unchanged by the done close")
+    st, wbody, _ = self.call("GET", "/v1/leaders/mara/work", token=WRITE)
+    self.assertEqual(200, st, wbody)
+    self.assertTrue(any(r["id"] == "mara/O1" and r["reason"] == "quest_closed"
+                        for r in wbody.get("finished_open") or []),
+                    wbody.get("finished_open"))
+    # Seeded actual close on 2026-01-10, leader touch on its open
+    # objective on 2026-01-12: the touch dismisses the row. A later
+    # unrelated quest edit at the fixed clock (2026-01-15) stamps a
+    # fresh quest updated_at and must not restore the row.
+    cqid = "mara/G1/Q26"
+    self.repo.upsert_quest({
+        "id": cqid, "leader": "mara", "goal_id": "mara/G1",
+        "title": "Closed quest", "state": "done", "done_when": "dw",
+        "by": "2026-02-01", "done": "2026-01-10", "extra": {},
+    })
+    self.repo.append_event({
+        "type": "quest.closed", "leader": "mara", "entity_id": cqid,
+        "at": "2026-01-10T12:00:00-08:00", "body": {"outcome": "done"}})
+    cobj = full_objective("mara/O26closed", quest=cqid, waiting_on="other",
+                          check_by="2026-03-01")
+    cobj["updated_at"] = "2026-01-12T12:00:00-08:00"
+    self.repo.upsert_objective(cobj)
+    st, wbody, _ = self.call("GET", "/v1/leaders/mara/work", token=WRITE)
+    self.assertFalse(any(r["id"] == "mara/O26closed" and r["reason"] == "quest_closed"
+                         for r in wbody.get("finished_open") or []),
+                     wbody.get("finished_open"))
+    st, body, _ = self.call("POST", f"/v1/leaders/mara/quests/{cqid}/update",
+                            {"why": "edited after handling the objective"},
+                            version=self.repo.get_quest(cqid)["version"])
+    self.assertEqual(200, st, body)
+    self.assertEqual("edited after handling the objective", body["why"])
+    # The stored quest record after the edit carries a fresh
+    # updated_at stamp; it must not become a synthetic close time.
+    rec = dict(self.repo.get_quest(cqid))
+    rec["updated_at"] = "2026-01-20T12:00:00-08:00"
+    self.repo.upsert_quest(rec)
+    st, wbody, _ = self.call("GET", "/v1/leaders/mara/work", token=WRITE)
+    self.assertFalse(any(r["id"] == "mara/O26closed" and r["reason"] == "quest_closed"
+                         for r in wbody.get("finished_open") or []),
+                     wbody.get("finished_open"))
+
 def test_owner_only_goal_transitions(self):
     body = self.assert_refused(self.call("POST", "/v1/leaders/mara/goals", {"title": "No quote"}),
                                ("owner_quote_required",))

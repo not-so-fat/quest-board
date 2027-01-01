@@ -1767,7 +1767,13 @@ test('25 NOT-1932 dropped vs done outcomes distinct; open objectives row quest_c
     c.addObj('mara/O-done1932', {
       goal_id: 'mara/G1', quest: doneQ, status: 'done', title: 'Done quest work',
     });
-    // Done close with evidence reads back its own outcome.
+    c.addObj('mara/O-done-open', {
+      goal_id: 'mara/G1', quest: doneQ, title: 'Still open on done quest',
+      waiting_on: 'other', check_by: '2026-03-01',
+    });
+    // Done close with evidence reads back its own outcome. Closing
+    // never refuses for open objectives and never touches them:
+    // they stay open for leader action on finished-but-open.
     let res = await c.svc.request('POST', `/v1/leaders/mara/quests/${doneQ}/close`, {
       body: { evidence: 'finish line met by fixture' }, token: MAIN_WRITE,
       headers: { 'Idempotency-Key': 'not1932-close-done', 'If-Match': String(c.repo.getQuest(doneQ).version) },
@@ -1775,6 +1781,8 @@ test('25 NOT-1932 dropped vs done outcomes distinct; open objectives row quest_c
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.state, 'done');
     assert.equal(res.body.outcome, 'done');
+    assert.equal(c.repo.getObjective('mara/O-done-open').status, 'active',
+      'open objective unchanged by the done close');
 
     res = await c.svc.request('POST', `/v1/leaders/mara/quests/${droppedQ}/close`, {
       body: {
@@ -1794,6 +1802,9 @@ test('25 NOT-1932 dropped vs done outcomes distinct; open objectives row quest_c
 
     let w = await c.work();
     assert.ok(finishedRows(w).some(
+      (r) => r.kind === 'objective' && r.id === 'mara/O-done-open' && r.reason === 'quest_closed',
+    ), `open objective on done-closed quest rows finished_open, got ${JSON.stringify(finishedRows(w))}`);
+    assert.ok(finishedRows(w).some(
       (r) => r.kind === 'objective' && r.id === 'mara/O-drop-open' && r.reason === 'quest_closed',
     ), `open objective on dropped quest rows finished_open, got ${JSON.stringify(finishedRows(w))}`);
     assert.ok(!c.candIds(w).includes('mara/O-drop-open'), 'closed quest takes no fresh work');
@@ -1809,5 +1820,55 @@ test('25 NOT-1932 dropped vs done outcomes distinct; open objectives row quest_c
     w = await c.work();
     assert.ok(!finishedRows(w).some((r) => r.id === 'mara/O-drop-open' && r.reason === 'quest_closed'),
       'reopen clears the quest_closed row');
+  } finally { await c.svc.close(); }
+});
+
+// NOT-1932 repair: the quest_closed row's `since` derives from the
+// actual close fact, never from the quest's update stamp. A leader
+// touch on the open objective after closure dismisses the row; a
+// later unrelated edit to the closed quest (why) must not restore it.
+test('26 NOT-1932 quest_closed since is the actual close, not a later quest edit', async () => {
+  const c = await makeCase();
+  try {
+    c.addGoal('mara/G1');
+    const qid = 'mara/G1/Q26';
+    c.addQuest(qid, {
+      state: 'dropped', outcome: 'dropped', drop_reason: 'fixture drop',
+      done: '2026-01-15', why: 'fixture why',
+      extra: { closed_date: '2026-01-15' },
+    });
+    c.repo.appendEvent({
+      type: 'quest.closed', leader: 'mara', entity_id: qid,
+      at: '2026-01-15T12:00:00-08:00', body: { outcome: 'dropped' },
+    });
+    // Leader handled the open objective on 2026-01-17, after the close:
+    // its stored update stamp is the touch that dismisses the row.
+    c.addObj('mara/O26closed', {
+      goal_id: 'mara/G1', quest: qid, title: 'Handled after close',
+      waiting_on: 'other', check_by: '2026-03-01',
+      updated_at: '2026-01-17T12:00:00-08:00',
+    });
+    const rowFor = (w) => finishedRows(w).find(
+      (r) => r.id === 'mara/O26closed' && r.reason === 'quest_closed');
+    let w = await c.work();
+    assert.equal(rowFor(w), undefined,
+      `leader touch after close dismisses quest_closed, got ${JSON.stringify(finishedRows(w))}`);
+
+    // An unrelated edit to the closed quest changes its why. The
+    // stored quest record after that edit carries a fresh
+    // updated_at (2026-01-20, the fixed clock) — that stamp must
+    // not become a synthetic close time restoring the row.
+    const res = await c.svc.request('POST', `/v1/leaders/mara/quests/${qid}/update`, {
+      body: { why: 'edited after handling the objective' }, token: MAIN_WRITE,
+      headers: { 'Idempotency-Key': 'not1932-closed-since-edit', 'If-Match': String(c.repo.getQuest(qid).version) },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.why, 'edited after handling the objective');
+    c.repo.upsertQuest({
+      ...c.repo.getQuest(qid), updated_at: '2026-01-20T12:00:00-08:00',
+    });
+    w = await c.work();
+    assert.equal(rowFor(w), undefined,
+      `quest edit does not restore a dismissed quest_closed row, got ${JSON.stringify(finishedRows(w))}`);
   } finally { await c.svc.close(); }
 });
