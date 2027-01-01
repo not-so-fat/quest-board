@@ -511,7 +511,7 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
     assert.ok(prepared.body.attempt_id, 'side prepares its follow-up with no override');
 
-    // --- a different live Quest lead: the child's Objective lead wins ---
+    // --- a different live Quest lead: the Quest lead owns the follow-up ---
     repo.upsertQuest({
       id: 'personal/G1/Q2', leader: 'personal', goal_id: 'personal/G1',
       title: 'Led quest', summary: null, state: 'active',
@@ -523,16 +523,18 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     assert.equal(recLed.status, 200, JSON.stringify(recLed.body));
     const ledKids = childrenOf('personal/O-follow-led');
     assert.equal(ledKids.length, 1);
-    assertStamped(ledKids[0], SIDE);
+    assert.equal(ledKids[0].lead, QUESTLEAD, 'nonempty Quest lead owns the settlement child (NOT-1919)');
+    assert.equal(ledKids[0].session, QUESTLEAD, 'Quest lead is the child session');
+    assert.equal(ledKids[0].raised_in, SIDE, 'raised_in keeps recording-chat provenance');
     assert.equal(repo.getQuest('personal/G1/Q2').lead, QUESTLEAD, 'Quest lead itself is unchanged');
-    assert.ok(candIds(await workAs(SIDE)).includes(ledKids[0].id),
-      'Objective lead (recording chat) takes precedence over the Quest lead in /work');
-    assert.ok(!candIds(await workAs(QUESTLEAD)).includes(ledKids[0].id),
-      'Quest lead chat does not select a follow-up led by the recording chat');
-    const ledDenied = await prepare(ledKids[0].id, QUESTLEAD);
+    assert.ok(candIds(await workAs(QUESTLEAD)).includes(ledKids[0].id),
+      'Quest lead takes precedence over the recording Objective lead in /work');
+    assert.ok(!candIds(await workAs(SIDE)).includes(ledKids[0].id),
+      'recording chat does not select a Quest-led follow-up');
+    const ledDenied = await prepare(ledKids[0].id, SIDE);
     assert.equal(ledDenied.status, 409, JSON.stringify(ledDenied.body));
     assert.equal(ledDenied.body.code, 'other_session');
-    const ledPrepared = await prepare(ledKids[0].id, SIDE);
+    const ledPrepared = await prepare(ledKids[0].id, QUESTLEAD);
     assert.equal(ledPrepared.status, 200, JSON.stringify(ledPrepared.body));
 
     // --- unlabeled record: no synthetic lead, main fallback preserved ---

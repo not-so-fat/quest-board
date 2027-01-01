@@ -27,8 +27,19 @@ export function questLeadOf(quest) {
 }
 
 export function workLeadOf(obj, quest, ended, explicitMode = true) {
+  // NOT-1919: a nonempty Quest lead routes every Objective in the
+  // Quest first — even over a live Objective lead, and even when the
+  // Quest lead is only unknown (not confirmed ended): it stays queued
+  // to that lead. A confirmed-ended Quest lead is returned as-is so
+  // routeForLead falls back to main, never to the Objective lead.
+  // misc has no Quest, so it keeps the previous behaviour below.
+  // Empty or lead-less Quest leads likewise fall through: a live
+  // Objective lead wins, otherwise the present-hint/legacy rules
+  // below decide between main fallback and the legacy pool.
+  const isMisc = obj?.quest === 'misc';
+  const hint = isMisc ? { present: false, lead: null } : questLeadOf(quest);
+  if (hint.lead) return { present: true, lead: hint.lead };
   if (obj?.lead && !ended(obj.lead)) return { present: true, lead: obj.lead };
-  const hint = questLeadOf(quest);
   // Preserve pre-routing token-bound clients on unlabelled legacy rows.
   const present = hint.present || Boolean(obj?.lead) || (explicitMode && Boolean(quest));
   return { present, lead: hint.lead };

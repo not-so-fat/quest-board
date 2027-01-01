@@ -1521,3 +1521,144 @@ test('21 finished_open clearance: close, cancel and at/after evidence remove row
     ], 'rows leave on close, cancel and at/after evidence; before-since evidence does not clear');
   } finally { await c.svc.close(); }
 });
+
+// NOT-1919: a nonempty Quest lead routes every Objective in the Quest
+// first (work reads and the attempt gate share workLeadOf), ahead of a
+// live Objective lead. Empty/lead-less Quest leads and misc keep the
+// previous fallbacks: live Objective lead, then main fallback for a
+// present-but-empty/dead owner, legacy pool for unlabelled misc rows.
+// A confirmed-ended Quest lead falls to main (never to the Objective
+// lead); an unknown Quest lead stays queued to that lead.
+test('22 NOT-1919 nonempty Quest lead routes every Objective first; versioned change moves routing without rewriting Objectives', async () => {
+  const A = 'claude:quest-a';
+  const B = 'claude:obj-b';
+  const C = 'claude:quest-c';
+  const oid = 'mara/O1919';
+  const qid = 'mara/G1/Q1';
+
+  async function routingCase({ questOver = {}, objOver = {}, signals = {}, withQuest = true } = {}) {
+    const c = await makeCase();
+    c.signal('session', MAIN, { state: 'live', main: true });
+    for (const [k, v] of Object.entries(signals)) c.signal('session', k, v);
+    if (withQuest) {
+      c.addGoal('mara/G1');
+      c.addQuest(qid, questOver);
+    }
+    c.addObj(oid, {
+      goal_id: withQuest ? 'mara/G1' : null,
+      quest: withQuest ? qid : 'misc',
+      no_goal_reason: withQuest ? null : 'misc fixture',
+      session: B, raised_in: B,
+      ...objOver,
+    });
+    const workAs = async (s) => {
+      const r = await c.svc.request('GET',
+        `/v1/leaders/mara/work?session=${encodeURIComponent(s)}`, { token: MAIN_WRITE });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      return r.body;
+    };
+    const sees = async (s) => c.candIds(await workAs(s)).includes(oid);
+    return { c, workAs, sees };
+  }
+
+  async function expectOnly(opts, expected, label) {
+    const { c, sees } = await routingCase(opts);
+    try {
+      for (const s of [A, B, C, MAIN]) {
+        assert.equal(await sees(s), s === expected, `${label}: ${s} sees=${s === expected}`);
+      }
+    } finally { await c.svc.close(); }
+  }
+
+  // Quest lead A with live Objective lead B: A gets the work, the
+  // attempt gate agrees, and a versioned change to C (stale refused)
+  // moves the next route to C without rewriting the Objective.
+  {
+    const { c, sees } = await routingCase({
+      questOver: { lead: A },
+      objOver: { lead: B },
+      signals: { [A]: { state: 'live' }, [B]: { state: 'live' }, [C]: { state: 'live' } },
+    });
+    try {
+      assert.equal(await sees(A), true, 'Quest lead A selects work over live Objective lead B');
+      assert.equal(await sees(B), false, 'Objective lead B does not select work under Quest lead A');
+      assert.equal(await sees(MAIN), false, 'main gets no duplicate while Quest lead is live');
+      const denied = await c.svc.request('POST', `/v1/leaders/mara/objectives/${oid}/attempts`, {
+        body: { session: B }, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': 'not1919-denied',
+          'If-Match': String(c.repo.getObjective(oid).version),
+        },
+      });
+      assert.equal(denied.status, 409, JSON.stringify(denied.body));
+      assert.equal(denied.body.code, 'other_session');
+      const setLead = (lead, version) => c.svc.request('POST',
+        `/v1/leaders/mara/quests/${qid}/update`, {
+          body: { lead, session: C }, token: MAIN_WRITE,
+          headers: { 'Idempotency-Key': `not1919-${lead}-${version}`, 'If-Match': String(version) },
+        });
+      const stale = await setLead(C, 99);
+      assert.equal(stale.status, 409, JSON.stringify(stale.body));
+      assert.equal(stale.body.code, 'version_conflict');
+      assert.equal(c.repo.getQuest(qid).lead, A, 'stale version refuses overwrite');
+      const fresh = await setLead(C, c.repo.getQuest(qid).version);
+      assert.equal(fresh.status, 200, JSON.stringify(fresh.body));
+      assert.equal(fresh.body.lead, C);
+      assert.equal(c.repo.getObjective(oid).lead, B, 'Objective lead is not rewritten by the Quest change');
+      assert.equal(await sees(C), true, 'new Quest lead C receives the next work');
+      assert.equal(await sees(A), false, 'previous Quest lead no longer selects work');
+      assert.equal(await sees(B), false, 'Objective lead B still does not select work');
+      assert.equal(await sees(MAIN), false, 'main still gets no duplicate under live Quest lead C');
+    } finally { await c.svc.close(); }
+  }
+
+  await expectOnly({
+    withQuest: false, objOver: { lead: B },
+    signals: { [B]: { state: 'live' } },
+  }, B, 'misc with live Objective lead B');
+  await expectOnly({
+    questOver: { lead: null }, objOver: { lead: B },
+    signals: { [B]: { state: 'live' } },
+  }, B, 'empty Quest lead with live Objective lead B');
+  await expectOnly({
+    questOver: { lead: null }, objOver: { lead: null },
+    signals: { [B]: { state: 'live' } },
+  }, MAIN, 'empty Quest lead with no Objective lead');
+  await expectOnly({
+    questOver: { lead: null }, objOver: { lead: B },
+    signals: { [B]: { state: 'ended' } },
+  }, MAIN, 'empty Quest lead with ended Objective lead B');
+  await expectOnly({
+    questOver: { lead: null }, objOver: { lead: B },
+    signals: {},
+  }, B, 'empty Quest lead with unknown Objective lead B stays queued to B');
+  await expectOnly({
+    questOver: { lead: A }, objOver: { lead: B },
+    signals: { [A]: { state: 'ended' }, [B]: { state: 'live' } },
+  }, MAIN, 'confirmed-ended Quest lead falls to main, not to live Objective lead B');
+  await expectOnly({
+    questOver: { lead: A }, objOver: { lead: B },
+    signals: { [B]: { state: 'live' } },
+  }, A, 'unknown Quest lead stays queued to A (no main fallback, no Objective lead)');
+  await expectOnly({
+    questOver: {}, objOver: { lead: B },
+    signals: { [B]: { state: 'live' } },
+  }, B, 'lead-less (legacy) Quest with live Objective lead B');
+  await expectOnly({
+    questOver: { extra: { lead: A } }, objOver: { lead: B },
+    signals: { [A]: { state: 'live' }, [B]: { state: 'live' } },
+  }, A, 'legacy Quest lead in extra.lead routes first');
+
+  // Misc with no Objective lead keeps the legacy unlabeled pool: an
+  // explicit caller still selects the unlabelled row.
+  {
+    const { c, sees } = await routingCase({
+      withQuest: false,
+      objOver: { lead: null, session: null, raised_in: null },
+      signals: { [B]: { state: 'live' } },
+    });
+    try {
+      assert.equal(await sees(B), true, 'misc with no Objective lead keeps legacy pool selection');
+    } finally { await c.svc.close(); }
+  }
+});
