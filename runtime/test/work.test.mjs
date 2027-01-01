@@ -1472,3 +1472,52 @@ test('18 finished_open: unreadable events are diagnosed, other rows return, star
     assert.ok(!finishedRows(w).some((r) => r.id === 'mara/O-startable'), 'closed row leaves the list');
   } finally { await c.svc.close(); }
 });
+
+// Clearance-first counterpart to test 17: every clearance write runs
+// before the first finished_open assertion, so the assertion that
+// fails without the feature is the clearance assertion itself (the
+// expected list contains only the uncleared rows), not a row-presence
+// check earlier in the test.
+test('21 finished_open clearance: close, cancel and at/after evidence remove rows; before-since evidence does not (NOT-1913)', async () => {
+  const c = await makeCase();
+  try {
+    finishedOpenFixture(c);
+    const write = async (path, body, oid) => {
+      const res = await c.svc.request('POST', path, {
+        body, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo21-${oid}-${Math.random()}`,
+          'If-Match': String(c.repo.getObjective(oid).version),
+        },
+      });
+      assert.ok(res.status < 400, `${path}: ${JSON.stringify(res.body)}`);
+      return res;
+    };
+    // Before-since evidence on O-answered (17:00Z, before its 18:00Z
+    // answer): must not clear its row.
+    c.repo.putObjectiveEvent({
+      id: 'mara/O-answered/E-before', objective_id: 'mara/O-answered', leader: 'mara',
+      kind: 'evidence', body: 'earlier fixture note', at: '2026-01-18T09:00:00-08:00',
+    });
+    // At/after-since leader evidence clears O-dealer; a done close
+    // removes O-wait; a cancel removes O-run.
+    await write(
+      '/v1/leaders/mara/objectives/mara/O-dealer/evidence',
+      { body: 'fixture: stays open, awaiting review' }, 'mara/O-dealer',
+    );
+    await write(
+      '/v1/leaders/mara/objectives/mara/O-wait/record',
+      { status: 'done', source: 'fixture-close', summary: 'fixture close' }, 'mara/O-wait',
+    );
+    await write(
+      '/v1/leaders/mara/objectives/mara/O-run/record',
+      { status: 'canceled', source: 'fixture-cancel', summary: 'fixture cancel' }, 'mara/O-run',
+    );
+    const w = await c.work();
+    assert.deepEqual(finishedRows(w), [
+      FINISHED_OPEN_SIX[0], // quest_past_date
+      FINISHED_OPEN_SIX[1], // quest_idle
+      FINISHED_OPEN_SIX[3], // owner_answered: before-since evidence did not clear it
+    ], 'rows leave on close, cancel and at/after evidence; before-since evidence does not clear');
+  } finally { await c.svc.close(); }
+});
