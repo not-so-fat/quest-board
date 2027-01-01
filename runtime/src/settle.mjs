@@ -1515,6 +1515,16 @@ export function createSettleHandlers(repo, clock) {
         dealerOutstanding = dealerQueue.queued.filter(
           (run) => !assignedRuns.has(normDealerRun(run)),
         );
+        // NOT-1947: a close recorded from the original stored
+        // result re-reports the persisted queue in queued, so a
+        // finished persisted UUID must drop out here too — not
+        // only from persistedOutstanding above — or the queue
+        // branch below would put it back in dealerOutstanding
+        // and silently downgrade the requested close to waiting.
+        dealerOutstanding = dealerOutstanding.filter(
+          (run) => !finishedPersistedRuns
+            .some((d) => normDealerRun(d.run) === normDealerRun(run)),
+        );
         for (const run of persistedOutstanding) {
           const key = normDealerRun(run);
           if (!assignedRuns.has(key)
@@ -1572,7 +1582,8 @@ export function createSettleHandlers(repo, clock) {
         if (!askReq && waitingReq !== 'owner') finalWaiting = 'other';
       }
       // Finished persisted UUIDs actually dropped by this record
-      // (not re-reported as outstanding by a current queue).
+      // (removed from persisted outstanding above, and from a
+      // re-reported current queue in the queued branch).
       const droppedFinishedRuns = finishedPersistedRuns.filter(
         (d) => !dealerOutstanding.some((r) => normDealerRun(r) === normDealerRun(d.run)),
       );
