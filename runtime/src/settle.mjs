@@ -16,7 +16,7 @@ import { ApiError } from './errors.mjs';
 import { ptDateOfTimestamp } from './clock.mjs';
 import { releaseRunClaims } from './attempt.mjs';
 import {
-  maybeLogQuestTakeover, questLeadOf, workLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
+  maybeLogQuestTakeover, workLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
 } from './quest-lead.mjs';
 import { isValidSessionLabel, ledgerMatchesObjective, sessionLabelOf } from './session-label.mjs';
 import { commitObjectiveWrite, validateMergedObjective } from './lifecycle.mjs';
@@ -276,9 +276,10 @@ export function validateResultEntries(result) {
 // Dealer run UUID explicitly to the open waiting Objective that
 // will carry it as its structured `dealer_issue` link (one UUID
 // per objective, one objective per UUID). An assignment target
-// must be a leftover of this result (a planned settlement child
-// or a leftover `link`) or a linked child of the recorded parent
-// — never an unrelated objective. UUIDs mentioned in prose are
+// must be an already-existing objective: a leftover `link` of this
+// result or a linked child of the recorded parent
+// — never an unrelated objective, and (NOT-1917) never a
+// not-yet-created leftover id. UUIDs mentioned in prose are
 // never read here: no destination is ever inferred from text
 // order, a Linear key is not a Dealer run UUID, and arbitrary
 // UUID mentions bind nothing. Shape and conflict errors are
@@ -537,16 +538,35 @@ function resultLocked(repo, run) {
   return false;
 }
 
-// ---------- leftovers / scratch children (R47 / R48) ----------
+// ---------- leftovers / scratch (NOT-1917) ----------
+//
+// Recording a result never creates objectives from its leftovers or
+// from flagged scratch paths: those automatic children (995 in four
+// days, most later canceled) are gone. The leader promotes a
+// leftover selectively by creating an objective explicitly. What
+// record keeps is the evidence: the stored result stays intact, and
+// the record event, the recorded evidence lines and
+// `extra.last_record` carry each leftover's readable title and
+// reason plus the unkept scratch paths, so nothing is lost and no
+// work is created. Every leftover entry is kept in that evidence,
+// even when two entries share a proposed id (explicitly, or via
+// the same title slug): proposed ids here are labels for the
+// leader's selective promotion, not created objectives, so a
+// collision must never drop an entry or its distinct reason.
+// Validation is unchanged — a non-list `leftovers`
+// or an unlinked leftover without a title still refuses the whole
+// record — and a leftover naming an existing objective by `link`
+// stays an explicit link (a Dealer assignment may still bind to it).
 
 function parseLeftover(entry) {
-  if (typeof entry === 'string') return { title: entry, id: null, link: null };
+  if (typeof entry === 'string') return { title: entry, id: null, link: null, reason: null };
   if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
     const title = entry.title || entry.text || entry.summary || entry.name;
     const pid = entry.id || entry.proposed_id;
-    return { title, id: pid ?? null, link: entry.link ?? null };
+    const reason = entry.reason ?? entry.why ?? entry.because ?? null;
+    return { title, id: pid ?? null, link: entry.link ?? null, reason };
   }
-  return { title: null, id: null, link: null };
+  return { title: null, id: null, link: null, reason: null };
 }
 
 function keptPaths(result) {
@@ -561,94 +581,41 @@ function keptPaths(result) {
   return kept;
 }
 
-function childRecord(parent, cid, title, session, form = 'leftover', ownership = null) {
-  // HF-1 (NOT-1695): settlement children are created by the record
-  // caller, so `raised_in` takes the caller's resolved label
-  // (explicit body label wins, else the legacy token session, else
-  // unlabeled) — stamped once here. It is the provenance of who
-  // raised the child and never changes thereafter.
-  // NOT-1734: that same label was also the child's Objective
-  // `lead`, so a follow-up recorded by a side chat won routing
-  // over a main parent / lead-less Quest.
-  // NOT-1774 precedence change: when the recorded parent carries
-  // a LIVE lead, newly created settlement children (leftovers and
-  // scratch cleanups alike) inherit the parent's lead and session
-  // as their owning chat, whoever recorded them — lead-first
-  // routing (workLeadOf) then attributes them to the owning chat
-  // even for a different or absent recorder. `raised_in` keeps
-  // the recording chat's provenance. Where no live parent lead
-  // owns the work (lead absent/empty or confirmed ended), the
-  // NOT-1734 caller rule is kept exactly: lead/session/raised_in
-  // all take the caller's resolved label (null when unlabeled).
-  // NOT-1919: a nonempty, not-confirmed-ended Quest lead outranks
-  // the live parent lead for newly created children (ownership
-  // passed in by the caller); misc and empty/lead-less Quests keep
-  // the NOT-1774 rule above. Pre-existing children are never
-  // restamped here — this record is only written for a child being
-  // created now.
-  const sess = session ?? null;
-  const ownerLead = ownership ? ownership.lead : sess;
-  const ownerSession = ownership ? ownership.session : sess;
-  return {
-    id: cid, leader: parent.leader ?? null, title, label: null,
-    owner: `leader:${parent.leader}`, lead: ownerLead, session: ownerSession,
-    raised_in: sess, status: 'active',
-    waiting_on: 'none', check_by: null, goal_id: parent.goal_id ?? null,
-    quest: parent.quest || 'misc', no_goal_reason: parent.no_goal_reason ?? null,
-    parent: parent.id, depends_on: [], keys: [], skip: false,
-    action_class: null, done_tier: null, done_check: null, client: null,
-    wake: false, handed_over: false, reported: false, ask: null,
-    asked_at: null, proposal_ids: [], recommendations: null,
-    dealer_issue: null, routine_id: null, routine_firing_id: null,
-    form, version: 1, extra: {},
-  };
-}
-
-function planChildren(repo, obj, result, scratchPaths, session) {
-  const plan = [];
-  const seenIds = new Set();
+function collectRecordLeftovers(obj, result, scratchPaths) {
+  const entries = [];
   const leftovers = result?.leftovers ?? [];
   if (!Array.isArray(leftovers)) {
     throw err(422, 'result_invalid', 'leftovers must be a list', '/leftovers');
   }
   leftovers.forEach((entry, i) => {
     const parsed = parseLeftover(entry);
-    if (parsed.link) return;
+    const reason = parsed.reason != null && String(parsed.reason).trim()
+      ? String(parsed.reason) : null;
+    if (parsed.link) {
+      entries.push({
+        title: parsed.title ? String(parsed.title) : null,
+        proposed_id: parsed.id ? String(parsed.id) : null,
+        link: String(parsed.link),
+        reason,
+      });
+      return;
+    }
     const title = parsed.title;
     if (!title || !String(title).trim()) {
       throw err(422, 'result_invalid', `leftover ${i} needs a title`, `/leftovers/${i}/title`);
     }
-    const cid = parsed.id || `${obj.id}-${slugify(title)}`;
-    if (seenIds.has(cid)) return;
-    seenIds.add(cid);
-    plan.push([cid, String(title), 'leftover']);
+    const cid = String(parsed.id || `${obj.id}-${slugify(title)}`);
+    entries.push({ title: String(title), proposed_id: cid, link: null, reason });
   });
   const kept = keptPaths(result);
+  const scratch = [];
+  const seenPaths = new Set();
   for (const path of scratchPaths ?? []) {
-    if (kept.has(path)) continue;
-    const cid = `${obj.id}-cleanup-${slugify(path)}`;
-    if (seenIds.has(cid)) continue;
-    seenIds.add(cid);
-    plan.push([cid, `Clean up scratch leftover ${path}`, 'leftover']);
+    if (kept.has(path) || seenPaths.has(path)) continue;
+    seenPaths.add(path);
+    scratch.push(String(path));
   }
-  for (const [cid, title] of plan) {
-    const existing = repo.getObjective(cid);
-    if (existing != null && existing.title !== title) {
-      throw err(409, 'key_conflict',
-        `objective ${cid} already exists with a different title`, 'id');
-    }
-    // A planned leftover id must never silently adopt an existing
-    // objective that belongs to a different parent: settlement
-    // would treat it as an eligible planned target (e.g. for a
-    // dealer_queue assignment) though it is neither a child of the
-    // recorded parent nor a linked leftover. Only an existing
-    // child of this parent (a settlement replay) may be reused.
-    if (existing != null && existing.parent !== obj.id) {
-      throw err(409, 'key_conflict',
-        `objective ${cid} already exists but is not a child of ${obj.id}`, 'id');
-    }
-  }
-  return plan;
+  return { entries, scratch };
 }
 
 // ---------- done-check grading (R50 / R51) ----------
@@ -845,6 +812,17 @@ export function createSettleHandlers(repo, clock) {
   const appendEvent = (type, leader, entityId, body = {}) =>
     repo.appendEvent({ type, leader, entity_id: entityId, at: clock.nowIso(), body });
   const ptStamp = () => `${clock.nowIso().slice(0, 16).replace('T', ' ')} PT`;
+  // Exact-line evidence dedupe, ignoring the minute stamp: a distinct
+  // line that is merely a substring of an existing one (e.g. a shorter
+  // leftover reason after a longer one sharing title/proposed id) must
+  // not be suppressed, while a replayed record still dedupes exactly.
+  const normalizedEvidenceLine = (line) =>
+    String(line).replace(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} PT /, '');
+  const hasEvidenceLine = (repo, objectiveId, candidate) => {
+    const wanted = normalizedEvidenceLine(candidate);
+    return evidenceLines(repo, objectiveId, 'evidence')
+      .some((l) => normalizedEvidenceLine(l) === wanted);
+  };
   const asArray = (v) => (Array.isArray(v) ? v : []);
 
   function submitResult(ctx) {
@@ -1252,40 +1230,28 @@ export function createSettleHandlers(repo, clock) {
       }
       scratchPaths.push(...asArray(body.scratch_flagged));
       const effectiveResult = isRunSource && !dealerLinked ? result : null;
-      // NOT-1774: a live parent lead owns newly created settlement
-      // children (see childRecord). "Live" is the routing rule:
-      // a valid label that is not confirmed gone in Session
-      // evidence. No live parent lead -> caller fallback (NOT-1734).
-      // NOT-1919: a nonempty Quest lead that is not confirmed ended
-      // outranks the live parent lead (unknown stays queued to it,
-      // matching workLeadOf); misc and empty/lead-less Quests, and a
-      // confirmed-ended Quest lead, keep the NOT-1774 rule.
       const childLabel = sessionLabelOf(body, token);
-      const questRec = (obj.quest && obj.quest !== 'misc') ? repo.getQuest(obj.quest) : null;
-      const questLeadRaw = questRec ? questLeadOf(questRec).lead : null;
-      const liveQuestLead = (typeof questLeadRaw === 'string' && isValidSessionLabel(questLeadRaw)
-        && !sessionConfirmedGoneInRepo(repo, questLeadRaw)) ? questLeadRaw : null;
-      const liveParentLead = (typeof obj.lead === 'string' && isValidSessionLabel(obj.lead)
-        && !sessionConfirmedGoneInRepo(repo, obj.lead)) ? obj.lead : null;
-      const childOwnership = liveQuestLead ? {
-        lead: liveQuestLead,
-        session: liveQuestLead,
-      } : liveParentLead ? {
-        lead: liveParentLead,
-        session: (typeof obj.session === 'string' && isValidSessionLabel(obj.session))
-          ? obj.session : liveParentLead,
-      } : null;
-      const plan = planChildren(repo, obj, effectiveResult, scratchPaths, childLabel);
+      // NOT-1917: collect (and validate) the result's leftovers and
+      // the unkept scratch paths for the record event/evidence only.
+      // Recording creates no objectives from them; the leader
+      // promotes selectively by creating an objective explicitly.
+      // NOT-1919 routing still applies to such promoted objectives:
+      // workLeadOf resolves a nonempty Quest lead ahead of any
+      // Objective lead across work reads and attempt routing.
+      const { entries: leftoverEntries, scratch: unkeptScratch } =
+        collectRecordLeftovers(obj, effectiveResult, scratchPaths);
 
       // NOT-1774 dealer queue: resolve every explicit assignment
-      // BEFORE any write, against existing objectives and the
-      // planned settlement children. A missing, closed,
+      // BEFORE any write, against existing objectives only (NOT-1917:
+      // there are no planned settlement children any more, so an
+      // assignment naming a not-yet-created leftover id is dangling
+      // and refuses). A missing, closed,
       // cross-leader, already-differently-linked or
       // duplicate-linked target refuses the whole record inside
       // the atomic transaction — nothing partially settles. An
-      // assignment target must be a leftover of this result (a
-      // planned settlement child or a leftover `link`) or a
-      // linked child of the recorded parent; binding an unrelated
+      // assignment target must be an existing objective named by a
+      // leftover `link` of this result or an existing linked child
+      // of the recorded parent; binding an unrelated
       // objective refuses the whole record too.
       const currentDealerQueue = effectiveResult
         ? dealerQueueOf(effectiveResult)
@@ -1345,7 +1311,6 @@ export function createSettleHandlers(repo, clock) {
         hasDealerQueue = true;
         dealerQueue = currentDealerQueue;
         dealerAssignmentsToBind = currentDealerQueue.assignments;
-        const plannedIds = new Set(plan.map(([cid]) => cid));
         const linkedLeftoverIds = new Set();
         if (effectiveResult && Array.isArray(effectiveResult.leftovers)) {
           for (const entry of effectiveResult.leftovers) {
@@ -1363,20 +1328,14 @@ export function createSettleHandlers(repo, clock) {
               `dealer_queue.assignments entry ${i} must not name the recorded parent`, field);
           }
           const existing = repo.getObjective(targetId);
-          if (existing == null && !plannedIds.has(targetId)) {
+          if (existing == null) {
             throw err(422, 'result_invalid',
               `dealer_queue.assignments entry ${i} objective ${targetId} does not resolve `
-              + 'to an existing objective or a planned leftover', field);
+              + 'to an existing objective', field);
           }
-          // A planned id that already exists is eligible only when
-          // that objective is a child of the recorded parent (a
-          // planned leftover of THIS result or its replay) — never
-          // an unrelated objective that happens to share the id.
-          const isPlannedLeftover = plannedIds.has(targetId)
-            && (existing == null || existing.parent === obj.id);
           const isLinkedLeftover = linkedLeftoverIds.has(targetId);
-          const isLinkedChild = existing != null && existing.parent === obj.id;
-          if (!isPlannedLeftover && !isLinkedLeftover && !isLinkedChild) {
+          const isLinkedChild = existing.parent === obj.id;
+          if (!isLinkedLeftover && !isLinkedChild) {
             throw err(422, 'result_invalid',
               `dealer_queue.assignments entry ${i} objective ${targetId} is not a leftover `
               + `of this result or a linked child of ${obj.id}`, field);
@@ -1471,8 +1430,8 @@ export function createSettleHandlers(repo, clock) {
         }
       }
 
-      // Build and validate the recorded row before creating any
-      // children (NOT-1769): a refusal must store nothing at all.
+      // Build and validate the recorded row before any write
+      // (NOT-1769): a refusal must store nothing at all.
       // The commit below revalidates at the original write point.
       const current = repo.getObjective(obj.id) ?? obj;
       const extra = structuredClone(current.extra ?? {});
@@ -1482,6 +1441,8 @@ export function createSettleHandlers(repo, clock) {
       extra.last_record = {
         source, status: finalStatus, waiting_on: finalWaiting,
         probes: structuredClone(probes),
+        leftovers: structuredClone(leftoverEntries),
+        scratch_flagged: [...unkeptScratch],
       };
       if (grade !== null) {
         const grades = { ...(extra.done_grades ?? {}) };
@@ -1530,18 +1491,11 @@ export function createSettleHandlers(repo, clock) {
       rec.extra = extra;
       validateMergedObjective(repo, rec, { previous: current, touchedFields });
 
-      // The memory repository cannot roll back an earlier child on
-      // refusal. Validate the complete batch before the first write.
-      const children = new Map();
+      // Validate every Dealer binding before the first write
+      // (NOT-1917: record creates no children, so bindings can only
+      // target pre-existing objectives — resolved above).
       const bindings = [];
       const bindingFields = ['status', 'waiting_on', 'check_by'];
-      for (const [cid, title, form] of plan) {
-        if (!children.has(cid) && repo.getObjective(cid) == null) {
-          const child = childRecord(obj, cid, title, childLabel, form, childOwnership);
-          validateMergedObjective(repo, child);
-          children.set(cid, child);
-        }
-      }
       // NOT-1774: bind each assigned queued Dealer run to its
       // target through the structured dealer_issue link and make
       // the target the open waiting tracker for that pass. Only
@@ -1550,7 +1504,7 @@ export function createSettleHandlers(repo, clock) {
       // identical replay binding is left untouched.
       if (dealerAssignmentsToBind.length) {
         for (const assignment of dealerAssignmentsToBind) {
-          const target = children.get(assignment.objective_id) ?? repo.getObjective(assignment.objective_id);
+          const target = repo.getObjective(assignment.objective_id);
           const rec = structuredClone(target);
           rec.dealer_issue = assignment.dealer_run;
           rec.status = 'waiting';
@@ -1564,8 +1518,6 @@ export function createSettleHandlers(repo, clock) {
           }
         }
       }
-      const createdIds = [...children.keys()];
-      for (const child of children.values()) commitObjectiveWrite(repo, child);
       for (const binding of bindings) {
         commitObjectiveWrite(repo, binding.rec, binding.target, { touchedFields: bindingFields });
       }
@@ -1574,6 +1526,25 @@ export function createSettleHandlers(repo, clock) {
       const core = `automated ${pyFmt(source)}: ${summary}`;
       if (!evidenceLines(repo, obj.id, 'evidence').some((l) => l.includes(core))) {
         appendEvidence(repo, clock, obj, `${ptStamp()} ${core}`);
+      }
+      // NOT-1917: leftovers and unkept scratch stay readable evidence
+      // on the objective (the leader promotes selectively) and create
+      // no objectives. Lines dedupe by exact normalized line across a
+      // replayed record, so distinct substring reasons both survive.
+      for (const entry of leftoverEntries) {
+        const label = entry.title ?? entry.link;
+        const line = `${ptStamp()} leftover not created: ${label}`
+          + (entry.link ? ` (link ${entry.link})` : ` (proposed id ${entry.proposed_id})`)
+          + (entry.reason ? ` — ${entry.reason}` : '');
+        if (!hasEvidenceLine(repo, obj.id, line)) {
+          appendEvidence(repo, clock, obj, line);
+        }
+      }
+      for (const path of unkeptScratch) {
+        const line = `${ptStamp()} scratch leftover not created: ${path}`;
+        if (!hasEvidenceLine(repo, obj.id, line)) {
+          appendEvidence(repo, clock, obj, line);
+        }
       }
       if (hasDealerQueue && dealerOutstanding.length) {
         const recon = 'dealer queue reconciliation (dealer_queue_unmapped): '
@@ -1600,7 +1571,11 @@ export function createSettleHandlers(repo, clock) {
       }
 
       appendEvent('objective.recorded', obj.leader ?? null, obj.id,
-        { source, status: finalStatus });
+        {
+          source, status: finalStatus,
+          leftovers: structuredClone(leftoverEntries),
+          scratch_flagged: [...unkeptScratch],
+        });
 
       // NOT-1689: main recording a pending source (run end, Dealer
       // return, stall) under the empty/ended-lead fallback logs the
@@ -1617,8 +1592,13 @@ export function createSettleHandlers(repo, clock) {
 
       const out = clean(saved);
       out.recorded_source = source;
-      out.children = plan.map(([cid]) => cid);
-      out.created_children = createdIds;
+      // NOT-1917: record creates no children from leftovers/scratch.
+      // The fields stay (always empty) for response compatibility;
+      // the readable leftovers ride along for selective promotion.
+      out.children = [];
+      out.created_children = [];
+      out.leftovers = structuredClone(leftoverEntries);
+      out.scratch_flagged = [...unkeptScratch];
       if (hasDealerQueue) {
         out.dealer_queue = structuredClone(extra.dealer_queue);
         out.dealer_outstanding = [...dealerOutstanding];

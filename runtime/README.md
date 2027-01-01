@@ -273,20 +273,20 @@ runtime/
   against `schema/agent-result-1.schema.json` with `validation.py`
   messages; non-`--check` submission reads stdin (or `--input`) and
   posts to `/v1/runs/{run}/result`.
-- **Settlement ownership and queued Dealer passes (NOT-1774)**:
-  settlement children created by `record` (result leftovers and
-  scratch cleanups) take their owning chat by precedence — a
-  **live parent lead wins**: when the recorded parent carries a
-  valid `lead` that is not confirmed gone, new children inherit
-  the parent's `lead` and `session`, whoever the recorder was
-  (same chat, a different chat, or an unlabeled record). Their
-  `raised_in` keeps recording-chat provenance (the resolved
-  recorder label, stamped once at creation), and the recorded
-  parent itself is never restamped. Where no live parent lead
-  owns the work (lead absent/empty or confirmed ended), the
-  pre-existing recording-chat rule is kept unchanged:
-  `lead`/`session`/`raised_in` all take the caller's resolved
-  label (null when unlabeled). Pre-existing children — including
+- **Settlement leftovers and queued Dealer passes (NOT-1917,
+  NOT-1774)**:
+  recording a result creates **no objectives** from its leftovers
+  or from flagged scratch paths (pending at run-end or current at
+  record) — the leader promotes a leftover selectively by creating
+  an objective explicitly. The stored result stays intact, and the
+  `objective.recorded` event, the recorded evidence lines, the
+  record response (`leftovers`/`scratch_flagged`, with
+  `children`/`created_children` always empty) and
+  `extra.last_record` carry each leftover's readable title and
+  reason plus the unkept scratch paths, so nothing is lost and no
+  work is created. Leftover validation is unchanged (a non-list
+  `leftovers`, or an unlinked leftover without a title, refuses
+  the whole record), and pre-existing objectives — including
   leftover entries that name an existing objective by `link` —
   are never restamped or recreated. A done result may also report
   Dealer passes that are already queued but not yet bound to a
@@ -301,9 +301,9 @@ runtime/
     "ledger": "personal/2026-12-29-status-invariants-design",
     "outcome": "done",
     "leftovers": [
-      { "title": "NOT-1768 status reviews", "id": "personal/OQ2-1768-child" },
-      { "title": "NOT-1769 write validation", "id": "personal/OQ2-1769-child" },
-      { "title": "NOT-1770 display reviews", "id": "personal/OQ2-1770-child" }
+      { "title": "NOT-1768 status reviews", "link": "personal/OQ2-1768-child" },
+      { "title": "NOT-1769 write validation", "link": "personal/OQ2-1769-child" },
+      { "title": "NOT-1770 display reviews", "link": "personal/OQ2-1770-child" }
     ],
     "dealer_queue": {
       "queued": [
@@ -326,10 +326,11 @@ runtime/
   structured `dealer_issue` link. Settlement sets the target's
   `dealer_issue` to the UUID and its status to `waiting`
   (`waiting_on: other`; a pre-existing target keeps its own
-  lead/session/raised_in). An assignment target must be a
-  leftover of the recorded result — a planned settlement child
-  or a leftover named by `link` — or a linked child of the
-  recorded parent; an unrelated objective cannot be bound.
+  lead/session/raised_in). An assignment target must already
+  exist: an existing objective named by a leftover `link` of the
+  recorded result or an existing linked child of the recorded
+  parent — an assignment to a not-yet-created leftover id is
+  dangling and refuses, and an unrelated objective cannot be bound.
   Assignments are resolved before any
   write: a non-UUID `dealer_run` (a Linear key is not a UUID),
   a duplicate run or objective, a run absent from `queued`, an
@@ -364,7 +365,7 @@ runtime/
   bind nothing and a result with no reported queue settles
   exactly as before — a destination is never inferred from
   text order. Record replay is idempotent: no
-  duplicate children, links or evidence.
+  duplicate links or evidence lines, and no objectives are created.
 
 ## Security constraints carried to Node
 
@@ -550,8 +551,10 @@ versa), re-checked inside the claim's atomic commit.
 
 Each Objective can carry a plain `lead` label. Set or clear it with
 the Objective update and `If-Match` (409 on stale version). A nonempty
-Quest lead routes first across work reads, attempt routing and
-settlement follow-ups (NOT-1919): work and attempts choose the Quest
+Quest lead routes first across work reads and attempt routing
+(NOT-1919), including a leftover follow-up the leader promotes
+explicitly after record (NOT-1917: record itself creates no
+follow-up objectives): work and attempts choose the Quest
 lead ahead of any Objective lead, a confirmed-ended Quest lead falls
 back to main (never to the Objective lead), and an unknown Quest lead
 stays queued to that lead. Empty or lead-less Quest leads and `misc`
@@ -561,7 +564,7 @@ present-but-empty/dead owner. Changing the Quest lead (conditional
 Objectives; ownership only selects delivery and display. Tests
 `quest_lead_overrides_objective_lead` and
 `ended_quest_lead_falls_to_main_despite_live_objective_lead` cover the
-two overrides, and work test 22 / settle test 21 (NOT-1919) cover
+two overrides, and work test 22 / settle test 23 (NOT-1919) cover
 misc, empty, ended and unknown leads end to end.
 
 `quest-owner.test.mjs` (NOT-1689) holds 7 scenarios: (1) two lead

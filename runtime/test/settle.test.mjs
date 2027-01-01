@@ -111,13 +111,15 @@ async function setup(repo = new MemoryRepository(), mode = 'serve') {
     .map((e) => e.body).filter((b) => typeof b === 'string');
   const children = (parent = 'mara/O1') =>
     repo.listObjectives().filter((o) => o.parent === parent);
+  const recordedEvents = (oid = 'mara/O1') => repo.listEvents(0)
+    .filter((e) => e.type === 'objective.recorded' && e.entity_id === oid);
   const submit = (run, payload, token, idem = null) => svc.request(
     'POST', `/v1/runs/${run}/result`, {
       body: payload, token,
       headers: { 'Idempotency-Key': idem ?? key('res') },
     },
   );
-  return { svc, repo, key, headersFor, postObj, storeResult, evidence, children, submit };
+  return { svc, repo, key, headersFor, postObj, storeResult, evidence, children, recordedEvents, submit };
 }
 
 // Raises once on the parent-objective write when armed (Python
@@ -531,7 +533,7 @@ test('7 record entry validation: valid entries pass with unverified returned; ma
   } finally { await h.svc.close(); }
 });
 
-test('8 leftovers/scratch children, replay, injected-failure rollback then one-commit retry (memory + sqlite)', async () => {
+test('8 leftovers/scratch retained without creating children (NOT-1917), replay, injected-failure rollback then one-commit retry (memory + sqlite)', async () => {
   const h = await setup();
   try {
     h.storeResult(agentResult({
@@ -541,21 +543,30 @@ test('8 leftovers/scratch children, replay, injected-failure rollback then one-c
         { title: 'Linked one', link: 'mara/O9' },
       ],
     }));
+    const countBefore = h.repo.listObjectives().length;
     const res = await h.postObj('record', { source: 'run-1' });
     assert.equal(res.status, 200, JSON.stringify(res.body));
-    assert.deepEqual(res.body.created_children.sort(), ['mara/O1-fix-the-paint', 'mara/O1-second']);
-    const kids = Object.fromEntries(h.children().map((c) => [c.id, c]));
-    assert.deepEqual(Object.keys(kids).sort(), ['mara/O1-fix-the-paint', 'mara/O1-second']);
-    const kid = kids['mara/O1-fix-the-paint'];
-    assert.equal(kid.parent, 'mara/O1');
-    assert.equal(kid.goal_id, 'mara/G1');
-    assert.equal(kid.quest, 'mara/G1/Q1');
-    assert.equal(kid.session, MARA_SESS);
-    assert.equal(kid.status, 'active');
+    // NOT-1917: no automatic children; readable leftovers ride along.
+    assert.deepEqual(res.body.created_children, []);
+    assert.deepEqual(res.body.children, []);
+    assert.deepEqual(
+      res.body.leftovers.map((l) => l.title),
+      ['Fix the paint', 'Second leftover', 'Linked one'],
+    );
+    assert.equal(res.body.leftovers[0].proposed_id, 'mara/O1-fix-the-paint');
+    assert.equal(res.body.leftovers[2].link, 'mara/O9', 'explicit link preserved');
+    assert.equal(h.repo.listObjectives().length, countBefore, 'Objective count unchanged');
+    assert.deepEqual(h.children(), [], 'no children created from leftovers');
+    assert.equal(h.repo.getObjective('mara/O1-fix-the-paint'), null);
+    assert.ok(h.evidence().some((l) => l.includes('leftover not created: Fix the paint')));
     const replay = await h.postObj('record', { source: 'run-1' });
     assert.equal(replay.status, 200, JSON.stringify(replay.body));
     assert.deepEqual(replay.body.created_children, []);
-    assert.equal(h.children().length, 2, 'replay creates no duplicates');
+    assert.equal(h.repo.listObjectives().length, countBefore, 'replay creates nothing');
+    assert.equal(
+      h.evidence().filter((l) => l.includes('leftover not created: Fix the paint')).length, 1,
+      'leftover evidence exactly once across replay',
+    );
     // A leftover without a title refuses the whole record and creates nothing.
     const h2 = await setup();
     try {
@@ -567,8 +578,8 @@ test('8 leftovers/scratch children, replay, injected-failure rollback then one-c
       assert.deepEqual(h2.evidence(), []);
       assert.equal(h2.repo.getObjective('mara/O1').status, 'active');
     } finally { await h2.svc.close(); }
-    // Scratch flagged at run-end becomes cleanup children at record,
-    // minus paths the result kept; the title says "leftover" (R48).
+    // Scratch flagged at run-end is retained as readable evidence at
+    // record (minus paths the result kept) and creates no child.
     const h3 = await setup();
     try {
       const end = await h3.postObj('run-end', {
@@ -579,10 +590,11 @@ test('8 leftovers/scratch children, replay, injected-failure rollback then one-c
       h3.storeResult(agentResult({ outcome: 'partial', status: 'failed', kept: ['tmp/keep.txt'] }));
       const rec = await h3.postObj('record', { source: 'run-1' });
       assert.equal(rec.status, 200, JSON.stringify(rec.body));
-      assert.equal(h3.children().length, 1);
-      assert.match(h3.children()[0].id, /cleanup/);
-      assert.equal(h3.children()[0].title, 'Clean up scratch leftover tmp/a.txt');
-      // All kept: no child. (Fresh objective so pending scratch is its own.)
+      assert.deepEqual(rec.body.scratch_flagged, ['tmp/a.txt'], 'unkept pending scratch retained');
+      assert.deepEqual(h3.children(), [], 'no cleanup child created');
+      assert.ok(h3.evidence().some((l) => l.includes('scratch leftover not created: tmp/a.txt')));
+      assert.equal(h3.evidence().some((l) => l.includes('tmp/keep.txt')), false, 'kept path not reported');
+      // All kept: no scratch reported and no child. (Fresh objective so pending scratch is its own.)
       h3.repo.upsertObjective(objective('mara/O40'));
       h3.repo.upsertAttempt(mkAttempt('mara/O40/A1', 'run-40'));
       h3.storeResult(agentResult({
@@ -597,9 +609,10 @@ test('8 leftovers/scratch children, replay, injected-failure rollback then one-c
         source: 'run-40', scratch_flagged: ['tmp/a.txt'],
       }, { oid: 'mara/O40' });
       assert.equal(rec2.status, 200, JSON.stringify(rec2.body));
+      assert.deepEqual(rec2.body.scratch_flagged, [], 'kept scratch path is not retained');
       assert.deepEqual(h3.children('mara/O40'), []);
     } finally { await h3.svc.close(); }
-    // Atomicity: failure on the parent write rolls back child creation,
+    // Atomicity: failure on the parent write rolls back the record's
     // evidence, events and revision; the retry commits exactly once.
     for (const makeRepo of [
       () => new FailOnceMemory(),
@@ -624,7 +637,7 @@ test('8 leftovers/scratch children, replay, injected-failure rollback then one-c
           source: 'run-1', probes: [{ file_exists: true }],
         });
         assert.equal(failed.status, 503, JSON.stringify(failed.body));
-        assert.deepEqual(ha.children(), [], 'child creation rolled back');
+        assert.deepEqual(ha.children(), [], 'no child created by the rolled-back record');
         assert.deepEqual(ha.evidence(), [], 'no evidence leaked');
         const objAfter = repo.getObjective('mara/O1');
         assert.equal(objAfter.status, 'active');
@@ -637,7 +650,8 @@ test('8 leftovers/scratch children, replay, injected-failure rollback then one-c
         });
         assert.equal(retry.status, 200, JSON.stringify(retry.body));
         assert.equal(retry.body.done_check_grade.state, 'pass');
-        assert.equal(ha.children().length, 1, 'retry creates the child once');
+        assert.equal(ha.children().length, 0, 'retry creates no child (NOT-1917)');
+        assert.ok(ha.evidence().some((l) => l.includes('leftover not created: Leftover one')));
         assert.equal(
           ha.evidence().filter((l) => l.includes('automated run-1:')).length, 1,
         );
@@ -680,7 +694,8 @@ test('8 leftovers/scratch children, replay, injected-failure rollback then one-c
       assert.deepEqual(outcomes.slice().sort(), Array(20).fill(200), JSON.stringify(outcomes));
       assert.equal(hc.evidence().filter((l) => l.includes('automated run-1:')).length, 1);
       assert.equal(hc.evidence().filter((l) => l.startsWith('done check ')).length, 1);
-      assert.equal(hc.children().length, 1);
+      assert.equal(hc.children().length, 0, 'concurrent records create no children');
+      assert.equal(hc.evidence().filter((l) => l.includes('leftover not created: Leftover one')).length, 1);
     } finally { await hc.svc.close(); }
   } finally { await h.svc.close(); }
 });
@@ -729,7 +744,8 @@ test('9 grading: every grade closes done with a warning when not pass (NOT-1905)
     };
     // NOT-1905 (reversing NOT-1885): an unmet grade on a mechanical
     // tier (file/merged/url) closes done like every other grade —
-    // status, evidence, children and the stored grade all land, and
+    // status, evidence and the stored grade all land (no child is
+    // created from the leftover, NOT-1917), and
     // the response warns "checked and false" instead of refusing.
     const acceptedUnmet = async (oid, args) => {
       const res = await doneRecord(oid, args);
@@ -748,7 +764,11 @@ test('9 grading: every grade closes done with a warning when not pass (NOT-1905)
         stored.extra.done_grades?.[run]?.state, 'unmet',
         `${oid} grade stored in done_grades`,
       );
-      assert.equal(h.children(oid).length, 1, `${oid} planned child stored`);
+      assert.equal(h.children(oid).length, 0, `${oid} no child created from leftover (NOT-1917)`);
+      assert.ok(
+        h.evidence(oid).some((l) => l.includes('leftover not created:')),
+        `${oid} leftover retained readably`,
+      );
       assert.ok(
         h.evidence(oid).some((l) => l.startsWith('done check unmet ')),
         `${oid} grade evidence stored`,
@@ -830,7 +850,8 @@ test('9b done record: explicit done with unmet file grade closes with warning; d
     assert.match(accepted.body.warning, /checked and false/);
     assert.equal(accepted.body.warning.includes(accepted.body.done_check_grade.detail), true);
     assert.equal(h.repo.getObjective('mara/O36').status, 'done');
-    assert.equal(h.children('mara/O36').length, 1, 'planned child stored');
+    assert.equal(h.children('mara/O36').length, 0, 'no child created from leftover (NOT-1917)');
+    assert.ok(h.evidence('mara/O36').some((l) => l.includes('leftover not created: Explicit leftover')));
     assert.equal(
       h.repo.getObjective('mara/O36').extra.done_grades?.['run-o36']?.state, 'unmet',
       'grade stored in done_grades',
@@ -1019,7 +1040,7 @@ test('12 quest close: open/no-done_when refusals, stored evidence keeps by, ques
   } finally { await h.svc.close(); }
 });
 
-test('13 settlement children inherit the live parent lead (NOT-1774 supersedes recording chat): leftover + scratch stamped once, raised_in keeps recorder provenance, parent stays main', async () => {
+test('13 NOT-1917 recording by a side chat creates no settlement children and never restamps the parent; leftover + scratch stay readable', async () => {
   const h = await setup();
   try {
     const SIDE = 'orca:side';
@@ -1039,34 +1060,25 @@ test('13 settlement children inherit the live parent lead (NOT-1774 supersedes r
     h.storeResult(agentResult({
       leftovers: [{ title: 'Side follow-up leftover' }],
     }));
-    // Record the stored result twice as the side chat: the replay must
-    // create nothing new and restamp nothing.
+    const countBefore = h.repo.listObjectives().length;
+    // Record the stored result twice as the side chat: no children are
+    // created (NOT-1917 supersedes the NOT-1774 settlement-child
+    // ownership rule — there are no settlement children any more),
+    // and the parent is never restamped to the recording chat.
     for (let i = 0; i < 2; i += 1) {
       const res = await h.postObj('record', {
         source: 'run-1', session: SIDE, scratch_flagged: ['tmp/scratch.txt'],
       });
       assert.equal(res.status, 200, JSON.stringify(res.body));
-      assert.equal(res.body.children.length, 2, 'one leftover + one scratch child planned');
-      assert.deepEqual(
-        res.body.created_children.sort(),
-        i === 0
-          ? ['mara/O1-cleanup-tmp-scratch-txt', 'mara/O1-side-follow-up-leftover']
-          : [],
-        i === 0 ? 'first record creates both children' : 'replay creates nothing',
-      );
+      assert.deepEqual(res.body.children, [], 'no children planned');
+      assert.deepEqual(res.body.created_children, [], 'no children created on either record');
+      assert.deepEqual(res.body.leftovers.map((l) => l.title), ['Side follow-up leftover']);
+      assert.deepEqual(res.body.scratch_flagged, ['tmp/scratch.txt']);
     }
-    const kids = h.children();
-    assert.equal(kids.length, 2, 'each settlement child exists exactly once after replay');
-    for (const kid of kids) {
-      // NOT-1774: the parent's lead (main) is live, so it owns the
-      // new settlement children for lead/session even though the
-      // side chat recorded them; raised_in keeps the recorder.
-      assert.equal(kid.session, MAIN, `${kid.id} session inherits the live parent lead's session`);
-      assert.equal(kid.lead, MAIN, `${kid.id} lead inherits the live parent lead`);
-      assert.equal(kid.raised_in, SIDE, `${kid.id} raised_in keeps recording-chat provenance`);
-      assert.equal(kid.parent, 'mara/O1');
-    }
-    assert.match(kids.find((k) => k.id.includes('cleanup')).title, /scratch leftover tmp\/scratch\.txt/);
+    assert.equal(h.repo.listObjectives().length, countBefore, 'Objective count unchanged');
+    assert.deepEqual(h.children(), [], 'no settlement children exist');
+    assert.ok(h.evidence().some((l) => l.includes('leftover not created: Side follow-up leftover')));
+    assert.ok(h.evidence().some((l) => l.includes('scratch leftover not created: tmp/scratch.txt')));
     // The recorded parent is never restamped to the recording chat.
     const parent = h.repo.getObjective('mara/O1');
     assert.equal(parent.session, MAIN, 'parent stays main');
@@ -1079,14 +1091,14 @@ test('13 settlement children inherit the live parent lead (NOT-1774 supersedes r
 // parent was recorded with four leftovers; the children carried the
 // recorder's session but a null lead, so the owning chat showed
 // "Safe to close" with zero open items until the lead was corrected
-// by hand. Pre-fix this test is red on every recorder variant: the
-// closed parent has zero open trackers for its owning chat, and a
-// different recorder (or no recorder) loses parent ownership.
-// Post-fix: newly created leftovers inherit the live parent's lead
-// and session for same/different/absent recorders, raised_in keeps
-// recording-chat provenance, and scratch/pre-existing linked
-// children are preserved.
-test('14 NOT-1774 live parent lead owns new leftovers for same/different/absent recorders; no-live-parent caller fallback', async () => {
+// by hand. NOT-1917 supersedes the settlement-child half of that
+// fix: recording now creates no children at all from leftovers or
+// scratch, for same/different/absent recorders alike — the
+// leftovers stay readable on the record event/evidence for the
+// leader to promote selectively, and pre-existing linked children
+// are preserved verbatim. The summary-reported Dealer queue half
+// (parent stays open with every UUID outstanding) is unchanged.
+test('14 NOT-1917 (was NOT-1774 ownership): no leftovers created for same/different/absent recorders or no-live-parent fallback; summary queue still blocks close', async () => {
   const h = await setup();
   try {
     const PARENT = 'personal/2026-12-29-status-invariants-design';
@@ -1192,21 +1204,26 @@ test('14 NOT-1774 live parent lead owns new leftovers for same/different/absent 
       assert.deepEqual(recordedParent.extra.dealer_queue.outstanding, QUEUE_UUIDS, `${variant.name}: outstanding IDs persisted`);
       assert.match(recordedParent.extra.dealer_queue.reason, /dealer_queue_unmapped/, `${variant.name}: reconciliation reason persisted`);
       const kids = h.children(variant.oid).filter((k) => TITLES.includes(k.title));
-      assert.equal(kids.length, 4, `${variant.name}: four leftovers created`);
-      for (const kid of kids) {
-        assert.equal(kid.lead, CHAT, `${variant.name}: ${kid.id} inherits live parent lead`);
-        assert.equal(kid.session, CHAT, `${variant.name}: ${kid.id} inherits live parent session`);
-        assert.equal(kid.raised_in, variant.raised, `${variant.name}: ${kid.id} raised_in keeps recorder provenance`);
-        assert.equal(kid.status, 'active', `${variant.name}: ${kid.id} active`);
+      assert.equal(kids.length, 0, `${variant.name}: no leftover children created (NOT-1917)`);
+      assert.deepEqual(rec.body.created_children, [], `${variant.name}: created_children empty`);
+      assert.deepEqual(
+        rec.body.leftovers.map((l) => l.title).filter((t) => TITLES.includes(t)), TITLES,
+        `${variant.name}: all four leftover titles readable on the record response/event`,
+      );
+      for (const title of TITLES) {
+        assert.ok(
+          h.evidence(variant.oid).some((l) => l.includes(`leftover not created: ${title}`)),
+          `${variant.name}: evidence carries ${title}`,
+        );
       }
-      // Scratch children are newly created settlement children too:
-      // preserved as children, owned by the live parent lead.
+      // Scratch is retained as evidence too, never as a child.
       if (variant.name === 'different recorder') {
-        const scratch = h.children(variant.oid).find((k) => k.id.includes('cleanup'));
-        assert.ok(scratch, 'scratch cleanup child created');
-        assert.equal(scratch.lead, CHAT, 'scratch child inherits parent lead');
-        assert.equal(scratch.session, CHAT, 'scratch child inherits parent session');
-        assert.equal(scratch.raised_in, DIFF, 'scratch raised_in keeps recorder provenance');
+        assert.deepEqual(rec.body.scratch_flagged, ['tmp/not1774-scratch.txt']);
+        assert.equal(
+          h.children(variant.oid).some((k) => k.id.includes('cleanup')), false,
+          'no scratch cleanup child created',
+        );
+        assert.ok(h.evidence(variant.oid).some((l) => l.includes('scratch leftover not created: tmp/not1774-scratch.txt')));
       }
       // Pre-existing linked child untouched.
       const linked = h.repo.getObjective(linkedId);
@@ -1214,22 +1231,15 @@ test('14 NOT-1774 live parent lead owns new leftovers for same/different/absent 
       assert.equal(linked.lead, DIFF, `${variant.name}: linked child lead unchanged`);
       assert.equal(linked.raised_in, DIFF, `${variant.name}: linked child raised_in unchanged`);
       assert.equal(linked.status, 'active', `${variant.name}: linked child status unchanged`);
-      // Close one leftover; the owning chat then counts exactly 3
-      // open items through /work (Sessions: Waiting on 3 open items,
-      // not 0 / Safe to close).
-      const release = kids.find((k) => k.title === TITLES[0]);
-      h.repo.upsertObjective({ ...release, status: 'done' });
-      const ids = kids.map((k) => k.id);
-      const openItems = openForChat(await workAs(CHAT), CHAT, ids).length;
-      assert.equal(openItems, 3, `${variant.name}: owning chat counts 3 open items`);
-      assert.equal(`Waiting on ${openItems} open items`, 'Waiting on 3 open items', variant.name);
-      assert.equal(
-        openForChat(await workAs(DIFF), DIFF, ids).length, 0,
-        `${variant.name}: lead-first rule attributes nothing to the other chat`,
-      );
+      // No leftover objective exists for either chat to count: the
+      // four titles live only on the event/evidence until the leader
+      // promotes one selectively.
+      const titlesInWork = (work) => work.objectives.filter((o) => TITLES.includes(o.title));
+      assert.equal(titlesInWork(await workAs(CHAT)).length, 0, `${variant.name}: no leftover objectives in work`);
+      assert.equal(titlesInWork(await workAs(DIFF)).length, 0, `${variant.name}: no leftover objectives for the recorder either`);
     }
-    // No live parent lead (absent or confirmed-ended): the existing
-    // recording-chat fallback is kept unchanged.
+    // No live parent lead (absent or confirmed-ended): recording by
+    // another chat still creates nothing and restamps nothing.
     for (const [name, oid, over] of [
       ['absent parent lead', `${PARENT}-no-live-lead`, { lead: null }],
       ['ended parent lead', `${PARENT}-ended-lead`, { lead: ENDED, session: ENDED, raised_in: ENDED }],
@@ -1237,15 +1247,16 @@ test('14 NOT-1774 live parent lead owns new leftovers for same/different/absent 
       const run = `${SOURCE}-${name.split(' ')[0]}`;
       seedParent(oid, run, over);
       h.storeResult(resultFor(oid, run));
+      const countBefore = h.repo.listObjectives().length;
       const rec = await recordAs(oid, run, { session: DIFF });
       assert.equal(rec.status, 200, `${name}: ${JSON.stringify(rec.body)}`);
+      assert.equal(h.repo.listObjectives().length, countBefore, `${name}: Objective count unchanged`);
       const kids = h.children(oid).filter((k) => TITLES.includes(k.title));
-      assert.equal(kids.length, 4, `${name}: four leftovers created`);
-      for (const kid of kids) {
-        assert.equal(kid.lead, DIFF, `${name}: caller fallback lead`);
-        assert.equal(kid.session, DIFF, `${name}: caller fallback session`);
-        assert.equal(kid.raised_in, DIFF, `${name}: caller raised_in`);
-      }
+      assert.equal(kids.length, 0, `${name}: no leftovers created`);
+      assert.deepEqual(
+        rec.body.leftovers.map((l) => l.title), TITLES,
+        `${name}: leftover titles readable on the record response`,
+      );
     }
   } finally { await h.svc.close(); }
 });
@@ -1297,11 +1308,14 @@ test('15 NOT-1774 dealer queue: unmapped queue keeps parent open; explicit mappi
       assert.deepEqual(parentQ1.extra.dealer_queue.outstanding, QUEUE_UUIDS, 'all three IDs outstanding');
       assert.deepEqual(parentQ1.extra.dealer_queue.assignments, []);
       assert.match(parentQ1.extra.dealer_queue.reason, /dealer_queue_unmapped/);
-      assert.equal(h.children('mara/OQ1').length, 3, 'no duplicate children after replay');
-      for (const kid of h.children('mara/OQ1')) {
-        assert.equal(kid.status, 'active', 'unmapped leftovers stay plain leftovers');
-        assert.equal(kid.dealer_issue, null, 'never inferred from summary/text order');
+      assert.equal(h.children('mara/OQ1').length, 0, 'no leftover children created (NOT-1917), none after replay');
+      for (const cid of ['mara/OQ1-1768-child', 'mara/OQ1-1769-child', 'mara/OQ1-1770-child']) {
+        assert.equal(repo.getObjective(cid), null, `${cid} was not created`);
       }
+      assert.ok(
+        h.evidence('mara/OQ1').some((l) => l.includes('leftover not created: NOT-1768 status reviews')),
+        'unmapped leftovers stay readable evidence, never inferred from summary/text order',
+      );
       assert.equal(parentQ1.dealer_issue, null, 'parent itself is not dealer-bound');
       const reconLines = h.evidence('mara/OQ1').filter((l) => l.includes('dealer queue reconciliation'));
       assert.equal(reconLines.length, 1, 'one reconciliation evidence line across replay');
@@ -1312,9 +1326,20 @@ test('15 NOT-1774 dealer queue: unmapped queue keeps parent open; explicit mappi
         lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
       }));
       h.repo.upsertAttempt(mkAttempt('mara/OQ2/A1', 'run-q2'));
-      // One target is a pre-existing linked child with its own chat:
-      // the assignment binds the Dealer link and waiting status but
-      // preserves its ownership fields.
+      // NOT-1917: assignment targets must already exist (record
+      // creates nothing). The leader has explicitly created the two
+      // waiting trackers as linked children of OQ2; the third is a
+      // pre-existing linked child with its own chat. The assignment
+      // binds the Dealer link and waiting status but preserves each
+      // target's ownership fields.
+      h.repo.upsertObjective(objective('mara/OQ2-1768-child', {
+        title: 'NOT-1768 status reviews', parent: 'mara/OQ2',
+        session: MARA_SESS, raised_in: MARA_SESS, lead: MARA_SESS, status: 'active',
+      }));
+      h.repo.upsertObjective(objective('mara/OQ2-1769-child', {
+        title: 'NOT-1769 write validation', parent: 'mara/OQ2',
+        session: MARA_SESS, raised_in: MARA_SESS, lead: MARA_SESS, status: 'active',
+      }));
       h.repo.upsertObjective(objective('mara/OQ2-1770-child', {
         title: 'NOT-1770 display reviews', parent: 'mara/OQ2',
         session: JIN_SESS, raised_in: JIN_SESS, lead: JIN_SESS, status: 'active',
@@ -1336,7 +1361,7 @@ test('15 NOT-1774 dealer queue: unmapped queue keeps parent open; explicit mappi
         dealer_queue: { queued: [...QUEUE_UUIDS], assignments },
       });
       // Binding the last child would leave a concrete ask on an other
-      // wait. Refuse the whole record, including earlier planned children.
+      // wait. Refuse the whole record, including the earlier bindings.
       const linked = repo.getObjective('mara/OQ2-1770-child');
       repo.upsertObjective({ ...linked, waiting_on: 'owner', ask: 'Approve?',
         check_by: '2026-12-31', asked_at: '2026-12-29T12:00:00Z' });
@@ -1361,8 +1386,10 @@ test('15 NOT-1774 dealer queue: unmapped queue keeps parent open; explicit mappi
         assert.equal(target.status, 'waiting', `${oid} is an open waiting child`);
         assert.equal(target.waiting_on, 'other');
       }
-      // Newly created leftovers inherit the live parent lead; the
-      // pre-existing linked child keeps its own ownership provenance.
+      // All three targets are pre-existing objectives (explicitly
+      // created by the leader): the first two keep the ownership the
+      // leader gave them, the pre-existing linked child keeps its
+      // own ownership provenance, and no objective is created.
       assert.equal(repo.getObjective('mara/OQ2-1768-child').lead, MARA_SESS);
       assert.equal(repo.getObjective('mara/OQ2-1768-child').session, MARA_SESS);
       const linked1770 = repo.getObjective('mara/OQ2-1770-child');
@@ -1517,7 +1544,7 @@ test('16 NOT-1774 invalid/conflicting dealer assignments cannot partially settle
     assert.equal(ok.body.status, 'done', 'unrelated UUID mentions still close');
     const okParent = h.repo.getObjective('mara/OOK');
     assert.equal('dealer_queue' in (okParent.extra ?? {}), false, 'no queue recorded from prose');
-    assert.equal(h.repo.getObjective('mara/OOK-one').dealer_issue, null, 'prose UUIDs bind nothing');
+    assert.equal(h.repo.getObjective('mara/OOK-one'), null, 'prose UUIDs bind nothing and no child is created');
   } finally { await h.svc.close(); }
 });
 
@@ -1614,14 +1641,12 @@ test('17 NOT-1774 unmapped queue blocks canceled and later no-result records; as
   } finally { await h.svc.close(); }
 });
 
-// NOT-1774 repair round 3 (ownership criterion, direct red): a
+// NOT-1917 (superseding the NOT-1774 ownership criterion): a
 // different recorder recording a normal done result (no Dealer queue
-// report anywhere) must not lose the live parent's ownership. Pre-fix
-// the new leftovers take the recorder's session and a null lead, so
-// the owning chat counts zero open children ("Safe to close") instead
-// of three ("Waiting on 3 open items") after one leftover closes.
-// Ownership is asserted FIRST here, before any parent-status check.
-test('18 NOT-1774 ownership direct: different recorder keeps live parent lead/session; owning chat counts 3 open', async () => {
+// report anywhere) creates no leftover children at all, keeps the
+// live parent's ownership exactly as stored, and leaves the four
+// leftover titles readable for the leader to promote selectively.
+test('18 NOT-1917 different recorder creates no children, keeps live parent lead/session, leftovers readable', async () => {
   const h = await setup();
   try {
     const PARENT = 'mara/2026-12-29-status-invariants-design';
@@ -1651,33 +1676,33 @@ test('18 NOT-1774 ownership direct: different recorder keeps live parent lead/se
       ledger: PARENT, outcome: 'done',
       leftovers: TITLES.map((title) => ({ title })),
     });
+    const countBefore = h.repo.listObjectives().length;
     const rec = await h.postObj('record', { source: 'run-own18', session: DIFF }, { oid: PARENT });
     assert.equal(rec.status, 200, JSON.stringify(rec.body));
-    // Direct ownership failure first: pre-fix the different recorder
-    // loses the parent lead (null lead, recorder session).
+    // Direct assertions first: no children, parent ownership untouched.
+    assert.equal(h.repo.listObjectives().length, countBefore, 'Objective count unchanged');
     const kids = h.children(PARENT).filter((k) => TITLES.includes(k.title));
-    assert.equal(kids.length, 4, 'four leftovers created');
-    for (const kid of kids) {
-      assert.equal(kid.lead, CHAT, `${kid.id} lead inherits live parent lead, not the recorder`);
-      assert.equal(kid.session, CHAT, `${kid.id} session inherits live parent session, not the recorder`);
-      assert.equal(kid.raised_in, DIFF, `${kid.id} raised_in keeps recorder provenance`);
-    }
+    assert.equal(kids.length, 0, 'no leftover children created by the different recorder');
+    const parent = h.repo.getObjective(PARENT);
+    assert.equal(parent.lead, CHAT, 'parent lead stays the live owning chat, not the recorder');
+    assert.equal(parent.session, CHAT, 'parent session stays main, not the recorder');
+    assert.equal(parent.raised_in, CHAT, 'parent raised_in unchanged');
     assert.equal(rec.body.status, 'done', 'normal no-queue done result closes the parent');
-    // Close one leftover: the owning chat counts exactly 3 open items
-    // through /work under the consumer lead-first rule.
-    const release = kids.find((k) => k.title === TITLES[0]);
-    h.repo.upsertObjective({ ...release, status: 'done' });
-    const openForChat = (work, ids) => work.objectives.filter(
-      (o) => ids.includes(o.id) && !['done', 'canceled', 'hold'].includes(o.status)
-        && o.lead === CHAT,
-    ).length;
+    assert.deepEqual(rec.body.leftovers.map((l) => l.title), TITLES, 'all four titles readable on the record response');
+    const ev = h.recordedEvents(PARENT).at(-1);
+    assert.deepEqual(ev.body.leftovers.map((l) => l.title), TITLES, 'all four titles readable on the record event');
+    for (const title of TITLES) {
+      assert.ok(h.evidence(PARENT).some((l) => l.includes(`leftover not created: ${title}`)));
+    }
+    // No leftover objectives exist in the owning chat's work view.
     const work = await h.svc.request(
       'GET', `/v1/leaders/mara/work?session=${encodeURIComponent(CHAT)}`, { token: WRITE },
     );
     assert.equal(work.status, 200, JSON.stringify(work.body));
-    const openItems = openForChat(work.body, kids.map((k) => k.id));
-    assert.equal(openItems, 3, 'owning chat counts 3 open items, not 0 / Safe to close');
-    assert.equal(`Waiting on ${openItems} open items`, 'Waiting on 3 open items');
+    assert.equal(
+      work.body.objectives.filter((o) => TITLES.includes(o.title)).length, 0,
+      'no leftover objectives in /work until the leader promotes one',
+    );
   } finally { await h.svc.close(); }
 });
 
@@ -1767,7 +1792,7 @@ test('19 NOT-1774 persisted outstanding cleared only by open parent tracker; sum
     assert.equal(recC.status, 200, JSON.stringify(recC.body));
     assert.equal(recC.body.status, 'done', 'UUID outside the queue-report sentence reports no queue');
     assert.equal('dealer_queue' in h.repo.getObjective('mara/OQC19').extra, false, 'no queue persisted from the stray UUID');
-    assert.equal(h.repo.getObjective('mara/OQC19-one').dealer_issue, null, 'stray UUID binds nothing');
+    assert.equal(h.repo.getObjective('mara/OQC19-one'), null, 'stray UUID binds nothing and no child is created');
     // --- (b2) positive control: UUIDs inside the queue sentence still count ---
     h.repo.upsertObjective(objective('mara/OQD19', {
       lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
@@ -1800,7 +1825,7 @@ test('19 NOT-1774 persisted outstanding cleared only by open parent tracker; sum
     assert.equal(recE.status, 200, JSON.stringify(recE.body));
     assert.equal(recE.body.status, 'done', 'UUID after a newline spill reports no queue');
     assert.equal('dealer_queue' in h.repo.getObjective('mara/OQE19').extra, false, 'no queue persisted from the next-line UUID');
-    assert.equal(h.repo.getObjective('mara/OQE19-one').dealer_issue, null, 'next-line UUID binds nothing');
+    assert.equal(h.repo.getObjective('mara/OQE19-one'), null, 'next-line UUID binds nothing and no child is created');
   } finally { await h.svc.close(); }
 });
 
@@ -1938,14 +1963,216 @@ test('20 NOT-1774 dealer UUID case variants are one pass; planned leftover id ca
   } finally { await h.svc.close(); }
 });
 
-// NOT-1919: settlement resolves the nonempty Quest lead first. A
-// follow-up created by recording a parent whose Objective lead is B
-// is owned by the Quest lead A (raised_in keeps the recorder B), a
-// versioned Quest-lead change to C moves the next work and the
-// returned completion to C without rewriting any Objective lead, and
-// B can still act (record a completion) because ownership only
-// selects delivery/display.
-test('21 NOT-1919 Quest lead owns settlement follow-ups; versioned change moves work and completion to C while B can still record', async () => {
+// NOT-1917 (AC1): recording creates NO objectives from result
+// leftovers or flagged scratch — pending (run-end) or current
+// (record body). Both leftover entries survive readably on the
+// record event, the evidence and the intact stored result, across
+// a replayed record; explicit links are preserved.
+test('21 NOT-1917 record creates no children from leftovers or pending/current scratch; entries survive on event, evidence and result', async () => {
+  const h = await setup();
+  try {
+    h.repo.upsertObjective(objective('mara/O1917'));
+    h.repo.upsertAttempt(mkAttempt('mara/O1917/A1', 'run-1917'));
+    // An explicitly linked, pre-existing objective named by a leftover.
+    h.repo.upsertObjective(objective('mara/O1917-linked', {
+      title: 'Linked tracker', parent: 'mara/O1917', status: 'active',
+    }));
+    const end = await h.postObj('run-end', {
+      run: 'run-1917', state: 'complete',
+      scratch_flagged: ['tmp/pending.txt', 'tmp/keep.txt'],
+    }, { oid: 'mara/O1917' });
+    assert.equal(end.status, 200, JSON.stringify(end.body));
+    const originalLeftovers = [
+      { title: 'First leftover', why: 'because one' },
+      { title: 'Second leftover', reason: 'because two', id: 'mara/O1917-second' },
+      { title: 'Linked leftover', link: 'mara/O1917-linked' },
+    ];
+    h.storeResult(agentResult({
+      run: 'run-1917', ledger: 'mara/O1917', outcome: 'done', status: 'complete',
+      leftovers: originalLeftovers, kept: ['tmp/keep.txt'],
+    }));
+    const countBefore = h.repo.listObjectives().length;
+    const body = { source: 'run-1917', scratch_flagged: ['tmp/current.txt'] };
+    const responses = [];
+    for (let i = 0; i < 2; i += 1) {
+      const res = await h.postObj('record', body, { oid: 'mara/O1917' });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      responses.push(res);
+      assert.deepEqual(res.body.created_children, [], 'record creates no children');
+      assert.deepEqual(res.body.children, [], 'record plans no children');
+      assert.equal(res.body.leftovers.length, 3, 'all three leftover entries ride the response');
+    }
+    assert.deepEqual(
+      responses[0].body.scratch_flagged, ['tmp/pending.txt', 'tmp/current.txt'],
+      'first record: pending (run-end) and current (record body) unkept scratch survive; kept path excluded',
+    );
+    assert.deepEqual(
+      responses[1].body.scratch_flagged, ['tmp/current.txt'],
+      'replay: pending scratch was consumed by the first record; the current path rides again',
+    );
+    assert.equal(h.repo.listObjectives().length, countBefore, 'Objective count unchanged by recording twice');
+    assert.deepEqual(
+      h.children('mara/O1917').map((c) => c.id), ['mara/O1917-linked'],
+      'only the pre-existing linked objective exists; no children were created',
+    );
+    assert.equal(h.repo.getObjective('mara/O1917-second'), null, 'proposed leftover id was not created');
+    // Event read-back: titles and reasons readable on the record event.
+    const events = h.recordedEvents('mara/O1917');
+    assert.equal(events.length, 2, 'one record event per record call');
+    const evBody = events[events.length - 1].body;
+    assert.deepEqual(
+      evBody.leftovers.map((l) => [l.title, l.reason]),
+      [['First leftover', 'because one'], ['Second leftover', 'because two'], ['Linked leftover', null]],
+      'event carries both leftover titles with their reasons',
+    );
+    assert.equal(evBody.leftovers[2].link, 'mara/O1917-linked', 'explicit link preserved on the event');
+    assert.deepEqual(evBody.scratch_flagged, ['tmp/current.txt'], 'replay event still carries current scratch');
+    assert.deepEqual(
+      events[0].body.scratch_flagged, ['tmp/pending.txt', 'tmp/current.txt'],
+      'first record event carries the pending scratch path',
+    );
+    // Evidence read-back: one readable line per entry, exactly once.
+    const lines = h.evidence('mara/O1917');
+    for (const needle of ['First leftover', 'because one', 'Second leftover', 'because two', 'tmp/pending.txt', 'tmp/current.txt']) {
+      assert.equal(lines.filter((l) => l.includes(needle)).length, 1, `evidence carries ${needle} exactly once`);
+    }
+    assert.equal(lines.some((l) => l.includes('tmp/keep.txt')), false, 'kept scratch path is not reported');
+    // The parent retains the same readable summary in extra.
+    const lastRecord = h.repo.getObjective('mara/O1917').extra.last_record;
+    assert.deepEqual(lastRecord.leftovers.map((l) => l.title), ['First leftover', 'Second leftover', 'Linked leftover']);
+    assert.deepEqual(lastRecord.scratch_flagged, ['tmp/current.txt'], 'last_record retains the replayed current scratch');
+    // The original result is intact and still readable verbatim.
+    const got = await h.svc.request('GET', '/v1/runs/run-1917/result', { token: READ });
+    assert.equal(got.status, 200, JSON.stringify(got.body));
+    assert.deepEqual(got.body.result.leftovers, originalLeftovers, 'stored result leftovers unchanged');
+    assert.deepEqual(got.body.result.kept, ['tmp/keep.txt']);
+  } finally { await h.svc.close(); }
+});
+
+// NOT-1917 (AC2): explicit existing Dealer assignments still bind
+// (preserving the target's ownership); dangling assignments to
+// not-yet-created leftover ids refuse the whole record; done
+// grading/warning and blocked (unmapped-queue) closes are unchanged.
+test('22 NOT-1917 explicit existing Dealer assignment binds, dangling assignment refuses, grades and blocked closes unchanged', async () => {
+  const h = await setup();
+  try {
+    const UUID_A = QUEUE_UUIDS[0];
+    const UUID_B = QUEUE_UUIDS[1];
+    const UUID_C = QUEUE_UUIDS[2];
+    // --- valid binding to an existing linked child ---
+    h.repo.upsertObjective(objective('mara/O1918', {
+      lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+    }));
+    h.repo.upsertAttempt(mkAttempt('mara/O1918/A1', 'run-1918'));
+    h.repo.upsertObjective(objective('mara/O1918-tracker', {
+      title: 'Existing tracker', parent: 'mara/O1918', status: 'active',
+      session: JIN_SESS, raised_in: JIN_SESS, lead: JIN_SESS,
+    }));
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-1918', status: 'complete',
+      summary: 'Done with the pass mapped to existing work',
+      ledger: 'mara/O1918', outcome: 'done',
+      leftovers: [{ title: 'Tracked follow-up', link: 'mara/O1918-tracker' }],
+      dealer_queue: {
+        queued: [UUID_A],
+        assignments: [{ dealer_run: UUID_A, objective_id: 'mara/O1918-tracker' }],
+      },
+    });
+    const countBeforeBind = h.repo.listObjectives().length;
+    const bound = await h.postObj('record', { source: 'run-1918' }, { oid: 'mara/O1918' });
+    assert.equal(bound.status, 200, JSON.stringify(bound.body));
+    assert.equal(bound.body.status, 'done', 'complete mapping lets the parent close');
+    assert.deepEqual(bound.body.dealer_outstanding, []);
+    assert.equal(h.repo.listObjectives().length, countBeforeBind, 'binding creates no objective');
+    const tracker = h.repo.getObjective('mara/O1918-tracker');
+    assert.equal(tracker.dealer_issue, UUID_A, 'existing target carries the Dealer link');
+    assert.equal(tracker.status, 'waiting');
+    assert.equal(tracker.waiting_on, 'other');
+    assert.equal(tracker.lead, JIN_SESS, 'bound target ownership preserved');
+    assert.equal(tracker.session, JIN_SESS);
+    assert.equal(tracker.raised_in, JIN_SESS);
+    // --- dangling assignment: target is only a proposed leftover id ---
+    h.repo.upsertObjective(objective('mara/O1919', {
+      lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+    }));
+    h.repo.upsertAttempt(mkAttempt('mara/O1919/A1', 'run-1919'));
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-1919', status: 'complete',
+      summary: 'Done with a dangling pass mapping',
+      ledger: 'mara/O1919', outcome: 'done',
+      leftovers: [{ title: 'Dangling follow-up', id: 'mara/O1919-dangling' }],
+      dealer_queue: {
+        queued: [UUID_B],
+        assignments: [{ dealer_run: UUID_B, objective_id: 'mara/O1919-dangling' }],
+      },
+    });
+    const beforeDangling = {
+      revision: h.repo.revision,
+      parent: h.repo.getObjective('mara/O1919'),
+      evidence: h.evidence('mara/O1919'),
+      count: h.repo.listObjectives().length,
+    };
+    const dangling = await h.postObj('record', { source: 'run-1919' }, { oid: 'mara/O1919' });
+    assert.equal(dangling.status, 422, JSON.stringify(dangling.body));
+    assert.equal(dangling.body.code, 'result_invalid');
+    assert.match(dangling.body.field ?? '', /dealer_queue\/assignments\/0\/objective_id/);
+    assert.equal(h.repo.revision, beforeDangling.revision, 'dangling refusal commits nothing');
+    assert.deepEqual(h.repo.getObjective('mara/O1919'), beforeDangling.parent, 'parent unchanged');
+    assert.equal(h.repo.listObjectives().length, beforeDangling.count, 'no objective created');
+    assert.equal(h.repo.getObjective('mara/O1919-dangling'), null);
+    assert.deepEqual(h.evidence('mara/O1919'), beforeDangling.evidence, 'no evidence leaked');
+    // --- done grade unchanged: unmet file grade closes with warning, no child ---
+    h.repo.upsertObjective(objective('mara/O1920', { done_tier: 'file', done_check: 'output exists' }));
+    h.repo.upsertAttempt(mkAttempt('mara/O1920/A1', 'run-1920'));
+    h.storeResult(agentResult({
+      run: 'run-1920', ledger: 'mara/O1920',
+      leftovers: [{ title: 'Graded leftover', why: 'still open' }],
+    }));
+    const graded = await h.postObj('record', {
+      source: 'run-1920', status: 'done', probes: [{ file_exists: false }],
+    }, { oid: 'mara/O1920' });
+    assert.equal(graded.status, 200, JSON.stringify(graded.body));
+    assert.equal(graded.body.status, 'done', 'unmet done grade still closes');
+    assert.match(graded.body.warning, /checked and false/);
+    assert.equal(graded.body.done_check_grade.state, 'unmet');
+    assert.equal(h.repo.getObjective('mara/O1920').status, 'done');
+    assert.equal(h.repo.getObjective('mara/O1920').extra.done_grades?.['run-1920']?.state, 'unmet');
+    assert.deepEqual(h.children('mara/O1920'), [], 'graded record creates no leftover child');
+    assert.ok(h.evidence('mara/O1920').some((l) => l.includes('Graded leftover') && l.includes('still open')));
+    // --- blocked close unchanged: unmapped queue cannot settle terminal ---
+    h.repo.upsertObjective(objective('mara/O1921', {
+      lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+    }));
+    h.repo.upsertAttempt(mkAttempt('mara/O1921/A1', 'run-1921'));
+    h.storeResult({
+      schema: 'agent-result/1', run: 'run-1921', status: 'complete',
+      summary: 'Done but the queue is unmapped',
+      ledger: 'mara/O1921', outcome: 'done',
+      leftovers: [{ title: 'Blocked leftover' }],
+      dealer_queue: { queued: [UUID_C] },
+    });
+    const blocked = await h.postObj('record', {
+      source: 'run-1921', status: 'canceled',
+    }, { oid: 'mara/O1921' });
+    assert.equal(blocked.status, 200, JSON.stringify(blocked.body));
+    assert.equal(blocked.body.status, 'waiting', 'unmapped queue still blocks a terminal close');
+    assert.equal(blocked.body.waiting_on, 'other');
+    assert.deepEqual(blocked.body.dealer_outstanding, [UUID_C]);
+    assert.deepEqual(h.children('mara/O1921'), [], 'blocked record creates no child');
+    assert.ok(h.evidence('mara/O1921').some((l) => l.includes('Blocked leftover')));
+  } finally { await h.svc.close(); }
+});
+
+// NOT-1919 + NOT-1917: routing resolves the nonempty Quest lead
+// first. Recording a parent whose Objective lead is B creates no
+// follow-up (NOT-1917); the leader promotes the leftover
+// explicitly as B, and work/attempt routing still delivers it to
+// the Quest lead A (raised_in keeps B's provenance). A versioned
+// Quest-lead change to C moves the next work and the returned
+// completion to C without rewriting any Objective lead, and B can
+// still act (record a completion) because ownership only selects
+// delivery/display.
+test('23 NOT-1919 Quest lead routes promoted follow-ups; versioned change moves work and completion to C while B can still record', async () => {
   const h = await setup();
   try {
     const A = 'claude:quest-a';
@@ -1994,16 +2221,33 @@ test('21 NOT-1919 Quest lead owns settlement follow-ups; versioned change moves 
     const cand = (w, id) => w.candidates.some((x) => x.objective_id === id);
     const returned = (w, id) => (w.returned ?? []).some((x) => x.id === id);
 
-    // B records the parent; the new follow-up is owned by Quest lead A.
+    // B records the parent; recording creates no follow-up
+    // (NOT-1917) — the leftover survives only as readable evidence.
     const rec = await h.postObj('record', { source: 'run-1919p', session: B }, { oid: parent });
     assert.equal(rec.status, 200, JSON.stringify(rec.body));
     assert.equal(rec.body.status, 'done');
+    assert.deepEqual(rec.body.created_children, [], 'record creates no children');
+    assert.deepEqual(h.children(parent), [], 'no settlement follow-up created by record');
+    assert.ok(h.evidence(parent).some((l) => l.includes('Follow-up routed by quest lead')),
+      'leftover stays readable on the parent evidence');
+    // The leader promotes it selectively through the real explicit
+    // create path, as B (the recording chat).
+    const promoted = await h.svc.request('POST', '/v1/leaders/mara/objectives', {
+      body: {
+        form: 'leftover', title: 'Follow-up routed by quest lead',
+        parent, session: B, lead: B,
+      },
+      token: WRITE,
+      headers: { 'Idempotency-Key': h.key('promote1919') },
+    });
+    assert.equal(promoted.status, 201, JSON.stringify(promoted.body));
     const kids = h.children(parent);
-    assert.equal(kids.length, 1, 'one settlement follow-up created');
+    assert.equal(kids.length, 1, 'one promoted follow-up exists');
     const kid = kids[0];
-    assert.equal(kid.lead, A, 'follow-up lead is the nonempty Quest lead, not the parent Objective lead B');
-    assert.equal(kid.session, A, 'follow-up session is the Quest lead');
-    assert.equal(kid.raised_in, B, 'raised_in keeps the recording chat provenance');
+    assert.equal(kid.id, promoted.body.id);
+    assert.equal(kid.lead, B, 'explicit promotion stamps the promoting chat lead');
+    assert.equal(kid.session, B, 'explicit promotion stamps the promoting chat session');
+    assert.equal(kid.raised_in, B, 'raised_in keeps the promoting chat provenance');
     assert.equal(h.repo.getObjective(parent).lead, B, 'parent Objective lead unchanged');
 
     for (const s of [A, B, C, MAIN1919]) {
@@ -2026,7 +2270,7 @@ test('21 NOT-1919 Quest lead owns settlement follow-ups; versioned change moves 
     const fresh = await setLead(C, h.repo.getQuest('mara/G1/Q1').version);
     assert.equal(fresh.status, 200, JSON.stringify(fresh.body));
     assert.equal(fresh.body.lead, C);
-    assert.equal(h.repo.getObjective(kid.id).lead, A, 'follow-up Objective lead not rewritten');
+    assert.equal(h.repo.getObjective(kid.id).lead, B, 'promoted follow-up Objective lead not rewritten');
     assert.equal(h.repo.getObjective(doneId).lead, B, 'completion Objective lead not rewritten');
 
     for (const s of [A, B, C, MAIN1919]) {
@@ -2062,5 +2306,117 @@ test('21 NOT-1919 Quest lead owns settlement follow-ups; versioned change moves 
     assert.equal(bRec.status, 200, JSON.stringify(bRec.body));
     assert.equal(bRec.body.status, 'done', 'B records the completion despite Quest-lead routing to C');
     assert.deepEqual(h.repo.getObjective(doneId).extra.recorded_sources, ['run-1919d']);
+  } finally { await h.svc.close(); }
+});
+
+// NOT-1917 (repair): two leftovers sharing a proposed id — explicitly,
+// or implicitly via the same title slug — must both survive in the
+// record evidence. Deduping on the proposed id dropped the second
+// entry (and its distinct reason) from the response, the
+// objective.recorded event, the evidence lines and last_record.
+test('24 NOT-1917 leftovers sharing a proposed id or title both survive record evidence with distinct reasons', async () => {
+  const h = await setup();
+  try {
+    h.repo.upsertObjective(objective('mara/O1923'));
+    h.repo.upsertAttempt(mkAttempt('mara/O1923/A1', 'run-1923'));
+    const originalLeftovers = [
+      { title: 'Shared proposal one', id: 'mara/O1923-shared', reason: 'because alpha' },
+      { title: 'Shared proposal two', id: 'mara/O1923-shared', reason: 'because beta' },
+      { title: 'Duplicate title leftover', reason: 'title reason one' },
+      { title: 'Duplicate title leftover', reason: 'title reason two' },
+    ];
+    h.storeResult(agentResult({
+      run: 'run-1923', ledger: 'mara/O1923', outcome: 'done', status: 'complete',
+      leftovers: originalLeftovers,
+    }));
+    const countBefore = h.repo.listObjectives().length;
+    const expected = [
+      ['Shared proposal one', 'mara/O1923-shared', 'because alpha'],
+      ['Shared proposal two', 'mara/O1923-shared', 'because beta'],
+      ['Duplicate title leftover', 'mara/O1923-duplicate-title-leftover', 'title reason one'],
+      ['Duplicate title leftover', 'mara/O1923-duplicate-title-leftover', 'title reason two'],
+    ];
+    const summarize = (entries) => entries.map((l) => [l.title, l.proposed_id, l.reason]);
+    for (let i = 0; i < 2; i += 1) {
+      const res = await h.postObj('record', { source: 'run-1923' }, { oid: 'mara/O1923' });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.deepEqual(res.body.created_children, [], 'record creates no children');
+      assert.deepEqual(
+        summarize(res.body.leftovers ?? []), expected,
+        'response keeps every leftover entry, including shared proposed ids/titles with distinct reasons',
+      );
+    }
+    assert.equal(h.repo.listObjectives().length, countBefore, 'Objective count unchanged by recording twice');
+    assert.deepEqual(h.children('mara/O1923'), [], 'no children were created');
+    assert.equal(h.repo.getObjective('mara/O1923-shared'), null, 'shared proposed id was not created');
+    // Event read-back and last_record carry the same four entries.
+    const events = h.recordedEvents('mara/O1923');
+    assert.equal(events.length, 2, 'one record event per record call');
+    for (const ev of events) {
+      assert.deepEqual(summarize(ev.body.leftovers), expected, 'record event keeps both shared-id entries');
+    }
+    assert.deepEqual(
+      summarize(h.repo.getObjective('mara/O1923').extra.last_record.leftovers), expected,
+      'last_record keeps both shared-id entries',
+    );
+    // Evidence: one readable line per distinct reason, exactly once across the replay.
+    const lines = h.evidence('mara/O1923');
+    for (const [, , reason] of expected) {
+      assert.equal(lines.filter((l) => l.includes(reason)).length, 1, `evidence carries ${reason} exactly once`);
+    }
+    for (const [title] of expected) {
+      assert.ok(lines.some((l) => l.includes(`leftover not created: ${title}`)), `evidence carries ${title}`);
+    }
+    // The original result is intact and still readable verbatim.
+    const got = await h.svc.request('GET', '/v1/runs/run-1923/result', { token: READ });
+    assert.equal(got.status, 200, JSON.stringify(got.body));
+    assert.deepEqual(got.body.result.leftovers, originalLeftovers, 'stored result leftovers unchanged');
+  } finally { await h.svc.close(); }
+});
+
+// NOT-1917 (repair): two leftovers sharing a title and proposed id whose
+// second evidence line is a substring of the first ('because alpha' after
+// 'because alpha and beta') must both survive in the objective evidence.
+// Substring dedupe suppressed the shorter distinct reason.
+test('25 NOT-1917 substring leftover reasons sharing title and proposed id both survive evidence', async () => {
+  const h = await setup();
+  try {
+    h.repo.upsertObjective(objective('mara/O1925'));
+    h.repo.upsertAttempt(mkAttempt('mara/O1925/A1', 'run-1925'));
+    const originalLeftovers = [
+      { title: 'Shared substring leftover', id: 'mara/O1925-shared', reason: 'because alpha and beta' },
+      { title: 'Shared substring leftover', id: 'mara/O1925-shared', reason: 'because alpha' },
+    ];
+    h.storeResult(agentResult({
+      run: 'run-1925', ledger: 'mara/O1925', outcome: 'done', status: 'complete',
+      leftovers: originalLeftovers,
+    }));
+    const countBefore = h.repo.listObjectives().length;
+    const expected = [
+      ['Shared substring leftover', 'mara/O1925-shared', 'because alpha and beta'],
+      ['Shared substring leftover', 'mara/O1925-shared', 'because alpha'],
+    ];
+    const summarize = (entries) => entries.map((l) => [l.title, l.proposed_id, l.reason]);
+    for (let i = 0; i < 2; i += 1) {
+      const res = await h.postObj('record', { source: 'run-1925' }, { oid: 'mara/O1925' });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.deepEqual(res.body.created_children, [], 'record creates no children');
+      assert.deepEqual(summarize(res.body.leftovers ?? []), expected,
+        'response keeps both substring-reason leftovers');
+    }
+    assert.equal(h.repo.listObjectives().length, countBefore, 'Objective count unchanged by recording twice');
+    assert.deepEqual(h.children('mara/O1925'), [], 'no children were created');
+    for (const ev of h.recordedEvents('mara/O1925')) {
+      assert.deepEqual(summarize(ev.body.leftovers), expected, 'record event keeps both entries');
+    }
+    // Evidence: both distinct lines exactly once across the replay, even
+    // though the shorter line is a substring of the longer one.
+    const lines = h.evidence('mara/O1925')
+      .filter((l) => l.includes('leftover not created: Shared substring leftover'));
+    assert.equal(lines.length, 2, `both evidence lines survive, got ${JSON.stringify(lines)}`);
+    assert.equal(lines.filter((l) => l.endsWith('— because alpha and beta')).length, 1,
+      'longer reason evidence line exactly once');
+    assert.equal(lines.filter((l) => l.endsWith('— because alpha')).length, 1,
+      'shorter substring reason evidence line exactly once');
   } finally { await h.svc.close(); }
 });
