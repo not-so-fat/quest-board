@@ -1560,6 +1560,19 @@
               "cost": {
                 "$ref": "#/components/schemas/CostAggregate",
                 "description": "Read-derived run cost aggregate summed over this quest's objectives (NOT-1887), same shape as an objective cost; usd is null when no run has a known cost."
+              },
+              "lead_state": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "running",
+                  "ended",
+                  "unknown",
+                  null
+                ],
+                "description": "Sessions-derived state of the Quest lead chat (NOT-1924): running (fresh live session), ended (confirmed gone), unknown (lead named, no fresh conclusive session signal), or null when unowned. Additive: absent on legacy snapshots."
               }
             }
           }

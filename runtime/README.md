@@ -51,7 +51,7 @@ runtime/
   test/
     contract.test.mjs   focused boundary/contract scenarios (see below)
     attempt.test.mjs    13 focused admission/attempt scenarios (NOT-1656)
-    quest-owner.test.mjs  NOT-1689 Quest lead routing + main takeover (7 scenarios)
+    quest-owner.test.mjs  NOT-1689 Quest lead routing + main takeover, NOT-1924 board owner state/move action
     routine.test.mjs    8 focused routine-scheduler scenarios (NOT-1658)
     work.test.mjs       ported work-view/board scenarios (NOT-1655)
     http.test.mjs       NOT-1652 loopback transport replay (12 scenarios)
@@ -391,7 +391,15 @@ written ask, the active quests (marks: `!` waits on the owner with an
 ask, filled ◁ a run is underway, hollow ◁ an agent picks it up next,
 none waiting), MISCELLANEOUS, a collapsed COMPLETED, and the selected
 quest's goal, title, summary and objective rows (mark, label, who
-acts; done objectives dimmed with ◆, the latest five per quest). No
+acts; done objectives dimmed with ◆, the latest five per quest).
+Quest rows also carry the owner chat the Quest's wakes go to
+(NOT-1924): `[marker] Quest title · chat A (unknown) [goal swatch]`
+-- a running owner is named plainly, an ended or unknown owner is
+flagged in words and style so a scan shows a stale owner, and an
+unowned Quest carries no suffix. Selecting a Quest shows the owner
+(and its Sessions state) above its Objectives; legacy snapshots
+without the additive `lead`/`lead_state` fields render as unowned
+or, with a lead but no state, unknown. No
 evidence, run logs, timestamps or raw IDs reach the page. An expanded
 ask offers an answer box that posts the unchanged `POST /actions`
 envelope; a successful write reloads. Sessions stay listed, collapsed
@@ -424,6 +432,34 @@ and renders the same journal from its snapshot document.
   non-JSON, or timed-out commands. Asset URLs, HTML escaping,
   and auth boundaries match the Python server and are compared
   against stub upstreams/commands in `test/view.test.mjs`.
+  The optional Move to a new chat action (NOT-1924) uses the same
+  bridge under the name `move-to-new-chat`: the journal renders
+  its button beside the owner in the selected Quest detail only
+  when an action command is configured (the page model then
+  carries `move_to_new_chat: true`); without one the button is
+  absent and a direct valid post answers the definitive `501`.
+  The payload is the selected Quest's scoped identity --
+  `{leader, goal_id, quest_id, lead}` -- and the server rejects
+  an invalid scope before dispatch (a leader outside the
+  configured grants, a missing goal/quest, a goal or quest naming
+  another leader, or a quest outside its goal: `403`/`422`,
+  definitive, handler never runs). A `goal`/`quest` alias that
+  conflicts with the canonical `goal_id`/`quest_id` is likewise
+  refused (`422`, definitive) before dispatch, and matching
+  aliases are stripped, so the handler receives only the
+  validated canonical identity. Prefix agreement is not
+  enough: the server resolves the submitted leader, goal and
+  Quest against the scoped snapshot it serves for that leader
+  (in snapshot-command mode, the snapshot's own leader), so a
+  nonexistent Quest under a real goal, bare IDs, or an arbitrary
+  leader with internally consistent IDs are refused (`403`/`422`,
+  definitive) and never reach the action command; a snapshot
+  that cannot be loaded refuses the same way (`502`) rather than
+  dispatching unverified. The action handler owns
+  creating the new chat and re-pointing the Quest lead; the board
+  only forwards the envelope, so no chat is launched and no
+  ownership changes in the renderer. The existing fixtures in
+  `tests/fixtures/action-cmd.sh` style remain the handler shape.
 - The service `fake` mode now also carries the `/__fake/*`
   control API (`state` PUT/DELETE, `script` POST with documented-
   status/schema validation, `requests` GET with redacted
@@ -567,7 +603,8 @@ Objectives; ownership only selects delivery and display. Tests
 two overrides, and work test 22 / settle test 23 (NOT-1919) cover
 misc, empty, ended and unknown leads end to end.
 
-`quest-owner.test.mjs` (NOT-1689) holds 7 scenarios: (1) two lead
+`quest-owner.test.mjs` (NOT-1689, plus NOT-1924 board scenarios at
+the end) holds 7 routing scenarios: (1) two lead
 writes raced at one Quest version through the repository conditional
 write — one succeeds, the other is `409 version_conflict`, a reread
 and change succeeds, both successful labels are preserved in Quest
@@ -585,6 +622,16 @@ itself as lead); (5) pending run-end/Dealer sources survive `/work`
 reads, a reopened SQLite store and an injected failed record, and
 replaying each source twice records one entry per source and wakes
 the dependent Objective exactly once, on memory and SQLite alike.
+The NOT-1924 scenarios then cover the board snapshot: (6) the
+additive `lead`/`lead_state` per Quest for running, ended, unknown,
+unowned, legacy `extra.lead` and stale sessions, recovering on the
+next read when a session signal changes; (7) legacy/partial/bogus
+snapshot validation; (8) the journal model over legacy and partial
+snapshots with asks intact; (9) the row sketch, distinct
+ended/unknown flags and move wiring in the journal assets; (10) the
+move action end to end through a stub action command -- absent
+(`501`) by default, dispatching only the selected Quest when the
+bridge is configured, and rejecting invalid scopes before dispatch.
 
 `routine.test.mjs` (NOT-1658) holds 8 focused scenarios porting
 `tests/test_routine_scheduler.py`: (1) create/list/pause/resume
