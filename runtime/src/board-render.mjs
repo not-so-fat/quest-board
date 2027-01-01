@@ -8,6 +8,7 @@
 // list stays, collapsed below the journal.
 
 import { journalModel, needsCount } from './board-journal.mjs';
+import { questLeadOf } from './quest-lead.mjs';
 
 export { journalModel, needsCount };
 
@@ -53,6 +54,16 @@ function sessionRows(snapshot) {
     if (sig.key) seen.add(String(sig.key));
   }
   for (const goal of snapshot.goals || []) {
+    // NOT-1924: a Quest lead with no Sessions signal still belongs
+    // in the collapsed list, as unknown -- the same state its
+    // journal row flags -- instead of being invisible there.
+    for (const quest of goal.quests || []) {
+      const { lead } = questLeadOf(quest);
+      if (lead && !seen.has(String(lead))) {
+        seen.add(String(lead));
+        rows.push({ label: String(lead), state: 'unknown', memory: 'unknown' });
+      }
+    }
     for (const objective of goal.objectives || []) {
       if (objective && objective.session && !seen.has(String(objective.session))
         && objective.status !== 'done' && objective.status !== 'canceled') {
@@ -74,8 +85,16 @@ function sessionsSection(snapshot) {
   return `<details class="sessions" id="sessions"><summary>Sessions (${rows.length})</summary><ul>${items}</ul></details>`;
 }
 
-export function renderPage(snapshot, { backHref = '', backLeader = '' } = {}) {
+export function renderPage(snapshot, { backHref = '', backLeader = '', moveToNewChat = false } = {}) {
   const model = journalModel(snapshot);
+  // NOT-1924: the scoped leader identity rides the model so the
+  // journal's Move-to-a-new-chat action posts the same leader the
+  // server rendered. The action itself is advertised only when
+  // the server says the box supports it (an action command is
+  // configured); without support the flag is absent and board.js
+  // renders no button.
+  model.leader = String(backLeader || snapshot.leader || '');
+  if (moveToNewChat) model.move_to_new_chat = true;
   const title = snapshot.title || 'Quests';
   // Scoped Journal (tack.scope.v1): the Board -> Journal link must
   // always have a path back to the same scoped board. When the
