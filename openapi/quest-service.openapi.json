@@ -45,8 +45,7 @@
       "idempotency_required",
       "store_unavailable",
       "scheduler_conflict",
-      "not_latest_attempt",
-      "done_check_unmet"
+      "not_latest_attempt"
     ],
     "x-scopes": [
       "read:<leader>",
@@ -122,8 +121,7 @@
               "idempotency_required",
               "store_unavailable",
               "scheduler_conflict",
-              "not_latest_attempt",
-              "done_check_unmet"
+              "not_latest_attempt"
             ]
           },
           "message": {
@@ -585,6 +583,96 @@
             "description": "Optional runtime:id override. If null or ended, use the live Quest lead, otherwise main. Updates require If-Match."
           }
         }
+      },
+      "RecordedObjective": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Objective"
+          },
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked (<tier>): <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check.",
+            "properties": {
+              "warning": {
+                "type": "string",
+                "description": "Plain done-check warning for a non-pass grade on a done close (never Dealer-linked); absent on pass."
+              },
+              "recorded_source": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "done_check_grade": {
+                "type": "object",
+                "required": [
+                  "state",
+                  "tier",
+                  "detail",
+                  "source"
+                ],
+                "additionalProperties": true,
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "pass",
+                      "unmet",
+                      "ungraded",
+                      "missing",
+                      "invalid"
+                    ]
+                  },
+                  "tier": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              },
+              "grade": {
+                "type": "object",
+                "required": [
+                  "state",
+                  "tier",
+                  "detail",
+                  "source"
+                ],
+                "additionalProperties": true,
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "pass",
+                      "unmet",
+                      "ungraded",
+                      "missing",
+                      "invalid"
+                    ]
+                  },
+                  "tier": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
       },
       "ObjectiveEvent": {
         "type": "object",
@@ -7900,11 +7988,11 @@
         },
         "responses": {
           "200": {
-            "description": "ok",
+            "description": "ok; a done close whose check graded unmet or could not be graded is accepted with a `warning` field instead of a refusal",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Objective"
+                  "$ref": "#/components/schemas/RecordedObjective"
                 }
               }
             }
