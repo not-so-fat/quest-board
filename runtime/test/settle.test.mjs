@@ -2373,3 +2373,50 @@ test('24 NOT-1917 leftovers sharing a proposed id or title both survive record e
     assert.deepEqual(got.body.result.leftovers, originalLeftovers, 'stored result leftovers unchanged');
   } finally { await h.svc.close(); }
 });
+
+// NOT-1917 (repair): two leftovers sharing a title and proposed id whose
+// second evidence line is a substring of the first ('because alpha' after
+// 'because alpha and beta') must both survive in the objective evidence.
+// Substring dedupe suppressed the shorter distinct reason.
+test('25 NOT-1917 substring leftover reasons sharing title and proposed id both survive evidence', async () => {
+  const h = await setup();
+  try {
+    h.repo.upsertObjective(objective('mara/O1925'));
+    h.repo.upsertAttempt(mkAttempt('mara/O1925/A1', 'run-1925'));
+    const originalLeftovers = [
+      { title: 'Shared substring leftover', id: 'mara/O1925-shared', reason: 'because alpha and beta' },
+      { title: 'Shared substring leftover', id: 'mara/O1925-shared', reason: 'because alpha' },
+    ];
+    h.storeResult(agentResult({
+      run: 'run-1925', ledger: 'mara/O1925', outcome: 'done', status: 'complete',
+      leftovers: originalLeftovers,
+    }));
+    const countBefore = h.repo.listObjectives().length;
+    const expected = [
+      ['Shared substring leftover', 'mara/O1925-shared', 'because alpha and beta'],
+      ['Shared substring leftover', 'mara/O1925-shared', 'because alpha'],
+    ];
+    const summarize = (entries) => entries.map((l) => [l.title, l.proposed_id, l.reason]);
+    for (let i = 0; i < 2; i += 1) {
+      const res = await h.postObj('record', { source: 'run-1925' }, { oid: 'mara/O1925' });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.deepEqual(res.body.created_children, [], 'record creates no children');
+      assert.deepEqual(summarize(res.body.leftovers ?? []), expected,
+        'response keeps both substring-reason leftovers');
+    }
+    assert.equal(h.repo.listObjectives().length, countBefore, 'Objective count unchanged by recording twice');
+    assert.deepEqual(h.children('mara/O1925'), [], 'no children were created');
+    for (const ev of h.recordedEvents('mara/O1925')) {
+      assert.deepEqual(summarize(ev.body.leftovers), expected, 'record event keeps both entries');
+    }
+    // Evidence: both distinct lines exactly once across the replay, even
+    // though the shorter line is a substring of the longer one.
+    const lines = h.evidence('mara/O1925')
+      .filter((l) => l.includes('leftover not created: Shared substring leftover'));
+    assert.equal(lines.length, 2, `both evidence lines survive, got ${JSON.stringify(lines)}`);
+    assert.equal(lines.filter((l) => l.endsWith('— because alpha and beta')).length, 1,
+      'longer reason evidence line exactly once');
+    assert.equal(lines.filter((l) => l.endsWith('— because alpha')).length, 1,
+      'shorter substring reason evidence line exactly once');
+  } finally { await h.svc.close(); }
+});

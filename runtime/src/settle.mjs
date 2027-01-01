@@ -812,6 +812,17 @@ export function createSettleHandlers(repo, clock) {
   const appendEvent = (type, leader, entityId, body = {}) =>
     repo.appendEvent({ type, leader, entity_id: entityId, at: clock.nowIso(), body });
   const ptStamp = () => `${clock.nowIso().slice(0, 16).replace('T', ' ')} PT`;
+  // Exact-line evidence dedupe, ignoring the minute stamp: a distinct
+  // line that is merely a substring of an existing one (e.g. a shorter
+  // leftover reason after a longer one sharing title/proposed id) must
+  // not be suppressed, while a replayed record still dedupes exactly.
+  const normalizedEvidenceLine = (line) =>
+    String(line).replace(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} PT /, '');
+  const hasEvidenceLine = (repo, objectiveId, candidate) => {
+    const wanted = normalizedEvidenceLine(candidate);
+    return evidenceLines(repo, objectiveId, 'evidence')
+      .some((l) => normalizedEvidenceLine(l) === wanted);
+  };
   const asArray = (v) => (Array.isArray(v) ? v : []);
 
   function submitResult(ctx) {
@@ -1518,19 +1529,20 @@ export function createSettleHandlers(repo, clock) {
       }
       // NOT-1917: leftovers and unkept scratch stay readable evidence
       // on the objective (the leader promotes selectively) and create
-      // no objectives. Lines dedupe across a replayed record.
+      // no objectives. Lines dedupe by exact normalized line across a
+      // replayed record, so distinct substring reasons both survive.
       for (const entry of leftoverEntries) {
         const label = entry.title ?? entry.link;
         const line = `${ptStamp()} leftover not created: ${label}`
           + (entry.link ? ` (link ${entry.link})` : ` (proposed id ${entry.proposed_id})`)
           + (entry.reason ? ` — ${entry.reason}` : '');
-        if (!evidenceLines(repo, obj.id, 'evidence').some((l) => l.includes(line.slice(ptStamp().length + 1)))) {
+        if (!hasEvidenceLine(repo, obj.id, line)) {
           appendEvidence(repo, clock, obj, line);
         }
       }
       for (const path of unkeptScratch) {
         const line = `${ptStamp()} scratch leftover not created: ${path}`;
-        if (!evidenceLines(repo, obj.id, 'evidence').some((l) => l.includes(line.slice(ptStamp().length + 1)))) {
+        if (!hasEvidenceLine(repo, obj.id, line)) {
           appendEvidence(repo, clock, obj, line);
         }
       }
