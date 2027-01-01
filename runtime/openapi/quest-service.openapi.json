@@ -13,9 +13,7 @@
       "session_required",
       "direct_close",
       "immutable_field",
-      "check_by_required",
       "ask_required",
-      "ask_needs_owner_wait",
       "dependency_invalid",
       "proposal_ids_invalid",
       "merged_check_unresolvable",
@@ -88,9 +86,7 @@
               "session_required",
               "direct_close",
               "immutable_field",
-              "check_by_required",
               "ask_required",
-              "ask_needs_owner_wait",
               "dependency_invalid",
               "proposal_ids_invalid",
               "merged_check_unresolvable",
@@ -686,11 +682,11 @@
           {
             "type": "object",
             "additionalProperties": true,
-            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked: (<tier>) <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check. Recording creates no objectives from the result's leftovers or flagged scratch (NOT-1917): `children`/`created_children` are always empty, and readable leftover titles/reasons plus unkept scratch paths ride `leftovers`/`scratch_flagged` (and the objective.recorded event) for selective leader promotion.",
+            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked: (<tier>) <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check. Recording creates no objectives from the result's leftovers or flagged scratch (NOT-1917): `children`/`created_children` are always empty, and readable leftover titles/reasons plus unkept scratch paths ride `leftovers`/`scratch_flagged` (and the objective.recorded event) for selective leader promotion. Wait and merged-link problems on the recorded row warn instead of refusing (NOT-1927): `warnings` carries each named code as \"<code>: <message>\" (ask_required, ask_needs_owner_wait, check_by_required, stale_ask, merged_check_unresolvable), and the same text folds into `warning` (after any done-check warning).",
             "properties": {
               "warning": {
                 "type": "string",
-                "description": "Plain done-check warning for a non-pass grade on a done close (never Dealer-linked); absent on pass."
+                "description": "Plain warning string: done-check warning for a non-pass grade on a done close (never Dealer-linked; absent on pass), plus any named wait/merged warnings (NOT-1927) joined after it; a non-done record carries it only when wait/merged warnings apply."
               },
               "leftovers": {
                 "type": "array",
@@ -817,6 +813,13 @@
                       "null"
                     ]
                   }
+                }
+              },
+              "warnings": {
+                "type": "array",
+                "description": "Named wait/merged-link warnings for the recorded row (NOT-1927), each \"<code>: <message>\"; absent when clean. These never refuse the record.",
+                "items": {
+                  "type": "string"
                 }
               }
             }
@@ -1768,6 +1771,34 @@
             "items": {
               "type": "object",
               "additionalProperties": true
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "description": "Named write warnings recomputed from stored rows (NOT-1927): ask_required, ask_needs_owner_wait, check_by_required, stale_ask, merged_check_unresolvable; absent when clean. Read-only; never refuses a write.",
+            "items": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "objective_id": {
+                  "type": "string"
+                },
+                "group": {
+                  "type": "string"
+                },
+                "objective_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                }
+              }
             }
           }
         }

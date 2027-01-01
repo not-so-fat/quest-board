@@ -567,10 +567,18 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         ? sessionLabelOf(body, ctx.token ?? {})
         : obj.session ?? null;
       merged.raised_in = obj.raised_in ?? null;
-      validateMergedCheck(merged);
+      // NOT-1927: the merged-tier named-link problem warns (named
+      // `merged_check_unresolvable`) instead of refusing; the commit
+      // below attaches the same warning from the shared validation.
+      const mergedWarning = validateMergedCheck(merged);
       const saved = commitObjectiveWrite(repo, merged, obj, { touchedFields: Object.keys(body) });
+      const out = clean(saved);
+      if (mergedWarning && !(out.warnings ?? []).some(
+        (w) => String(w).startsWith(`${mergedWarning.code}:`))) {
+        out.warnings = [...(out.warnings ?? []), `${mergedWarning.code}: ${mergedWarning.message}`];
+      }
       appendEvent('objective.updated', ctx.params.l, saved.id);
-      return [200, clean(saved), {}];
+      return [200, out, {}];
     },
 
     // ---- simple writes (no lifecycle rules) ----

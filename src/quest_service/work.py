@@ -30,6 +30,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 from .errors import ApiError
+from .settle import write_warnings
 
 ATTEMPT_TTL_SECONDS = 3600
 FALLBACK_CLIENTS = ["codex", "cursor", "muse", "claude"]
@@ -1583,23 +1584,61 @@ class ServeHandlers:
             })
         if event_diags:
             body["diagnostics"] = event_diags
+        # NOT-1927: named write warnings recomputed from the stored
+        # rows, in write-rule codes (details in settle.write_warnings).
+        # The stale side is judged from the events captured in this
+        # read's snapshot (ectx.events_by_obj): a second, filtered
+        # answer-event read that fails must never silently drop a
+        # stale_ask the snapshot proved. The stale side stays silent
+        # only when the snapshot read itself failed for that
+        # objective (named in diagnostics instead). Absent when
+        # clean so healthy work responses keep their shape.
+        event_error_ids = {e.get("objective_id")
+                           for e in getattr(ectx, "event_errors", []) or []}
+        warning_rows = []
+        for o in sorted(visible, key=lambda x: x["id"]):
+            stale = o["id"] not in event_error_ids \
+                and self._answered_after_ask(
+                    o, ectx.events_by_obj.get(o["id"]) or [])
+            for w in write_warnings(o, stale=stale):
+                warning_rows.append({
+                    "code": w["code"], "group": str(o["id"]),
+                    "objective_id": o["id"],
+                    "objective_ids": [str(o["id"])],
+                    "message": w["message"],
+                })
+        if warning_rows:
+            body["warnings"] = warning_rows
         return 200, body, {}
 
     # ----- GET asks
-    def _answered_after_ask(self, obj):
+    def _answered_after_ask(self, obj, events=None):
         """True when an answer is dated after the stored ask (the same
         date-level staleness check objective validation uses).  The ask
         text itself is left untouched: it stays on the record and in
-        objective context as history, it just no longer prompts."""
+        objective context as history, it just no longer prompts.
+
+        `events` is the answer-event source: callers in a read
+        snapshot pass the events captured for this objective
+        (ectx.events_by_obj, filtered to answers here) so a failed
+        second read cannot silently turn "stale" into "clean".
+        Without captured events the legacy fresh filtered read is
+        used, with its failure read as no answer events (the
+        snapshot callers above are the work-view paths; a failed
+        snapshot read is named in diagnostics instead)."""
         asked = _parse_date(obj.get("asked_at")
                             or (obj.get("extra") or {}).get("ask_updated"))
         if asked is None:
             return False
         answer_dates = []
-        try:
-            events = self.repo.list_objective_events(obj["id"], "answer")
-        except Exception:
-            events = []
+        if events is None:
+            try:
+                events = self.repo.list_objective_events(obj["id"], "answer")
+            except Exception:
+                events = []
+        else:
+            events = [ev for ev in events
+                      if isinstance(ev, dict) and ev.get("kind") == "answer"]
         for ev in events or []:
             extra = ev.get("extra") or {}
             d = _parse_date(extra.get("date") or ev.get("at")
@@ -1632,7 +1671,8 @@ class ServeHandlers:
                 continue
             if not (isinstance(o.get("ask"), str) and o.get("ask").strip()):
                 continue
-            if self._answered_after_ask(o):
+            if self._answered_after_ask(
+                    o, ectx.events_by_obj.get(o["id"]) or []):
                 continue
             if not self._visible(ectx, o, caller):
                 continue

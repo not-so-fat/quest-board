@@ -183,7 +183,7 @@ test('5 OpenAPI walk regression: scopes, error codes, success and 401/403 per op
   const requiredCodes = [
     'title_required', 'invalid_quest', 'closed_quest', 'invalid_parent',
     'canceled_anchor', 'session_required', 'direct_close', 'immutable_field',
-    'check_by_required', 'ask_required', 'ask_needs_owner_wait', 'dependency_invalid', 'proposal_ids_invalid',
+    'ask_required', 'dependency_invalid', 'proposal_ids_invalid',
     'merged_check_unresolvable', 'owner_quote_required', 'not_handed_over',
     'payload_conflict', 'key_conflict', 'blocked_dependency', 'on_hold',
     'other_session', 'attempt_unresolved', 'attempt_expired',
@@ -202,10 +202,22 @@ test('5 OpenAPI walk regression: scopes, error codes, success and 401/403 per op
   // quest_closed on finished_open for leader action instead.
   assert.ok(!doc.info['x-error-codes'].includes('open_objectives'), 'x-error-codes drops open_objectives');
   assert.ok(!doc.components.schemas.Error.properties.code.enum.includes('open_objectives'), 'Error enum drops open_objectives');
+  // NOT-1927: check_by_required / ask_needs_owner_wait are gone as
+  // errors — wait and merged-link problems warn by name instead
+  // (RecordedObjective.warnings, WorkView.warnings). ask_required
+  // stays (the ask route itself needs a concrete ask) and
+  // merged_check_unresolvable stays (the Dealer-linked done gate).
+  for (const dropped of ['check_by_required', 'ask_needs_owner_wait']) {
+    assert.ok(!doc.info['x-error-codes'].includes(dropped), `x-error-codes drops ${dropped}`);
+    assert.ok(!doc.components.schemas.Error.properties.code.enum.includes(dropped), `Error enum drops ${dropped}`);
+  }
   const recordResponse = doc.paths['/v1/leaders/{l}/objectives/{id}/record'].post.responses['200'].content['application/json'].schema;
   assert.equal(recordResponse.$ref, '#/components/schemas/RecordedObjective', 'record response documents its warning field');
   const warningProp = doc.components.schemas.RecordedObjective.allOf[1].properties.warning;
   assert.equal(warningProp.type, 'string', 'RecordedObjective.warning is a string');
+  const warningsProp = doc.components.schemas.RecordedObjective.allOf[1].properties.warnings;
+  assert.equal(warningsProp.type, 'array', 'RecordedObjective.warnings documents the named wait/merged warnings');
+  assert.ok(doc.components.schemas.WorkView.properties.warnings, 'WorkView documents its warnings list');
   for (const code of requiredCodes) {
     assert.ok(doc.info['x-error-codes'].includes(code), `x-error-codes ${code}`);
     assert.ok(doc.components.schemas.Error.properties.code.enum.includes(code), `enum ${code}`);

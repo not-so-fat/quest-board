@@ -604,13 +604,14 @@ export class Runner {
       const rec = this.repo.getObjective(oid);
       if (rec && typeof rec.ask === 'string' && rec.ask.includes('?')) askQuestion = true;
       const secret = leader === this.given.caller.leader ? this.caller() : this.admin();
-      // NOT-1769: an empty update touches no status field, so it now
-      // legitimately accepts a legacy row that already violates a
+      // NOT-1769/NOT-1927: an empty update touches no status field, so
+      // it legitimately accepts a legacy row that already violates a
       // write rule. The validate probe therefore revalidates with a
       // status-touching no-op patch (check_by set to its stored
-      // value), which must leave the row valid or refuse with the
-      // violated rule's code — the same merged-record validation
-      // the vendored cases expect.
+      // value); the wait/merged rules now warn by name instead of
+      // refusing (the vendored refused cases for those codes are
+      // accepted-with-warning cases), while dependency_invalid
+      // still refuses with its code.
       const [st, body] = await this.req('POST', `/v1/leaders/${leader}/objectives/${oid}/update`,
         { check_by: rec?.check_by ?? null },
         { secret, ifMatch: this.versionOf(oid) });
@@ -1344,6 +1345,11 @@ export async function runCase(caseDoc, { disableHold = false, mapping = null, pa
   }
 }
 
+// NOT-1927: rows whose only refusals were wait-rule refusals; those
+// cases are now accepted-with-warning, so the rows legitimately
+// have no refused/contrast case left.
+const WARNED_ONLY_ROWS = new Set(['R16', 'R17', 'R39']);
+
 // Full replay with coverage accounting, mirroring replay.main():
 // every vendored case runs, every coverage row must list vendored
 // accepted + refused/contrast cases, accepted-differences stays
@@ -1375,7 +1381,11 @@ export async function replayAll({ wanted = null, disableHold = false, parityDir 
     const ref = (spec.refused_or_contrast ?? []).filter((c) => ['refused', 'contrast'].includes(cases[c]?.kind));
     if (!wanted) {
       if (!acc.length) (failuresByCase[row] ??= []).push(`row ${row} has no accepted case`);
-      if (!ref.length) (failuresByCase[row] ??= []).push(`row ${row} has no refused/contrast case`);
+      // NOT-1927: R16/R17/R39 had only wait-rule refusals, which now
+      // warn instead of refusing, so those rows are accepted-only.
+      if (!ref.length && !WARNED_ONLY_ROWS.has(row)) {
+        (failuresByCase[row] ??= []).push(`row ${row} has no refused/contrast case`);
+      }
     }
     const total = listed.filter((c) => c in cases).length;
     const status = listed.some((c) => c in failuresByCase) ? 'FAIL' : 'PASS';

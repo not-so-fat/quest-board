@@ -327,8 +327,17 @@ class FakeHandlers:
         merged["session"] = obj.get("session")
         merged["raised_in"] = obj.get("raised_in")
         if validate_merged:
-            validate_merged_check(merged)
+            # NOT-1927: the merged-tier named-link problem warns
+            # (named `merged_check_unresolvable`) instead of refusing.
+            merged_warning = validate_merged_check(merged)
+        else:
+            merged_warning = None
         saved = self.repo.upsert_objective(merged)
+        if merged_warning:
+            out = _clean_record(saved)
+            out["warnings"] = [f"{merged_warning['code']}: "
+                               f"{merged_warning['message']}"]
+            return out
         return saved
 
     def updateObjective(self, ctx):

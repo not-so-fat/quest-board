@@ -297,10 +297,13 @@ def test_merged_validation_hold_missing_quest_and_stale_ask(self):
     self._fresh("mara/A9", ask="Approve the plan?", asked_at="2026-01-10T00:00:00-08:00",
                 waiting_on="owner", check_by="2026-01-20",
                 extra={"answers": [{"date": "2026-01-12", "text": "Ship it anyway."}]})
-    body = self.assert_refused(self.call(
+    # NOT-1927: stale stored ask data warns by name; the write stands.
+    st, body, _ = self.call(
         "POST", "/v1/leaders/mara/objectives/mara/A9/update", {},
-        version=self.version_of("mara/A9")), ("stale_ask",))
-    self.assertEqual("ask", body["field"])
+        version=self.version_of("mara/A9"))
+    self.assertEqual(200, st, body)
+    self.assertTrue(any(w.startswith("stale_ask: ")
+                        for w in body.get("warnings") or []), body)
 
 def test_create_explicit_id_and_duplicate_conflict(self):
     st, body, _ = self.call("POST", "/v1/leaders/mara/objectives",
@@ -335,21 +338,26 @@ def _fresh(self, oid, **over):
 
 def test_waiting_rules(self):
     self._fresh("mara/W1")
-    rev = self.repo.revision
-    body = self.assert_refused(self.call(
+    # NOT-1927: wait problems warn by name; the writes stand.
+    st, body, _ = self.call(
         "POST", "/v1/leaders/mara/objectives/mara/W1/update",
-        {"waiting_on": "owner"}, version=self.version_of("mara/W1")), ("check_by_required",))
-    self.assertEqual("check_by", body["field"])
-    body = self.assert_refused(self.call(
+        {"waiting_on": "owner"}, version=self.version_of("mara/W1"))
+    self.assertEqual(200, st, body)
+    self.assertTrue(any(w.startswith("check_by_required: ")
+                        for w in body.get("warnings") or []), body)
+    st, body, _ = self.call(
         "POST", "/v1/leaders/mara/objectives/mara/W1/update",
-        {"waiting_on": "other"}, version=self.version_of("mara/W1")), ("check_by_required",))
-    self.assertEqual(rev, self.repo.revision)
+        {"waiting_on": "other"}, version=self.version_of("mara/W1"))
+    self.assertEqual(200, st, body)
+    self.assertTrue(any(w.startswith("check_by_required: ")
+                        for w in body.get("warnings") or []), body)
     # owner wait with check_by but no concrete ask
-    body = self.assert_refused(self.call(
+    st, body, _ = self.call(
         "POST", "/v1/leaders/mara/objectives/mara/W1/update",
-        {"waiting_on": "owner", "check_by": "2026-01-22"}, version=self.version_of("mara/W1")),
-        ("ask_required",))
-    self.assertEqual("ask", body["field"])
+        {"waiting_on": "owner", "check_by": "2026-01-22"}, version=self.version_of("mara/W1"))
+    self.assertEqual(200, st, body)
+    self.assertTrue(any(w.startswith("ask_required: ")
+                        for w in body.get("warnings") or []), body)
     # accepted: ask first, then owner wait with check_by
     st, body, _ = self.call("POST", "/v1/leaders/mara/objectives/mara/W1/ask",
                             {"ask": "Which fixture colour?", "check_by": "2026-01-22"},
@@ -385,15 +393,38 @@ def test_proposal_ids_rules(self):
 
 def test_merged_tier_check(self):
     self._fresh("mara/M1")
-    body = self.assert_refused(self.call(
+    # NOT-1927: a merged-tier check naming no link warns; the write stands.
+    st, body, _ = self.call(
         "POST", "/v1/leaders/mara/objectives/mara/M1/update",
-        {"done_tier": "merged", "done_check": "looks fine to me"}, version=self.version_of("mara/M1")),
-        ("merged_check_unresolvable",))
-    self.assertEqual("done_check", body["field"])
+        {"done_tier": "merged", "done_check": "looks fine to me"}, version=self.version_of("mara/M1"))
+    self.assertEqual(200, st, body)
+    self.assertTrue(any(w.startswith("merged_check_unresolvable: ")
+                        for w in body.get("warnings") or []), body)
     st, body, _ = self.call("POST", "/v1/leaders/mara/objectives/mara/M1/update",
                             {"done_tier": "merged", "done_check": "Lands with NOT-1608"},
                             version=self.version_of("mara/M1"))
     self.assertEqual(200, st, body)
+    self.assertFalse(any(w.startswith("merged_check_unresolvable: ")
+                         for w in body.get("warnings") or []), body)
+
+def test_create_wait_warnings_stand(self):
+    # NOT-1927: each wait problem on create warns by name; row stored.
+    st, body, _ = self.call("POST", "/v1/leaders/mara/objectives",
+                            {"form": "new", "title": "Waiting work",
+                             "goal_id": "mara/G1", "quest": "mara/G1/Q1",
+                             "waiting_on": "owner"})
+    self.assertEqual(201, st, body)
+    warns = body.get("warnings") or []
+    self.assertTrue(any(w.startswith("ask_required: ") for w in warns), body)
+    self.assertTrue(any(w.startswith("check_by_required: ") for w in warns), body)
+    st, body, _ = self.call("POST", "/v1/leaders/mara/objectives",
+                            {"form": "new", "title": "Asked work",
+                             "goal_id": "mara/G1", "quest": "mara/G1/Q1",
+                             "ask": "Which fixture colour?", "waiting_on": "other",
+                             "check_by": "2026-01-22"})
+    self.assertEqual(201, st, body)
+    self.assertTrue(any(w.startswith("ask_needs_owner_wait: ")
+                        for w in body.get("warnings") or []), body)
 
 def test_evidence_service_timestamp(self):
     st, body, _ = self.call("POST", "/v1/leaders/mara/objectives/mara/O1/evidence",
