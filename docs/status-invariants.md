@@ -74,8 +74,13 @@ nothing is stored, there is no timer, and reads never mutate a row.
   no ask time and no row), `wait_date_passed` (`check_by` today or earlier, `since` at
   the start of that date), `quest_idle` (active quest whose open
   objectives have no live attempt and no named wait, or that has no
-  open objective) and `quest_past_date` (active quest whose `by`
-  date has passed, `since` the day after `by`). `since` is the
+  open objective), `quest_past_date` (active quest whose `by`
+  date has passed, `since` the day after `by`) and `quest_closed`
+  (NOT-1932: an open objective on a quest closed as done or dropped,
+  `since` the quest's close; closing a quest touches no objective).
+  A paused quest rows nothing on this list — neither as a quest nor
+  through its objectives — and a pause/resume write does not clear
+  rows: resume restores eligibility from the stored facts. `since` is the
   newest qualifying fact time in ISO-8601 UTC and deliberately
   ignores the 3600s signal-freshness horizon used for dispatch: a
   terminal signal observed hours ago is exactly a missed
@@ -93,6 +98,13 @@ nothing is stored, there is no timer, and reads never mutate a row.
   read-only computation over the same snapshot: it never refuses
   or delays a start, a close or any write, and both
   implementations return the same rows in the same order.
+- **Missing owner yes** (NOT-1932, work view only, read-derived):
+  `missing_owner_yes` rows `{id, quest_id, quest, leader, reason:
+  'owner_yes_missing', detail}` for quests in active or paused state
+  with no recorded `owner_yes`. It is a notice, never a gate: work
+  on such a quest is still accepted, recording the yes clears the
+  row without changing quest state, and `misc` (not a quest) never
+  rows here.
 - **Asks view** (`GET /v1/leaders/{l}/asks`): an owner request is
   exactly the definition above. Rows with
   `owner_wait_without_ask` or `ask_superseded` never appear.

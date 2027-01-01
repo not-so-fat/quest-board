@@ -258,10 +258,6 @@ As of runtime 0.3.1. Each row leaves this table in the pull request that closes 
 | Design | Today |
 | --- | --- |
 | One computed finished-but-open list, sent as a wake | None of today's lists reads ended runs or merged linked work as "finished but open" (NOT-1913, NOT-1914, NOT-1915) |
-| A quest stores its why and the owner's yes | A quest has `done_when` and `by`. The why is stored on the goal only |
-| A quest can be paused with a reason | A quest is `active` or `done` |
-| A quest can close as dropped | A quest closes as `done` only |
-| A quest stores a link and one line per open stance | Stances are not linked from a quest |
 
 **Planned after the proof of concept**
 
