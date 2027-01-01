@@ -209,6 +209,23 @@ def _answer_raw(ans):
         or ans.get("date")
 
 
+def has_recorded_owner_yes(quest):
+    # NOT-1932: a quest carries a recorded owner yes when
+    # `owner_yes` holds an answer (object, bare string, or legacy
+    # true). The yes is a notice only — never a gate.
+    if not isinstance(quest, dict):
+        return False
+    yes = quest.get("owner_yes")
+    if isinstance(yes, str):
+        return bool(yes.strip())
+    if yes is True:
+        return True
+    if isinstance(yes, dict):
+        answer = yes.get("answer", yes.get("owner_quote"))
+        return isinstance(answer, str) and bool(answer.strip())
+    return False
+
+
 # ---------- evaluation context (one consistent read) ----------
 
 class _Ctx:
@@ -744,8 +761,49 @@ class _Ctx:
         touch = self.leader_touch_dt(obj, include_answers)
         return touch is not None and touch >= since_dt
 
+    def quest_closed_dt(self, quest):
+        # NOT-1932: when a quest closed (done or dropped), for the
+        # quest_closed finished-but-open row. Journal close events
+        # are the primary fact; stored close dates cover older rows.
+        # The quest's own update stamp is never a close fact: an
+        # unrelated edit to a closed quest must not move `since` or
+        # restore a row a leader touch already dismissed. Newest wins.
+        cands = []
+
+        def push(v):
+            dt = _parse_dt(v)
+            if dt is not None:
+                cands.append(dt)
+
+        def push_date(v):
+            d = _parse_date(v)
+            if d is not None:
+                cands.append(datetime(d.year, d.month, d.day,
+                                      tzinfo=timezone.utc))
+            else:
+                push(v)
+
+        for je in self.journal_events:
+            if not isinstance(je, dict) or je.get("entity_id") != quest.get("id"):
+                continue
+            if je.get("type") in ("quest.closed", "quest.dropped"):
+                push(je.get("at"))
+        extra = quest.get("extra") or {}
+        push_date(quest.get("done"))
+        push_date(extra.get("closed_date"))
+        push_date(extra.get("done_date"))
+        return max(cands) if cands else None
+
     def finished_objective_rows(self, obj):
         if obj.get("status") in ("done", "canceled"):
+            return []
+        obj_quest = None
+        if obj.get("quest") and obj.get("quest") != "misc":
+            obj_quest = self.quests.get(obj.get("quest"))
+        # NOT-1932: a paused quest stays off the finished-but-open
+        # list entirely — neither as a quest nor through its
+        # objectives. Resume restores rows from stored facts.
+        if obj_quest is not None and obj_quest.get("state") == "paused":
             return []
         rows = []
 
@@ -777,6 +835,15 @@ class _Ctx:
             if not self.touched_at_or_after(obj, since_dt):
                 add("wait_date_passed", since_dt,
                     f"check_by passed for {obj['id']} and it is still open")
+        # NOT-1932: an open objective on a closed quest (done or
+        # dropped) is finished-but-open for leader action.
+        if obj_quest is not None \
+                and obj_quest.get("state") in ("done", "dropped"):
+            closed_dt = self.quest_closed_dt(obj_quest)
+            if closed_dt is not None \
+                    and not self.touched_at_or_after(obj, closed_dt):
+                add("quest_closed", closed_dt,
+                    f"{obj['id']} is open on closed quest {obj_quest['id']}")
         return rows
 
     def quest_close_dt(self, obj):
@@ -839,6 +906,13 @@ class _Ctx:
             if not isinstance(je, dict) \
                     or je.get("entity_id") != quest.get("id") \
                     or je.get("type") != "quest.updated":
+                continue
+            # NOT-1932: a pause/resume/reopen transition write (its
+            # fields carry `state`) is the leader changing
+            # eligibility, not dismissing the row — resume restores
+            # finished-but-open eligibility from the stored facts.
+            body = je.get("body") if isinstance(je.get("body"), dict) else {}
+            if "state" in (body.get("fields") or []):
                 continue
             dt = _parse_dt(je.get("at"))
             if dt is not None:
@@ -1080,8 +1154,12 @@ class ServeHandlers:
             block("handed_over", f"{obj['id']} is handed over")
 
         # goal / quest state (R02)
-        if quest is not None and quest.get("state") == "done":
+        if quest is not None and quest.get("state") in ("done", "dropped"):
             block("closed_quest", f"quest {quest['id']} is closed")
+        elif quest is not None and quest.get("state") == "paused":
+            # NOT-1932: a paused quest is kept and nobody works on
+            # it; its objectives leave the candidates until resume.
+            block("paused_quest", f"quest {quest['id']} is paused")
         elif obj.get("quest") and obj.get("quest") != "misc" and quest is None:
             block("invalid_quest", f"quest {obj.get('quest')} is missing")
         if goal_id:
@@ -1436,6 +1514,18 @@ class ServeHandlers:
         auto_rec = ectx.auto_start_rec(leader)
         auto_enabled = bool(auto_rec.get("enabled", True))
         active_claims = [c for c in ectx.active_claims() if c.get("leader") == leader]
+        # NOT-1932: quests with no recorded owner yes, as a notice
+        # only. Active and paused quests carry it; closed quests do
+        # not; `misc` is not a quest and never rows here.
+        missing_owner_yes = [
+            {"id": q["id"], "quest_id": q["id"], "quest": q["id"],
+             "leader": leader, "reason": "owner_yes_missing",
+             "detail": f"quest {q['id']} has no recorded owner yes"}
+            for q in sorted(ectx.quests.values(), key=lambda q: q.get("id") or "")
+            if q.get("leader") == leader and q.get("id") != "misc"
+            and (q.get("state") or "active") not in ("done", "dropped")
+            and not has_recorded_owner_yes(q)
+        ]
         body = {
             "leader": leader,
             "revision": self.repo.revision,
@@ -1450,6 +1540,7 @@ class ServeHandlers:
             "returned": returned,
             "due_checks": due_checks,
             "finished_open": ectx.finished_open(visible, leader),
+            "missing_owner_yes": missing_owner_yes,
             "candidates": candidate_entries,
             "blocked": blocked,
             "missing_action_class": missing,
@@ -1703,9 +1794,12 @@ class ServeHandlers:
         if obj.get("status") == "hold":
             raise ApiError(422, "on_hold", f"{obj['id']} is on hold", "status")
         goal, goal_id, quest = self._goal_for(ectx, obj)
-        if quest is not None and quest.get("state") == "done":
+        if quest is not None and quest.get("state") in ("done", "dropped"):
             raise ApiError(422, "closed_quest",
                            f"quest {quest['id']} is closed", "quest")
+        if quest is not None and quest.get("state") == "paused":
+            raise ApiError(422, "paused_quest",
+                           f"quest {quest['id']} is paused", "quest")
         if obj.get("quest") and obj.get("quest") != "misc" and quest is None:
             raise ApiError(422, "invalid_quest",
                            f"quest {obj.get('quest')} is missing", "quest")

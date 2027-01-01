@@ -156,7 +156,7 @@ function applyPatch(rec, body, fields) {
 }
 
 const GOAL_FIELDS = new Set(['id', 'leader', 'title', 'why', 'priority', 'review_date', 'state', 'banner', 'color', 'version', 'revision', 'extra']);
-const QUEST_FIELDS = new Set(['id', 'leader', 'goal_id', 'title', 'summary', 'state', 'done_when', 'by', 'done', 'lead', 'version', 'revision', 'extra']);
+const QUEST_FIELDS = new Set(['id', 'leader', 'goal_id', 'title', 'summary', 'state', 'done_when', 'by', 'done', 'lead', 'why', 'owner_yes', 'stances', 'pause_reason', 'drop_reason', 'outcome', 'version', 'revision', 'extra']);
 
 // NOT-1689: `lead` is a plain runtime:id routing hint on the Quest
 // (or null for explicitly empty). Any chat of the leader may set it;
@@ -167,6 +167,72 @@ function validateLead(body) {
     throw new ApiError(422, 'validation_failed',
       'lead must be an opaque runtime:id label or null', 'lead');
   }
+}
+
+// NOT-1932 quest clarification fields. `why` is the quest's reason
+// (the finish line is `done_when`, the date is `by`); `owner_yes` is
+// the owner's recorded yes to that clarification — an answer with
+// its source, server-stamped at write time, mirroring the goal
+// owner-quote pattern. It is a record, never a gate: no write is
+// refused for its absence, and recording it changes no state.
+function validateQuestWhy(value) {
+  if (value === null) return null;
+  if (!readable(value)) {
+    throw new ApiError(422, 'validation_failed', 'why must be readable text', 'why');
+  }
+  return value;
+}
+
+function normalizeOwnerYes(value, body, clock) {
+  if (value === null) return null;
+  let answer = null;
+  let source = null;
+  if (typeof value === 'string') {
+    answer = value;
+    source = body?.source ?? null;
+  } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+    answer = value.answer ?? value.owner_quote ?? null;
+    source = value.source ?? body?.source ?? null;
+  }
+  if (!readable(answer) || /[\r\n]/.test(answer)) {
+    throw new ApiError(422, 'validation_failed',
+      'owner_yes needs the owner answer on one line', 'owner_yes');
+  }
+  if (!readable(source)) {
+    throw new ApiError(422, 'owner_quote_required', 'source is required', 'source');
+  }
+  return { answer, source, at: clock.nowIso() };
+}
+
+// One entry per open stance bearing on the quest: a link into the
+// knowledge store and a one-line position. The stance text itself
+// stays in the knowledge store, so an entry carrying anything else
+// (its text, say) cannot be stored faithfully and is refused.
+function validateStances(value) {
+  if (value == null) return [];
+  const fail = (message) => {
+    throw new ApiError(422, 'validation_failed', message, 'stances');
+  };
+  if (!Array.isArray(value)) fail('stances must be a list of link and position lines');
+  const seen = new Set();
+  return value.map((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      fail('each stance needs a link and a one-line position');
+    }
+    for (const k of Object.keys(entry)) {
+      if (k !== 'link' && k !== 'position') {
+        fail('a stance stores only its link and one-line position; stance text stays in the knowledge store');
+      }
+    }
+    const link = typeof entry.link === 'string' ? entry.link.trim() : '';
+    if (!readable(link) || /\s/.test(link)) fail('each stance needs a readable link');
+    if (!readable(entry.position) || /[\r\n]/.test(entry.position)) {
+      fail('each stance needs a one-line position');
+    }
+    if (seen.has(link)) fail(`duplicate stance link ${link}`);
+    seen.add(link);
+    return { link, position: entry.position };
+  });
 }
 
 function leadHistoryEntry(clock, from, to, by) {
@@ -622,6 +688,12 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         done_when: body.done_when ?? null, by: body.by ?? null,
         done: null, version: 1, extra: {},
       };
+      // NOT-1932: clarification fields are stamped only when supplied,
+      // so a quest created without them keeps its exact pre-existing
+      // shape; readers treat absent as null/[] (no migration).
+      if ('why' in body) rec.why = validateQuestWhy(body.why);
+      if ('owner_yes' in body) rec.owner_yes = normalizeOwnerYes(body.owner_yes, body, clock);
+      if ('stances' in body) rec.stances = validateStances(body.stances);
       // NOT-1689: an explicitly supplied `lead` (label or null) is
       // stamped as the plain routing hint; omitted stays absent so
       // legacy Quest rows keep their exact pre-lead shape.
@@ -652,7 +724,16 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
       const leader = ctx.params.l;
       const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
       if (serve) {
-        const mutable = new Set(['title', 'summary', 'done_when', 'by', 'lead']);
+        // NOT-1932: `state` may change here only as a pause, a resume
+        // or an owner-word reopen; closing (done/dropped) stays with
+        // its own endpoint and its evidence rules. `owner_quote` /
+        // `source` ride along as the reopening owner's words and are
+        // never stored as quest fields.
+        const mutable = new Set([
+          'title', 'summary', 'done_when', 'by', 'lead', 'why',
+          'owner_yes', 'stances', 'pause_reason', 'state',
+          'owner_quote', 'source',
+        ]);
         for (const k of Object.keys(body)) {
           // `session` is the caller's plain chat label (HF-1), never a
           // stored quest field; it only names who is setting `lead`.
@@ -668,6 +749,61 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
           }
           if ('title' in body && body.title !== null && !readable(body.title)) {
             throw new ApiError(422, 'title_required', 'quest title must be readable', 'title');
+          }
+          // NOT-1932 clarification fields, validated/normalized
+          // before anything is written.
+          const hasWhy = 'why' in body;
+          const whyValue = hasWhy ? validateQuestWhy(body.why) : null;
+          const hasOwnerYes = 'owner_yes' in body;
+          const ownerYesValue = hasOwnerYes
+            ? normalizeOwnerYes(body.owner_yes, body, clock) : null;
+          const hasStances = 'stances' in body;
+          const stancesValue = hasStances ? validateStances(body.stances) : null;
+          // NOT-1932 lifecycle transitions through update.
+          const currentState = quest.state ?? 'active';
+          const closed = currentState === 'done' || currentState === 'dropped';
+          let transition = null;
+          let pauseReason = null;
+          let reopenWords = null;
+          if ('state' in body) {
+            const desired = body.state;
+            if (!['active', 'paused', 'done', 'dropped'].includes(desired)) {
+              throw new ApiError(422, 'validation_failed',
+                `unknown quest state ${desired}`, 'state');
+            }
+            if (desired === 'done' || desired === 'dropped') {
+              throw new ApiError(422, 'immutable_field',
+                'state cannot change via quest update', 'state');
+            }
+            if (desired === 'paused') {
+              if (closed) {
+                throw new ApiError(422, 'validation_failed',
+                  'a closed quest cannot be paused', 'state');
+              }
+              pauseReason = 'pause_reason' in body ? body.pause_reason
+                : (currentState === 'paused' ? (quest.pause_reason ?? null) : null);
+              if (!readable(pauseReason)) {
+                throw new ApiError(422, 'validation_failed',
+                  'a paused quest needs a reason', 'pause_reason');
+              }
+              if (currentState !== 'paused') transition = 'pause';
+            } else if (currentState === 'paused') {
+              transition = 'resume';
+            } else if (closed) {
+              const [ownerQuote, source] = requireOwnerQuote(body);
+              reopenWords = { owner_quote: ownerQuote, source };
+              transition = 'reopen';
+            }
+          } else if ('pause_reason' in body) {
+            if (currentState !== 'paused') {
+              throw new ApiError(422, 'validation_failed',
+                'pause_reason is recorded by pausing the quest (state paused)', 'pause_reason');
+            }
+            pauseReason = body.pause_reason;
+            if (!readable(pauseReason)) {
+              throw new ApiError(422, 'validation_failed',
+                'a paused quest needs a reason', 'pause_reason');
+            }
           }
           // NOT-1689: a lead-bearing update is the single conditional
           // write per full Quest ID. The HTTP layer leaves the
@@ -687,7 +823,34 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
           }
           let rec = structuredClone(quest);
           for (const [k, v] of Object.entries(body)) {
-            if (k !== 'session') rec[k] = structuredClone(v);
+            if (k !== 'session' && k !== 'owner_quote' && k !== 'source') {
+              rec[k] = structuredClone(v);
+            }
+          }
+          if (hasWhy) rec.why = whyValue;
+          if (hasOwnerYes) {
+            rec.owner_yes = ownerYesValue;
+            if (ownerYesValue) {
+              rec = withQuestHistoryEntry(rec, {
+                action: 'owner_yes', owner_quote: ownerYesValue.answer,
+                source: ownerYesValue.source, at: ownerYesValue.at,
+              });
+            }
+          }
+          if (hasStances) rec.stances = stancesValue;
+          if (transition === 'pause' || (rec.state === 'paused' && pauseReason)) {
+            rec.pause_reason = pauseReason;
+          }
+          if (transition === 'resume') rec.pause_reason = null;
+          if (transition === 'reopen') {
+            rec.pause_reason = null;
+            rec.outcome = null;
+            rec.drop_reason = null;
+            rec.done = null;
+            rec = withQuestHistoryEntry(rec, {
+              action: 'reopen', owner_quote: reopenWords.owner_quote,
+              source: reopenWords.source, at: clock.nowIso(),
+            });
           }
           const leadChanged = hasLead && toLead !== fromLead;
           if (leadChanged) {
@@ -705,6 +868,13 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
           const eventBody = { fields: Object.keys(body).sort() };
           if (hasLead) { eventBody.lead_from = fromLead; eventBody.lead_to = toLead; }
           appendEvent('quest.updated', leader, saved.id, eventBody);
+          if (transition === 'pause') {
+            appendEvent('quest.paused', leader, saved.id, { reason: pauseReason });
+          } else if (transition === 'resume') {
+            appendEvent('quest.resumed', leader, saved.id, {});
+          } else if (transition === 'reopen') {
+            appendEvent('quest.reopened', leader, saved.id, { ...reopenWords });
+          }
           if (leadChanged) {
             appendEvent('quest.lead_changed', leader, saved.id,
               { from_lead: fromLead, lead_to: toLead, lead: toLead });
@@ -717,6 +887,28 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         throw new ApiError(404, 'not_found', 'quest not found', 'id');
       }
       validateLead(body);
+      // NOT-1932 (fake mode): the clarification fields normalize the
+      // same way as serve; pause needs its reason and resume clears
+      // it. The owner-word reopen gate is a serve rule.
+      const fakeBody = { ...body };
+      if ('why' in fakeBody) fakeBody.why = validateQuestWhy(fakeBody.why);
+      if ('owner_yes' in fakeBody) {
+        fakeBody.owner_yes = normalizeOwnerYes(fakeBody.owner_yes, fakeBody, clock);
+      }
+      if ('stances' in fakeBody) fakeBody.stances = validateStances(fakeBody.stances);
+      delete fakeBody.owner_quote; // reopening words, not quest fields
+      delete fakeBody.source;
+      if (fakeBody.state === 'paused') {
+        const reason = fakeBody.pause_reason ?? quest.pause_reason ?? null;
+        if (!readable(reason)) {
+          throw new ApiError(422, 'validation_failed',
+            'a paused quest needs a reason', 'pause_reason');
+        }
+        fakeBody.pause_reason = reason;
+      }
+      if (fakeBody.state === 'active' && (quest.state ?? 'active') === 'paused') {
+        fakeBody.pause_reason = null;
+      }
       if ('lead' in body) {
         const expected = parseIfMatchHeader(ctx.headers?.['if-match']);
         if (expected == null || expected !== Number(quest.version ?? 1)) {
@@ -725,8 +917,10 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         }
         const fromLead = questLeadOf(quest).lead;
         const toLead = body.lead ?? null;
-        const patchBody = { ...body };
+        const patchBody = { ...fakeBody };
         delete patchBody.session; // caller label, not a stored field
+        delete patchBody.owner_quote; // reopening words, not a quest field
+        delete patchBody.source;
         let rec = applyPatch(quest, patchBody, QUEST_FIELDS);
         if (toLead !== fromLead) {
           rec = withQuestHistoryEntry(rec, leadHistoryEntry(
@@ -740,7 +934,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
         }
         return [200, clean(saved), {}];
       }
-      return [200, clean(repo.upsertQuest(applyPatch(quest, ctx.body, QUEST_FIELDS))), {}];
+      return [200, clean(repo.upsertQuest(applyPatch(quest, fakeBody, QUEST_FIELDS))), {}];
     },
     setFocus(ctx) {
       const leader = ctx.params.l;
@@ -761,7 +955,7 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
             const quest = repo.getQuest(qid ?? '');
             if (!quest || quest.leader !== leader) {
               diagnostics.push({ quest: qid, code: 'invalid_quest', message: 'not a quest of this leader' });
-            } else if (quest.state === 'done') {
+            } else if (quest.state === 'done' || quest.state === 'dropped') {
               diagnostics.push({ quest: qid, code: 'closed_quest', message: 'focus quest is closed' });
             } else if (quest.state !== 'active') {
               diagnostics.push({ quest: qid, code: 'invalid_quest', message: 'focus quest is not active' });

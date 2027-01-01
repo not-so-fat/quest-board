@@ -67,6 +67,90 @@ def _event(repo, clock, etype, leader, entity_id, body=None):
     })
 
 
+# ---------- NOT-1932 quest clarification fields ----------
+# Mirrors runtime/src/handlers.mjs: `why` is the quest's reason (the
+# finish line is `done_when`, the date is `by`); `owner_yes` is the
+# owner's recorded yes — an answer with its source, server-stamped
+# at write time. It is a record, never a gate. Stances store only a
+# link and a one-line position; the stance text stays in the
+# knowledge store.
+_QUEST_PLACEHOLDERS = {"", "?", "...", "todo", "tbd", "wip", "n/a", "none", "null"}
+
+
+def quest_readable(value):
+    return isinstance(value, str) \
+        and value.strip().lower() not in _QUEST_PLACEHOLDERS \
+        and any(c.isalnum() for c in value.strip())
+
+
+def validate_quest_why(value):
+    if value is None:
+        return None
+    if not quest_readable(value):
+        raise ApiError(422, "validation_failed", "why must be readable text", "why")
+    return value
+
+
+def normalize_owner_yes(value, body, clock):
+    if value is None:
+        return None
+    body = body or {}
+    answer = None
+    source = None
+    if isinstance(value, str):
+        answer = value
+        source = body.get("source")
+    elif isinstance(value, dict):
+        answer = value.get("answer", value.get("owner_quote"))
+        source = value.get("source", body.get("source"))
+    if not quest_readable(answer) or "\n" in answer or "\r" in answer:
+        raise ApiError(422, "validation_failed",
+                       "owner_yes needs the owner answer on one line", "owner_yes")
+    if not quest_readable(source):
+        raise ApiError(422, "owner_quote_required", "source is required", "source")
+    return {"answer": answer, "source": source, "at": clock.now_iso()}
+
+
+def validate_quest_stances(value):
+    if value is None:
+        return []
+
+    def fail(message):
+        raise ApiError(422, "validation_failed", message, "stances")
+
+    if not isinstance(value, list):
+        fail("stances must be a list of link and position lines")
+    seen = set()
+    out = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            fail("each stance needs a link and a one-line position")
+        for k in entry:
+            if k not in ("link", "position"):
+                fail("a stance stores only its link and one-line position; "
+                     "stance text stays in the knowledge store")
+        link = entry.get("link").strip() if isinstance(entry.get("link"), str) else ""
+        if not quest_readable(link) or any(c.isspace() for c in link):
+            fail("each stance needs a readable link")
+        position = entry.get("position")
+        if not quest_readable(position) or "\n" in position or "\r" in position:
+            fail("each stance needs a one-line position")
+        if link in seen:
+            fail(f"duplicate stance link {link}")
+        seen.add(link)
+        out.append({"link": link, "position": position})
+    return out
+
+
+def with_quest_history_entry(record, entry):
+    rec = copy.deepcopy(record)
+    extra = dict(rec.get("extra") or {})
+    history = extra.get("history")
+    extra["history"] = [*(history if isinstance(history, list) else []), entry]
+    rec["extra"] = extra
+    return rec
+
+
 def _pt_stamp(clock):
     return clock.now().strftime("%Y-%m-%d %H:%M") + " PT"
 
@@ -1151,9 +1235,54 @@ class ServiceHandlers:
             quest = repo.get_quest(ctx["params"]["id"])
             if quest is None:
                 raise ApiError(404, "not_found", "quest not found", "id")
-            if quest.get("state") == "done":
+            if quest.get("state") in ("done", "dropped"):
                 return 200, clean(quest), {}
             body = ctx["body"] or {}
+            # NOT-1932: two distinct close outcomes. `done` is the
+            # existing close (finish line met, one line of evidence).
+            # `dropped` is the owner-agreed drop: the reason plus the
+            # owner's agreeing words. Neither close touches the
+            # quest's objectives — open ones stay open and surface on
+            # the finished-but-open list (quest_closed) for leader
+            # action, and a done close is never refused for them.
+            outcome = body.get("outcome", "done")
+            if outcome not in ("done", "dropped"):
+                raise ApiError(422, "validation_failed",
+                               f"unknown quest close outcome {outcome}", "outcome")
+            if outcome == "dropped":
+                reason = body.get("reason", body.get("drop_reason"))
+                if not quest_readable(reason):
+                    raise ApiError(422, "validation_failed",
+                                   "a dropped quest needs the agreed reason", "reason")
+                if not quest_readable(body.get("owner_quote")):
+                    raise ApiError(422, "owner_quote_required",
+                                   "owner_quote is required", "owner_quote")
+                if not quest_readable(body.get("source")):
+                    raise ApiError(422, "owner_quote_required",
+                                   "source is required", "source")
+                rec = copy.deepcopy(quest)
+                rec["state"] = "dropped"
+                rec["outcome"] = "dropped"
+                rec["drop_reason"] = reason
+                rec["evidence"] = reason
+                rec["pause_reason"] = None
+                extra = dict(rec.get("extra") or {})
+                extra["close_evidence"] = reason
+                extra["drop_reason"] = reason
+                extra["closed_date"] = clock.today_iso()
+                rec["extra"] = extra
+                rec = with_quest_history_entry(rec, {
+                    "action": "drop", "reason": reason,
+                    "owner_quote": body["owner_quote"], "source": body["source"],
+                    "at": clock.now_iso(),
+                })
+                saved = repo.upsert_quest(rec)
+                _event(repo, clock, "quest.closed", quest.get("leader"), quest["id"],
+                       {"outcome": "dropped", "reason": reason, "evidence": reason})
+                _event(repo, clock, "quest.dropped", quest.get("leader"), quest["id"],
+                       {"reason": reason, "owner_quote": body["owner_quote"],
+                        "source": body["source"]})
+                return 200, clean(saved), {}
             evidence = body.get("evidence")
             if not (isinstance(evidence, str) and evidence.strip()):
                 # backward-compatible fake callers may send a done
@@ -1162,17 +1291,13 @@ class ServiceHandlers:
                     raise ApiError(422, "validation_failed",
                                    "quest close needs an evidence statement", "evidence")
                 evidence = body.get("done")
-            open_objs = [o for o in repo.list_objectives(quest.get("leader"))
-                         if o.get("quest") == quest["id"]
-                         and o.get("status") not in ("done", "canceled")]
-            if open_objs:
-                raise ApiError(409, "open_objectives",
-                               f"quest {quest['id']} still has open objectives", "id")
             if not quest.get("done_when"):
                 raise ApiError(422, "done_when_missing",
                                "quest has no done_when finish line", "done_when")
             rec = copy.deepcopy(quest)
             rec["state"] = "done"
+            rec["outcome"] = "done"
+            rec["pause_reason"] = None
             rec["done"] = body.get("done") or clock.today_iso()
             rec["evidence"] = evidence
             extra = dict(rec.get("extra") or {})
@@ -1180,7 +1305,7 @@ class ServiceHandlers:
             rec["extra"] = extra
             saved = repo.upsert_quest(rec)
             _event(repo, clock, "quest.closed", quest.get("leader"), quest["id"],
-                   {"evidence": evidence})
+                   {"evidence": evidence, "outcome": "done"})
             return 200, clean(saved), {}
 
     # -- work view with quest_close rows --

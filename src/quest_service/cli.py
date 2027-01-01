@@ -24,6 +24,9 @@ _BODY_ATTRS = {
     "quest": "quest", "check_by": "check_by", "status": "status",
     "schedule": "schedule", "timezone": "timezone",
     "instructions": "instructions",
+    "pause_reason": "pause_reason", "outcome": "outcome",
+    "reason": "reason", "owner_quote": "owner_quote",
+    "drop_reason": "drop_reason",
 }
 
 
@@ -90,6 +93,11 @@ def _add_common(p):
     p.add_argument("--schedule")
     p.add_argument("--timezone")
     p.add_argument("--instructions")
+    p.add_argument("--pause-reason")
+    p.add_argument("--outcome")
+    p.add_argument("--reason")
+    p.add_argument("--owner-quote")
+    p.add_argument("--drop-reason")
     p.add_argument("--hosted-scheduler", action="store_true",
                    help="routine is owned by the hosted scheduler (local service never fires it)")
 

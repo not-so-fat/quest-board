@@ -240,7 +240,7 @@ def _validate_goal_quest_routine(repo, leader, goal_id, quest, no_goal_reason):
     if quest_rec is None or quest_rec.get("leader") != leader:
         raise _err(422, "invalid_quest",
                    "quest does not name a quest of this leader", "quest")
-    if quest_rec.get("state") == "done":
+    if quest_rec.get("state") in ("done", "dropped"):
         raise _err(422, "closed_quest",
                    "a closed quest takes no new objective", "quest")
     if quest_rec.get("state") != "active":
