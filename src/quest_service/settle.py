@@ -765,6 +765,28 @@ class ServiceHandlers:
                 raise ApiError(409, "not_latest_run",
                                f"source {source} is not the latest run of {obj['id']}", "source")
 
+            # NOT-1930 (quest-model rule 6, "Done stays done"): settlement
+            # never moves a closed objective. A late or lost run end, a
+            # repeated record, or a newer attempt's failed outcome arriving
+            # after a done/canceled close returns the objective unchanged —
+            # no status, waiting, evidence, event, version or close-metadata
+            # (extra.last_record) write — mirroring the runEnd closed guard
+            # above. Only an explicit authorized reopen (updateObjective
+            # status patch) restores closed work to settlement. The
+            # response keeps the record shape, with the readable leftovers
+            # and scratch from the close's own last_record.
+            if obj.get("status") in ("done", "canceled"):
+                closed_last = _extra(obj).get("last_record") or {}
+                if not isinstance(closed_last, dict):
+                    closed_last = {}
+                out = clean(obj)
+                out["recorded_source"] = source
+                out["children"] = []
+                out["created_children"] = []
+                out["leftovers"] = copy.deepcopy(closed_last.get("leftovers") or [])
+                out["scratch_flagged"] = list(closed_last.get("scratch_flagged") or [])
+                return 200, out, {}
+
             if dealer_linked:
                 result = None  # R51: never validated or graded from result
 
