@@ -484,17 +484,33 @@ export function validateMergedObjective(repo, record, { previous = null, touched
     if (readable(record.ask)) {
       const asked = String(record.asked_at || record.extra?.ask_updated || '').slice(0, 10);
       if (asked) {
-        const answerDates = [];
-        for (const ev of repo.listObjectiveEvents(record.id || '', 'answer')) {
-          const d = String(ev.extra?.date || ev.at || '').slice(0, 10);
-          if (d) answerDates.push(d);
+        // NOT-1927 repair: an answer-event read failure surfaces by
+        // name with its cause (stale_ask_unverifiable, mirroring the
+        // Python newer_answer_check) instead of refusing the write
+        // or silently reading as "no newer answer".
+        let answerEvents = null;
+        let staleError = null;
+        try {
+          answerEvents = repo.listObjectiveEvents(record.id || '', 'answer') ?? [];
+        } catch (e) {
+          staleError = String(e?.message ?? e);
         }
-        for (const ans of record.extra?.answers ?? []) {
-          if (ans && typeof ans === 'object' && ans.date) answerDates.push(String(ans.date).slice(0, 10));
-        }
-        if (answerDates.some((d) => d > asked)) {
-          warn('stale_ask',
-            'ask is still set but a newer answer exists; clear ask instead of asking again', 'ask');
+        if (staleError != null) {
+          warn('stale_ask_unverifiable',
+            `could not check whether a newer answer exists: ${staleError}`, 'ask');
+        } else {
+          const answerDates = [];
+          for (const ev of answerEvents) {
+            const d = String(ev.extra?.date || ev.at || '').slice(0, 10);
+            if (d) answerDates.push(d);
+          }
+          for (const ans of record.extra?.answers ?? []) {
+            if (ans && typeof ans === 'object' && ans.date) answerDates.push(String(ans.date).slice(0, 10));
+          }
+          if (answerDates.some((d) => d > asked)) {
+            warn('stale_ask',
+              'ask is still set but a newer answer exists; clear ask instead of asking again', 'ask');
+          }
         }
       }
     }

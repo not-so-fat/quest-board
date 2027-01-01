@@ -561,6 +561,71 @@ test('NOT-1927 existing bad wait/link: answer, close done and cancel all stand; 
   });
 });
 
+test('NOT-1927 repair: answer-event read failure warns stale_ask_unverifiable; update, answer, close and cancel stand', async (t) => {
+  await withSetup(t, 'memory', async (h) => {
+    const seedAsk = (oid) => h.repo.upsertObjective(fullObjective(oid, {
+      waiting_on: 'owner', ask: 'Approve?', asked_at: '2026-12-27T12:00:00-08:00',
+      check_by: FUTURE,
+    }));
+    seedAsk('mara/FAIL-UPD');
+    seedAsk('mara/FAIL-ANS');
+    seedAsk('mara/FAIL-DONE');
+    seedAsk('mara/FAIL-CANCEL');
+    h.repo.upsertObjective(fullObjective('mara/FAIL-OK'));
+
+    const original = h.repo.listObjectiveEvents.bind(h.repo);
+    h.repo.listObjectiveEvents = (id, kind = null) => {
+      if (kind === 'answer') throw new Error('answer store unavailable');
+      return original(id, kind);
+    };
+    try {
+      // Update retaining the ask: the write stands with the named
+      // unverifiable warning carrying the cause (mirrors the Python
+      // settle path); it is never read as "no newer answer".
+      const upd = await h.postObj('mara/FAIL-UPD', 'update', { title: 'Renamed while answers unreadable', check_by: '2027-01-06' });
+      assert.equal(upd.status, 200, JSON.stringify(upd.body));
+      assert.ok((upd.body.warnings ?? []).some(
+        (w) => String(w).startsWith('stale_ask_unverifiable:') && String(w).includes('answer store unavailable')),
+        `update warns stale_ask_unverifiable with cause: ${JSON.stringify(upd.body.warnings)}`);
+      assert.equal(h.repo.getObjective('mara/FAIL-UPD').title, 'Renamed while answers unreadable');
+
+      // Answer as owner: the answer stands despite the failed
+      // answer-event read (the merged row clears the ask; the answer
+      // event itself is appended via the unfiltered read).
+      const ans = await h.postObj('mara/FAIL-ANS', 'answer', { body: 'Approved' });
+      assert.equal(ans.status, 200, JSON.stringify(ans.body));
+
+      // Close done retaining the ask: terminal state stands.
+      const closed = await h.postObj('mara/FAIL-DONE', 'record', {
+        source: 'manual-close', status: 'done',
+      });
+      assert.equal(closed.status, 200, JSON.stringify(closed.body));
+      assert.ok(String(closed.body.warning ?? '').includes('stale_ask_unverifiable:'),
+        `close warns stale_ask_unverifiable: ${closed.body.warning}`);
+      assert.equal(h.repo.getObjective('mara/FAIL-DONE').status, 'done', 'terminal state read back');
+
+      // Cancel retaining the ask: terminal state stands.
+      const cancelled = await h.postObj('mara/FAIL-CANCEL', 'record', {
+        source: 'manual-cancel', status: 'canceled',
+      });
+      assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+      assert.ok(String(cancelled.body.warning ?? '').includes('stale_ask_unverifiable:'),
+        `cancel warns stale_ask_unverifiable: ${cancelled.body.warning}`);
+      assert.equal(h.repo.getObjective('mara/FAIL-CANCEL').status, 'canceled', 'terminal state read back');
+    } finally {
+      h.repo.listObjectiveEvents = original;
+    }
+    const answers = h.repo.listObjectiveEvents('mara/FAIL-ANS', 'answer').map((e) => e.body);
+    assert.ok(answers.includes('Approved'), `answer read back: ${JSON.stringify(answers)}`);
+    assert.equal(h.repo.getObjective('mara/FAIL-ANS').ask, null);
+
+    // A healthy Objective remains writable after the failure clears.
+    const ok = await h.postObj('mara/FAIL-OK', 'update', { title: 'Healthy renamed' });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(h.repo.getObjective('mara/FAIL-OK').title, 'Healthy renamed');
+  });
+});
+
 test('NOT-1927 hard refusals still fail without mutation: invalid body, scope, version conflict, missing/cyclic dependency', async (t) => {
   await withSetup(t, 'memory', async (h) => {
     h.repo.upsertObjective(fullObjective('mara/HARD1'));
