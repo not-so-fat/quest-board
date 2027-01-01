@@ -41,15 +41,15 @@
     "objectives": [
       {
         "action_class": "internal",
-        "ask": "Approve the fixture plan? I recommend yes.",
-        "check_by": null,
+        "ask": null,
+        "check_by": "2026-12-30",
         "goal_id": "personal/G1",
-        "id": "owner-wait",
+        "id": "vague-ask",
         "leader": "personal",
         "owner": "leader:personal",
         "quest": "personal/G1/Q1",
         "status": "active",
-        "title": "Owner Wait",
+        "title": "Vague Ask",
         "waiting_on": "owner"
       }
     ],
@@ -63,37 +63,34 @@
       "sessions": []
     }
   },
-  "id": "R16-refused-owner-wait-needs-check-by",
-  "kind": "refused",
-  "row": "R16",
-  "rule": "waiting_on owner without check_by is refused.",
+  "id": "R17-accepted-owner-wait-needs-concrete-ask-warns",
+  "kind": "accepted",
+  "row": "R17",
+  "rule": "waiting_on owner needs a concrete ask; a write missing one warns (ask_required) instead of refusing (NOT-1927).",
   "then": {
-    "accepted": false,
-    "refusal": "owner-wait: missing check_by (waiting_on owner is an external wait and needs check_by: YYYY-MM-DD; waiting_on run or none may omit it)",
+    "accepted": true,
     "state_after": {
       "attempts": [],
       "objectives": {
-        "personal/owner-wait": {
+        "personal/vague-ask": {
           "action_class": "internal",
-          "ask": "Approve the fixture plan? I recommend yes.",
+          "check_by": "2026-12-30",
           "goal_id": "personal/G1",
-          "id": "owner-wait",
+          "id": "vague-ask",
           "owner": "leader:personal",
           "quest": "personal/G1/Q1",
           "status": "active",
-          "title": "Owner Wait",
+          "title": "Vague Ask",
           "waiting_on": "owner"
         }
       }
     },
     "view": {
       "problems": [
-        "owner-wait: missing check_by (waiting_on owner is an external wait and needs check_by: YYYY-MM-DD; waiting_on run or none may omit it)"
+        "vague-ask: item vague-ask: waiting_on owner needs a concrete ask; set ask: <imperative action for the owner> or waiting_on: none"
       ]
     },
-    "warnings": [
-      "owner-wait: warning: ask is a question (\"Approve the fixture plan? I recommend…\"); write an imperative or noun phrase (e.g. \"Review the draft\" or \"Pilot decision\")"
-    ]
+    "warnings": []
   },
   "when": {
     "args": [],

@@ -247,8 +247,6 @@ As of runtime 0.3.1. Each row leaves this table in the pull request that closes 
 
 | Design | Today |
 | --- | --- |
-| Wait rules only warn | A write that breaks `ask_required`, `ask_needs_owner_wait`, `check_by_required` or `stale_ask` is refused with 422 |
-| A check that names no link only warns | A write to an objective with `done_tier` `merged` is refused with 422 when its check names no ticket or pull request |
 | One finished-but-open list | The work view lists due checks, blocked rows, candidates, status reviews and quest-close rows separately. The ones the new list covers go after the proof of concept |
 
 **To add**

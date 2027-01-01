@@ -36,12 +36,17 @@ class TestParityReplay(unittest.TestCase):
         cases = replay.load_cases()
         coverage = json.loads(
             (replay.PARITY_DIR / "coverage.json").read_text())
+        # NOT-1927: R16/R17/R39 had only wait-rule refusals, which now
+        # warn instead of refusing (mirrors replay.main and the Node
+        # parity replay), so those rows are accepted-only.
+        warned_only = ("R16", "R17", "R39")
         for row, spec in (coverage.get("rows") or {}).items():
             with self.subTest(row=row):
                 accepted = spec.get("accepted") or []
                 refused = spec.get("refused_or_contrast") or []
                 self.assertTrue(accepted, row)
-                self.assertTrue(refused, row)
+                if row not in warned_only:
+                    self.assertTrue(refused, row)
                 for cid in accepted + refused:
                     self.assertIn(cid, cases)
                     self.assertEqual(row, cases[cid]["row"])

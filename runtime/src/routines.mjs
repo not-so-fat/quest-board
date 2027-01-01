@@ -296,24 +296,36 @@ export function normalizeRoutineId(leader, raw) {
 }
 
 // settle.py validate_merged_check + the routines.py check_by rule:
-// the merged-record checks a freshly fired routine objective needs.
+// the merged-record checks a freshly fired routine objective went
+// through as refusals. NOT-1927: they warn instead — a fired
+// routine objective with a vague merged check or a missing check_by
+// is created carrying the named warnings (merged by code into the
+// commit warnings), never refused.
 const REF_RE = /([A-Z][A-Z0-9]{1,9}-\d+|#\d+|https?:\/\/\S+)/;
 function validateMergedRoutine(record) {
+  const warnings = [];
   if (!['done', 'canceled'].includes(record?.status)
       && record?.done_tier === 'merged' && !record?.dealer_issue) {
     const text = String(record?.done_check ?? '');
     const named = REF_RE.test(text)
       || (/\b(pull request|PR|dealer)\b/i.test(text) && /[A-Za-z0-9]/.test(text));
     if (!named) {
-      throw err(422, 'merged_check_unresolvable',
-        'done_check for a merged-tier objective must name a ticket, pull request or Dealer link',
-        'done_check');
+      warnings.push({
+        code: 'merged_check_unresolvable',
+        message: 'done_check for a merged-tier objective must name a ticket, pull request or Dealer link',
+        field: 'done_check',
+      });
     }
   }
   if ((record?.waiting_on === 'owner' || record?.waiting_on === 'other')
       && !readable(record?.check_by)) {
-    throw err(422, 'check_by_required', 'waiting_on owner/other needs check_by', 'check_by');
+    warnings.push({
+      code: 'check_by_required',
+      message: 'waiting_on owner/other needs check_by',
+      field: 'check_by',
+    });
   }
+  return warnings;
 }
 
 // ---------- handlers ----------

@@ -13,6 +13,7 @@ from datetime import datetime
 
 from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
 from .errors import ApiError
+from .settle import format_write_warnings, newer_answer_check, write_warnings
 from .http_api import OPENAPI, FakeHandlers, _clean_record, _next_numbered, _objective_or_404, public_token
 from .repository import merge_objective_fields
 
@@ -55,22 +56,6 @@ def _require_owner_quote(body):
     if not _readable(body.get("source")):
         raise _err(422, "owner_quote_required", "source is required", "source")
     return body["owner_quote"], body["source"]
-
-
-_REF_PATTERNS = [
-    re.compile(r"\b[A-Z][A-Z0-9]{1,}-\d+\b"),
-    re.compile(r"#\d+"),
-    re.compile(r"(?i)\bpull\s*(request)?\s*#?\d+"),
-    re.compile(r"https?://\S+"),
-    re.compile(r"(?i)\bdealer\b"),
-]
-
-
-def _check_names_ref(record):
-    if _readable(record.get("dealer_issue")):
-        return True
-    text = record.get("done_check") or ""
-    return any(p.search(str(text)) for p in _REF_PATTERNS)
 
 
 def _parse_offset(value):
@@ -138,39 +123,31 @@ class ServiceHandlers(FakeHandlers):
                        "or noun phrase")
         return out
 
-    def _with_advisories(self, record):
+    def _with_advisories(self, record, write_warns=None):
         out = _clean_record(record)
-        out["warnings"] = self._advisories(record)
+        # NOT-1927: named write warnings (wait/merged-link codes)
+        # lead; the advisory strings follow.
+        out["warnings"] = format_write_warnings(write_warns) \
+            + self._advisories(record)
         return out
 
     def _validate_merged_objective(self, record):
+        """Merged-record validation. Hard refusals stay for what
+        cannot be stored faithfully (missing quest, hold waiting,
+        malformed proposal_ids); the wait rules and the merged-tier
+        named-link rule warn by name instead of refusing
+        (NOT-1927) and are returned as warning dicts for the
+        caller to attach to the response."""
         if record.get("quest") is None:
             raise _err(422, "invalid_quest", "missing quest", "quest")
         if record.get("status") == "hold" \
                 and record.get("waiting_on") not in (None, "none"):
             raise _err(422, "validation_failed",
                        "status hold needs waiting_on none", "waiting_on")
-        if _readable(record.get("ask")):
-            asked = str(record.get("asked_at")
-                        or (record.get("extra") or {}).get("ask_updated") or "")[:10]
-            if asked:
-                answer_dates = []
-                for ev in self.repo.list_objective_events(record.get("id") or "", "answer"):
-                    extra = ev.get("extra") or {}
-                    d = str(extra.get("date") or ev.get("at") or "")[:10]
-                    if d:
-                        answer_dates.append(d)
-                for ans in (record.get("extra") or {}).get("answers") or []:
-                    if isinstance(ans, dict) and ans.get("date"):
-                        answer_dates.append(str(ans["date"])[:10])
-                if any(d > asked for d in answer_dates):
-                    raise _err(422, "stale_ask",
-                               "ask is still set but a newer answer exists; "
-                               "clear ask instead of asking again", "ask")
-        if record.get("waiting_on") in ("owner", "other") and not _readable(record.get("check_by")):
-            raise _err(422, "check_by_required", "waiting_on owner/other needs check_by", "check_by")
-        if record.get("waiting_on") == "owner" and not _readable(record.get("ask")):
-            raise _err(422, "ask_required", "waiting_on owner needs a concrete ask", "ask")
+        # An answer-event read failure surfaces by name with its
+        # cause (stale_ask_unverifiable) instead of a silent verdict.
+        stale, stale_error = newer_answer_check(self.repo, record) \
+            if _readable(record.get("ask")) else (False, None)
         props = record.get("proposal_ids") or []
         if props:
             if not isinstance(props, list) or len(set(props)) != len(props):
@@ -183,10 +160,7 @@ class ServiceHandlers(FakeHandlers):
                 if str(pid) not in ask:
                     raise _err(422, "proposal_ids_invalid",
                                "the ask must list every proposal id", "proposal_ids")
-        if record.get("status") not in ("done", "canceled") and record.get("done_tier") == "merged" \
-                and not _check_names_ref(record):
-            raise _err(422, "merged_check_unresolvable",
-                       "done_tier merged needs a done_check naming a ticket, PR or Dealer link", "done_check")
+        return write_warnings(record, stale=stale, stale_error=stale_error)
 
     def _base_objective(self, leader, body, oid, session):
         rec = {
@@ -251,10 +225,10 @@ class ServiceHandlers(FakeHandlers):
             rec["quest"] = quest
             rec["session"] = token.get("session")
             rec["raised_in"] = token.get("session")
-            self._validate_merged_objective(rec)
+            warnings = self._validate_merged_objective(rec)
             saved = self.repo.upsert_objective(rec)
             _event(self.repo, self.clock, "objective.created", leader, oid, {"form": "new"})
-            return 201, self._with_advisories(saved), {}
+            return 201, self._with_advisories(saved, warnings), {}
 
     @staticmethod
     def _explicit_oid(leader, body):
@@ -318,11 +292,11 @@ class ServiceHandlers(FakeHandlers):
         rec["dealer_issue"] = body.get("dealer_issue") if dealer_named else None
         rec["session"] = token.get("session")
         rec["raised_in"] = token.get("session")
-        self._validate_merged_objective(rec)
+        warnings = self._validate_merged_objective(rec)
         saved = self.repo.upsert_objective(rec)
         _event(self.repo, self.clock, "objective.created", leader, oid,
                {"form": "child", "parent": parent["id"]})
-        return 201, self._with_advisories(saved), {}
+        return 201, self._with_advisories(saved, warnings), {}
 
     def _create_leftover(self, ctx, leader, body, token):
         anchor = self._anchor(leader, body)
@@ -335,11 +309,11 @@ class ServiceHandlers(FakeHandlers):
         # a follow-up files in the caller, never the anchor's session
         rec["session"] = token.get("session")
         rec["raised_in"] = token.get("session")
-        self._validate_merged_objective(rec)
+        warnings = self._validate_merged_objective(rec)
         saved = self.repo.upsert_objective(rec)
         _event(self.repo, self.clock, "objective.created", leader, oid,
                {"form": "leftover", "parent": anchor["id"]})
-        return 201, self._with_advisories(saved), {}
+        return 201, self._with_advisories(saved, warnings), {}
 
     # ---------- objectives: update / lifecycle ----------
     def _objective_in_leader(self, ctx):
@@ -379,11 +353,11 @@ class ServiceHandlers(FakeHandlers):
                 self._validate_goal_quest(leader, merged.get("goal_id"),
                                           merged.get("quest") or "misc",
                                           merged.get("no_goal_reason"))
-            self._validate_merged_objective(merged)
+            warnings = self._validate_merged_objective(merged)
             saved = self.repo.upsert_objective(merged)
             _event(self.repo, self.clock, "objective.updated", leader, saved["id"],
                    {"fields": sorted(patch.keys())})
-            return 200, self._with_advisories(saved), {}
+            return 200, self._with_advisories(saved, warnings), {}
 
     def _append_event(self, obj, kind, text, extra=None):
         ev = {
@@ -431,6 +405,7 @@ class ServiceHandlers(FakeHandlers):
             ev["seq"] = self.repo.revision
             ev["revision"] = self.repo.revision
             self.repo.put_objective_event(ev)
+            answer_warnings = []
             if obj.get("ask") is not None:
                 # parity R39: an answer (deferred or not) clears the ask
                 # and stamps ask_updated; the deferred flag rides on the
@@ -442,8 +417,15 @@ class ServiceHandlers(FakeHandlers):
                 extra = dict(merged.get("extra") or {})
                 extra["ask_updated"] = self.clock.today_iso()
                 merged["extra"] = extra
+                # NOT-1927: an answer is never refused for a wait or
+                # merged-link problem on the row it touches; any
+                # named warnings ride the answer response.
+                answer_warnings = write_warnings(merged)
                 self.repo.upsert_objective(merged)
-            return 200, _clean_record(ev), {}
+            out = _clean_record(ev)
+            if answer_warnings:
+                out["warnings"] = format_write_warnings(answer_warnings)
+            return 200, out, {}
 
     def askObjective(self, ctx):
         body = ctx["body"] or {}
@@ -457,11 +439,17 @@ class ServiceHandlers(FakeHandlers):
             merged = merge_objective_fields(obj, patch)
             merged["session"] = obj.get("session")
             merged["raised_in"] = obj.get("raised_in")
-            self._validate_merged_objective(merged)
+            # NOT-1927: asking with no check_by (stored or supplied)
+            # warns check_by_required instead of refusing; a body
+            # with no ask at all still refuses above as malformed.
+            warnings = self._validate_merged_objective(merged)
             saved = self.repo.upsert_objective(merged)
             _event(self.repo, self.clock, "objective.asked", ctx["params"]["l"], saved["id"],
                    {"ask": body["ask"]})
-            return 200, _clean_record(saved), {}
+            out = _clean_record(saved)
+            if warnings:
+                out["warnings"] = format_write_warnings(warnings)
+            return 200, out, {}
 
     def reportObjective(self, ctx):
         body = ctx["body"] or {}

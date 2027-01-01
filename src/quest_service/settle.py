@@ -208,18 +208,150 @@ def merge_evidence(repo, obj):
 
 
 def validate_merged_check(record):
-    """R50: an open merged-tier item whose check names no ticket, PR
-    or Dealer link is a validation problem (raised on /update)."""
+    """R50/NOT-1927: an open merged-tier item whose check names no
+    ticket, PR or Dealer link warns by name instead of refusing
+    (fake-mode update path). Returns the named warning, or None
+    when the check names a link. The serve path gets the same
+    warning from merged-record validation (service.py)."""
     if (record or {}).get("status") in ("done", "canceled"):
-        return
+        return None
     if (record or {}).get("done_tier") != "merged":
-        return
+        return None
     if (record or {}).get("dealer_issue"):
-        return
+        return None
     if not has_named_link(record.get("done_check")):
-        raise ApiError(422, "merged_check_unresolvable",
-                       "done_check for a merged-tier objective must name a ticket, "
-                       "pull request or Dealer link", "done_check")
+        return {"code": "merged_check_unresolvable",
+                "message": "done_check for a merged-tier objective must name a "
+                           "ticket, pull request or Dealer link",
+                "field": "done_check"}
+    return None
+
+
+# ----- NOT-1927 named write warnings -----
+# Wait and merged-link problems warn by name instead of refusing
+# (extending the NOT-1905 warning path). The predicates mirror
+# lifecycle.mjs validateMergedObjective / work.mjs
+# objectiveWriteWarnings: stale first, then the wait rules on open
+# rows, then the merged-tier named-link rule. service.py, the
+# record path below and work.py all recompute from the stored row.
+
+_PLACEHOLDERS = {"", "?", "...", "todo", "tbd", "wip", "n/a", "none", "null"}
+_CHECK_REF_PATTERNS = [
+    re.compile(r"\b[A-Z][A-Z0-9]{1,}-\d+\b"),
+    re.compile(r"#\d+"),
+    re.compile(r"(?i)\bpull\s*(request)?\s*#?\d+"),
+    re.compile(r"https?://\S+"),
+    re.compile(r"(?i)\bdealer\b"),
+]
+
+
+def readable_value(value):
+    return isinstance(value, str) \
+        and value.strip().lower() not in _PLACEHOLDERS \
+        and any(c.isalnum() for c in value.strip())
+
+
+def check_names_ref(record):
+    if readable_value((record or {}).get("dealer_issue")):
+        return True
+    text = (record or {}).get("done_check") or ""
+    return any(p.search(str(text)) for p in _CHECK_REF_PATTERNS)
+
+
+def write_warnings(record, *, stale=False, stale_error=None):
+    """Named wait/merged-link warnings for a record, in write-rule
+    order. `stale` is the caller's newer-answer verdict (the stale
+    side needs the objective's answer events, which each caller
+    reads its own way). `stale_error` carries the cause when that
+    answer-event read failed: the write still stands (NOT-1927),
+    but the failure is surfaced by name instead of being read as
+    "no newer answer"."""
+    record = record or {}
+    warnings = []
+    open_row = record.get("status") not in ("done", "canceled")
+    waiting_on = record.get("waiting_on")
+    if stale_error and readable_value(record.get("ask")):
+        warnings.append({
+            "code": "stale_ask_unverifiable",
+            "message": "could not check whether a newer answer exists: "
+                       f"{stale_error}",
+            "field": "ask"})
+    if stale and readable_value(record.get("ask")):
+        warnings.append({
+            "code": "stale_ask",
+            "message": "ask is still set but a newer answer exists; "
+                       "clear ask instead of asking again",
+            "field": "ask"})
+    if open_row and waiting_on in ("owner", "other") \
+            and not readable_value(record.get("check_by")):
+        warnings.append({
+            "code": "check_by_required",
+            "message": "waiting_on owner/other needs check_by",
+            "field": "check_by"})
+    if open_row and waiting_on == "owner" \
+            and not readable_value(record.get("ask")):
+        warnings.append({
+            "code": "ask_required",
+            "message": "waiting_on owner needs a concrete ask",
+            "field": "ask"})
+    if open_row and readable_value(record.get("ask")) \
+            and waiting_on != "owner":
+        warnings.append({
+            "code": "ask_needs_owner_wait",
+            "message": "a concrete ask needs waiting_on owner",
+            "field": "waiting_on"})
+    if open_row and record.get("done_tier") == "merged" \
+            and not check_names_ref(record):
+        warnings.append({
+            "code": "merged_check_unresolvable",
+            "message": "done_tier merged needs a done_check naming a "
+                       "ticket, PR or Dealer link",
+            "field": "done_check"})
+    return warnings
+
+
+def format_write_warnings(warnings):
+    return [f"{w['code']}: {w['message']}" for w in warnings or []]
+
+
+def newer_answer_check(repo, record):
+    """(is_stale, error) for the date-level stale check: an answer
+    dated after the stored ask. `error` is a cause string when the
+    answer-event read failed, so callers can surface it (as the
+    `stale_ask_unverifiable` warning) instead of silently treating
+    an unreadable event list as "no newer answer"."""
+    record = record or {}
+    asked = str(record.get("asked_at")
+                or (record.get("extra") or {}).get("ask_updated") or "")[:10]
+    if not asked:
+        return False, None
+    answer_dates = []
+    try:
+        events = repo.list_objective_events(record.get("id") or "", "answer")
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    for ev in events or []:
+        extra = ev.get("extra") or {}
+        d = str(extra.get("date") or ev.get("at") or "")[:10]
+        if d:
+            answer_dates.append(d)
+    for ans in (record.get("extra") or {}).get("answers") or []:
+        if isinstance(ans, dict) and ans.get("date"):
+            answer_dates.append(str(ans["date"])[:10])
+    return any(d > asked for d in answer_dates), None
+
+
+def has_newer_answer(repo, record):
+    """Date-level stale check: an answer dated after the stored ask.
+    An answer-event read failure raises with its cause rather than
+    reporting a guessed False; write callers that must stand despite
+    the failure use newer_answer_check and warn instead."""
+    stale, error = newer_answer_check(repo, record)
+    if error is not None:
+        raise RuntimeError(
+            f"could not read answer events for "
+            f"{(record or {}).get('id') or '?'}: {error}")
+    return stale
 
 
 # ---------- result validation (R46 / R49) ----------
@@ -871,10 +1003,11 @@ class ServiceHandlers:
                 final_waiting = obj.get("waiting_on") or "none"
             if ask_req:
                 final_waiting = "owner"
-            if final_waiting == "owner" or waiting_req == "owner":
-                if not (isinstance(effective_ask, str) and effective_ask.strip()):
-                    raise ApiError(422, "ask_required",
-                                   "waiting_on owner needs a concrete ask", "ask")
+            # NOT-1927: waiting_on owner with no concrete ask records
+            # as-is and warns `ask_required` (below, from the merged-row
+            # warnings) instead of refusing the record. The run-source
+            # override next still settles the wait to none when the
+            # record itself names no wait.
             if is_run_source and not dealer_linked \
                     and not ask_req and not waiting_req:
                 # a run-source record settles the wait with the run
@@ -971,6 +1104,34 @@ class ServiceHandlers:
                    {"source": source, "status": final_status})
 
             out = clean(saved)
+            # NOT-1927: named wait/merged warnings for the recorded
+            # row ride `warnings` and fold into the plain `warning`
+            # string; they never refuse the record. The done-check
+            # warning (NOT-1905) leads that string — "checked and
+            # false" for a graded unmet, "not checked: <why>" for
+            # ungraded/invalid/missing, never Dealer-linked or on
+            # pass — with any wait warnings joined after it, as the
+            # OpenAPI contract promises. An answer-event read failure
+            # surfaces by name (stale_ask_unverifiable, with its
+            # cause) instead of a silent stale verdict.
+            stale, stale_error = newer_answer_check(repo, new)
+            wait_warnings = format_write_warnings(write_warnings(
+                new, stale=stale, stale_error=stale_error))
+            parts = []
+            if grade is not None and not dealer_linked:
+                if grade.get("state") == "unmet":
+                    parts.append(
+                        f"done check checked and false ({grade.get('tier')}): "
+                        f"{grade.get('detail')}")
+                elif grade.get("state") in ("ungraded", "invalid", "missing"):
+                    parts.append(
+                        f"done check not checked: ({grade.get('tier')}) "
+                        f"{grade.get('detail')}")
+            parts.extend(wait_warnings)
+            if wait_warnings:
+                out["warnings"] = wait_warnings
+            if parts:
+                out["warning"] = "; ".join(parts)
             out["recorded_source"] = source
             out["children"] = [cid for cid, _t, _f in plan]
             out["created_children"] = created_ids
@@ -1045,7 +1206,13 @@ class ServiceHandlers:
             merged = merge_objective_fields(obj, ctx["body"] or {})
             merged["session"] = obj.get("session")
             merged["raised_in"] = obj.get("raised_in")
-            validate_merged_check(merged)
+            # NOT-1927: the merged-tier named-link problem warns
+            # (named `merged_check_unresolvable`) instead of refusing.
+            merged_warning = validate_merged_check(merged)
             saved = repo.upsert_objective(merged)
             _event(repo, clock, "objective.updated", ctx["params"]["l"], saved["id"])
-            return 200, clean(saved), {}
+            out = clean(saved)
+            if merged_warning:
+                out["warnings"] = [f"{merged_warning['code']}: "
+                                   f"{merged_warning['message']}"]
+            return 200, out, {}

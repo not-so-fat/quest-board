@@ -71,13 +71,12 @@
       "sessions": []
     }
   },
-  "id": "R39-refused-ask-stale-under-newer-answer",
-  "kind": "refused",
+  "id": "R39-accepted-ask-stale-under-newer-answer-warns",
+  "kind": "accepted",
   "row": "R39",
-  "rule": "An ask still set under a newer answer is a validation problem.",
+  "rule": "An ask still set under a newer answer warns (stale_ask) instead of refusing (NOT-1927).",
   "then": {
-    "accepted": false,
-    "refusal": "ask-item: ask is still set but ## Answers has a newer entry (2026-12-22 > 2026-12-20); clear ask instead of asking again",
+    "accepted": true,
     "state_after": {
       "attempts": [],
       "objectives": {
@@ -109,7 +108,7 @@
       ]
     },
     "warnings": [
-      "ask-item: warning: ask is a question (\"Approve the fixture plan? I recommend…\"); write an imperative or noun phrase (e.g. \"Review the draft\" or \"Pilot decision\")"
+      "ask-item: warning: ask is a question (\"Approve the fixture plan? I recommend\u2026\"); write an imperative or noun phrase (e.g. \"Review the draft\" or \"Pilot decision\")"
     ]
   },
   "when": {

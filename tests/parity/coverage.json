@@ -108,20 +108,18 @@
     "R16": {
       "accepted": [
         "R16-accepted-none-wait-may-omit-check-by",
-        "R16-accepted-run-wait-may-omit-check-by"
+        "R16-accepted-run-wait-may-omit-check-by",
+        "R16-accepted-other-wait-needs-check-by-warns",
+        "R16-accepted-owner-wait-needs-check-by-warns"
       ],
-      "refused_or_contrast": [
-        "R16-refused-other-wait-needs-check-by",
-        "R16-refused-owner-wait-needs-check-by"
-      ]
+      "refused_or_contrast": []
     },
     "R17": {
       "accepted": [
-        "R17-accepted-owner-wait-with-ask"
+        "R17-accepted-owner-wait-with-ask",
+        "R17-accepted-owner-wait-needs-concrete-ask-warns"
       ],
-      "refused_or_contrast": [
-        "R17-refused-owner-wait-needs-concrete-ask"
-      ]
+      "refused_or_contrast": []
     },
     "R18": {
       "accepted": [
@@ -291,11 +289,10 @@
     "R39": {
       "accepted": [
         "R39-accepted-answer-clears-ask",
-        "R39-accepted-deferred-answer-marked"
+        "R39-accepted-deferred-answer-marked",
+        "R39-accepted-ask-stale-under-newer-answer-warns"
       ],
-      "refused_or_contrast": [
-        "R39-refused-ask-stale-under-newer-answer"
-      ]
+      "refused_or_contrast": []
     },
     "R41": {
       "accepted": [
@@ -372,11 +369,11 @@
     "R50": {
       "accepted": [
         "R50-accepted-done-check-file-tier-passes",
-        "R50-accepted-merged-tier-with-pr-ref"
+        "R50-accepted-merged-tier-with-pr-ref",
+        "R50-accepted-merged-tier-without-ref-warns"
       ],
       "refused_or_contrast": [
-        "R50-contrast-done-check-fail-flagged-never-refuses",
-        "R50-refused-merged-tier-without-ref"
+        "R50-contrast-done-check-fail-flagged-never-refuses"
       ]
     },
     "R51": {

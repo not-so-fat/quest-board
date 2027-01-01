@@ -482,16 +482,20 @@ test('6 record refusals and waits: done needs a stored result, owner ask stamps 
       assert.equal(asked.body.reported, true);
       assert.ok(asked.body.asked_at);
     } finally { await h2.svc.close(); }
-    // waiting_on owner without an ask is refused and creates nothing.
+    // waiting_on owner without an ask records as-is with a named
+    // ask_required warning (NOT-1927) instead of refusing.
     const h3 = await setup();
     try {
-      const refused = await h3.postObj('record', {
+      const warned = await h3.postObj('record', {
         source: 'run-1', status: 'waiting', waiting_on: 'owner',
       });
-      assert.equal(refused.status, 422, JSON.stringify(refused.body));
-      assert.equal(refused.body.code, 'ask_required');
-      assert.equal(h3.repo.getObjective('mara/O1').status, 'active');
-      assert.deepEqual(h3.evidence(), []);
+      assert.equal(warned.status, 200, JSON.stringify(warned.body));
+      assert.equal(warned.body.status, 'waiting');
+      assert.ok((warned.body.warnings ?? []).some((w) => w.startsWith('ask_required:')),
+        `warnings name ask_required: ${JSON.stringify(warned.body.warnings)}`);
+      assert.ok(String(warned.body.warning ?? '').includes('ask_required:'),
+        `warning string names ask_required: ${warned.body.warning}`);
+      assert.equal(h3.repo.getObjective('mara/O1').waiting_on, 'owner');
       assert.deepEqual(h3.children(), []);
     } finally { await h3.svc.close(); }
   } finally { await h.svc.close(); }
@@ -903,6 +907,11 @@ test('10 dealer-linked records: merge evidence gates done, result ignored, no gr
       }));
     };
     dealerObj('mara/O40');
+    // NOT-1927 keeps this gate: a Dealer-linked done record without
+    // merge evidence is the Dealer auto-close's own proof rule, not
+    // a wait/merged-link naming problem (non-goal: Dealer auto-close
+    // is unchanged). The merged-tier named-link rule warns instead
+    // (test 11 above).
     const refused = await h.postObj('record', { source: 'run-dealer', status: 'done' }, { oid: 'mara/O40' });
     assert.equal(refused.status, 422, JSON.stringify(refused.body));
     assert.equal(refused.body.code, 'merged_check_unresolvable');
@@ -949,9 +958,13 @@ test('11 update override: merged-tier check named-link rule; canceled closes wit
     h.repo.upsertObjective(objective('mara/O35', {
       done_tier: 'merged', done_check: 'work is merged now',
     }));
+    // NOT-1927: a merged-tier check naming no link warns by name
+    // instead of refusing; the write stands.
     const vague = await h.postObj('update', { title: 'Still vague' }, { oid: 'mara/O35' });
-    assert.equal(vague.status, 422, JSON.stringify(vague.body));
-    assert.equal(vague.body.code, 'merged_check_unresolvable');
+    assert.equal(vague.status, 200, JSON.stringify(vague.body));
+    assert.ok((vague.body.warnings ?? []).some((w) => w.startsWith('merged_check_unresolvable:')),
+      `warnings name merged_check_unresolvable: ${JSON.stringify(vague.body.warnings)}`);
+    assert.equal(h.repo.getObjective('mara/O35').title, 'Still vague');
     const named = await h.postObj('update', { done_check: 'NOT-1600 merged' }, { oid: 'mara/O35' });
     assert.equal(named.status, 200, JSON.stringify(named.body));
     assert.equal(named.body.done_check, 'NOT-1600 merged');
@@ -1364,20 +1377,26 @@ test('15 NOT-1774 dealer queue: unmapped queue keeps parent open; explicit mappi
         dealer_queue: { queued: [...QUEUE_UUIDS], assignments },
       });
       // Binding the last child would leave a concrete ask on an other
-      // wait. Refuse the whole record, including the earlier bindings.
+      // wait. NOT-1927: the record stands and binds anyway; the bad
+      // wait on the child is a named warning on the work view, not a
+      // refusal of the whole record.
       const linked = repo.getObjective('mara/OQ2-1770-child');
       repo.upsertObjective({ ...linked, waiting_on: 'owner', ask: 'Approve?',
         check_by: '2026-12-31', asked_at: '2026-12-29T12:00:00Z' });
-      const beforeBinding = repo.listObjectives();
-      const invalidBinding = await h.postObj('record', { source: 'run-q2' }, { oid: 'mara/OQ2' });
-      assert.equal(invalidBinding.status, 422, JSON.stringify(invalidBinding.body));
-      assert.equal(invalidBinding.body.code, 'ask_needs_owner_wait');
-      assert.deepEqual(repo.listObjectives(), beforeBinding);
-      repo.upsertObjective(linked);
+      const warnedBinding = await h.postObj('record', { source: 'run-q2' }, { oid: 'mara/OQ2' });
+      assert.equal(warnedBinding.status, 200, JSON.stringify(warnedBinding.body));
+      const bound1770 = repo.getObjective('mara/OQ2-1770-child');
+      assert.equal(bound1770.dealer_issue, QUEUE_UUIDS[2], 'warned binding still binds the Dealer link');
+      assert.equal(bound1770.waiting_on, 'other');
+      assert.equal(bound1770.ask, 'Approve?', 'the ask that made the binding warn is kept as history');
+      assert.equal(warnedBinding.body.status, 'done');
+      const recordedBeforeReplay = h.recordedEvents('mara/OQ2').length;
       const rec2 = await h.postObj('record', { source: 'run-q2' }, { oid: 'mara/OQ2' });
       assert.equal(rec2.status, 200, JSON.stringify(rec2.body));
       assert.equal(rec2.body.status, 'done', 'complete mapping lets the parent close');
       assert.deepEqual(rec2.body.dealer_outstanding, []);
+      assert.deepEqual(rec2.body.dealer_queue, warnedBinding.body.dealer_queue);
+      assert.equal(h.recordedEvents('mara/OQ2').length, recordedBeforeReplay);
       const parentQ2 = repo.getObjective('mara/OQ2');
       assert.deepEqual(parentQ2.extra.dealer_queue.outstanding, []);
       assert.deepEqual(parentQ2.extra.dealer_queue.assignments, assignments);

@@ -441,16 +441,47 @@ class TestRecordBasics(ServeCase):
         self.assertEqual("Which colour wins?", body["ask"])
         self.assertTrue(body["reported"])
 
-    def test_owner_waiting_without_ask_refused_creates_nothing(self):
+    def test_owner_waiting_without_ask_warns_and_records(self):
+        # NOT-1927: waiting_on owner with no concrete ask records
+        # as-is with a named ask_required warning, never a refusal.
         self.repo.upsert_objective(objective("mara/O1", ask=None))
         st, body = self.post_obj("record", {"source": "run-1", "status": "waiting",
                                             "waiting_on": "owner"})
-        self.assertEqual(422, st, body)
-        self.assertEqual("ask_required", body["code"])
+        self.assertEqual(200, st, body)
+        self.assertEqual("owner", body["waiting_on"])
+        self.assertTrue(any(w.startswith("ask_required: ")
+                            for w in body.get("warnings") or []), body)
+        self.assertIn("ask_required:", body.get("warning") or "")
         obj = self.repo.get_objective("mara/O1")
-        self.assertEqual("active", obj["status"])
-        self.assertEqual([], self.evidence())
+        self.assertEqual("owner", obj["waiting_on"])
         self.assertEqual([], self.children())
+
+    def test_answer_event_read_failure_surfaces_as_warning(self):
+        # NOT-1927 repair: when answer events cannot be read while
+        # deriving stale_ask, the write stands but carries a named
+        # stale_ask_unverifiable warning giving the cause — never a
+        # silent "no newer answer" verdict.
+        self.repo.upsert_objective(objective(
+            "mara/O1", waiting_on="owner", ask="Approve the plan?",
+            asked_at="2026-01-10T00:00:00-08:00", check_by="2026-02-01"))
+        original = self.repo.list_objective_events
+
+        def flaky(objective_id, kind=None):
+            if kind == "answer":
+                raise RuntimeError("answer store unavailable")
+            return original(objective_id, kind)
+
+        self.repo.list_objective_events = flaky
+        try:
+            st, body = self.post_obj("update", {"title": "Renamed while asks unreadable"})
+        finally:
+            del self.repo.list_objective_events
+        self.assertEqual(200, st, body)
+        warns = body.get("warnings") or []
+        self.assertTrue(any(w.startswith("stale_ask_unverifiable: ")
+                            and "answer store unavailable" in w for w in warns), body)
+        self.assertEqual("Renamed while asks unreadable",
+                         self.repo.get_objective("mara/O1")["title"])
 
 
 class TestRecordChildren(ServeCase):
@@ -589,6 +620,58 @@ class TestGrading(ServeCase):
         self.assertEqual(1, len(lines))
         self.assertIn("ungraded (file):", lines[0])
 
+    def test_done_record_warning_carries_failed_check(self):
+        # NOT-1927 repair: a done record whose check graded unmet
+        # carries the plain grade warning ("checked and false") in
+        # the record response, like the Node service.
+        self.repo.upsert_objective(objective("mara/O36", done_tier="file",
+                                             done_check="the report file exists"))
+        self.repo.upsert_attempt(attempt("mara/O36/A1", run="run-o36"))
+        self.store_result(agent_result(run="run-o36", ledger="mara/O36"))
+        st, body = self.post_obj("record", {"source": "run-o36",
+                                            "probes": [{"file_exists": False}]},
+                                 oid="mara/O36")
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+        self.assertEqual("unmet", body["done_check_grade"]["state"])
+        self.assertIn("checked and false", body.get("warning") or "", body)
+        self.assertIn(body["done_check_grade"]["detail"], body["warning"])
+
+        # An unavailable check warns "not checked: <why>" instead.
+        self.repo.upsert_objective(objective("mara/O37", done_tier="file",
+                                             done_check="the report file exists"))
+        self.repo.upsert_attempt(attempt("mara/O37/A1", run="run-o37"))
+        self.store_result(agent_result(run="run-o37", ledger="mara/O37"))
+        st, body = self.post_obj("record", {"source": "run-o37"}, oid="mara/O37")
+        self.assertEqual(200, st, body)
+        self.assertEqual("ungraded", body["done_check_grade"]["state"])
+        self.assertIn("not checked: ", body.get("warning") or "", body)
+
+    def test_done_record_warning_joins_wait_warnings_after_grade(self):
+        # NOT-1927 repair: wait warnings on the recorded row fold
+        # into the plain `warning` after the grade warning. A stale
+        # ask (asked before a recorded answer) warns stale_ask even
+        # on the done row, joined after "checked and false".
+        self.repo.upsert_objective(objective(
+            "mara/O38", done_tier="file", done_check="the report file exists",
+            waiting_on="owner", ask="Approve the report?",
+            asked_at="2026-01-10T00:00:00-08:00", check_by="2026-03-01",
+            extra={"answers": [{"date": "2026-01-12", "text": "Ship it anyway."}]}))
+        self.repo.upsert_attempt(attempt("mara/O38/A1", run="run-o38"))
+        self.store_result(agent_result(run="run-o38", ledger="mara/O38"))
+        st, body = self.post_obj("record", {"source": "run-o38",
+                                            "probes": [{"file_exists": False}]},
+                                 oid="mara/O38")
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+        warning = body.get("warning") or ""
+        self.assertIn("checked and false", warning, body)
+        self.assertIn("stale_ask: ", warning, body)
+        self.assertLess(warning.index("checked and false"),
+                        warning.index("stale_ask: "), warning)
+        self.assertTrue(any(w.startswith("stale_ask: ")
+                            for w in body.get("warnings") or []), body)
+
     def test_url_tier(self):
         # status asserted before indexing the grade so that at the issue
         # base this fails by assertion (501 != 200), not by KeyError
@@ -654,11 +737,15 @@ class TestGrading(ServeCase):
     def test_merged_update_validation(self):
         self.repo.upsert_objective(objective("mara/O35", done_tier="merged",
                                              done_check="work is merged now"))
+        # NOT-1927: a vague merged check warns by name; the write stands.
         st, body = self.post_obj("update", {"title": "Still vague"}, oid="mara/O35")
-        self.assertEqual(422, st, body)
-        self.assertEqual("merged_check_unresolvable", body["code"])
+        self.assertEqual(200, st, body)
+        self.assertTrue(any(w.startswith("merged_check_unresolvable: ")
+                            for w in body.get("warnings") or []), body)
         st, body = self.post_obj("update", {"done_check": "NOT-1600 merged"}, oid="mara/O35")
         self.assertEqual(200, st, body)
+        self.assertFalse(any(w.startswith("merged_check_unresolvable: ")
+                             for w in body.get("warnings") or []), body)
 
     def test_canceled_closes_without_grading(self):
         self.store_result(agent_result())
