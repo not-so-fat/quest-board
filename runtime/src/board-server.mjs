@@ -5893,6 +5893,42 @@ export function createBoardServer({
             sendActionError(422, 'quest_id does not belong to goal_id', true, { code: 'validation_failed', field: 'quest_id' });
             return;
           }
+          // Membership, not prefixes: resolve the submitted identity
+          // against the scoped snapshot for this leader before any
+          // dispatch. The prefix checks above cannot see a
+          // nonexistent Quest under a real goal (personal/G1/Q9),
+          // bare IDs with no leader prefix (G1/Q1), or -- in
+          // snapshot-command mode, where grants is empty -- an
+          // arbitrary leader whose IDs are internally consistent.
+          // The snapshot for the leader names the goal and the Quest
+          // inside it, or the request is refused here and the action
+          // command never runs. A snapshot that cannot be loaded
+          // refuses the same way (nothing dispatched, safe to retry
+          // after a refresh) instead of falling back to prefixes.
+          let scopedSnapshot;
+          try {
+            const grant = grants.find((g) => g.leader === leaderName);
+            scopedSnapshot = grant ? await loadSnapshotFor(grant) : await loadSnapshot();
+          } catch (exc) {
+            sendActionError(502, `could not verify the selected Quest on this board: ${exc?.message ?? exc}`, true, { code: 'snapshot_unavailable', field: 'quest_id' });
+            return;
+          }
+          const snapshotLeader = String(scopedSnapshot?.leader || '');
+          if (snapshotLeader && snapshotLeader !== leaderName) {
+            sendActionError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
+            return;
+          }
+          const snapshotGoals = Array.isArray(scopedSnapshot?.goals) ? scopedSnapshot.goals : [];
+          const goalEntry = snapshotGoals.find((g) => g && g.id === goalId);
+          if (!goalEntry) {
+            sendActionError(422, 'goal_id does not name a goal on this board', true, { code: 'validation_failed', field: 'goal_id' });
+            return;
+          }
+          const goalQuests = Array.isArray(goalEntry.quests) ? goalEntry.quests : [];
+          if (!goalQuests.some((q) => q && q.id === questId)) {
+            sendActionError(422, 'quest_id does not name a Quest under goal_id on this board', true, { code: 'validation_failed', field: 'quest_id' });
+            return;
+          }
           payload.leader = leaderName;
           payload.goal_id = goalId;
           payload.quest_id = questId;

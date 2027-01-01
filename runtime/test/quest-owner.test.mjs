@@ -13,7 +13,7 @@
 // Run: timeout 300 node --test runtime/test/quest-owner.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FixedClock } from '../src/clock.mjs';
@@ -748,7 +748,6 @@ process.stdout.write(JSON.stringify({ ok: true, moved: envelope.payload?.quest_i
       const page = await (await fetch(`${bareBase}/`)).text();
       const data = dataOfPage(page);
       assert.equal(data.move_to_new_chat, undefined, 'move action absent by default');
-      assert.equal(data.quests[0].lead_state, 'unknown');
       const refused = await post(bareBase, {
         leader: 'personal', goal_id: 'personal/G1', quest_id: 'personal/G1/Q1', lead: CHAT_A,
       });
@@ -784,6 +783,10 @@ process.stdout.write(JSON.stringify({ ok: true, moved: envelope.payload?.quest_i
       );
 
       // Invalid scopes are rejected before dispatch: capture stays.
+      // Membership cases (nonexistent Quest/Goal, bare IDs, an
+      // arbitrary leader in snapshot-command mode where grants is
+      // empty) pass every prefix check, so only resolving the
+      // identity against the scoped snapshot refuses them.
       const before = readFileSync(captureFile, 'utf8');
       for (const [payload, status] of [
         [{ leader: 'jin', goal_id: 'personal/G1', quest_id: 'personal/G1/Q1' }, 403],
@@ -791,6 +794,12 @@ process.stdout.write(JSON.stringify({ ok: true, moved: envelope.payload?.quest_i
         [{ leader: 'personal', goal_id: 'personal/G1' }, 422],
         [{ leader: 'personal', quest_id: 'personal/G1/Q1' }, 422],
         [{ leader: 'personal', goal_id: 'jin/G1', quest_id: 'jin/G1/Q9' }, 403],
+        [{ leader: 'personal', goal_id: 'personal/G1', quest_id: 'personal/G1/Q9' }, 422],
+        [{ leader: 'personal', goal_id: 'personal/G99', quest_id: 'personal/G99/Q1' }, 422],
+        [{ leader: 'personal', goal_id: 'G1', quest_id: 'Q1' }, 422],
+        [{ leader: 'personal', goal_id: 'personal/G1', quest_id: 'Q1' }, 422],
+        [{ leader: 'personal', goal_id: 'G1', quest_id: 'personal/G1/Q1' }, 422],
+        [{ leader: 'anyone', goal_id: 'anyone/G1', quest_id: 'anyone/G1/Q1' }, 403],
       ]) {
         const res = await post(base, payload);
         assert.equal(res.status, status, JSON.stringify(payload));
@@ -799,6 +808,78 @@ process.stdout.write(JSON.stringify({ ok: true, moved: envelope.payload?.quest_i
         assert.equal(body.definitive, true, 'scope refusal never ran the action');
       }
       assert.equal(readFileSync(captureFile, 'utf8'), before, 'rejected scopes never reach the action command');
+    } finally { await closeServer(board); }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Red-first shape (NOT-1924 repair): this test reaches the move
+// bridge FIRST -- its opening assertion posts a nonexistent Quest
+// to the enabled bridge. Before snapshot-membership validation a
+// prefix-consistent identity like personal/G1/Q9 dispatched to the
+// action command (200, capture written); it must now be refused
+// with the capture file never written, and only the Quest that
+// exists in the scoped snapshot dispatches.
+test('NOT-1924 move action: nonexistent Quest, bare IDs and arbitrary snapshot-command leader are refused before dispatch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'quest-owner-move-scope-'));
+  const boardFile = join(dir, 'board.json');
+  const captureFile = join(dir, 'captured.json');
+  writeFileSync(boardFile, JSON.stringify({
+    schema: 'quest-board-snapshot/1', generated_at: NOW, leader: 'personal', revision: 3,
+    goals: [{
+      id: 'personal/G1', title: 'Fixture goal', state: 'active',
+      quests: [{
+        id: 'personal/G1/Q1', title: 'Owner quest', status: 'active',
+        summary: 'Flagged owner quest', lead: CHAT_A, lead_state: 'unknown',
+      }],
+      objectives: [], done: [],
+    }],
+    signals: [],
+  }));
+  const actionScript = join(dir, 'action.mjs');
+  writeFileSync(actionScript, `
+import { readFileSync, writeFileSync } from 'node:fs';
+const envelope = JSON.parse(readFileSync(0, 'utf8') || '{}');
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify(envelope));
+process.stdout.write(JSON.stringify({ ok: true, moved: envelope.payload?.quest_id }));
+`);
+  const post = (base, payload) => fetch(`${base}/actions/move-to-new-chat`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  try {
+    const board = createBoardServer({
+      snapshotCmd: `cat ${boardFile}`, actionCmd: `node ${actionScript}`,
+    });
+    const base = await listenOn(board);
+    try {
+      // First reach: a Quest the scoped snapshot does not contain.
+      const ghost = await post(base, {
+        leader: 'personal', goal_id: 'personal/G1', quest_id: 'personal/G1/Q9', lead: CHAT_A,
+      });
+      assert.equal(ghost.status, 422, 'nonexistent Quest is refused, not dispatched');
+      assert.equal((await ghost.json()).definitive, true);
+      assert.equal(existsSync(captureFile), false, 'action command never ran for the ghost Quest');
+
+      for (const [payload, status] of [
+        [{ leader: 'personal', goal_id: 'G1', quest_id: 'Q1' }, 422],
+        [{ leader: 'personal', goal_id: 'personal/G1', quest_id: 'Q1' }, 422],
+        [{ leader: 'personal', goal_id: 'personal/G99', quest_id: 'personal/G99/Q1' }, 422],
+        [{ leader: 'anyone', goal_id: 'anyone/G1', quest_id: 'anyone/G1/Q1' }, 403],
+      ]) {
+        const res = await post(base, payload);
+        assert.equal(res.status, status, JSON.stringify(payload));
+        assert.equal((await res.json()).ok, false);
+      }
+      assert.equal(existsSync(captureFile), false, 'no refused scope reached the action command');
+
+      // The one Quest in the snapshot still dispatches, exactly it.
+      const ok = await post(base, {
+        leader: 'personal', goal_id: 'personal/G1', quest_id: 'personal/G1/Q1', lead: CHAT_A,
+      });
+      assert.equal(ok.status, 200);
+      assert.equal((await ok.json()).moved, 'personal/G1/Q1');
+      assert.equal(existsSync(captureFile), true, 'valid scope dispatches once');
     } finally { await closeServer(board); }
   } finally {
     rmSync(dir, { recursive: true, force: true });

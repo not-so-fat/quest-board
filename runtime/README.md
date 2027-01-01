@@ -443,7 +443,15 @@ and renders the same journal from its snapshot document.
   an invalid scope before dispatch (a leader outside the
   configured grants, a missing goal/quest, a goal or quest naming
   another leader, or a quest outside its goal: `403`/`422`,
-  definitive, handler never runs). The action handler owns
+  definitive, handler never runs). Prefix agreement is not
+  enough: the server resolves the submitted leader, goal and
+  Quest against the scoped snapshot it serves for that leader
+  (in snapshot-command mode, the snapshot's own leader), so a
+  nonexistent Quest under a real goal, bare IDs, or an arbitrary
+  leader with internally consistent IDs are refused (`403`/`422`,
+  definitive) and never reach the action command; a snapshot
+  that cannot be loaded refuses the same way (`502`) rather than
+  dispatching unverified. The action handler owns
   creating the new chat and re-pointing the Quest lead; the board
   only forwards the envelope, so no chat is launched and no
   ownership changes in the renderer. The existing fixtures in

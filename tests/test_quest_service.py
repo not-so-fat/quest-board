@@ -449,5 +449,61 @@ class TestDrift(unittest.TestCase):
         self.assertEqual(set(canon["properties"]), set(comp["properties"]))
 
 
+class TestBoardQuestLeadFreshness(unittest.TestCase):
+    """NOT-1924: the Python board's Quest lead_state is
+    freshness-aware like work.mjs -- a stale or unobserved live
+    session signal reads unknown, never running; a stale
+    confirmed-ended signal still reads ended."""
+
+    def test_stale_live_session_is_unknown_not_running(self):
+        from quest_service.clock import FixedClock
+        from quest_service.service import ServiceHandlers
+
+        now = "2026-01-20T12:00:00-08:00"
+        repo = InMemoryRepository()
+        repo.upsert_goal({
+            "id": "mara/G1", "leader": "mara", "title": "Fixture goal",
+            "state": "active", "version": 1, "extra": {},
+        })
+
+        def quest(n, lead):
+            repo.upsert_quest({
+                "id": f"mara/G1/Q{n}", "leader": "mara", "goal_id": "mara/G1",
+                "title": f"Quest {n}", "state": "active", "lead": lead,
+                "version": 1, "extra": {},
+            })
+
+        def session(key, state, observed_at):
+            record = {
+                "kind": "session", "key": key, "leader": "mara",
+                "body": {"state": state}, "version": 1, "extra": {},
+            }
+            if observed_at is not None:
+                record["observed_at"] = observed_at
+            repo.put_signal(record)
+
+        quest(1, "claude:stale-live")     # live 3h ago -> unknown
+        quest(2, "claude:fresh-live")     # live 30m ago -> running
+        quest(3, "claude:stale-ended")    # ended 3h ago -> ended
+        quest(4, "claude:unobserved")     # live, no observed_at -> unknown
+        quest(5, None)                    # unowned -> both null
+        session("claude:stale-live", "live", "2026-01-20T09:00:00-08:00")
+        session("claude:fresh-live", "live", "2026-01-20T11:30:00-08:00")
+        session("claude:stale-ended", "ended", "2026-01-20T09:00:00-08:00")
+        session("claude:unobserved", "live", None)
+
+        handlers = ServiceHandlers(repo, FixedClock(now))
+        status, board, _ = handlers.getBoard(
+            {"params": {"l": "mara"}, "headers": {}})
+        self.assertEqual(200, status)
+        by_id = {q["id"]: q for q in board["goals"][0]["quests"]}
+        self.assertEqual("unknown", by_id["mara/G1/Q1"]["lead_state"])
+        self.assertEqual("running", by_id["mara/G1/Q2"]["lead_state"])
+        self.assertEqual("ended", by_id["mara/G1/Q3"]["lead_state"])
+        self.assertEqual("unknown", by_id["mara/G1/Q4"]["lead_state"])
+        self.assertIsNone(by_id["mara/G1/Q5"]["lead"])
+        self.assertIsNone(by_id["mara/G1/Q5"]["lead_state"])
+
+
 if __name__ == "__main__":
     unittest.main()

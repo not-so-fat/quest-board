@@ -19,9 +19,13 @@ from .repository import merge_objective_fields
 _PLACEHOLDERS = {"", "?", "...", "todo", "tbd", "wip", "n/a", "none", "null"}
 
 # NOT-1924: Sessions states for the board's additive Quest owner
-# fields (mirrors work.mjs questLead). The Python board projection
-# has no signal-freshness window, so a stored live state reads
-# running here; confirmed-gone reads ended either way.
+# fields (mirrors work.mjs questLead). Confirmed-gone reads ended
+# however old the signal is; a live state reads running only from a
+# fresh signal (observed within _LEAD_SIGNAL_TTL_SECONDS of the read
+# clock, the same 3600s horizon as work.mjs RUN_SIGNAL_TTL_SECONDS):
+# a missing, stale or unobserved live signal reads unknown, never
+# running.
+_LEAD_SIGNAL_TTL_SECONDS = 3600
 _LEAD_GONE_STATES = {"gone", "dead", "confirmed_gone", "confirmed-gone",
                      "ended", "canceled", "cancelled"}
 _LEAD_LIVE_STATES = {"running", "live", "pending", "accepted", "uncertain",
@@ -729,6 +733,11 @@ class ServiceHandlers(FakeHandlers):
 
             def quest_lead(quest):
                 # NOT-1924: additive Quest owner + Sessions state.
+                # Freshness-aware like work.mjs: confirmed-gone reads
+                # ended at any age, but a live state reads running
+                # only from a signal observed within the TTL of the
+                # read clock -- a stale or unobserved (no observed_at)
+                # live signal is unknown, never running.
                 lead = quest.get("lead")
                 if not lead:
                     extra = quest.get("extra")
@@ -753,6 +762,13 @@ class ServiceHandlers(FakeHandlers):
                 if body.get("confirmed_gone") or body.get("gone_confirmed") \
                         or body.get("gone") is True or raw in _LEAD_GONE_STATES:
                     return lead, "ended"
+                now_dt = _parse_offset(self.clock.now_iso())
+                observed_dt = _parse_offset(sig.get("observed_at"))
+                fresh = (now_dt is not None and observed_dt is not None
+                         and 0 <= (now_dt - observed_dt).total_seconds()
+                         <= _LEAD_SIGNAL_TTL_SECONDS)
+                if not fresh:
+                    return lead, "unknown"
                 if raw in _LEAD_LIVE_STATES or body.get("alive") is True \
                         or body.get("live") is True:
                     return lead, "running"
