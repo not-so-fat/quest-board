@@ -504,6 +504,95 @@ class TestBoardQuestLeadFreshness(unittest.TestCase):
         self.assertIsNone(by_id["mara/G1/Q5"]["lead"])
         self.assertIsNone(by_id["mara/G1/Q5"]["lead_state"])
 
+    def _board_repo(self):
+        repo = InMemoryRepository()
+        repo.upsert_goal({
+            "id": "mara/G1", "leader": "mara", "title": "Fixture goal",
+            "state": "active", "version": 1, "extra": {},
+        })
+        repo.put_signal({
+            "kind": "session", "key": "claude:fresh-live", "leader": "mara",
+            "body": {"state": "live"}, "version": 1, "extra": {},
+            "observed_at": "2026-01-20T11:30:00-08:00",
+        })
+        return repo
+
+    def test_explicit_null_lead_ignores_extra_lead(self):
+        # NOT-1924 repair: a top-level lead that is present -- even
+        # explicitly null or empty -- is authoritative (mirrors the
+        # Node questLeadOf presence rule). Only a quest with no
+        # top-level lead falls back to a legacy extra.lead.
+        from quest_service.clock import FixedClock
+        from quest_service.service import ServiceHandlers
+
+        repo = self._board_repo()
+
+        def quest(n, fields, extra):
+            rec = {
+                "id": f"mara/G1/Q{n}", "leader": "mara", "goal_id": "mara/G1",
+                "title": f"Quest {n}", "state": "active",
+                "version": 1, "extra": extra,
+            }
+            rec.update(fields)
+            repo.upsert_quest(rec)
+
+        quest(1, {"lead": None}, {"lead": "claude:fresh-live"})   # unowned
+        quest(2, {}, {"lead": "claude:fresh-live"})                # legacy extra.lead
+        quest(3, {"lead": ""}, {"lead": "claude:fresh-live"})     # unowned
+
+        handlers = ServiceHandlers(repo, FixedClock("2026-01-20T12:00:00-08:00"))
+        status, board, _ = handlers.getBoard(
+            {"params": {"l": "mara"}, "headers": {}})
+        self.assertEqual(200, status)
+        by_id = {q["id"]: q for q in board["goals"][0]["quests"]}
+        self.assertIsNone(by_id["mara/G1/Q1"]["lead"])
+        self.assertIsNone(by_id["mara/G1/Q1"]["lead_state"])
+        self.assertEqual("claude:fresh-live", by_id["mara/G1/Q2"]["lead"])
+        self.assertEqual("running", by_id["mara/G1/Q2"]["lead_state"])
+        self.assertIsNone(by_id["mara/G1/Q3"]["lead"])
+        self.assertIsNone(by_id["mara/G1/Q3"]["lead_state"])
+
+    def test_conditional_board_expires_when_live_lead_ages_out(self):
+        # NOT-1924 repair: getBoard must not answer 304 from the
+        # revision alone once a cached fresh running lead has aged
+        # past the signal TTL, even though nothing was written.
+        from quest_service.clock import FixedClock
+        from quest_service.service import ServiceHandlers
+
+        repo = self._board_repo()
+        repo.upsert_quest({
+            "id": "mara/G1/Q1", "leader": "mara", "goal_id": "mara/G1",
+            "title": "Quest 1", "state": "active", "lead": "claude:fresh-live",
+            "version": 1, "extra": {},
+        })
+
+        fresh = ServiceHandlers(repo, FixedClock("2026-01-20T12:00:00-08:00"))
+        status, board, headers = fresh.getBoard(
+            {"params": {"l": "mara"}, "headers": {}})
+        self.assertEqual(200, status)
+        quest = board["goals"][0]["quests"][0]
+        self.assertEqual("running", quest["lead_state"])
+        etag = headers["ETag"]
+        revision = board["revision"]
+
+        # Immediate conditional revalidation still answers 304.
+        status, _, _ = fresh.getBoard(
+            {"params": {"l": "mara"}, "headers": {"if-none-match": etag}})
+        self.assertEqual(304, status)
+
+        # Advance the clock past the 3600s TTL with no write: the
+        # conditional read must revalidate in full and report the
+        # lead unknown instead of reusing the cached running board.
+        aged = ServiceHandlers(repo, FixedClock("2026-01-20T14:00:00-08:00"))
+        status, board, headers = aged.getBoard(
+            {"params": {"l": "mara"}, "headers": {"if-none-match": etag}})
+        self.assertEqual(200, status)
+        self.assertEqual(revision, board["revision"])
+        self.assertEqual(etag, headers["ETag"])
+        quest = board["goals"][0]["quests"][0]
+        self.assertEqual("claude:fresh-live", quest["lead"])
+        self.assertEqual("unknown", quest["lead_state"])
+
 
 if __name__ == "__main__":
     unittest.main()

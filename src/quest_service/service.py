@@ -702,8 +702,6 @@ class ServiceHandlers(FakeHandlers):
             # one transaction: committed state + stored signals at one revision
             revision = self.repo.revision
             etag = f'"{revision}"'
-            if ctx["headers"].get("if-none-match") == etag:
-                return 304, {}, {"ETag": etag}
             goals = self.repo.list_goals(leader)
             quests = self.repo.list_quests(leader)
             objectives = self.repo.list_objectives(leader)
@@ -712,6 +710,69 @@ class ServiceHandlers(FakeHandlers):
             focus_setting = self.repo.get_setting("focus_history", leader) or {}
             focus_rec = self.repo.get_focus(leader) or {}
             sig_by = {(s.get("kind"), s.get("key")): s for s in signals}
+            now_dt = _parse_offset(self.clock.now_iso())
+
+            def lead_value(quest):
+                # Presence is authoritative, mirroring questLeadOf in
+                # quest-lead.mjs: an explicit top-level lead -- even
+                # null or empty -- means unowned and is never
+                # overridden by a legacy extra.lead. The extra.lead
+                # fallback applies only when the field is absent.
+                if "lead" in quest:
+                    return quest.get("lead") or None
+                extra = quest.get("extra")
+                if isinstance(extra, dict):
+                    return extra.get("lead") or None
+                return None
+
+            def lead_signal(lead):
+                sig = sig_by.get(("session", lead))
+                if sig is None:
+                    for s in signals:
+                        if s.get("kind") != "session":
+                            continue
+                        body = s.get("body") if isinstance(s.get("body"), dict) else {}
+                        if lead in (s.get("key"), body.get("session"),
+                                    body.get("id"), body.get("key")):
+                            sig = s
+                            break
+                return sig
+
+            def lead_fresh(sig):
+                observed_dt = _parse_offset(sig.get("observed_at"))
+                return (now_dt is not None and observed_dt is not None
+                        and 0 <= (now_dt - observed_dt).total_seconds()
+                        <= _LEAD_SIGNAL_TTL_SECONDS)
+
+            def lead_aged_out(quest):
+                # A live lead signal that is no longer fresh has
+                # crossed its TTL: a board cached while it read
+                # running must not be revalidated as unchanged.
+                lead = lead_value(quest)
+                if not lead:
+                    return False
+                sig = lead_signal(lead)
+                if sig is None:
+                    return False
+                body = sig.get("body") if isinstance(sig.get("body"), dict) else {}
+                raw = str(body.get("state") or body.get("status")
+                          or body.get("phase") or "").lower()
+                if body.get("confirmed_gone") or body.get("gone_confirmed") \
+                        or body.get("gone") is True or raw in _LEAD_GONE_STATES:
+                    return False
+                live = raw in _LEAD_LIVE_STATES or body.get("alive") is True \
+                    or body.get("live") is True
+                return live and not lead_fresh(sig)
+
+            # Time-aware revalidation, mirroring serveGetBoard's
+            # hasDueReview guard: the ETag stays revision-only, but
+            # a conditional read is answered 304 only while no Quest
+            # lead has aged out of its freshness window. Once one
+            # has, the board is always sent in full (lead_state now
+            # reads unknown) until a fresh signal is recorded.
+            if ctx["headers"].get("if-none-match") == etag \
+                    and not any(lead_aged_out(q) for q in quests):
+                return 304, {}, {"ETag": etag}
 
             def signal_state(kind, key):
                 if not key:
@@ -738,22 +799,10 @@ class ServiceHandlers(FakeHandlers):
                 # only from a signal observed within the TTL of the
                 # read clock -- a stale or unobserved (no observed_at)
                 # live signal is unknown, never running.
-                lead = quest.get("lead")
-                if not lead:
-                    extra = quest.get("extra")
-                    lead = extra.get("lead") if isinstance(extra, dict) else None
+                lead = lead_value(quest)
                 if not lead:
                     return None, None
-                sig = sig_by.get(("session", lead))
-                if sig is None:
-                    for s in signals:
-                        if s.get("kind") != "session":
-                            continue
-                        body = s.get("body") if isinstance(s.get("body"), dict) else {}
-                        if lead in (s.get("key"), body.get("session"),
-                                    body.get("id"), body.get("key")):
-                            sig = s
-                            break
+                sig = lead_signal(lead)
                 if sig is None:
                     return lead, "unknown"
                 body = sig.get("body") if isinstance(sig.get("body"), dict) else {}
@@ -762,12 +811,7 @@ class ServiceHandlers(FakeHandlers):
                 if body.get("confirmed_gone") or body.get("gone_confirmed") \
                         or body.get("gone") is True or raw in _LEAD_GONE_STATES:
                     return lead, "ended"
-                now_dt = _parse_offset(self.clock.now_iso())
-                observed_dt = _parse_offset(sig.get("observed_at"))
-                fresh = (now_dt is not None and observed_dt is not None
-                         and 0 <= (now_dt - observed_dt).total_seconds()
-                         <= _LEAD_SIGNAL_TTL_SECONDS)
-                if not fresh:
+                if not lead_fresh(sig):
                     return lead, "unknown"
                 if raw in _LEAD_LIVE_STATES or body.get("alive") is True \
                         or body.get("live") is True:
