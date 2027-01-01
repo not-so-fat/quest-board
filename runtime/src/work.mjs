@@ -1718,15 +1718,6 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   });
   const reviewCodes = reviewCodesByObjective(
     computeStatusReviews(boardStatusSnap, { objectives }));
-  // The public ETag is revision-only. Any client may still hold a
-  // pre-midnight image while a check is due, even after another
-  // client refreshed. Reuse the encoded image, but send its body.
-  timing.hasDueReview = Array.from(reviewCodes.values()).some(
-    (codes) => codes.includes('check_due'));
-  if (ifNoneMatch === etag && !timing.hasDueReview) {
-    return [304, {}, { ETag: etag }];
-  }
-
   const signals = snap.signals.filter((s) => s.leader === leader || s.leader == null);
   const focusSetting = snap.focusHistoryRec ?? {};
   const focusRec = snap.focusRec ?? {};
@@ -1736,6 +1727,41 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   // 'unknown' instead of its stored state, so an old terminal
   // signal never reads as current on the live board either.
   const nowDt = parseDt(clock.nowIso());
+  const signalFresh = (sig) => {
+    if (!sig || !nowDt) return false;
+    const observed = parseDt(sig.observed_at);
+    if (!observed) return false;
+    const ageSeconds = (nowDt.getTime() - observed.getTime()) / 1000;
+    return ageSeconds >= 0 && ageSeconds <= RUN_SIGNAL_TTL_SECONDS;
+  };
+  const leadSignal = (lead) => signals.find((s) => {
+    if (s.kind !== 'session') return false;
+    const b = s.body && typeof s.body === 'object' && !Array.isArray(s.body) ? s.body : {};
+    return [s.key, b.session, b.id, b.key].includes(lead);
+  });
+  // The public ETag is revision-only. Any client may still hold a
+  // pre-midnight image while a check is due, even after another
+  // client refreshed. Reuse the encoded image, but send its body.
+  // NOT-1924: the same holds when a Quest lead's live session signal
+  // has aged out of its freshness window -- a cached `running` lead
+  // must revalidate in full and read `unknown`, never 304.
+  timing.hasDueReview = Array.from(reviewCodes.values()).some(
+    (codes) => codes.includes('check_due'));
+  const hasStaleLead = quests.some((quest) => {
+    const { lead } = questLeadOf(quest);
+    if (!lead) return false;
+    const sig = leadSignal(lead);
+    if (!sig || signalFresh(sig)) return false;
+    const b = sig.body && typeof sig.body === 'object' && !Array.isArray(sig.body) ? sig.body : {};
+    const rawState = String(b.state || b.status || b.phase || '').toLowerCase();
+    if (b.confirmed_gone || b.gone_confirmed || b.gone === true
+      || GONE_STATES.has(rawState)) return false;
+    return LIVE_RUN_STATES.has(rawState) || b.alive === true || b.live === true;
+  });
+  if (ifNoneMatch === etag && !timing.hasDueReview && !hasStaleLead) {
+    return [304, {}, { ETag: etag }];
+  }
+
   timing.nextSignalChange = Infinity;
   for (const sig of signals) {
     const start = parseDt(sig.observed_at)?.getTime();
@@ -1750,13 +1776,6 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
     timing.nextSignalChange = Math.min(
       timing.nextSignalChange, nextPtMidnightMs(nowDt.getTime()));
   }
-  const signalFresh = (sig) => {
-    if (!sig || !nowDt) return false;
-    const observed = parseDt(sig.observed_at);
-    if (!observed) return false;
-    const ageSeconds = (nowDt.getTime() - observed.getTime()) / 1000;
-    return ageSeconds >= 0 && ageSeconds <= RUN_SIGNAL_TTL_SECONDS;
-  };
 
   const signalState = (kind, key) => {
     if (!key) return 'unknown';
@@ -1786,11 +1805,7 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   const questLead = (quest) => {
     const { lead } = questLeadOf(quest);
     if (!lead) return { lead: null, lead_state: null };
-    const sig = signals.find((s) => {
-      if (s.kind !== 'session') return false;
-      const b = s.body && typeof s.body === 'object' && !Array.isArray(s.body) ? s.body : {};
-      return [s.key, b.session, b.id, b.key].includes(lead);
-    });
+    const sig = leadSignal(lead);
     if (!sig) return { lead, lead_state: 'unknown' };
     const b = sig.body && typeof sig.body === 'object' && !Array.isArray(sig.body) ? sig.body : {};
     const rawState = String(b.state || b.status || b.phase || '').toLowerCase();

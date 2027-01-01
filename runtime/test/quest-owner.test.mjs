@@ -541,6 +541,7 @@ test('NOT-1924 snapshot: quest lead_state is running/ended/unknown/unowned from 
     addQ(5, undefined, { lead: CHAT_B }); // legacy extra.lead, live -> running
     addQ(6, STALE); // stale live session -> unknown (freshness-aware)
     addQ(7, STALE_ENDED); // stale ended session -> ended (confirmed gone)
+    addQ(8, null, { lead: CHAT_B }); // explicit null lead: unowned, extra.lead ignored
     h.signal('session', CHAT_A, { state: 'live' });
     h.signal('session', CHAT_B, { state: 'live' });
     h.signal('session', OLD_CHAT, { state: 'ended' });
@@ -585,6 +586,11 @@ test('NOT-1924 snapshot: quest lead_state is running/ended/unknown/unowned from 
     );
     assert.equal(byId['personal/G1/Q6'].lead_state, 'unknown', 'stale live session reads unknown, not running');
     assert.equal(byId['personal/G1/Q7'].lead_state, 'ended', 'stale confirmed-ended session still reads ended');
+    assert.deepEqual(
+      [byId['personal/G1/Q8'].lead, byId['personal/G1/Q8'].lead_state],
+      [null, null],
+      'explicit null top-level lead is authoritative over legacy extra.lead',
+    );
 
     // Recover on refresh: a fresh live session for the unknown lead
     // (and reviving the ended one) changes the very next read.
@@ -596,6 +602,42 @@ test('NOT-1924 snapshot: quest lead_state is running/ended/unknown/unowned from 
     );
     assert.equal(byId2['personal/G1/Q3'].lead_state, 'running', 'unknown recovers to running on refresh');
     assert.equal(byId2['personal/G1/Q2'].lead_state, 'running', 'ended recovers to running on refresh');
+  } finally { await h.svc.close(); }
+});
+
+test('NOT-1924 conditional board read expires when a live lead signal ages out', async () => {
+  const h = await setup();
+  try {
+    h.repo.upsertQuest({
+      id: 'personal/G1/Q9', leader: 'personal', goal_id: 'personal/G1',
+      title: 'Expiring lead quest', summary: null, state: 'active',
+      done_when: null, by: null, done: null, lead: CHAT_A,
+      version: 1, extra: {},
+    });
+    h.repo.putSignal({
+      kind: 'session', key: CHAT_A, leader: 'personal',
+      body: { state: 'live' }, observed_at: NOW, version: 1, extra: {},
+    });
+    const fresh = new FixedClock(NOW);
+    const [s1, b1, h1] = serveGetBoard(h.repo, fresh, 'personal', undefined);
+    assert.equal(s1, 200);
+    const q1 = b1.goals.flatMap((g) => g.quests).find((q) => q.id === 'personal/G1/Q9');
+    assert.equal(q1.lead_state, 'running');
+    const etag = h1.ETag;
+    // Immediate conditional revalidation still answers 304.
+    const [s304] = serveGetBoard(h.repo, fresh, 'personal', etag);
+    assert.equal(s304, 304);
+    // Advance past the signal TTL with no write: a conditional read
+    // must revalidate in full and report the lead unknown, never
+    // reuse the cached running board via a revision-only 304.
+    const aged = new FixedClock('2026-01-20T14:00:00-08:00');
+    const [s2, b2, h2] = serveGetBoard(h.repo, aged, 'personal', etag);
+    assert.equal(s2, 200, 'conditional board read after lead signal ages out revalidates');
+    assert.equal(b2.revision, b1.revision);
+    assert.equal(h2.ETag, etag);
+    const q2 = b2.goals.flatMap((g) => g.quests).find((q) => q.id === 'personal/G1/Q9');
+    assert.equal(q2.lead, CHAT_A);
+    assert.equal(q2.lead_state, 'unknown');
   } finally { await h.svc.close(); }
 });
 
