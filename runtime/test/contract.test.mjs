@@ -188,7 +188,7 @@ test('5 OpenAPI walk regression: scopes, error codes, success and 401/403 per op
     'payload_conflict', 'key_conflict', 'blocked_dependency', 'on_hold',
     'other_session', 'attempt_unresolved', 'attempt_expired',
     'auto_start_stopped', 'not_auto_startable', 'result_invalid',
-    'result_missing', 'result_locked', 'not_latest_run', 'open_objectives',
+    'result_missing', 'result_locked', 'not_latest_run',
     'done_when_missing', 'not_implemented',
     'unauthorized', 'forbidden', 'not_found', 'validation_failed',
     'version_conflict', 'idempotency_required', 'store_unavailable', 'scheduler_conflict',
@@ -197,6 +197,11 @@ test('5 OpenAPI walk regression: scopes, error codes, success and 401/403 per op
   // refused for its check; the record response warns instead.
   assert.ok(!doc.info['x-error-codes'].includes('done_check_unmet'), 'x-error-codes drops done_check_unmet');
   assert.ok(!doc.components.schemas.Error.properties.code.enum.includes('done_check_unmet'), 'Error enum drops done_check_unmet');
+  // NOT-1932 repair: open_objectives is gone — a done quest close is
+  // never refused for its open objectives; they stay open and row
+  // quest_closed on finished_open for leader action instead.
+  assert.ok(!doc.info['x-error-codes'].includes('open_objectives'), 'x-error-codes drops open_objectives');
+  assert.ok(!doc.components.schemas.Error.properties.code.enum.includes('open_objectives'), 'Error enum drops open_objectives');
   const recordResponse = doc.paths['/v1/leaders/{l}/objectives/{id}/record'].post.responses['200'].content['application/json'].schema;
   assert.equal(recordResponse.$ref, '#/components/schemas/RecordedObjective', 'record response documents its warning field');
   const warningProp = doc.components.schemas.RecordedObjective.allOf[1].properties.warning;

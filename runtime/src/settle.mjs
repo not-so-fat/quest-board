@@ -1623,12 +1623,13 @@ export function createSettleHandlers(repo, clock) {
       if (quest.state === 'done' || quest.state === 'dropped') return [200, clean(quest), {}];
       const body = ctx.body ?? {};
       // NOT-1932: two distinct close outcomes. `done` is the existing
-      // close (finish line met, one line of evidence, no open
-      // objectives). `dropped` is the owner-agreed drop: the reason
-      // plus the owner's agreeing words (owner_quote + source, the
-      // same record goal changes carry). Dropping never touches the
-      // quest's objectives — open ones stay open and surface on the
-      // finished-but-open list for leader action.
+      // close (finish line met, one line of evidence). `dropped` is
+      // the owner-agreed drop: the reason plus the owner's agreeing
+      // words (owner_quote + source, the same record goal changes
+      // carry). Neither close touches the quest's objectives — open
+      // ones stay open and surface on the finished-but-open list
+      // (quest_closed) for leader action, and a done close is never
+      // refused for them.
       const outcome = body.outcome ?? 'done';
       if (!['done', 'dropped'].includes(outcome)) {
         throw err(422, 'validation_failed', `unknown quest close outcome ${outcome}`, 'outcome');
@@ -1672,11 +1673,6 @@ export function createSettleHandlers(repo, clock) {
           throw err(422, 'validation_failed', 'quest close needs an evidence statement', 'evidence');
         }
         evidence = body.done;
-      }
-      const open = repo.listObjectives(quest.leader ?? null)
-        .filter((o) => o.quest === quest.id && !['done', 'canceled'].includes(o.status));
-      if (open.length) {
-        throw err(409, 'open_objectives', `quest ${quest.id} still has open objectives`, 'id');
       }
       if (!quest.done_when) {
         throw err(422, 'done_when_missing', 'quest has no done_when finish line', 'done_when');

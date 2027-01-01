@@ -1035,11 +1035,12 @@ class ServiceHandlers:
                 return 200, clean(quest), {}
             body = ctx["body"] or {}
             # NOT-1932: two distinct close outcomes. `done` is the
-            # existing close (finish line met, one line of evidence,
-            # no open objectives). `dropped` is the owner-agreed drop:
-            # the reason plus the owner's agreeing words. Dropping
-            # never touches the quest's objectives — open ones stay
-            # open and surface on the finished-but-open list.
+            # existing close (finish line met, one line of evidence).
+            # `dropped` is the owner-agreed drop: the reason plus the
+            # owner's agreeing words. Neither close touches the
+            # quest's objectives — open ones stay open and surface on
+            # the finished-but-open list (quest_closed) for leader
+            # action, and a done close is never refused for them.
             outcome = body.get("outcome", "done")
             if outcome not in ("done", "dropped"):
                 raise ApiError(422, "validation_failed",
@@ -1086,12 +1087,6 @@ class ServiceHandlers:
                     raise ApiError(422, "validation_failed",
                                    "quest close needs an evidence statement", "evidence")
                 evidence = body.get("done")
-            open_objs = [o for o in repo.list_objectives(quest.get("leader"))
-                         if o.get("quest") == quest["id"]
-                         and o.get("status") not in ("done", "canceled")]
-            if open_objs:
-                raise ApiError(409, "open_objectives",
-                               f"quest {quest['id']} still has open objectives", "id")
             if not quest.get("done_when"):
                 raise ApiError(422, "done_when_missing",
                                "quest has no done_when finish line", "done_when")

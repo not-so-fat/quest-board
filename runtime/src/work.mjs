@@ -686,10 +686,12 @@ class WorkCtx {
 
   // NOT-1932: when a quest closed (done or dropped), for the
   // quest_closed finished-but-open row. The journal close events are
-  // the primary fact; the stored close dates and the quest's own
-  // update stamp cover rows closed before journal capture. Newest
-  // wins so a reopen-then-close-again quest rows from its latest
-  // close, matching the newest-fact rule of every other row.
+  // the primary fact; the stored close dates cover rows closed
+  // before journal capture. Newest wins so a reopen-then-close-again
+  // quest rows from its latest close, matching the newest-fact rule
+  // of every other row. The quest's own update stamp is never a
+  // close fact: an unrelated edit to a closed quest must not move
+  // `since` or restore a row a leader touch already dismissed.
   questClosedMs(quest) {
     const cands = [];
     const push = (v) => { const ms = finishedInstantMs(v); if (ms != null) cands.push(ms); };
@@ -705,8 +707,6 @@ class WorkCtx {
     pushDate(quest.done);
     pushDate(quest.extra?.closed_date);
     pushDate(quest.extra?.done_date);
-    push(quest.updated_at);
-    push(quest.extra?.updated_at);
     return cands.length ? Math.max(...cands) : null;
   }
 

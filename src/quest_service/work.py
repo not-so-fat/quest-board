@@ -763,8 +763,10 @@ class _Ctx:
     def quest_closed_dt(self, quest):
         # NOT-1932: when a quest closed (done or dropped), for the
         # quest_closed finished-but-open row. Journal close events
-        # are the primary fact; stored close dates and the quest's
-        # own update stamp cover older rows. Newest wins.
+        # are the primary fact; stored close dates cover older rows.
+        # The quest's own update stamp is never a close fact: an
+        # unrelated edit to a closed quest must not move `since` or
+        # restore a row a leader touch already dismissed. Newest wins.
         cands = []
 
         def push(v):
@@ -789,8 +791,6 @@ class _Ctx:
         push_date(quest.get("done"))
         push_date(extra.get("closed_date"))
         push_date(extra.get("done_date"))
-        push(quest.get("updated_at"))
-        push(extra.get("updated_at"))
         return max(cands) if cands else None
 
     def finished_objective_rows(self, obj):

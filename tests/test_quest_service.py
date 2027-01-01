@@ -113,11 +113,14 @@ class TestOpenAPIWalk(ServerCase):
             "payload_conflict", "key_conflict", "blocked_dependency", "on_hold",
             "other_session", "attempt_unresolved", "attempt_expired",
             "auto_start_stopped", "not_auto_startable", "result_invalid",
-            "result_missing", "result_locked", "not_latest_run", "open_objectives",
+            "result_missing", "result_locked", "not_latest_run",
             "done_when_missing", "not_implemented",
         ]
         for code in required_codes:
             self.assertIn(code, doc["info"]["x-error-codes"], code)
+        # NOT-1932 repair: open_objectives is gone — a done quest
+        # close is never refused for its open objectives.
+        self.assertNotIn("open_objectives", doc["info"]["x-error-codes"])
         enum_codes = doc["components"]["schemas"]["Error"]["properties"]["code"]["enum"]
         for code in required_codes:
             self.assertIn(code, enum_codes, code)

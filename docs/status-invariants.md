@@ -77,7 +77,11 @@ nothing is stored, there is no timer, and reads never mutate a row.
   open objective), `quest_past_date` (active quest whose `by`
   date has passed, `since` the day after `by`) and `quest_closed`
   (NOT-1932: an open objective on a quest closed as done or dropped,
-  `since` the quest's close; closing a quest touches no objective).
+  `since` the quest's actual close fact — its close event or stored
+  close date, never the quest's update stamp, so an unrelated edit
+  to a closed quest cannot move `since` or restore a dismissed row;
+  closing either way touches no objective and a done close is never
+  refused for open objectives).
   A paused quest rows nothing on this list — neither as a quest nor
   through its objectives — and a pause/resume write does not clear
   rows: resume restores eligibility from the stored facts. `since` is the
