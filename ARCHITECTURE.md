@@ -10,6 +10,8 @@ approval. The leader decides changes to every other section.
 Leaders track work from Goal → Quest → Objective → run in the quest service.
 The board lets people see progress and respond to requests for input.
 The board page and quest service share one repository and this architecture document.
+The [quest model](docs/quest-model.md) is the agreed design for quests, objectives and
+completion, and it lists what the service does not do yet.
 
 ## Owns
 
