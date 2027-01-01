@@ -927,3 +927,90 @@ process.stdout.write(JSON.stringify({ ok: true, moved: envelope.payload?.quest_i
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Conflicting identity aliases (move-action-conflicting-identity-aliases):
+// the bridge also accepts `goal`/`quest` aliases for goal_id/quest_id.
+// A request naming a valid selected Quest (goal_id/quest_id) alongside
+// a DIFFERENT `quest` (or `goal`) must be refused before dispatch --
+// the handler must never receive two identities for one move. Matching
+// aliases are stripped so the dispatched payload carries only the
+// validated canonical identity.
+test('NOT-1924 move action: conflicting goal/quest aliases are refused before dispatch, matching aliases stripped', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'quest-owner-move-alias-'));
+  const boardFile = join(dir, 'board.json');
+  const captureFile = join(dir, 'captured.json');
+  writeFileSync(boardFile, JSON.stringify({
+    schema: 'quest-board-snapshot/1', generated_at: NOW, leader: 'personal', revision: 3,
+    goals: [{
+      id: 'personal/G1', title: 'Fixture goal', state: 'active',
+      quests: [
+        {
+          id: 'personal/G1/Q1', title: 'Selected quest', status: 'active',
+          summary: 'Flagged owner quest', lead: CHAT_A, lead_state: 'unknown',
+        },
+        {
+          id: 'personal/G1/Q2', title: 'Other quest', status: 'active',
+          summary: 'Unselected quest', lead: CHAT_B, lead_state: 'unknown',
+        },
+      ],
+      objectives: [], done: [],
+    }],
+    signals: [],
+  }));
+  const actionScript = join(dir, 'action.mjs');
+  writeFileSync(actionScript, `
+import { readFileSync, writeFileSync } from 'node:fs';
+const envelope = JSON.parse(readFileSync(0, 'utf8') || '{}');
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify(envelope));
+process.stdout.write(JSON.stringify({ ok: true, moved: envelope.payload?.quest_id }));
+`);
+  const post = (base, payload) => fetch(`${base}/actions/move-to-new-chat`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  try {
+    const board = createBoardServer({
+      snapshotCmd: `cat ${boardFile}`, actionCmd: `node ${actionScript}`,
+    });
+    const base = await listenOn(board);
+    try {
+      // First reach: valid selected Quest plus a conflicting `quest`
+      // alias naming another real Quest. Refused, handler never runs.
+      const conflictQuest = await post(base, {
+        leader: 'personal', goal_id: 'personal/G1', quest_id: 'personal/G1/Q1',
+        quest: 'personal/G1/Q2', lead: CHAT_A,
+      });
+      assert.equal(conflictQuest.status, 422, 'conflicting quest alias is refused, not dispatched');
+      assert.equal((await conflictQuest.json()).definitive, true);
+      assert.equal(existsSync(captureFile), false, 'action command never ran for the conflicting quest alias');
+
+      // A conflicting `goal` alias is refused the same way.
+      const conflictGoal = await post(base, {
+        leader: 'personal', goal_id: 'personal/G1', goal: 'personal/G99',
+        quest_id: 'personal/G1/Q1', lead: CHAT_A,
+      });
+      assert.equal(conflictGoal.status, 422, 'conflicting goal alias is refused, not dispatched');
+      assert.equal((await conflictGoal.json()).definitive, true);
+      assert.equal(existsSync(captureFile), false, 'action command never ran for the conflicting goal alias');
+
+      // The selected Quest alone (canonical fields) dispatches, and
+      // matching aliases alongside it are stripped: the handler
+      // receives only the validated {leader, goal_id, quest_id, lead}.
+      const ok = await post(base, {
+        leader: 'personal', goal_id: 'personal/G1', goal: 'personal/G1',
+        quest_id: 'personal/G1/Q1', quest: 'personal/G1/Q1', lead: CHAT_A,
+      });
+      assert.equal(ok.status, 200, await ok.clone().text());
+      assert.equal((await ok.json()).moved, 'personal/G1/Q1');
+      const envelope = JSON.parse(readFileSync(captureFile, 'utf8'));
+      assert.equal(envelope.payload.goal, undefined, 'goal alias is not forwarded');
+      assert.equal(envelope.payload.quest, undefined, 'quest alias is not forwarded');
+      assert.deepEqual(
+        [envelope.payload.leader, envelope.payload.goal_id, envelope.payload.quest_id, envelope.payload.lead],
+        ['personal', 'personal/G1', 'personal/G1/Q1', CHAT_A],
+        'only the validated selected Quest identity reaches the bridge',
+      );
+    } finally { await closeServer(board); }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

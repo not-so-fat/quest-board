@@ -5879,6 +5879,21 @@ export function createBoardServer({
             sendActionError(422, 'quest_id is required', true, { code: 'validation_failed', field: 'quest_id' });
             return;
           }
+          // Conflicting identity aliases never reach the handler:
+          // `goal`/`quest` are accepted as aliases above, but a
+          // request carrying a valid goal_id/quest_id alongside a
+          // different goal/quest value names two identities for one
+          // move. Refuse it definitively here, before any dispatch;
+          // matching aliases are stripped below so the forwarded
+          // payload carries only the validated canonical identity.
+          if (payload.goal != null && String(payload.goal) !== goalId) {
+            sendActionError(422, 'goal conflicts with goal_id', true, { code: 'validation_failed', field: 'goal' });
+            return;
+          }
+          if (payload.quest != null && String(payload.quest) !== questId) {
+            sendActionError(422, 'quest conflicts with quest_id', true, { code: 'validation_failed', field: 'quest' });
+            return;
+          }
           const leaderPrefix = (id) => (id.includes('/') ? id.split('/')[0] : null);
           if (leaderPrefix(goalId) && leaderPrefix(goalId) !== leaderName) {
             sendActionError(403, 'goal_id is not authorized for this leader', true, { code: 'forbidden', field: 'goal_id' });
@@ -5932,6 +5947,11 @@ export function createBoardServer({
           payload.leader = leaderName;
           payload.goal_id = goalId;
           payload.quest_id = questId;
+          // Only the validated canonical identity is forwarded:
+          // drop any (matching) goal/quest aliases so the handler
+          // can never see a second, unvalidated identity.
+          delete payload.goal;
+          delete payload.quest;
         }
         if (!actionCmd) {
           // No action command: optional when the live quest

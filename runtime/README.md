@@ -443,7 +443,11 @@ and renders the same journal from its snapshot document.
   an invalid scope before dispatch (a leader outside the
   configured grants, a missing goal/quest, a goal or quest naming
   another leader, or a quest outside its goal: `403`/`422`,
-  definitive, handler never runs). Prefix agreement is not
+  definitive, handler never runs). A `goal`/`quest` alias that
+  conflicts with the canonical `goal_id`/`quest_id` is likewise
+  refused (`422`, definitive) before dispatch, and matching
+  aliases are stripped, so the handler receives only the
+  validated canonical identity. Prefix agreement is not
   enough: the server resolves the submitted leader, goal and
   Quest against the scoped snapshot it serves for that leader
   (in snapshot-command mode, the snapshot's own leader), so a
