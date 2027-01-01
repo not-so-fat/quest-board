@@ -257,19 +257,21 @@ test('3 session-bound, request and routine tokens stamp and restrict objective c
       body: { form: 'new', title: 'Wrong form title' }, token: 'qs-fixture-mara-request',
     });
     assert.equal(wrongForm.status, 403, JSON.stringify(wrongForm.body));
-    assert.equal(wrongForm.body.message, 'request tokens may only create form=request');
+    assert.equal(wrongForm.body.message, 'request tokens may not create objectives');
 
+    // NOT-1928: form=request is retired — explicit unsupported refusal.
     const request = await call(svc, 'POST', '/v1/leaders/mara/objectives', {
       body: { form: 'request', title: 'A request' }, token: 'qs-fixture-mara-request',
     });
-    assert.equal(request.status, 201, JSON.stringify(request.body));
-    assert.equal(request.body.session, 'claude:session-mara-2');
+    assert.equal(request.status, 422, JSON.stringify(request.body));
+    assert.equal(request.body.code, 'unsupported_form');
+    assert.equal(request.body.field, 'form');
 
     const wrongRoutine = await call(svc, 'POST', '/v1/leaders/mara/objectives', {
       body: { form: 'request', title: 'Wrong routine' }, token: 'qs-fixture-mara-routine',
     });
-    assert.equal(wrongRoutine.status, 403, JSON.stringify(wrongRoutine.body));
-    assert.equal(wrongRoutine.body.message, 'routine tokens may only create form=routine');
+    assert.equal(wrongRoutine.status, 422, JSON.stringify(wrongRoutine.body));
+    assert.equal(wrongRoutine.body.code, 'unsupported_form');
   } finally {
     await svc.close();
   }

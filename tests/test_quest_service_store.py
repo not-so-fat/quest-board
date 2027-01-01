@@ -221,19 +221,30 @@ def test_leftover_on_done_anchor_files_in_caller(self):
     self.assertEqual("claude:s2", body["raised_in"])
 
 def test_request_and_routine_idempotent_on_given_id(self):
-    payload = {"id": "mara/R1", "form": "request", "title": "Please do the thing",
+    # NOT-1928: the given-id idempotency rule lives on form=routine;
+    # form=request (below) now creates nothing.
+    payload = {"id": "mara/R1", "form": "routine", "title": "Please do the thing",
                "owner": "leader:mara", "quest": "misc"}
-    st1, b1, _ = self.call("POST", "/v1/leaders/mara/objectives", payload, token=REQUEST)
+    st1, b1, _ = self.call("POST", "/v1/leaders/mara/objectives", payload, token=ROUTINE)
     self.assertEqual(201, st1, b1)
-    st2, b2, _ = self.call("POST", "/v1/leaders/mara/objectives", payload, token=REQUEST)
+    st2, b2, _ = self.call("POST", "/v1/leaders/mara/objectives", payload, token=ROUTINE)
     self.assertEqual(200, st2, b2)
     self.assertEqual(b1["id"], b2["id"])
     rev = self.repo.revision
     body = self.assert_refused(self.call(
-        "POST", "/v1/leaders/mara/objectives", {**payload, "title": "Different thing"}, token=REQUEST),
+        "POST", "/v1/leaders/mara/objectives", {**payload, "title": "Different thing"}, token=ROUTINE),
         ("payload_conflict",))
     self.assertEqual("id", body["field"])
     self.assertEqual(rev, self.repo.revision)
+    for token in (REQUEST, ROUTINE, WRITE):
+        body = self.assert_refused(self.call(
+            "POST", "/v1/leaders/mara/objectives",
+            {"id": "mara/RQ-RET", "form": "request", "title": "Retired",
+             "owner": "leader:mara", "quest": "misc"}, token=token),
+            ("unsupported_form",))
+        self.assertEqual("form", body["field"])
+    self.assertEqual(rev, self.repo.revision)
+    self.assertIsNone(self.repo.get_objective("mara/RQ-RET"))
     # routine form, same given-id rule
     rp = {"id": "mara/RU1", "form": "routine", "title": "Nightly routine", "quest": "misc",
           "routine_id": "nightly", "routine_firing_id": "f-1"}
@@ -967,14 +978,18 @@ class TestTokens(ServeCase):
                                 {"form": "new", "title": "Wrong form title", "quest": "misc"},
                                 token=REQUEST)
         self.assertEqual(403, st, body)
-        st, body, _ = self.call("POST", "/v1/leaders/mara/objectives",
-                                {"form": "request", "id": "mara/RQ1", "title": "A request",
-                                 "quest": "misc"}, token=REQUEST)
-        self.assertEqual(201, st, body)
-        st, body, _ = self.call("POST", "/v1/leaders/mara/objectives",
-                                {"form": "request", "id": "mara/RQ2", "title": "Wrong routine",
-                                 "quest": "misc"}, token=ROUTINE)
-        self.assertEqual(403, st, body)
+        self.assertEqual("request tokens may not create objectives", body["message"])
+        # NOT-1928: form=request is unsupported for every caller.
+        rev = self.repo.revision
+        for token in (REQUEST, ROUTINE, WRITE):
+            st, body, _ = self.call("POST", "/v1/leaders/mara/objectives",
+                                    {"form": "request", "id": "mara/RQ1", "title": "A request",
+                                     "quest": "misc"}, token=token)
+            self.assertEqual(422, st, body)
+            self.assertEqual("unsupported_form", body["code"])
+            self.assertEqual("form", body["field"])
+        self.assertEqual(rev, self.repo.revision)
+        self.assertIsNone(self.repo.get_objective("mara/RQ1"))
 
     def test_revoked_token_401_after_restart(self):
         st, created, _ = self.call("POST", "/v1/tokens",

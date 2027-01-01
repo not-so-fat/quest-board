@@ -220,7 +220,7 @@
     "task-context": "GET /objectives/{id}/context.",
     "keys": "--key: GET /claims after holder-claim seeding; --lock: POST /claim on the named item.",
     "hook": "POST /claim with Session-override/Ledger-override parsed from the prompt. An other_session refusal maps to the file-era warn-and-proceed gate (warning category, accepted); key_conflict stays a denial.",
-    "leader-request": "POST /objectives form=request (repeated per when.repeat/args2)."
+    "leader-request": "POST /objectives form=request (repeated per when.repeat/args2). NOT-1928: form=request is retired — every submission is refused 422 unsupported_form and stores nothing; the vendored R11 expectations are translated in both replay harnesses."
   },
   "normalization": {
     "evidence": "Timestamps stripped. 'run-end <run>: <state>' lines reduce to (run-end, run, state-token). Grading lines reduce to (done-check, tier). Other lines compare verbatim after the timestamp.",
