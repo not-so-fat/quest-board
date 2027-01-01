@@ -190,6 +190,61 @@ function mergeDetail(repo, obj, refs) {
   return [false, 'no merge evidence'];
 }
 
+// NOT-1947: terminal dealer-issue states, mirroring the
+// dealerTerminal set dealerInfo builds in attempt.mjs (and
+// work.mjs): the terminal run states plus merged/closed/gone.
+// Anything else a dealer-issue signal reports (developing,
+// reviewing, ready, needs_human, an unreadable state, ...) is
+// still live for this gate.
+const DEALER_TERMINAL_STATES = new Set([
+  'complete', 'completed', 'done', 'failed', 'failure',
+  'canceled', 'cancelled', 'ended', 'error', 'lost',
+  'merged', 'closed', 'gone', 'confirmed_gone', 'confirmed-gone',
+]);
+
+function dealerSignalState(sig) {
+  const body = sig?.body && typeof sig.body === 'object' && !Array.isArray(sig.body)
+    ? sig.body : {};
+  if (body.merged === true) return 'merged';
+  const state = body.state || body.status || body.phase || body.result;
+  return state ? String(state).toLowerCase() : null;
+}
+
+const sameDealerRun = (value, run) => typeof value === 'string'
+  && normDealerRun(value) === normDealerRun(run);
+
+// Disposition of one persisted outstanding Dealer UUID against
+// the dealer-issue signals quest-board already receives (matched
+// the way attempt.mjs/work.mjs dealerInfo matches them: signal
+// key, or a body naming the issue). quest-board makes no call to
+// Dealer; this reads only those stored signals. Finished needs
+// at least one matched signal and every matched signal terminal
+// (attempt.mjs's dealerInfo rule); no match is "no Dealer
+// signal", any non-terminal match is live.
+function persistedDealerRunDisposition(repo, run) {
+  const matched = [];
+  for (const sig of repo.listSignals('dealer-issue')) {
+    const body = sig.body && typeof sig.body === 'object' && !Array.isArray(sig.body)
+      ? sig.body : {};
+    if (sameDealerRun(sig.key, run)
+      || sameDealerRun(body.dealer_issue, run)
+      || sameDealerRun(body.issue, run)) {
+      matched.push(sig);
+    }
+  }
+  if (!matched.length) {
+    return { run, finished: false, why: 'no Dealer signal', state: null };
+  }
+  const states = matched.map(dealerSignalState);
+  if (states.every((s) => DEALER_TERMINAL_STATES.has(s))) {
+    return { run, finished: true, why: null, state: states[0] };
+  }
+  return {
+    run, finished: false, why: 'live',
+    state: states.find((s) => !DEALER_TERMINAL_STATES.has(s)) ?? null,
+  };
+}
+
 export function mergeEvidence(repo, obj) {
   const refs = [];
   const did = dealerIssueId(obj);
@@ -311,7 +366,13 @@ export function validateResultEntries(result) {
 // against an open tracker for this parent (an open linked child
 // carrying the link, or a persisted assignment target still open
 // with the link); a link on an unrelated or closed objective
-// resolves nothing.
+// resolves nothing. NOT-1947 adds the Dealer-signal half of that
+// gate: a persisted UUID whose dealer-issue signal is terminal
+// (done, merged, closed, or another terminal run state, as read
+// in attempt.mjs/work.mjs) is finished and drops out of
+// outstanding, while an explicit done/canceled record against a
+// still-live or signal-less persisted UUID refuses 409 instead
+// of silently staying open.
 // (DEALER_RUN_UUID_RE/_G are defined beside dealerIssueId above.)
 // Explicit queue-report language: a queue word (queued / queue /
 // pending) and a Dealer word in the same report clause, in
@@ -1363,8 +1424,32 @@ export function createSettleHandlers(repo, clock) {
           resolvedPersistedRuns.add(String(linked).toLowerCase());
         }
       }
-      const persistedOutstanding = dealerUuids(persistedDealerQueue?.outstanding)
+      const persistedOutstandingUnresolved = dealerUuids(persistedDealerQueue?.outstanding)
         .filter((run) => !resolvedPersistedRuns.has(run.toLowerCase()));
+      // NOT-1947: ask whether each still-outstanding persisted
+      // Dealer issue has finished, from the dealer-issue signals
+      // already stored. A finished UUID drops out of outstanding
+      // (recorded with a finished reason below) so the requested
+      // status can apply; a live or signal-less UUID blocks an
+      // explicit done/canceled request with a named 409 that
+      // stores nothing — never a silent 200 that leaves the
+      // parent waiting/other. Records asking for no closing
+      // status keep the current waiting behavior unchanged.
+      const persistedDispositions = persistedOutstandingUnresolved
+        .map((run) => persistedDealerRunDisposition(repo, run));
+      const finishedPersistedRuns = persistedDispositions.filter((d) => d.finished);
+      const blockingPersistedRuns = persistedDispositions.filter((d) => !d.finished);
+      const persistedOutstanding = persistedOutstandingUnresolved
+        .filter((run) => !finishedPersistedRuns
+          .some((d) => normDealerRun(d.run) === normDealerRun(run)));
+      if (['done', 'canceled'].includes(statusReq) && blockingPersistedRuns.length) {
+        const parts = blockingPersistedRuns.map((d) => (d.why === 'live'
+          ? `${d.run} (live${d.state ? `: ${d.state}` : ''})`
+          : `${d.run} (no Dealer signal)`));
+        throw err(409, 'dealer_issue_outstanding',
+          `cannot record ${statusReq} while persisted Dealer issue(s) are outstanding: ${parts.join(', ')}`,
+          'status');
+      }
       let dealerQueue = { queued: [], assignments: [] };
       let dealerAssignmentsToBind = [];
       let hasDealerQueue = false;
@@ -1460,6 +1545,18 @@ export function createSettleHandlers(repo, clock) {
           assignments: persistedAssignments,
         };
         dealerOutstanding = [...persistedOutstanding];
+      } else if (finishedPersistedRuns.length) {
+        // NOT-1947: every persisted outstanding UUID finished
+        // (and no current queue was reported): persist the queue
+        // with the finished UUIDs dropped from outstanding, so
+        // the stored reason and the response say they finished
+        // instead of the stale unmapped record carrying over.
+        hasDealerQueue = true;
+        dealerQueue = {
+          queued: dealerUuids(persistedDealerQueue.queued),
+          assignments: persistedAssignments,
+        };
+        dealerOutstanding = [];
       }
       if (dealerOutstanding.length) {
         // Reported queue without a complete mapping: the parent
@@ -1467,10 +1564,18 @@ export function createSettleHandlers(repo, clock) {
         // mapped. No terminal status settles — a done outcome
         // waits, and an explicit canceled (or done) request
         // waits instead of closing. An explicit owner ask still
-        // wins the wait reason.
+        // wins the wait reason. (NOT-1947: an explicit close
+        // against a persisted outstanding UUID never reaches
+        // here — it was refused 409 above, or the UUID finished
+        // and dropped out of outstanding.)
         if (['done', 'canceled'].includes(finalStatus)) finalStatus = 'waiting';
         if (!askReq && waitingReq !== 'owner') finalWaiting = 'other';
       }
+      // Finished persisted UUIDs actually dropped by this record
+      // (not re-reported as outstanding by a current queue).
+      const droppedFinishedRuns = finishedPersistedRuns.filter(
+        (d) => !dealerOutstanding.some((r) => normDealerRun(r) === normDealerRun(d.run)),
+      );
 
       let grade = null;
       let warning = null;
@@ -1514,6 +1619,15 @@ export function createSettleHandlers(repo, clock) {
         extra.done_grades = grades;
       }
       if (hasDealerQueue) {
+        const queueReasons = [];
+        if (dealerOutstanding.length) {
+          queueReasons.push('dealer_queue_unmapped: queued Dealer run(s) have no objective assignment; '
+            + 'the parent stays open until each outstanding UUID is mapped to a waiting objective');
+        }
+        if (droppedFinishedRuns.length) {
+          queueReasons.push('dealer issue(s) finished and were dropped from outstanding: '
+            + droppedFinishedRuns.map((d) => `${d.run} (${d.state || 'finished'})`).join(', '));
+        }
         extra.dealer_queue = {
           source,
           queued: [...dealerQueue.queued],
@@ -1521,10 +1635,7 @@ export function createSettleHandlers(repo, clock) {
             dealer_run: a.dealer_run, objective_id: a.objective_id,
           })),
           outstanding: [...dealerOutstanding],
-          reason: dealerOutstanding.length
-            ? 'dealer_queue_unmapped: queued Dealer run(s) have no objective assignment; '
-              + 'the parent stays open until each outstanding UUID is mapped to a waiting objective'
-            : null,
+          reason: queueReasons.length ? queueReasons.join(' ') : null,
           at: clock.nowIso(),
         };
       }
@@ -1614,6 +1725,14 @@ export function createSettleHandlers(repo, clock) {
           + `${dealerOutstanding.join(', ')}; parent stays open until mapped`;
         if (!evidenceLines(repo, obj.id, 'evidence').some((l) => l.includes(recon))) {
           appendEvidence(repo, clock, obj, `${ptStamp()} ${recon}`);
+        }
+      }
+      if (hasDealerQueue && droppedFinishedRuns.length) {
+        const dropped = 'dealer queue reconciliation (dealer_issue_finished): '
+          + 'Dealer run(s) finished and were dropped from outstanding: '
+          + droppedFinishedRuns.map((d) => `${d.run} (${d.state || 'finished'})`).join(', ');
+        if (!evidenceLines(repo, obj.id, 'evidence').some((l) => l.includes(dropped))) {
+          appendEvidence(repo, clock, obj, `${ptStamp()} ${dropped}`);
         }
       }
 
