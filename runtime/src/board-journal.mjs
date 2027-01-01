@@ -88,50 +88,6 @@ function workerOf(o) {
   return WORKERS[client] || (client ? client[0].toUpperCase() + client.slice(1) : 'Claude');
 }
 
-// NOT-1887: one cost line from a snapshot cost aggregate
-// ({usd, known_runs, unknown_runs}). An unknown cost reads
-// "Cost unknown" — never $0.00. Numbers may arrive in any JSON
-// spelling (plain, PythonFloat wrapper, BigInt).
-function costNumber(value) {
-  const v = value instanceof Number ? value.valueOf() : value;
-  if (typeof v === 'bigint') {
-    const n = Number(v);
-    return Number.isFinite(n) ? n : NaN;
-  }
-  return typeof v === 'number' && Number.isFinite(v) ? v : NaN;
-}
-
-function costCount(value) {
-  const n = costNumber(value);
-  return Number.isInteger(n) && n >= 0 ? n : 0;
-}
-
-export function costLine(cost) {
-  if (!cost || typeof cost !== 'object') return 'Cost unknown';
-  const known = costCount(cost.known_runs);
-  const usd = costNumber(cost.usd);
-  if (!known || Number.isNaN(usd) || usd < 0) return 'Cost unknown';
-  const unknown = costCount(cost.unknown_runs);
-  const runs = `${known} run${known === 1 ? '' : 's'}`;
-  const tail = unknown ? ` + ${unknown} unknown` : '';
-  return `Cost $${usd.toFixed(2)} (${runs})${tail}`;
-}
-
-function sumCosts(objectives) {
-  let usd = 0;
-  let known = 0;
-  let unknown = 0;
-  for (const o of objectives ?? []) {
-    const cost = o?.cost;
-    if (!cost || typeof cost !== 'object') continue;
-    const value = costNumber(cost.usd);
-    if (!Number.isNaN(value) && value >= 0) usd += value;
-    known += costCount(cost.known_runs);
-    unknown += costCount(cost.unknown_runs);
-  }
-  return { usd: known ? usd : null, known_runs: known, unknown_runs: unknown };
-}
-
 function task(o) {
   return {
     id: String(o.id),
@@ -141,7 +97,6 @@ function task(o) {
     planned: isPlanned(o),
     done: o.status === 'done',
     worker: workerOf(o),
-    cost: costLine(o.cost),
     rev: rev(o),
   };
 }
@@ -228,12 +183,6 @@ export function journalModel(snapshot, { complete = false } = {}) {
         goal: goal.id,
         done: state === 'done' || q.group === 'done',
         tasks: complete ? completeTasks(mine) : visibleTasks(mine),
-        // NOT-1887: quest total sums every objective's cost (not
-        // only the shown/capped tasks); a snapshot quest cost, when
-        // present and consistent, is superseded by that sum — but
-        // objectives absent from this goal's list still count via
-        // the quest's own aggregate when no objectives are listed.
-        cost: costLine(mine.length ? sumCosts(mine) : q.cost),
         updated: str(q.updated) || str(q.done),
       });
     }
@@ -273,7 +222,6 @@ export function journalModel(snapshot, { complete = false } = {}) {
       goal: '',
       done: false,
       tasks: visibleTasks(miscObjectives, { openOnly: true }),
-      cost: costLine(sumCosts(miscObjectives)),
     },
   };
 }

@@ -64,7 +64,7 @@ Provides
 
 | id | kind | definition | version |
 | --- | --- | --- | --- |
-| Quest service | HTTP | [OpenAPI](openapi/quest-service.openapi.json): at a `done` record, an `unmet` grade on the mechanical `file`/`merged`/`url` done-check tiers refuses with 422 `done_check_unmet` and stores nothing (no status change, evidence, children or grade); `pass`, `ungraded`, `invalid`, `missing`, `owner`-tier and Dealer-linked closes keep flag-only behaviour | 1.0.0 |
+| Quest service | HTTP | [OpenAPI](openapi/quest-service.openapi.json): a `done` record is never refused because of its done check; it closes, stores its grade, and the record response carries a plain `warning` — "checked and false" for a graded `unmet`, "not checked: <why>" for `ungraded`/`invalid`/`missing`; `pass` grades and Dealer-linked closes carry no warning | 1.0.0 |
 | agent-result/1 | JSON | [Run result](schema/agent-result-1.schema.json) | 1 |
 | quest-board-snapshot/1 | JSON | [Board snapshot](schema/quest-board-snapshot-1.schema.json): objective and quest entries carry `cost` (`usd` null when no run has a known cost, plus known/unknown run counts) summed from attempt costs recorded at run-end | 1 |
 | quest | CLI | [Client commands](runtime/src/cli.mjs) | runtime 0.2.0 |

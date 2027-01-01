@@ -1433,19 +1433,22 @@ export function createSettleHandlers(repo, clock) {
       }
 
       let grade = null;
+      let warning = null;
       if (finalStatus === 'done') {
         // Python grades 200.0 as an invalid status even though JSON.parse yields 200.
         grade = gradeDoneCheck(repo, obj, effectiveResult, ctx.typedBody?.probes ?? probes, source);
-        // NOT-1885: a mechanical done check graded unmet refuses the
-        // record before any write below (status, evidence, children
-        // and the grade itself store nothing). Flag-only grades
-        // (ungraded/invalid/missing, the owner tier, and verified)
-        // close as before, and Dealer-linked closes stay ungraded by
-        // this refusal — their merge-evidence gate above already ran.
-        if (!dealerLinked && grade.state === 'unmet'
-          && ['file', 'merged', 'url'].includes(grade.tier)) {
-          throw err(422, 'done_check_unmet',
-            `done check unmet (${grade.tier}): ${grade.detail}`, 'status');
+        // NOT-1905: a done close is never refused because of its
+        // done check. Every grade closes and is stored as before;
+        // the response instead warns plainly — "checked and false"
+        // for a graded unmet check, "not checked: <why>" when the
+        // check could not be graded (ungraded/invalid/missing).
+        // A pass carries no warning, and Dealer-linked closes are
+        // unchanged (their merge-evidence gate above already ran).
+        if (!dealerLinked && grade.state === 'unmet') {
+          warning = `done check checked and false (${grade.tier}): ${grade.detail}`;
+        } else if (!dealerLinked
+          && ['ungraded', 'invalid', 'missing'].includes(grade.state)) {
+          warning = `done check not checked: (${grade.tier}) ${grade.detail}`;
         }
       }
 
@@ -1605,6 +1608,7 @@ export function createSettleHandlers(repo, clock) {
         out.done_check_grade = grade;
         out.grade = grade;
       }
+      if (warning !== null) out.warning = warning;
       out.unverified = finalStatus === 'done' && effectiveResult != null
         && typeof effectiveResult === 'object'
         ? structuredClone(effectiveResult.unverified || [])
