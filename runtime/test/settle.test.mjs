@@ -1937,3 +1937,130 @@ test('20 NOT-1774 dealer UUID case variants are one pass; planned leftover id ca
     assert.equal(h.repo.getObjective('mara/UNREL20').dealer_issue, null, 'unrelated objective not dealer-bound');
   } finally { await h.svc.close(); }
 });
+
+// NOT-1919: settlement resolves the nonempty Quest lead first. A
+// follow-up created by recording a parent whose Objective lead is B
+// is owned by the Quest lead A (raised_in keeps the recorder B), a
+// versioned Quest-lead change to C moves the next work and the
+// returned completion to C without rewriting any Objective lead, and
+// B can still act (record a completion) because ownership only
+// selects delivery/display.
+test('21 NOT-1919 Quest lead owns settlement follow-ups; versioned change moves work and completion to C while B can still record', async () => {
+  const h = await setup();
+  try {
+    const A = 'claude:quest-a';
+    const B = 'claude:obj-b';
+    const C = 'claude:quest-c';
+    const MAIN1919 = 'claude:main-1919';
+    for (const [k, body] of [
+      [A, { state: 'live' }], [B, { state: 'live' }], [C, { state: 'live' }],
+      [MAIN1919, { state: 'live', main: true }],
+    ]) {
+      h.repo.putSignal({
+        kind: 'session', key: k, leader: 'mara', body,
+        observed_at: NOW, version: 1, extra: {},
+      });
+    }
+    h.repo.upsertQuest(quest('mara/G1/Q1', { lead: A }));
+    const parent = 'mara/O1919P';
+    const doneId = 'mara/O1919D';
+    h.repo.upsertObjective(objective(parent, {
+      title: 'Parent recorded under quest lead', lead: B, session: B, raised_in: B,
+      waiting_on: 'run',
+    }));
+    h.repo.upsertAttempt(mkAttempt(`${parent}/A1`, 'run-1919p', { state: 'accepted' }));
+    h.storeResult(agentResult({
+      run: 'run-1919p', ledger: parent, outcome: 'done',
+      leftovers: [{ title: 'Follow-up routed by quest lead' }],
+    }), 'run-1919p');
+    h.repo.upsertObjective(objective(doneId, {
+      title: 'Completion returned under quest lead', lead: B, session: B, raised_in: B,
+      waiting_on: 'run',
+    }));
+    h.repo.upsertAttempt(mkAttempt(`${doneId}/A1`, 'run-1919d', { state: 'accepted' }));
+    h.storeResult(agentResult({
+      run: 'run-1919d', ledger: doneId, outcome: 'done', summary: 'completion done',
+    }), 'run-1919d');
+    const end = await h.postObj('run-end', { run: 'run-1919d', state: 'complete' },
+      { oid: doneId, token: SIGNALS });
+    assert.equal(end.status, 200, JSON.stringify(end.body));
+
+    const workAs = async (s) => {
+      const r = await h.svc.request('GET',
+        `/v1/leaders/mara/work?session=${encodeURIComponent(s)}`, { token: WRITE });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      return r.body;
+    };
+    const cand = (w, id) => w.candidates.some((x) => x.objective_id === id);
+    const returned = (w, id) => (w.returned ?? []).some((x) => x.id === id);
+
+    // B records the parent; the new follow-up is owned by Quest lead A.
+    const rec = await h.postObj('record', { source: 'run-1919p', session: B }, { oid: parent });
+    assert.equal(rec.status, 200, JSON.stringify(rec.body));
+    assert.equal(rec.body.status, 'done');
+    const kids = h.children(parent);
+    assert.equal(kids.length, 1, 'one settlement follow-up created');
+    const kid = kids[0];
+    assert.equal(kid.lead, A, 'follow-up lead is the nonempty Quest lead, not the parent Objective lead B');
+    assert.equal(kid.session, A, 'follow-up session is the Quest lead');
+    assert.equal(kid.raised_in, B, 'raised_in keeps the recording chat provenance');
+    assert.equal(h.repo.getObjective(parent).lead, B, 'parent Objective lead unchanged');
+
+    for (const s of [A, B, C, MAIN1919]) {
+      const w = await workAs(s);
+      assert.equal(cand(w, kid.id), s === A, `follow-up candidate for ${s}`);
+      assert.equal(returned(w, doneId), s === A, `completion returned for ${s}`);
+    }
+
+    // Stale version refuses overwrite; fresh If-Match moves routing.
+    const setLead = (lead, version) => h.svc.request(
+      'POST', '/v1/leaders/mara/quests/mara/G1/Q1/update', {
+        body: { lead, session: C }, token: WRITE,
+        headers: { 'Idempotency-Key': h.key('lead1919'), 'If-Match': String(version) },
+      },
+    );
+    const stale = await setLead(C, 99);
+    assert.equal(stale.status, 409, JSON.stringify(stale.body));
+    assert.equal(stale.body.code, 'version_conflict');
+    assert.equal(h.repo.getQuest('mara/G1/Q1').lead, A, 'stale version leaves Quest lead at A');
+    const fresh = await setLead(C, h.repo.getQuest('mara/G1/Q1').version);
+    assert.equal(fresh.status, 200, JSON.stringify(fresh.body));
+    assert.equal(fresh.body.lead, C);
+    assert.equal(h.repo.getObjective(kid.id).lead, A, 'follow-up Objective lead not rewritten');
+    assert.equal(h.repo.getObjective(doneId).lead, B, 'completion Objective lead not rewritten');
+
+    for (const s of [A, B, C, MAIN1919]) {
+      const w = await workAs(s);
+      assert.equal(cand(w, kid.id), s === C, `after change follow-up candidate for ${s}`);
+      assert.equal(returned(w, doneId), s === C, `after change completion returned for ${s}`);
+    }
+
+    // Attempt routing follows the Quest lead: B is refused, C claims.
+    const denied = await h.svc.request('POST',
+      `/v1/leaders/mara/objectives/${kid.id}/attempts`, {
+        body: { session: B }, token: WRITE,
+        headers: {
+          'Idempotency-Key': h.key('att1919'),
+          'If-Match': String(h.repo.getObjective(kid.id).version),
+        },
+      });
+    assert.equal(denied.status, 409, JSON.stringify(denied.body));
+    assert.equal(denied.body.code, 'other_session');
+    const claimed = await h.svc.request('POST',
+      `/v1/leaders/mara/objectives/${kid.id}/claim`, {
+        body: { session: C }, token: WRITE,
+        headers: {
+          'Idempotency-Key': h.key('claim1919'),
+          'If-Match': String(h.repo.getObjective(kid.id).version),
+        },
+      });
+    assert.equal(claimed.status, 200, JSON.stringify(claimed.body));
+    assert.ok(claimed.body.attempt_id, 'Quest lead C claims the follow-up');
+
+    // B can still act: settlement recording is not gated by ownership.
+    const bRec = await h.postObj('record', { source: 'run-1919d', session: B }, { oid: doneId });
+    assert.equal(bRec.status, 200, JSON.stringify(bRec.body));
+    assert.equal(bRec.body.status, 'done', 'B records the completion despite Quest-lead routing to C');
+    assert.deepEqual(h.repo.getObjective(doneId).extra.recorded_sources, ['run-1919d']);
+  } finally { await h.svc.close(); }
+});
