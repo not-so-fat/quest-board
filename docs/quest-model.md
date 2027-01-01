@@ -43,8 +43,12 @@ delivers each new row to the session that owns it. Everything else on this page
 removes a rule or turns a refusal into a warning.
 
 It adds no lease, timer, cap, expiry job, grading tier or approval gate, and no
-path that closes work without the leader. A proposal that needs one of these is
-outside this design.
+new path that closes work without the leader. A proposal that needs one of
+these is outside this design.
+
+One automatic close exists today and stays: the Dealer supervisor closes an
+objective when it confirms the merged delivery. Whether it goes is decided
+after the proof of concept, from its report (see [Completion](#completion)).
 
 ## Quests
 
@@ -109,8 +113,9 @@ Objectives are the steps of a quest, and the list changes as the leader learns.
 
 ## The quest manager
 
-A leader session manages its quests. It keeps each quest until the quest is
-closed or paused. On every look at a quest it covers four things:
+**Sessions own quests.** Each leader session has one or more assigned quests
+and drives every one of them to close. It keeps each quest until the quest is
+closed or paused. On every look it covers four things for those quests:
 
 1. Work in flight: what is running, and what has returned.
 2. Health: problems on its objectives.
@@ -119,20 +124,34 @@ closed or paused. On every look at a quest it covers four things:
 
 These four are the leader's habit. The service stores nothing for them.
 
-Naming one session per quest is future scope. A coding queue such as Dealer is
-one executor among others. It reports like any executor and stays a separate
-concept from the quest manager.
+**The main session handles the rest.** It takes generic intake and misc. It
+routes new work to the session that owns the quest, or drafts a new quest. It
+takes over the quests of a session that has ended.
+
+A session owns its quests as a working assignment. It is not a lock: the
+leader still owns every quest, and no write is refused because of the session
+it comes from.
+
+**Automatic session management is future scope.** The host would open, assign
+and retire sessions per quest, so that sessions do not mix context. It has no
+design yet.
+
+A coding queue such as Dealer is one executor among others. It reports like
+any executor and stays a separate concept from the quest manager.
 
 ## Completion
 
 Finished work left open has been the largest loss, and checks that refused a
-true close the second. Work closed too early was rare. So only the leader
-closes, closing is easy, noticing is computed, and nothing refuses.
+true close the second. Work closed too early was rare. So closing is easy,
+noticing is computed, and nothing refuses.
 
-1. **Only the leader closes an objective.** It closes in the turn it sees the
-   outcome is true, with one line of evidence. No executor, no supervisor and
-   no signal closes anything. A run that ended, a merge, a file, an answer or
-   a date can only put the objective on the list in rule 3.
+1. **The leader closes an objective.** It closes in the turn it sees the
+   outcome is true, with one line of evidence. A run that ended, a merge, a
+   file, an answer or a date puts the objective on the list in rule 3, and the
+   leader closes it from there. One automatic close stays beside this: the
+   Dealer supervisor closes an objective when it confirms the merged delivery.
+   Leader-only closing, where that merge also only puts the objective on the
+   list, is what the proof of concept tries.
 2. **Close on the objective's own outcome, never on a stand-in.** "The parent
    merged" or "the deploy shipped" can suggest a close and cannot make one.
    When the outcome is "live" or "the owner is happy with it", the objective
@@ -167,6 +186,12 @@ lists the work view has today. The report compares against the completion
 baseline measured before the change. If finished work stops being left open,
 the older lists that the new one covers are deleted. If it does not, the list
 is removed and this section is rewritten.
+
+The proof of concept tests leader-only closing: every signal puts the
+objective on the list, the row is pushed as a wake, and the leader closes.
+The Dealer supervisor's automatic close keeps running through it. Removing
+that close is a separate, later step, taken only if the report shows that
+leader-only closing works.
 
 ## What is stored
 
@@ -238,6 +263,18 @@ As of runtime 0.3.1. Each row leaves this table in the pull request that closes 
 | A quest can be paused with a reason | A quest is `active` or `done` |
 | A quest can close as dropped | A quest closes as `done` only |
 | A quest stores a link and one line per open stance | Stances are not linked from a quest |
+
+**Planned after the proof of concept**
+
+| Design | Today |
+| --- | --- |
+| Only the leader closes, with no automatic close | The Dealer supervisor closes an objective when it confirms the merged delivery. This stays. It is removed only if the proof-of-concept report shows that leader-only closing works |
+
+**Future scope, no design yet**
+
+| Idea | Today |
+| --- | --- |
+| The host opens, assigns and retires sessions per quest | The leader and the owner decide which session works which quest |
 
 See also [objective status invariants](status-invariants.md) for the stored
 wait fields and the reviews derived from them.
