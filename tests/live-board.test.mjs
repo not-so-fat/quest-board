@@ -699,7 +699,8 @@ test("live board: --tack menu keyboard/focus/resize/overflow and answer no-repla
       } catch { /* page itself errored; diag stays null */ }
       assert.fail(`tack shell absent at mobile width (preflight): ${err.message}; page=${JSON.stringify(diag)}`);
     }
-    await waitFor(`!!document.querySelector('.tack-shell')`, "tack shell at mobile width");
+    // The menu is focusable before tack.js registers its click handler.
+    await waitFor(`!!document.querySelector('.tack-shell') && document.readyState === 'complete'`, "tack shell loaded at mobile width");
     let s = await shellState();
     console.log(`tack browser mobile initial: ${JSON.stringify(s)}`);
     assert.notEqual(s.menuDisplay, "none", "menu trigger visible on phone width");

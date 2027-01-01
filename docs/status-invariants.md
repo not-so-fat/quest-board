@@ -1,6 +1,7 @@
 # Objective status invariants (NOT-1768)
 
 See [ARCHITECTURE.md](../ARCHITECTURE.md) for current module boundaries and interfaces.
+See the [quest model](quest-model.md) for the agreed design of quests, objectives and completion.
 
 Quest objective status — `waiting_on`, `ask`/`asked_at`, `check_by`,
 `depends_on`, `reported` — is stored once and never re-derived from

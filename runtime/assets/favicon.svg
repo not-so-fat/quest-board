@@ -1,1 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#b3261e"/><path d="M11 9l11 7-11 7z" fill="#faf8f4"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 22 22">
+  <rect width="22" height="22" rx="4" fill="#1c2022"/>
+  <!-- Active quest marker from board.js mark(true) and board.css .symbol -->
+  <g color="#ecece8" stroke="currentColor" fill="none" stroke-width="1.9">
+    <path d="M2 11 16 2 20 5 20 17 16 20Z"/>
+    <path d="M15 3 15 19"/>
+    <path fill="currentColor" stroke="none" d="M6 11 10 7 14 11 10 15Z"/>
+  </g>
+</svg>
