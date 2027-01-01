@@ -392,6 +392,37 @@ class TestRecordBasics(ServeCase):
         st, resp = req(self.port, "POST", url2, pass_body, token=WRITE, headers=pass_headers)
         self.assertEqual(200, st, resp)
         self.assertTrue(resp["replayed"])
+        # Once a newer attempt exists, that same-key repeat is the
+        # closed 422, not the cached closing grade.
+        self.repo.upsert_attempt(attempt("mara/O2/A2", run="run-10", state="failed"))
+        snap2 = copy.deepcopy(self.repo.get_objective("mara/O2"))
+        st, resp = req(self.port, "POST", url2, pass_body, token=WRITE, headers=pass_headers)
+        self.assertEqual(422, st, resp)
+        self.assertEqual("status", resp.get("field"))
+        self.assertEqual(snap2, self.repo.get_objective("mara/O2"))
+        # Canceled close from the newer attempt: same-key repeat of
+        # the original open grading is likewise the closed 422.
+        self.repo.upsert_objective(objective(
+            "mara/O3", waiting_on="none", done_tier="file",
+            done_check="fixture output file exists"))
+        self.repo.upsert_attempt(attempt("mara/O3/A1", run="run-11", state="failed"))
+        url3 = "/v1/leaders/mara/objectives/mara/O3/attempts/mara/O3/A1/grade-interrupted"
+        orig3 = {"Idempotency-Key": "grade-closed-canceled",
+                 "If-Match": str(self.repo.get_objective("mara/O3")["version"])}
+        st, resp = req(self.port, "POST", url3, body, token=WRITE, headers=orig3)
+        self.assertEqual(200, st, resp)
+        self.assertEqual("review", resp["outcome"])
+        self.repo.upsert_attempt(attempt("mara/O3/A2", run="run-12", state="failed"))
+        self.store_result(agent_result(run="run-12", ledger="mara/O3"))
+        st, resp = self.post_obj("record", {"source": "run-12", "status": "canceled"},
+                                 oid="mara/O3")
+        self.assertEqual(200, st, resp)
+        self.assertEqual("canceled", resp["status"])
+        snap3 = copy.deepcopy(self.repo.get_objective("mara/O3"))
+        st, resp = req(self.port, "POST", url3, body, token=WRITE, headers=orig3)
+        self.assertEqual(422, st, resp)
+        self.assertEqual("status", resp.get("field"))
+        self.assertEqual(snap3, self.repo.get_objective("mara/O3"))
 
     def test_outcome_to_status_mapping(self):
         cases = [("done", "done"), ("partial", "review"), ("blocked", "review"),

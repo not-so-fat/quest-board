@@ -2917,3 +2917,85 @@ test('28 NOT-1930 open objectives reach review, cost stored once, only explicit 
     assert.equal(afterReopen.body.status, 'review', 'settlement applies again only after the explicit reopen');
   } finally { await h.svc.close(); }
 });
+
+// NOT-1930 regression, strengthened (round 4): every close route
+// for a superseded same-key cached grade must be the closed 422 —
+// done and canceled records from the newer attempt, a passing
+// grade that closed the objective itself followed by a newer
+// attempt, and a newer attempt created through the API — in the
+// memory repo and on SQLite (rowid ordering), mutating nothing.
+test('29 NOT-1930 same-key cached grade refuses closed across close routes and repos', async () => {
+  const gradeUrl = (oid, aid) => `/v1/leaders/mara/objectives/${oid}/attempts/${aid}/grade-interrupted`;
+  for (const useSqlite of [false, true]) {
+    const h = await setup(useSqlite ? new SqliteRepository(':memory:') : undefined);
+    try {
+      const mk = (oid, run) => {
+        h.repo.upsertObjective(objective(oid, {
+          waiting_on: 'none', done_tier: 'file', done_check: 'fixture output file exists',
+        }));
+        h.repo.upsertAttempt(mkAttempt(`${oid}/A1`, run, { state: 'failed' }));
+      };
+      const gradeOpen = async (oid, key) => {
+        const headers = { 'Idempotency-Key': key, 'If-Match': String(h.repo.getObjective(oid).version) };
+        const body = { probes: [{ file_exists: false }] };
+        const r = await h.svc.request('POST', gradeUrl(oid, `${oid}/A1`), { body, token: WRITE, headers });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        return { headers, body };
+      };
+      const expectClosed422 = async (oid, orig, label) => {
+        const snap = structuredClone(h.repo.getObjective(oid));
+        const r = await h.svc.request('POST', gradeUrl(oid, `${oid}/A1`), {
+          body: orig.body, token: WRITE, headers: orig.headers,
+        });
+        assert.equal(r.status, 422, `${label}: ${JSON.stringify(r.body)}`);
+        assert.equal(r.body.field, 'status', `${label} field`);
+        assert.deepEqual(h.repo.getObjective(oid), snap, `${label} mutates nothing`);
+      };
+      // B: canceled via an explicit canceled record from A2.
+      mk('mara/O51', 'run-51a');
+      const b = await gradeOpen('mara/O51', 'probe-b');
+      h.repo.upsertAttempt(mkAttempt('mara/O51/A2', 'run-51b', { state: 'failed' }));
+      h.storeResult(agentResult({ run: 'run-51b', ledger: 'mara/O51' }));
+      const bc = await h.postObj('record', { source: 'run-51b', status: 'canceled' }, { oid: 'mara/O51' });
+      assert.equal(bc.status, 200, JSON.stringify(bc.body));
+      assert.equal(bc.body.status, 'canceled');
+      await expectClosed422('mara/O51', b, 'B canceled record');
+      // C: done via an explicit done record from A2.
+      mk('mara/O52', 'run-52a');
+      const c = await gradeOpen('mara/O52', 'probe-c');
+      h.repo.upsertAttempt(mkAttempt('mara/O52/A2', 'run-52b', { state: 'failed' }));
+      h.storeResult(agentResult({ run: 'run-52b', ledger: 'mara/O52' }));
+      const cc = await h.postObj('record', { source: 'run-52b', status: 'done' }, { oid: 'mara/O52' });
+      assert.equal(cc.status, 200, JSON.stringify(cc.body));
+      assert.equal(cc.body.status, 'done');
+      await expectClosed422('mara/O52', c, 'C done record');
+      // D: passing grade closes itself; newer attempt after close.
+      mk('mara/O53', 'run-53a');
+      const passHeaders = { 'Idempotency-Key': 'probe-d', 'If-Match': String(h.repo.getObjective('mara/O53').version) };
+      const passBody = { probes: [{ file_exists: true }] };
+      const passed = await h.svc.request('POST', gradeUrl('mara/O53', 'mara/O53/A1'), {
+        body: passBody, token: WRITE, headers: passHeaders,
+      });
+      assert.equal(passed.status, 200, JSON.stringify(passed.body));
+      assert.equal(h.repo.getObjective('mara/O53').status, 'done');
+      h.repo.upsertAttempt(mkAttempt('mara/O53/A2', 'run-53b', { state: 'failed' }));
+      await expectClosed422('mara/O53', { headers: passHeaders, body: passBody }, 'D closing grade then newer');
+      // F: newer attempt created through the API after grading, close via record.
+      mk('mara/O54', 'run-54a');
+      const f = await gradeOpen('mara/O54', 'probe-f');
+      // The unmet grade left it in review; return it to active so the
+      // API may create the newer attempt (insertion order, as seeded).
+      const fActive = await h.postObj('update', { status: 'active' }, { oid: 'mara/O54' });
+      assert.equal(fActive.status, 200, JSON.stringify(fActive.body));
+      const created = await h.svc.request('POST', '/v1/leaders/mara/objectives/mara/O54/attempts', {
+        body: { kind: 'automatic', run: 'run-54b' }, token: WRITE,
+        headers: { 'Idempotency-Key': h.key('att'), 'If-Match': String(h.repo.getObjective('mara/O54').version) },
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      h.storeResult(agentResult({ run: 'run-54b', ledger: 'mara/O54' }));
+      const fc = await h.postObj('record', { source: 'run-54b', status: 'done' }, { oid: 'mara/O54' });
+      assert.equal(fc.status, 200, JSON.stringify(fc.body));
+      await expectClosed422('mara/O54', f, 'F API-created newer attempt');
+    } finally { await h.svc.close(); }
+  }
+});
