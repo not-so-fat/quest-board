@@ -2736,3 +2736,165 @@ test('26 NOT-1930 closed objectives stay closed after late/lost settlement, repe
     assert.equal(afterReopen.body.status, 'review', 'settlement applies again after explicit reopen');
   } finally { await h.svc.close(); }
 });
+
+// NOT-1930 regression (closed-grade-same-key-cache-bypass): test 26
+// grades a superseded attempt on a closed objective only with a NEW
+// Idempotency-Key, which reaches the handler's closed 422. Repeating
+// the ORIGINAL grading request (same key/body/If-Match) after a newer
+// attempt exists and the objective has closed must refuse the same
+// way — the HTTP idempotency cache must not rescue it with the cached
+// 200 grade. The still-latest case is preserved: a passing grade that
+// itself closed the objective replays its stored grade (200) on
+// same-key and new-key repeats (NOT-1678).
+test('27 NOT-1930 same-key cached grade on a closed objective refuses closed, not a cached 200', async () => {
+  const h = await setup();
+  try {
+    const gradeUrl = (oid, aid) => `/v1/leaders/mara/objectives/${oid}/attempts/${aid}/grade-interrupted`;
+    const OID = 'mara/O31';
+    h.repo.upsertObjective(objective(OID, {
+      waiting_on: 'none', done_tier: 'file', done_check: 'fixture output file exists',
+    }));
+    h.repo.upsertAttempt(mkAttempt(`${OID}/A1`, 'run-31a', { state: 'failed' }));
+    const gradeBody = { probes: [{ file_exists: false }] };
+    const origHeaders = {
+      'Idempotency-Key': 'grade-closed-samekey',
+      'If-Match': String(h.repo.getObjective(OID).version),
+    };
+    const first = await h.svc.request('POST', gradeUrl(OID, `${OID}/A1`), {
+      body: gradeBody, token: WRITE, headers: origHeaders,
+    });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.outcome, 'review', 'unmet grade while open lands in review');
+    assert.equal(first.body.replayed, false);
+    // Same-key repeat while A1 is still latest replays the durable grade.
+    const latestReplay = await h.svc.request('POST', gradeUrl(OID, `${OID}/A1`), {
+      body: gradeBody, token: WRITE, headers: origHeaders,
+    });
+    assert.equal(latestReplay.status, 200, JSON.stringify(latestReplay.body));
+    assert.equal(latestReplay.body.replayed, true, 'still-latest same-key repeat replays the stored grade');
+    // A newer attempt exists, then the objective closes done from it.
+    h.repo.upsertAttempt(mkAttempt(`${OID}/A2`, 'run-31b', { state: 'failed' }));
+    h.storeResult(agentResult({ run: 'run-31b', ledger: OID }));
+    const close = await h.postObj('record', { source: 'run-31b', status: 'done' }, { oid: OID });
+    assert.equal(close.status, 200, JSON.stringify(close.body));
+    assert.equal(close.body.status, 'done', 'objective closes done after A2 exists');
+    const snap = structuredClone(h.repo.getObjective(OID));
+    const ev = h.evidence(OID);
+    // Repeating the original grading request verbatim (same key/body/
+    // If-Match) must now be the handler's closed 422 (field status) —
+    // never the cached 200 grade — and must mutate nothing.
+    const sameKeyClosed = await h.svc.request('POST', gradeUrl(OID, `${OID}/A1`), {
+      body: gradeBody, token: WRITE, headers: origHeaders,
+    });
+    assert.equal(sameKeyClosed.status, 422, JSON.stringify(sameKeyClosed.body));
+    assert.equal(sameKeyClosed.body.code, 'validation_failed');
+    assert.equal(sameKeyClosed.body.field, 'status',
+      'closed guard precedes the cached same-key replay for a superseded attempt');
+    assert.deepEqual(h.repo.getObjective(OID), snap, 'same-key closed replay mutates nothing');
+    assert.deepEqual(h.evidence(OID), ev, 'same-key closed replay adds no evidence');
+    // A new key reaches the same handler refusal.
+    const newKeyClosed = await h.svc.request('POST', gradeUrl(OID, `${OID}/A1`), {
+      body: gradeBody, token: WRITE,
+      headers: { 'Idempotency-Key': h.key('grade'), 'If-Match': String(h.repo.getObjective(OID).version) },
+    });
+    assert.equal(newKeyClosed.status, 422, JSON.stringify(newKeyClosed.body));
+    assert.equal(newKeyClosed.body.field, 'status', 'new-key closed grading is the closed 422');
+    assert.deepEqual(h.repo.getObjective(OID), snap, 'new-key closed grading mutates nothing');
+
+    // Still-latest preservation: a passing grade that itself closes
+    // the objective (attempt remains latest) replays 200 on repeat.
+    const OID2 = 'mara/O32';
+    h.repo.upsertObjective(objective(OID2, {
+      waiting_on: 'none', done_tier: 'file', done_check: 'fixture output file exists',
+    }));
+    h.repo.upsertAttempt(mkAttempt(`${OID2}/A1`, 'run-32', { state: 'failed' }));
+    const passBody = { probes: [{ file_exists: true }] };
+    const passHeaders = {
+      'Idempotency-Key': 'grade-closed-latest',
+      'If-Match': String(h.repo.getObjective(OID2).version),
+    };
+    const passed = await h.svc.request('POST', gradeUrl(OID2, `${OID2}/A1`), {
+      body: passBody, token: WRITE, headers: passHeaders,
+    });
+    assert.equal(passed.status, 200, JSON.stringify(passed.body));
+    assert.equal(passed.body.outcome, 'done', 'passing grade closes the objective');
+    assert.equal(h.repo.getObjective(OID2).status, 'done');
+    const passSameKey = await h.svc.request('POST', gradeUrl(OID2, `${OID2}/A1`), {
+      body: passBody, token: WRITE, headers: passHeaders,
+    });
+    assert.equal(passSameKey.status, 200, JSON.stringify(passSameKey.body));
+    assert.equal(passSameKey.body.replayed, true,
+      'still-latest same-key replay of the closing grade stays a 200 replay');
+    assert.equal(passSameKey.body.outcome, 'done');
+    const passNewKey = await h.svc.request('POST', gradeUrl(OID2, `${OID2}/A1`), {
+      body: passBody, token: WRITE,
+      headers: { 'Idempotency-Key': h.key('grade'), 'If-Match': String(h.repo.getObjective(OID2).version) },
+    });
+    assert.equal(passNewKey.status, 200, JSON.stringify(passNewKey.body));
+    assert.equal(passNewKey.body.replayed, true,
+      'still-latest new-key repeat replays the durable closing grade in the handler');
+  } finally { await h.svc.close(); }
+});
+
+// NOT-1930 criterion 2, standalone (test 26 asserts this only after
+// its closed-objective legs, so a failure there masks it): attempt
+// cost recording stays idempotent (stored once), the same ends on an
+// OPEN objective still reach review, and only an explicit authorized
+// reopen (updateObjective status patch) restores closed work to
+// settlement.
+test('28 NOT-1930 open objectives reach review, cost stored once, only explicit reopen restores settlement', async () => {
+  const h = await setup();
+  try {
+    // Open: a failed record reaches review.
+    h.repo.upsertObjective(objective('mara/O41', { waiting_on: 'none' }));
+    h.repo.upsertAttempt(mkAttempt('mara/O41/A1', 'run-41'));
+    h.storeResult(agentResult({
+      run: 'run-41', ledger: 'mara/O41', outcome: 'failed', status: 'failed', summary: 'failed work',
+    }));
+    const openRecord = await h.postObj('record', { source: 'run-41' }, { oid: 'mara/O41' });
+    assert.equal(openRecord.status, 200, JSON.stringify(openRecord.body));
+    assert.equal(openRecord.body.status, 'review', 'failed record on an open objective reaches review');
+
+    // Open: run-end reaches review and stores the attempt cost once;
+    // a repeated end with a different cost overwrites nothing.
+    h.repo.upsertObjective(objective('mara/O42', { waiting_on: 'none' }));
+    h.repo.upsertAttempt(mkAttempt('mara/O42/A1', 'run-42'));
+    const openEnd = await h.postObj('run-end', { run: 'run-42', state: 'complete', cost_usd: 0.5 }, { oid: 'mara/O42' });
+    assert.equal(openEnd.status, 200, JSON.stringify(openEnd.body));
+    assert.equal(openEnd.body.status, 'review', 'run-end on an open objective reaches review');
+    assert.equal(h.repo.getAttempt('mara/O42/A1').cost_usd, 0.5, 'cost recorded on the attempt');
+    const openEndAgain = await h.postObj('run-end', { run: 'run-42', state: 'failed', cost_usd: 9.99 }, { oid: 'mara/O42' });
+    assert.equal(openEndAgain.status, 200, JSON.stringify(openEndAgain.body));
+    assert.equal(h.repo.getAttempt('mara/O42/A1').cost_usd, 0.5, 'repeated end stores no second cost');
+
+    // Closed: late ends record cost once but move nothing; only the
+    // explicit authorized reopen restores settlement.
+    const OID = 'mara/O43';
+    h.repo.upsertObjective(objective(OID, { waiting_on: 'none' }));
+    h.repo.upsertAttempt(mkAttempt(`${OID}/A1`, 'run-43a'));
+    h.storeResult(agentResult({ run: 'run-43a', ledger: OID }));
+    const closed = await h.postObj('record', { source: 'run-43a' }, { oid: OID });
+    assert.equal(closed.status, 200, JSON.stringify(closed.body));
+    assert.equal(closed.body.status, 'done');
+    h.repo.upsertAttempt(mkAttempt(`${OID}/A2`, 'run-43b'));
+    h.storeResult(agentResult({
+      run: 'run-43b', ledger: OID, outcome: 'failed', status: 'failed', summary: 'late failure',
+    }));
+    const late = await h.postObj('record', { source: 'run-43b' }, { oid: OID });
+    assert.equal(late.status, 200, JSON.stringify(late.body));
+    assert.equal(late.body.status, 'done', 'late failed record cannot move a closed objective');
+    const lateEnd = await h.postObj('run-end', { run: 'run-43b', state: 'failed', cost_usd: 1.1 }, { oid: OID });
+    assert.equal(lateEnd.status, 200, JSON.stringify(lateEnd.body));
+    assert.equal(h.repo.getAttempt(`${OID}/A2`).cost_usd, 1.1, 'late end still records attempt cost once');
+    const lateEndAgain = await h.postObj('run-end', { run: 'run-43b', state: 'lost', node: 'node-a', cost_usd: 9.9 }, { oid: OID });
+    assert.equal(lateEndAgain.status, 200, JSON.stringify(lateEndAgain.body));
+    assert.equal(h.repo.getAttempt(`${OID}/A2`).cost_usd, 1.1, 'repeated late end overwrites no cost');
+    assert.equal(h.repo.getObjective(OID).status, 'done', 'repeated late ends never reopen');
+    const reopen = await h.postObj('update', { status: 'active' }, { oid: OID });
+    assert.equal(reopen.status, 200, JSON.stringify(reopen.body));
+    assert.equal(reopen.body.status, 'active', 'explicit authorized update reopens the closed objective');
+    const afterReopen = await h.postObj('record', { source: 'run-43b' }, { oid: OID });
+    assert.equal(afterReopen.status, 200, JSON.stringify(afterReopen.body));
+    assert.equal(afterReopen.body.status, 'review', 'settlement applies again only after the explicit reopen');
+  } finally { await h.svc.close(); }
+});

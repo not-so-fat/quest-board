@@ -334,6 +334,65 @@ class TestRecordBasics(ServeCase):
         self.assertEqual("status", body.get("field"))
         unchanged("interrupted grading of older attempt on canceled")
 
+    def test_closed_same_key_cached_grade_replay_refuses_closed(self):
+        # NOT-1930 regression (closed-grade-same-key-cache-bypass,
+        # Python mirror of Node settle test 27): grade A1 while open
+        # (unmet -> review), replay same-key while still latest, add
+        # A2 and close done from it. Repeating the original grading
+        # request with the same Idempotency-Key must be the closed
+        # 422 (field status), never the cached 200 grade; a new key
+        # reaches the same handler refusal. A still-latest passing
+        # grade that itself closed its objective still replays 200.
+        self.repo.upsert_objective(objective(
+            "mara/O1", waiting_on="none", done_tier="file",
+            done_check="fixture output file exists"))
+        self.repo.upsert_attempt(attempt("mara/O1/A1", run="run-1", state="failed"))
+        url = "/v1/leaders/mara/objectives/mara/O1/attempts/mara/O1/A1/grade-interrupted"
+        body = {"probes": [{"file_exists": False}]}
+        orig = {"Idempotency-Key": "grade-closed-samekey",
+                "If-Match": str(self.repo.get_objective("mara/O1")["version"])}
+        st, resp = req(self.port, "POST", url, body, token=WRITE, headers=orig)
+        self.assertEqual(200, st, resp)
+        self.assertEqual("review", resp["outcome"])
+        self.assertFalse(resp["replayed"])
+        st, resp = req(self.port, "POST", url, body, token=WRITE, headers=orig)
+        self.assertEqual(200, st, resp)
+        self.assertTrue(resp["replayed"])
+        self.repo.upsert_attempt(attempt("mara/O1/A2", run="run-2", state="failed"))
+        self.store_result(agent_result(run="run-2"))
+        st, resp = self.post_obj("record", {"source": "run-2", "status": "done"})
+        self.assertEqual(200, st, resp)
+        self.assertEqual("done", resp["status"])
+        snap = copy.deepcopy(self.repo.get_objective("mara/O1"))
+        ev_before = self.evidence()
+        st, resp = req(self.port, "POST", url, body, token=WRITE, headers=orig)
+        self.assertEqual(422, st, resp)
+        self.assertEqual("validation_failed", resp["code"])
+        self.assertEqual("status", resp.get("field"))
+        self.assertEqual(snap, self.repo.get_objective("mara/O1"))
+        self.assertEqual(ev_before, self.evidence())
+        st, resp = req(self.port, "POST", url, body, token=WRITE,
+                       headers=self.headers("mara/O1", "grade"))
+        self.assertEqual(422, st, resp)
+        self.assertEqual("status", resp.get("field"))
+        self.assertEqual(snap, self.repo.get_objective("mara/O1"))
+        # Still-latest: a passing grade that closed its objective
+        # replays the stored grade on a same-key repeat.
+        self.repo.upsert_objective(objective(
+            "mara/O2", waiting_on="none", done_tier="file",
+            done_check="fixture output file exists"))
+        self.repo.upsert_attempt(attempt("mara/O2/A1", run="run-9", state="failed"))
+        url2 = "/v1/leaders/mara/objectives/mara/O2/attempts/mara/O2/A1/grade-interrupted"
+        pass_headers = {"Idempotency-Key": "grade-closed-latest",
+                        "If-Match": str(self.repo.get_objective("mara/O2")["version"])}
+        pass_body = {"probes": [{"file_exists": True}]}
+        st, resp = req(self.port, "POST", url2, pass_body, token=WRITE, headers=pass_headers)
+        self.assertEqual(200, st, resp)
+        self.assertEqual("done", resp["outcome"])
+        st, resp = req(self.port, "POST", url2, pass_body, token=WRITE, headers=pass_headers)
+        self.assertEqual(200, st, resp)
+        self.assertTrue(resp["replayed"])
+
     def test_outcome_to_status_mapping(self):
         cases = [("done", "done"), ("partial", "review"), ("blocked", "review"),
                  ("failed", "review")]
