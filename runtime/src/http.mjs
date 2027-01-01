@@ -337,7 +337,12 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
             // response verbatim (replayed:false).
             const obj = params.id ? repo.getObjective(params.id) : null;
             const att = params.aid ? repo.getAttempt(params.aid) : null;
-            if (obj && att && att.objective_id === obj.id) {
+            // NOT-1930: on a closed objective the handler's closed
+            // guard precedes the latest-attempt check, so this
+            // pre-check stands down there (a cached grade replay
+            // mutates nothing; a new key reaches the handler's 422).
+            if (obj && att && att.objective_id === obj.id
+              && !['done', 'canceled'].includes(obj.status)) {
               const attempts = repo.listAttempts(obj.id);
               if (!attempts.length || attempts[attempts.length - 1].id !== params.aid) {
                 throw new ApiError(409, 'not_latest_attempt',

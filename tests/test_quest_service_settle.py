@@ -270,6 +270,70 @@ class TestRecordBasics(ServeCase):
         self.assertEqual(ev_before, self.evidence())
         self.assertEqual(events_before, len(self.repo.list_events()))
 
+    def test_canceled_objective_stays_canceled_and_closed_grade_precedes_latest(self):
+        # NOT-1930 (Python mirror of Node test 26's canceled leg):
+        # close canceled from run-1, add attempt run-2, then deliver
+        # run-end success/failure/lost, success and
+        # failure records, an older-run replay, repeated ends, and
+        # interrupted grading of the older attempt. Status, evidence,
+        # events and close metadata stay unchanged throughout; the
+        # grading refusal is the closed 422 (field status) before any
+        # not_latest_attempt refusal.
+        self.store_result(agent_result(leftovers=[{"title": "Cancel close leftover"}]))
+        st, body = self.post_obj("record", {"source": "run-1", "status": "canceled"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("canceled", body["status"])
+        snap = copy.deepcopy(self.repo.get_objective("mara/O1"))
+        ev_before = self.evidence()
+        events_before = len(self.repo.list_events())
+
+        def unchanged(label):
+            self.assertEqual(snap, self.repo.get_objective("mara/O1"), label)
+            self.assertEqual(ev_before, self.evidence(), label)
+            self.assertEqual(events_before, len(self.repo.list_events()), label)
+
+        self.repo.upsert_attempt(attempt("mara/O1/A2", run="run-2"))
+        st, body = self.post_obj("run-end", {"run": "run-2", "state": "complete"})
+        self.assertEqual(200, st, body)
+        unchanged("run-end success on canceled")
+        st, body = self.post_obj("run-end", {"run": "run-2", "state": "failed"})
+        self.assertEqual(200, st, body)
+        unchanged("run-end failure on canceled")
+        st, body = self.post_obj("run-end", {"run": "run-2", "state": "lost", "node": "node-a"})
+        self.assertEqual(200, st, body)
+        unchanged("lost run-end on canceled")
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("canceled", body["status"])
+        self.assertEqual("run-1", body["recorded_source"])
+        unchanged("older replay on canceled")
+        self.store_result(agent_result(run="run-2", outcome="done", status="complete",
+                                       summary="late success"))
+        st, body = self.post_obj("record", {"source": "run-2"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("canceled", body["status"])
+        self.assertEqual("run-1", body["recorded_source"])
+        self.assertEqual(body["leftovers"],
+                         snap["extra"]["last_record"].get("leftovers") or [])
+        unchanged("late success record on canceled")
+        self.store_result(agent_result(run="run-2", outcome="failed", status="failed",
+                                       summary="late failure"))
+        st, body = self.post_obj("record", {"source": "run-2"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("canceled", body["status"])
+        unchanged("late failed record on canceled")
+        st, body = self.post_obj("run-end", {"run": "run-2", "state": "lost", "node": "node-b"})
+        self.assertEqual(200, st, body)
+        unchanged("repeated lost run-end on canceled")
+        st, body = req(
+            self.port, "POST",
+            "/v1/leaders/mara/objectives/mara/O1/attempts/mara/O1/A1/grade-interrupted",
+            {}, token=WRITE, headers=self.headers("mara/O1", "grade"))
+        self.assertEqual(422, st, body)
+        self.assertEqual("validation_failed", body["code"])
+        self.assertEqual("status", body.get("field"))
+        unchanged("interrupted grading of older attempt on canceled")
+
     def test_outcome_to_status_mapping(self):
         cases = [("done", "done"), ("partial", "review"), ("blocked", "review"),
                  ("failed", "review")]

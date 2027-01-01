@@ -2583,6 +2583,20 @@ test('26 NOT-1930 closed objectives stay closed after late/lost settlement, repe
     assert.equal(graded.status, 422, JSON.stringify(graded.body));
     assert.equal(graded.body.code, 'validation_failed');
     await assertUnchanged(DOID, doneSnap, 'interrupted grading on closed');
+    // Interrupted grading of the OLDER (superseded) attempt on the
+    // closed objective: the closed guard precedes the latest-attempt
+    // check, so this is the closed 422 (field status), never 409
+    // not_latest_attempt — and it mutates nothing.
+    const gradedOlder = await h.svc.request(
+      'POST', `/v1/leaders/mara/objectives/${DOID}/attempts/${att1.id}/grade-interrupted`, {
+        body: {}, token: WRITE,
+        headers: { 'Idempotency-Key': h.key('grade'), 'If-Match': String(h.repo.getObjective(DOID).version) },
+      },
+    );
+    assert.equal(gradedOlder.status, 422, JSON.stringify(gradedOlder.body));
+    assert.equal(gradedOlder.body.code, 'validation_failed');
+    assert.equal(gradedOlder.body.field, 'status', 'closed guard fires before not_latest_attempt');
+    await assertUnchanged(DOID, doneSnap, 'interrupted grading of older attempt on closed');
 
     // --- scheduled pass: a due routine tick creates its next firing's
     // objective but never touches the closed one ---
@@ -2622,7 +2636,7 @@ test('26 NOT-1930 closed objectives stay closed after late/lost settlement, repe
     // --- canceled stays canceled under the same deliveries ---
     const COID = 'mara/O2';
     h.repo.upsertObjective(objective(COID, { waiting_on: 'none' }));
-    await startRun(COID, 'run-c1');
+    const cAtt1 = await startRun(COID, 'run-c1');
     h.storeResult(agentResult({
       run: 'run-c1', ledger: COID, leftovers: [{ title: 'Cancel close leftover' }],
     }));
@@ -2682,6 +2696,19 @@ test('26 NOT-1930 closed objectives stay closed after late/lost settlement, repe
     assert.equal(cRecordAgain.status, 200, JSON.stringify(cRecordAgain.body));
     assert.equal(cRecordAgain.body.status, 'canceled');
     await assertUnchanged(COID, canceledSnap, 'repeated failed record on canceled');
+    // Interrupted grading of the older (superseded) attempt on the
+    // canceled objective: closed 422 (field status) before any
+    // not_latest_attempt refusal, and nothing mutates.
+    const cGradedOlder = await h.svc.request(
+      'POST', `/v1/leaders/mara/objectives/${COID}/attempts/${cAtt1.id}/grade-interrupted`, {
+        body: {}, token: WRITE,
+        headers: { 'Idempotency-Key': h.key('grade'), 'If-Match': String(h.repo.getObjective(COID).version) },
+      },
+    );
+    assert.equal(cGradedOlder.status, 422, JSON.stringify(cGradedOlder.body));
+    assert.equal(cGradedOlder.body.code, 'validation_failed');
+    assert.equal(cGradedOlder.body.field, 'status', 'closed guard fires before not_latest_attempt on canceled');
+    await assertUnchanged(COID, canceledSnap, 'interrupted grading of older attempt on canceled');
 
     // --- the same ends on OPEN objectives still reach review ---
     h.repo.upsertObjective(objective('mara/O3', { waiting_on: 'none' }));

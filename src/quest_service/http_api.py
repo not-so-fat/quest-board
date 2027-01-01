@@ -943,7 +943,13 @@ class QuestHandler(BaseHTTPRequestHandler):
                         # (replayed=False).
                         obj = repo.get_objective(params.get("id") or "")
                         att = repo.get_attempt(params.get("aid") or "")
-                        if obj and att and att.get("objective_id") == obj.get("id"):
+                        # NOT-1930: on a closed objective the handler's
+                        # closed guard precedes the latest-attempt
+                        # check, so this pre-check stands down there
+                        # (a cached grade replay mutates nothing; a
+                        # new key reaches the handler's 422).
+                        if obj and att and att.get("objective_id") == obj.get("id") \
+                                and obj.get("status") not in ("done", "canceled"):
                             attempts = repo.list_attempts(obj["id"])
                             if not attempts or attempts[-1].get("id") != params.get("aid"):
                                 raise ApiError(409, "not_latest_attempt",
