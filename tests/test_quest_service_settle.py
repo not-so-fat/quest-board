@@ -286,15 +286,19 @@ class TestRecordBasics(ServeCase):
         self.assertEqual("Which colour wins?", body["ask"])
         self.assertTrue(body["reported"])
 
-    def test_owner_waiting_without_ask_refused_creates_nothing(self):
+    def test_owner_waiting_without_ask_warns_and_records(self):
+        # NOT-1927: waiting_on owner with no concrete ask records
+        # as-is with a named ask_required warning, never a refusal.
         self.repo.upsert_objective(objective("mara/O1", ask=None))
         st, body = self.post_obj("record", {"source": "run-1", "status": "waiting",
                                             "waiting_on": "owner"})
-        self.assertEqual(422, st, body)
-        self.assertEqual("ask_required", body["code"])
+        self.assertEqual(200, st, body)
+        self.assertEqual("owner", body["waiting_on"])
+        self.assertTrue(any(w.startswith("ask_required: ")
+                            for w in body.get("warnings") or []), body)
+        self.assertIn("ask_required:", body.get("warning") or "")
         obj = self.repo.get_objective("mara/O1")
-        self.assertEqual("active", obj["status"])
-        self.assertEqual([], self.evidence())
+        self.assertEqual("owner", obj["waiting_on"])
         self.assertEqual([], self.children())
 
 
@@ -499,11 +503,15 @@ class TestGrading(ServeCase):
     def test_merged_update_validation(self):
         self.repo.upsert_objective(objective("mara/O35", done_tier="merged",
                                              done_check="work is merged now"))
+        # NOT-1927: a vague merged check warns by name; the write stands.
         st, body = self.post_obj("update", {"title": "Still vague"}, oid="mara/O35")
-        self.assertEqual(422, st, body)
-        self.assertEqual("merged_check_unresolvable", body["code"])
+        self.assertEqual(200, st, body)
+        self.assertTrue(any(w.startswith("merged_check_unresolvable: ")
+                            for w in body.get("warnings") or []), body)
         st, body = self.post_obj("update", {"done_check": "NOT-1600 merged"}, oid="mara/O35")
         self.assertEqual(200, st, body)
+        self.assertFalse(any(w.startswith("merged_check_unresolvable: ")
+                             for w in body.get("warnings") or []), body)
 
     def test_canceled_closes_without_grading(self):
         self.store_result(agent_result())

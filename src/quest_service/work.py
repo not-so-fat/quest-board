@@ -30,6 +30,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 from .errors import ApiError
+from .settle import write_warnings
 
 ATTEMPT_TTL_SECONDS = 3600
 FALLBACK_CLIENTS = ["codex", "cursor", "muse", "claude"]
@@ -1492,6 +1493,26 @@ class ServeHandlers:
             })
         if event_diags:
             body["diagnostics"] = event_diags
+        # NOT-1927: named write warnings recomputed from the stored
+        # rows, in write-rule codes (details in settle.write_warnings).
+        # The stale side stays silent when the objective's events
+        # could not be read (named in diagnostics instead). Absent
+        # when clean so healthy work responses keep their shape.
+        event_error_ids = {e.get("objective_id")
+                           for e in getattr(ectx, "event_errors", []) or []}
+        warning_rows = []
+        for o in sorted(visible, key=lambda x: x["id"]):
+            stale = o["id"] not in event_error_ids \
+                and self._answered_after_ask(o)
+            for w in write_warnings(o, stale=stale):
+                warning_rows.append({
+                    "code": w["code"], "group": str(o["id"]),
+                    "objective_id": o["id"],
+                    "objective_ids": [str(o["id"])],
+                    "message": w["message"],
+                })
+        if warning_rows:
+            body["warnings"] = warning_rows
         return 200, body, {}
 
     # ----- GET asks

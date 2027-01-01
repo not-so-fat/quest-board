@@ -1172,6 +1172,25 @@ class TestWorkView(ServeCase):
         self.assertNotIn("quarantined", w)
         self.assertEqual([], w["quest_close"])
 
+    def test_work_view_write_warnings(self):
+        # NOT-1927: named wait/merged warnings recomputed from the
+        # stored rows; absent when clean.
+        self.add_obj("mara/O1")
+        w = self.work()
+        self.assertNotIn("warnings", w)
+        self.add_obj("mara/WARN1", waiting_on="owner")
+        self.add_obj("mara/WARN2", waiting_on="owner", check_by="2027-01-02",
+                     ask="Which fixture colour?")
+        self.add_obj("mara/WARN3", done_tier="merged",
+                     done_check="looks fine to me")
+        w = self.work()
+        codes = {(r["objective_id"], r["code"]) for r in w.get("warnings") or []}
+        self.assertIn(("mara/WARN1", "ask_required"), codes)
+        self.assertIn(("mara/WARN1", "check_by_required"), codes)
+        self.assertIn(("mara/WARN3", "merged_check_unresolvable"), codes)
+        self.assertNotIn(("mara/WARN2", "ask_required"), codes)
+        self.assertNotIn(("mara/WARN2", "check_by_required"), codes)
+
 
 class TestClaims(ServeCase):
     def test_manual_claim_opens_attempt_and_takes_all_keys(self):
