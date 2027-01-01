@@ -1447,6 +1447,224 @@ test('15 NOT-1774 dealer queue: unmapped queue keeps parent open; explicit mappi
   }
 });
 
+// NOT-1947: a persisted outstanding Dealer UUID must not silently
+// swallow an explicit done/canceled record. A terminal dealer-issue
+// signal drops the UUID and the requested status applies; a live
+// signal (developing/reviewing/ready) or no signal refuses the
+// explicit close with 409 and stores nothing. Records asking for no
+// closing status keep today's waiting behavior. Each half is its
+// own test (15b-15f) so a red run on the base fails at that half's
+// own assertion instead of aborting at an earlier one.
+const U1947 = {
+  done: 'aaaaaaaa-0000-4000-8000-000000000005',
+  merged: 'aaaaaaaa-0000-4000-8000-000000000006',
+  noSignal: 'aaaaaaaa-0000-4000-8000-000000000004',
+  rereportDone: 'aaaaaaaa-0000-4000-8000-000000000007',
+  rereportMerged: 'aaaaaaaa-0000-4000-8000-000000000008',
+  liveRereport: 'aaaaaaaa-0000-4000-8000-000000000009',
+  live: [
+    ['developing', 'aaaaaaaa-0000-4000-8000-000000000001'],
+    ['reviewing', 'aaaaaaaa-0000-4000-8000-000000000002'],
+    ['ready', 'aaaaaaaa-0000-4000-8000-000000000003'],
+  ],
+};
+
+async function seedPersisted1947(h, repo, oid, run, uuid) {
+  h.repo.upsertObjective(objective(oid, {
+    lead: MARA_SESS, session: MARA_SESS, raised_in: MARA_SESS,
+  }));
+  h.repo.upsertAttempt(mkAttempt(`${oid}/A1`, run));
+  h.storeResult({
+    schema: 'agent-result/1', run, status: 'complete',
+    summary: 'Done with an unmapped Dealer queue',
+    ledger: oid, outcome: 'done',
+    leftovers: [{ title: 'Queued follow-up', id: `${oid}-one` }],
+    dealer_queue: { queued: [uuid] },
+  });
+  const seed = await h.postObj('record', { source: run }, { oid });
+  assert.equal(seed.status, 200, JSON.stringify(seed.body));
+  assert.equal(seed.body.status, 'waiting', `${oid}: seeded parent stays open with outstanding UUID`);
+  assert.deepEqual(repo.getObjective(oid).extra.dealer_queue.outstanding, [uuid]);
+}
+
+function putDealerSignal1947(h, uuid, state) {
+  h.repo.putSignal({
+    kind: 'dealer-issue', key: uuid, leader: 'mara',
+    body: { state }, observed_at: NOW, version: 1, extra: {},
+  });
+}
+
+function snapshot1947(h, repo, oid) {
+  return {
+    revision: h.repo.revision,
+    objective: structuredClone(repo.getObjective(oid)),
+    evidence: h.evidence(oid),
+    recorded: h.recordedEvents(oid).length,
+  };
+}
+
+function assertUnchanged1947(h, repo, oid, before, label) {
+  assert.equal(h.repo.revision, before.revision, `${label}: revision unchanged`);
+  assert.deepEqual(repo.getObjective(oid), before.objective, `${label}: objective unchanged`);
+  assert.deepEqual(h.evidence(oid), before.evidence, `${label}: no evidence written`);
+  assert.equal(h.recordedEvents(oid).length, before.recorded, `${label}: no recorded event`);
+}
+
+async function with1947Repos(fn) {
+  for (const makeRepo of [() => new MemoryRepository(), () => new SqliteRepository(':memory:')]) {
+    const repo = makeRepo();
+    const h = await setup(repo);
+    try {
+      await fn(h, repo);
+    } finally {
+      await h.svc.close();
+      repo.close?.();
+    }
+  }
+}
+
+test('15b NOT-1947 persisted outstanding: finished Dealer issue drops and closes (memory + sqlite)', async () => {
+  await with1947Repos(async (h, repo) => {
+    // --- terminal signal + explicit done: dropped, done applies ---
+    await seedPersisted1947(h, repo, 'mara/O1947DONE', 'run-1947-done', U1947.done);
+    putDealerSignal1947(h, U1947.done, 'done');
+    const doneRec = await h.postObj('record', {
+      source: 'manual-1947-done', status: 'done',
+    }, { oid: 'mara/O1947DONE' });
+    assert.equal(doneRec.status, 200, JSON.stringify(doneRec.body));
+    assert.equal(doneRec.body.status, 'done', 'finished Dealer issue no longer blocks the close');
+    assert.deepEqual(doneRec.body.dealer_outstanding, [], 'finished UUID dropped from outstanding');
+    assert.match(doneRec.body.dealer_queue.reason, /finished/, 'response reason says the issue finished');
+    assert.ok(doneRec.body.dealer_queue.reason.includes(U1947.done), 'response reason names the finished UUID');
+    const doneParent = repo.getObjective('mara/O1947DONE');
+    assert.equal(doneParent.status, 'done');
+    assert.deepEqual(doneParent.extra.dealer_queue.outstanding, [], 'stored outstanding no longer holds the UUID');
+    assert.match(doneParent.extra.dealer_queue.reason, /finished/);
+    assert.ok(doneParent.extra.dealer_queue.reason.includes(U1947.done));
+
+    // --- terminal merged signal + explicit canceled: dropped ---
+    await seedPersisted1947(h, repo, 'mara/O1947MERGED', 'run-1947-merged', U1947.merged);
+    putDealerSignal1947(h, U1947.merged, 'merged');
+    const canceledRec = await h.postObj('record', {
+      source: 'manual-1947-merged', status: 'canceled',
+    }, { oid: 'mara/O1947MERGED' });
+    assert.equal(canceledRec.status, 200, JSON.stringify(canceledRec.body));
+    assert.equal(canceledRec.body.status, 'canceled', 'merged Dealer issue no longer blocks cancel');
+    assert.deepEqual(canceledRec.body.dealer_outstanding, []);
+    assert.match(canceledRec.body.dealer_queue.reason, /finished/);
+    assert.ok(canceledRec.body.dealer_queue.reason.includes(U1947.merged));
+    assert.equal(repo.getObjective('mara/O1947MERGED').status, 'canceled');
+    assert.deepEqual(repo.getObjective('mara/O1947MERGED').extra.dealer_queue.outstanding, []);
+  });
+});
+
+test('15c NOT-1947 persisted outstanding re-reported by stored result: finished Dealer issue drops and closes (memory + sqlite)', async () => {
+  await with1947Repos(async (h, repo) => {
+    // --- original stored-result source re-reports the finished UUID ---
+    await seedPersisted1947(h, repo, 'mara/O1947REDONE', 'run-1947-rereport-done', U1947.rereportDone);
+    putDealerSignal1947(h, U1947.rereportDone, 'done');
+    const doneRec = await h.postObj('record', {
+      source: 'run-1947-rereport-done', status: 'done',
+    }, { oid: 'mara/O1947REDONE' });
+    assert.equal(doneRec.status, 200, JSON.stringify(doneRec.body));
+    assert.equal(doneRec.body.status, 'done', 'finished re-reported Dealer issue no longer blocks the close');
+    assert.deepEqual(doneRec.body.dealer_outstanding, [], 'finished UUID dropped from outstanding');
+    assert.match(doneRec.body.dealer_queue.reason, /finished/, 'response reason says the issue finished');
+    assert.ok(doneRec.body.dealer_queue.reason.includes(U1947.rereportDone), 'response reason names the finished UUID');
+    assert.equal(repo.getObjective('mara/O1947REDONE').status, 'done');
+    assert.deepEqual(repo.getObjective('mara/O1947REDONE').extra.dealer_queue.outstanding, [], 'stored outstanding no longer holds the UUID');
+    assert.match(repo.getObjective('mara/O1947REDONE').extra.dealer_queue.reason, /finished/);
+    assert.ok(repo.getObjective('mara/O1947REDONE').extra.dealer_queue.reason.includes(U1947.rereportDone));
+
+    // --- same, with a merged signal + explicit canceled ---
+    await seedPersisted1947(h, repo, 'mara/O1947RECANCEL', 'run-1947-rereport-cancel', U1947.rereportMerged);
+    putDealerSignal1947(h, U1947.rereportMerged, 'merged');
+    const canceledRec = await h.postObj('record', {
+      source: 'run-1947-rereport-cancel', status: 'canceled',
+    }, { oid: 'mara/O1947RECANCEL' });
+    assert.equal(canceledRec.status, 200, JSON.stringify(canceledRec.body));
+    assert.equal(canceledRec.body.status, 'canceled', 'merged re-reported Dealer issue no longer blocks cancel');
+    assert.deepEqual(canceledRec.body.dealer_outstanding, []);
+    assert.match(canceledRec.body.dealer_queue.reason, /finished/);
+    assert.ok(canceledRec.body.dealer_queue.reason.includes(U1947.rereportMerged));
+    assert.equal(repo.getObjective('mara/O1947RECANCEL').status, 'canceled');
+    assert.deepEqual(repo.getObjective('mara/O1947RECANCEL').extra.dealer_queue.outstanding, []);
+  });
+});
+
+test('15d NOT-1947 persisted outstanding: live Dealer signal refuses explicit close 409 (memory + sqlite)', async () => {
+  await with1947Repos(async (h, repo) => {
+    for (const [state, uuid] of U1947.live) {
+      const oid = `mara/O1947LIVE-${state}`;
+      await seedPersisted1947(h, repo, oid, `run-1947-${state}`, uuid);
+      putDealerSignal1947(h, uuid, state);
+      for (const closing of ['done', 'canceled']) {
+        const before = snapshot1947(h, repo, oid);
+        const refused = await h.postObj('record', {
+          source: `manual-1947-${state}-${closing}`, status: closing,
+        }, { oid });
+        assert.equal(refused.status, 409, `${state}/${closing}: ${JSON.stringify(refused.body)}`);
+        assert.equal(refused.body.code, 'dealer_issue_outstanding');
+        assert.ok(refused.body.message.includes(uuid), `${state}/${closing}: message lists the blocking UUID`);
+        assert.match(refused.body.message, /live/, `${state}/${closing}: message says live`);
+        assertUnchanged1947(h, repo, oid, before, `${state}/${closing}`);
+        assert.equal(repo.getObjective(oid).status, 'waiting', `${state}/${closing}: never a silent 200 close`);
+      }
+    }
+    // --- live UUID re-reported by the original stored result ---
+    await seedPersisted1947(h, repo, 'mara/O1947LIVEREREPORT', 'run-1947-live-rereport', U1947.liveRereport);
+    putDealerSignal1947(h, U1947.liveRereport, 'reviewing');
+    const beforeRereport = snapshot1947(h, repo, 'mara/O1947LIVEREREPORT');
+    const refusedRereport = await h.postObj('record', {
+      source: 'run-1947-live-rereport', status: 'done',
+    }, { oid: 'mara/O1947LIVEREREPORT' });
+    assert.equal(refusedRereport.status, 409, `live-rereport/done: ${JSON.stringify(refusedRereport.body)}`);
+    assert.equal(refusedRereport.body.code, 'dealer_issue_outstanding');
+    assert.ok(refusedRereport.body.message.includes(U1947.liveRereport), 'message lists the blocking UUID');
+    assert.match(refusedRereport.body.message, /live/, 'message says live');
+    assertUnchanged1947(h, repo, 'mara/O1947LIVEREREPORT', beforeRereport, 'live-rereport/done');
+  });
+});
+
+test('15e NOT-1947 persisted outstanding: no Dealer signal refuses explicit close 409 (memory + sqlite)', async () => {
+  await with1947Repos(async (h, repo) => {
+    await seedPersisted1947(h, repo, 'mara/O1947NOSIGNAL', 'run-1947-nosignal', U1947.noSignal);
+    for (const closing of ['done', 'canceled']) {
+      const before = snapshot1947(h, repo, 'mara/O1947NOSIGNAL');
+      const refused = await h.postObj('record', {
+        source: `manual-1947-nosignal-${closing}`, status: closing,
+      }, { oid: 'mara/O1947NOSIGNAL' });
+      assert.equal(refused.status, 409, `nosignal/${closing}: ${JSON.stringify(refused.body)}`);
+      assert.equal(refused.body.code, 'dealer_issue_outstanding');
+      assert.ok(refused.body.message.includes(U1947.noSignal), 'message lists the blocking UUID');
+      assert.match(refused.body.message, /no Dealer signal/, 'message says no Dealer signal');
+      assertUnchanged1947(h, repo, 'mara/O1947NOSIGNAL', before, `nosignal/${closing}`);
+      assert.equal(repo.getObjective('mara/O1947NOSIGNAL').status, 'waiting');
+    }
+  });
+});
+
+test('15f NOT-1947 persisted outstanding: no-status and non-closing records keep live outstanding (memory + sqlite)', async () => {
+  await with1947Repos(async (h, repo) => {
+    const [state, uuid] = U1947.live[0];
+    const oid = `mara/O1947LIVE-${state}`;
+    await seedPersisted1947(h, repo, oid, `run-1947-${state}`, uuid);
+    putDealerSignal1947(h, uuid, state);
+    const noStatus = await h.postObj('record', {
+      source: `manual-1947-${state}-nostatus`,
+    }, { oid });
+    assert.equal(noStatus.status, 200, JSON.stringify(noStatus.body));
+    assert.equal(noStatus.body.status, 'waiting', `${state}: no-status record stays open as today`);
+    assert.deepEqual(noStatus.body.dealer_outstanding, [uuid], `${state}: outstanding kept without a closing ask`);
+    const review = await h.postObj('record', {
+      source: `manual-1947-${state}-review`, status: 'review',
+    }, { oid });
+    assert.equal(review.status, 200, JSON.stringify(review.body));
+    assert.equal(review.body.status, 'review', `${state}: non-closing status applies as today`);
+    assert.deepEqual(repo.getObjective(oid).extra.dealer_queue.outstanding, [uuid]);
+  });
+});
+
 // NOT-1774 atomicity: invalid or conflicting dealer_queue assignments
 // refuse the whole settlement (no partial children, links, evidence
 // or parent move), at both submit and record. A normal done result
@@ -1581,7 +1799,10 @@ test('16 NOT-1774 invalid/conflicting dealer assignments cannot partially settle
 //     status: an explicit canceled record (not only done) keeps the
 //     parent open, and a later record carrying no stored result for
 //     its source cannot bypass the outstanding IDs persisted by the
-//     first settlement.
+//     first settlement. NOT-1947: that later explicit close against
+//     persisted outstanding IDs with no Dealer signal now refuses
+//     409 (dealer_issue_outstanding) and stores nothing, instead of
+//     a silent 200 waiting.
 // (b) A dealer_queue assignment may bind only a leftover of this
 //     result (planned or linked) or a linked child of the recorded
 //     parent — never an unrelated open objective. Binding to an
@@ -1614,17 +1835,32 @@ test('17 NOT-1774 unmapped queue blocks canceled and later no-result records; as
       'outstanding IDs persisted for later records',
     );
     // --- (a2) later record without that stored result ---
+    // NOT-1947: an explicit terminal ask against the persisted
+    // outstanding IDs (none has a Dealer signal here) refuses 409
+    // naming each UUID, and stores nothing.
     for (const terminal of ['canceled', 'done']) {
+      const before = {
+        revision: h.repo.revision,
+        parent: structuredClone(h.repo.getObjective('mara/OQC')),
+        evidence: h.evidence('mara/OQC'),
+      };
       const later = await h.postObj('record', {
         source: 'manual-reconcile-no-result', status: terminal,
       }, { oid: 'mara/OQC' });
-      assert.equal(later.status, 200, `${terminal}: ${JSON.stringify(later.body)}`);
-      assert.equal(
-        later.body.status, 'waiting',
-        `later no-result ${terminal} record cannot bypass persisted outstanding IDs`,
+      assert.equal(later.status, 409, `${terminal}: ${JSON.stringify(later.body)}`);
+      assert.equal(later.body.code, 'dealer_issue_outstanding');
+      for (const uuid of QUEUE_UUIDS) {
+        assert.ok(later.body.message.includes(uuid), `${terminal}: message lists ${uuid}`);
+      }
+      assert.match(later.body.message, /no Dealer signal/);
+      assert.equal(h.repo.revision, before.revision, `${terminal}: refusal commits no revision move`);
+      assert.deepEqual(h.repo.getObjective('mara/OQC'), before.parent, `${terminal}: parent unchanged`);
+      assert.deepEqual(h.evidence('mara/OQC'), before.evidence, `${terminal}: no evidence written`);
+      assert.equal(h.repo.getObjective('mara/OQC').status, 'waiting', `${terminal}: parent stays open in the store`);
+      assert.deepEqual(
+        h.repo.getObjective('mara/OQC').extra.dealer_queue.outstanding, QUEUE_UUIDS,
+        `${terminal}: persisted outstanding IDs survive the refusal`,
       );
-      assert.deepEqual(later.body.dealer_outstanding, QUEUE_UUIDS);
-      assert.equal(h.repo.getObjective('mara/OQC').status, 'waiting');
     }
     // --- (b) assignment to an unrelated open objective refuses ---
     h.repo.upsertObjective(objective('mara/OQU', {
@@ -1740,7 +1976,8 @@ test('18 NOT-1917 different recorder creates no children, keeps live parent lead
 //     link, or a persisted assignment target still open with the
 //     link). A link on an unrelated objective, or on any closed
 //     objective, clears nothing — a later no-result done record still
-//     cannot close the parent.
+//     cannot close the parent (NOT-1947: that explicit close refuses
+//     409 naming every still-outstanding UUID and stores nothing).
 // (b) The summary-only queue exception reads UUIDs only from the
 //     queue-report sentence: a queue sentence naming no UUID followed
 //     by an unrelated UUID in another sentence reports no queue and
@@ -1779,16 +2016,26 @@ test('19 NOT-1774 persisted outstanding cleared only by open parent tracker; sum
       title: 'Closed unrelated work', parent: null, status: 'done',
       dealer_issue: QUEUE_UUIDS[2],
     }));
+    const beforeA19 = {
+      revision: h.repo.revision,
+      parent: structuredClone(h.repo.getObjective('mara/OQA19')),
+    };
     const later = await h.postObj('record', {
       source: 'manual-no-result-19a', status: 'done',
     }, { oid: 'mara/OQA19' });
-    assert.equal(later.status, 200, JSON.stringify(later.body));
-    assert.equal(
-      later.body.status, 'waiting',
-      'unrelated or closed dealer links clear no persisted outstanding UUID',
-    );
-    assert.deepEqual(later.body.dealer_outstanding, QUEUE_UUIDS, 'all three IDs still outstanding');
+    assert.equal(later.status, 409, JSON.stringify(later.body));
+    assert.equal(later.body.code, 'dealer_issue_outstanding');
+    for (const uuid of QUEUE_UUIDS) {
+      assert.ok(later.body.message.includes(uuid), `message lists ${uuid}: unrelated or closed dealer links clear no persisted outstanding UUID`);
+    }
+    assert.match(later.body.message, /no Dealer signal/);
+    assert.equal(h.repo.revision, beforeA19.revision, 'refusal commits no revision move');
+    assert.deepEqual(h.repo.getObjective('mara/OQA19'), beforeA19.parent, 'parent unchanged by the refusal');
     assert.equal(h.repo.getObjective('mara/OQA19').status, 'waiting', 'parent stays open in the store');
+    assert.deepEqual(
+      h.repo.getObjective('mara/OQA19').extra.dealer_queue.outstanding, QUEUE_UUIDS,
+      'all three IDs still outstanding',
+    );
     // --- (a2) an open linked child of this parent resolves its UUID only ---
     await seedQueued('mara/OQB19', 'run-qb19', QUEUE_UUIDS.slice(0, 2));
     h.repo.upsertObjective(objective('mara/OQB19-tracker', {
@@ -1798,10 +2045,22 @@ test('19 NOT-1774 persisted outstanding cleared only by open parent tracker; sum
     const laterB = await h.postObj('record', {
       source: 'manual-no-result-19b', status: 'done',
     }, { oid: 'mara/OQB19' });
-    assert.equal(laterB.status, 200, JSON.stringify(laterB.body));
-    assert.equal(laterB.body.status, 'waiting', 'second UUID still outstanding keeps parent open');
+    // NOT-1947: the explicit close refuses 409 naming only the
+    // still-outstanding second UUID — the open tracker resolved
+    // exactly its own UUID, so it is not a blocker.
+    assert.equal(laterB.status, 409, JSON.stringify(laterB.body));
+    assert.equal(laterB.body.code, 'dealer_issue_outstanding');
+    assert.ok(laterB.body.message.includes(QUEUE_UUIDS[1]), 'message lists the unresolved UUID');
+    assert.ok(!laterB.body.message.includes(QUEUE_UUIDS[0]), 'open parent-child tracker resolves exactly its own UUID');
+    assert.equal(h.repo.getObjective('mara/OQB19').status, 'waiting', 'second UUID still outstanding keeps parent open');
+    // A record asking for no closing status persists that resolution.
+    const laterB2 = await h.postObj('record', {
+      source: 'manual-no-result-19b2',
+    }, { oid: 'mara/OQB19' });
+    assert.equal(laterB2.status, 200, JSON.stringify(laterB2.body));
+    assert.equal(laterB2.body.status, 'waiting', 'second UUID still outstanding keeps parent open');
     assert.deepEqual(
-      laterB.body.dealer_outstanding, [QUEUE_UUIDS[1]],
+      laterB2.body.dealer_outstanding, [QUEUE_UUIDS[1]],
       'open parent-child tracker resolves exactly its own UUID',
     );
     // --- (b) queue sentence without UUIDs; unrelated UUID elsewhere ---
