@@ -1586,12 +1586,63 @@
               "$ref": "#/components/schemas/StatusReview"
             }
           },
+          "finished_open": {
+            "type": "array",
+            "description": "Read-derived finished-but-open rows (NOT-1913): objective and quest facts that look finished while the row stays open, sorted by since then id. A row leaves when its objective or quest closes or is canceled, or when the leader writes to it at or after since. Read-only: it never refuses or delays a write.",
+            "items": {
+              "$ref": "#/components/schemas/FinishedOpenRow"
+            }
+          },
           "quest_close": {
             "type": "array",
             "items": {
               "type": "object",
               "additionalProperties": true
             }
+          }
+        }
+      },
+      "FinishedOpenRow": {
+        "type": "object",
+        "description": "One finished-but-open row (NOT-1913). since is the ISO-8601 UTC time of the fact that made the row true; detail is one line.",
+        "required": [
+          "kind",
+          "id",
+          "reason",
+          "since",
+          "detail"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "objective",
+              "quest"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "run_ended",
+              "dealer_done",
+              "owner_answered",
+              "wait_date_passed",
+              "quest_idle",
+              "quest_past_date"
+            ]
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1
           }
         }
       },

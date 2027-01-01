@@ -60,6 +60,29 @@ nothing is stored, there is no timer, and reads never mutate a row.
   live, else main (legacy session visibility otherwise). Existing
   keys (`due_checks`, `blocked`, `candidates`, `groups`) keep their
   current content; dispatch eligibility is unchanged.
+- **Finished but open** (NOT-1913, work view only, not a status
+  review): `finished_open` lists `{kind, id, reason, since, detail}`
+  rows sorted by `since`, then `id`, for facts that look finished
+  while the row stays open — `run_ended` (terminal run signal,
+  run-end settled, or a stored result), `dealer_done` (the stored
+  `dealer-issue` signal for the objective's `dealer_issue` says
+  done or merged), `owner_answered` (newest answer newer than the
+  ask), `wait_date_passed` (`check_by` today or earlier, `since` at
+  the start of that date), `quest_idle` (active quest whose open
+  objectives have no live attempt and no named wait, or that has no
+  open objective) and `quest_past_date` (active quest whose `by`
+  date has passed, `since` the day after `by`). `since` is the
+  newest qualifying fact time in ISO-8601 UTC and deliberately
+  ignores the 3600s signal-freshness horizon used for dispatch: a
+  terminal signal observed hours ago is exactly a missed
+  completion. A row leaves when its objective or quest is closed
+  or canceled, or when the leader writes to it at or after `since`
+  (a record, an evidence line, an update, or an answer; settlement's
+  own evidence lines are system facts and never clear a row). The
+  triggering answer never clears `owner_answered`. The list is
+  read-only computation over the same snapshot: it never refuses
+  or delays a start, a close or any write, and both
+  implementations return the same rows in the same order.
 - **Asks view** (`GET /v1/leaders/{l}/asks`): an owner request is
   exactly the definition above. Rows with
   `owner_wait_without_ask` or `ask_superseded` never appear.
