@@ -8365,7 +8365,7 @@
         },
         "responses": {
           "200": {
-            "description": "ok; a done close whose check graded unmet or could not be graded is accepted with a `warning` field instead of a refusal",
+            "description": "ok; a done close whose check graded unmet or could not be graded is accepted with a `warning` field instead of a refusal; a persisted outstanding Dealer issue with a terminal `dealer-issue` signal (done, merged, closed or another terminal run state) is finished: it is dropped from `extra.dealer_queue.outstanding` with a reason saying it finished, and the requested done/canceled applies",
             "content": {
               "application/json": {
                 "schema": {
@@ -8405,7 +8405,7 @@
             }
           },
           "409": {
-            "description": "conflict",
+            "description": "conflict (`version_conflict`), or `dealer_issue_outstanding`: an explicit done/canceled record against a persisted `extra.dealer_queue.outstanding` Dealer issue that is still live or has no Dealer signal refuses with 409 naming each blocking UUID and why, and stores nothing (records asking for no closing status keep the parent waiting with outstanding kept)",
             "content": {
               "application/json": {
                 "schema": {
