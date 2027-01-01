@@ -1222,6 +1222,9 @@ export function createSettleHandlers(repo, clock) {
       // the unkept scratch paths for the record event/evidence only.
       // Recording creates no objectives from them; the leader
       // promotes selectively by creating an objective explicitly.
+      // NOT-1919 routing still applies to such promoted objectives:
+      // workLeadOf resolves a nonempty Quest lead ahead of any
+      // Objective lead across work reads and attempt routing.
       const { entries: leftoverEntries, scratch: unkeptScratch } =
         collectRecordLeftovers(obj, effectiveResult, scratchPaths);
 

@@ -549,11 +549,23 @@ live-claimed requested/declared keys under string-normalized
 comparison (numeric recorded key vs string request and vice
 versa), re-checked inside the claim's atomic commit.
 
-Each Objective can override its Quest with a plain `lead` label. Set or
-clear it with the Objective update and `If-Match` (409 on stale version).
-Work and attempts choose the first non-ended label on the Objective,
-then the Quest, then fall back to main. Tests `objective_lead_overrides_quest_lead`
-and `ended_objective_lead_falls_back_to_quest_lead` cover the two overrides.
+Each Objective can carry a plain `lead` label. Set or clear it with
+the Objective update and `If-Match` (409 on stale version). A nonempty
+Quest lead routes first across work reads and attempt routing
+(NOT-1919), including a leftover follow-up the leader promotes
+explicitly after record (NOT-1917: record itself creates no
+follow-up objectives): work and attempts choose the Quest
+lead ahead of any Objective lead, a confirmed-ended Quest lead falls
+back to main (never to the Objective lead), and an unknown Quest lead
+stays queued to that lead. Empty or lead-less Quest leads and `misc`
+keep the previous fallbacks — a live Objective lead, then main for a
+present-but-empty/dead owner. Changing the Quest lead (conditional
+`If-Match` write on the Quest) moves the next route without rewriting
+Objectives; ownership only selects delivery and display. Tests
+`quest_lead_overrides_objective_lead` and
+`ended_quest_lead_falls_to_main_despite_live_objective_lead` cover the
+two overrides, and work test 22 / settle test 23 (NOT-1919) cover
+misc, empty, ended and unknown leads end to end.
 
 `quest-owner.test.mjs` (NOT-1689) holds 7 scenarios: (1) two lead
 writes raced at one Quest version through the repository conditional

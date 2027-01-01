@@ -464,8 +464,8 @@ test('pending sources survive reads, reopened sqlite and a failed record; replay
 });
 
 for (const [name, ended] of [
-  ['objective_lead_overrides_quest_lead', false],
-  ['ended_objective_lead_falls_back_to_quest_lead', true],
+  ['quest_lead_overrides_objective_lead', false],
+  ['ended_quest_lead_falls_to_main_despite_live_objective_lead', true],
 ]) {
   test(name, async () => {
     const h = await setup();
@@ -485,12 +485,16 @@ for (const [name, ended] of [
       assert.equal((await update(null, 1)).status, 409);
       assert.equal((await update('invalid', 2)).status, 422);
       assert.equal(h.repo.getObjective(id).lead, CHAT_B);
-      if (ended) h.signal('session', CHAT_B, { state: 'ended' });
-      const target = ended ? CHAT_A : CHAT_B;
+      // NOT-1919: the nonempty Quest lead wins over a live Objective
+      // lead; a confirmed-ended Quest lead falls to main, never to the
+      // Objective lead. The sibling (no Objective lead) follows the
+      // same Quest route in both cases.
+      if (ended) h.signal('session', CHAT_A, { state: 'ended' });
+      const target = ended ? MAIN : CHAT_A;
       for (const session of [CHAT_A, CHAT_B, MAIN]) {
         const ids = h.candIds(await h.workAs(session));
         assert.equal(ids.includes(id), session === target);
-        assert.equal(ids.includes(sibling), session === CHAT_A);
+        assert.equal(ids.includes(sibling), session === target);
         if (session !== target) {
           const denied = await h.call('POST', path + '/attempts', { session }, { version: 2 });
           assert.equal(denied.status, 409, JSON.stringify(denied.body));
@@ -498,7 +502,13 @@ for (const [name, ended] of [
       }
       const launched = await h.call('POST', path + '/attempts', { session: target }, { version: 2 });
       assert.equal(launched.status, 201, JSON.stringify(launched.body));
-      assert.deepEqual(h.takeovers(), []);
+      // A live Quest-lead launch logs no takeover; the ended-lead main
+      // launch is a takeover (label unchanged), logged exactly once.
+      assert.equal(h.takeovers().length, ended ? 1 : 0);
+      if (ended) {
+        assert.equal(h.takeovers()[0].lead, CHAT_A);
+        assert.equal(h.repo.getQuest('personal/G1/Q1').lead, CHAT_A);
+      }
     } finally { await h.svc.close(); }
   });
 }
