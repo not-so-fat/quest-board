@@ -47,7 +47,7 @@ runtime/
     board.css           the approved journal mockup's stylesheet
     board.js            the mockup's script (list, quest page, NEEDS YOU, answer)
     barlow-condensed-medium.ttf  journal font (SIL OFL 1.1, barlow-OFL.txt)
-    favicon.svg         journal favicon
+    favicon.svg         original journal favicon (agent-box PR #183, 503 bytes)
   test/
     contract.test.mjs   focused boundary/contract scenarios (see below)
     attempt.test.mjs    13 focused admission/attempt scenarios (NOT-1656)

@@ -150,7 +150,8 @@ that commit.
 - Packed artifact: `npm pack --dry-run --json` from the repository
   root — 14 files: `LICENSE`, `README.md`, `package.json`,
   `bin/quest-board.js`, and ten files under `src/quest_board/`
-  (five Python modules, the assets package marker, CSS, JS and the SVG favicon).
+  (six Python modules, the assets package marker, CSS, JS and the
+  503-byte SVG favicon from agent-box PR #183).
   No tests, no `quest_service`, no caches, no generated version
   file, no VCS or configuration files. `bash tests/tack-install.sh`
   re-checks this inventory on every run against an exact allowlist

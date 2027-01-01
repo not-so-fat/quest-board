@@ -7,6 +7,7 @@
 // envelope/refusal/timeout behavior against Node stub commands.
 // The root tests/live-board.test.mjs suite covers the 150-
 // objective timing table against the real spawned bins.
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
@@ -326,6 +327,11 @@ test('4 legacy server: page, snapshot.json, healthz, exact asset bytes, 404s', a
     for (const name of ['board.css', 'board.js', 'favicon.svg']) {
       const asset = await getText(`${base}/assets/${name}`);
       assert.equal(asset.status, 200);
+      if (name === 'favicon.svg') {
+        // Original board favicon from agent-box PR #183.
+        assert.equal(createHash('sha256').update(asset.text).digest('hex'),
+          '8ff370e0416fa721a8886d5ce56139aa02bf7a242f9e07866dbaf50345e59c62');
+      }
       const expected = readFileSync(path.join(RUNTIME_ROOT, 'assets', name), 'utf8');
       assert.equal(asset.text, expected, `${name} must be the runtime journal asset`);
     }

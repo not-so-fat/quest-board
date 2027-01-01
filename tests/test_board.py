@@ -1,4 +1,5 @@
 """Board tests on the invented-owner fixture snapshot. No network beyond loopback."""
+import hashlib
 import json
 import os
 import pathlib
@@ -102,8 +103,15 @@ class ServerTest(unittest.TestCase):
             body = resp.read().decode("utf-8")
         self.assertIn("Assemble the fixture chassis", body)
         self.assertIn("/assets/board.css", body)
+        self.assertIn('rel="icon" href="/assets/favicon.svg"', body)
 
     def test_assets_and_health(self):
+        with urllib.request.urlopen(self.url("/assets/favicon.svg"), timeout=5) as resp:
+            # Original board favicon from agent-box PR #183.
+            self.assertEqual(
+                hashlib.sha256(resp.read()).hexdigest(),
+                "8ff370e0416fa721a8886d5ce56139aa02bf7a242f9e07866dbaf50345e59c62",
+            )
         with urllib.request.urlopen(self.url("/assets/board.css"), timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn(b".quest", resp.read())
