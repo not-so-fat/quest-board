@@ -266,39 +266,39 @@ test('journal: live /board projection orders quests by activity and carries sess
   assert.ok(/claude:s1[\s\S]*?session-memory">memory 512 MB</.test(tail), 'live memory rendered');
 });
 
-test('journal cost: known, mixed and all-unknown objectives and quest sums (NOT-1887)', () => {
+test('journal shows no cost even when the snapshot carries cost aggregates (NOT-1905)', () => {
   const board = journalBoard();
   const byId = new Map(board.goals[0].objectives.map((o) => [o.id, o]));
   byId.get(`${LEADER}/O1`).cost = { usd: 0.42, known_runs: 1, unknown_runs: 0 };
   byId.get(`${LEADER}/O2`).cost = { usd: 0.3, known_runs: 2, unknown_runs: 1 };
-  // O6 carries no cost at all: unknown, never $0.00.
   byId.get(`${LEADER}/O6`).cost = { usd: null, known_runs: 0, unknown_runs: 2 };
   const model = journalModel(board);
   const qnew = model.quests.find((q) => q.title === 'Latest quest work');
-  const costOf = (label) => qnew.tasks.find((t) => t.label === label)?.cost;
-  assert.equal(costOf('Running objective'), 'Cost $0.42 (1 run)');
-  assert.equal(costOf('iOS bench plan'), 'Cost $0.30 (2 runs) + 1 unknown');
-  assert.equal(costOf('Needs reply three'), 'Cost unknown');
-  // Quest total is the sum over its objectives (0.42 + 0.30 known,
-  // 1 + 2 unknown); a quest with no known cost reads unknown.
-  assert.equal(qnew.cost, 'Cost $0.72 (3 runs) + 3 unknown');
-  const qold = model.quests.find((q) => q.title === 'Older quest work');
-  assert.equal(qold.cost, 'Cost unknown');
+  // NOT-1905: cost storage and the snapshot aggregate stay, but the
+  // board model carries no cost line on tasks, quests or Misc.
+  for (const t of qnew.tasks) {
+    assert.equal(t.cost, undefined, `task ${t.label} shows no cost`);
+  }
+  assert.equal(qnew.cost, undefined, 'quest shows no cost line');
+  assert.equal(model.misc.cost, undefined, 'misc shows no cost line');
+  assert.ok(!('cost' in qnew.tasks[0]), 'no cost field leaves the server');
 
-  // The page embeds those lines and its script draws them.
+  // The rendered page and its script draw no cost text anywhere.
   const page = renderPage(board);
   const data = dataOf(page);
-  assert.equal(data.quests.find((q) => q.title === 'Latest quest work').cost, 'Cost $0.72 (3 runs) + 3 unknown');
-  assert.ok(!data.quests.some((q) => q.cost.includes('$0.00')), 'unknown cost never renders as zero');
+  assert.equal(data.quests.find((q) => q.title === 'Latest quest work').cost, undefined);
+  for (const needle of ['Cost $', 'Cost unknown', 'quest-cost', '$0.42']) {
+    assert.ok(!page.includes(needle), `page shows no ${needle}`);
+  }
   const js = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.js'), 'utf8');
-  for (const needle of ['className=\'cost\'', 'quest-cost', 't.cost']) {
-    assert.ok(js.includes(needle), `board.js draws ${needle}`);
+  for (const needle of ['className=\'cost\'', 'quest-cost', 't.cost', 'q.cost']) {
+    assert.ok(!js.includes(needle), `board.js draws no ${needle} (NOT-1905)`);
   }
   const css = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.css'), 'utf8');
-  assert.ok(css.includes('.cost{') && css.includes('.quest-cost{'), 'board.css styles cost lines');
+  assert.ok(!css.includes('.cost{') && !css.includes('.quest-cost{'), 'board.css styles no cost lines (NOT-1905)');
 });
 
-test('journal: live /board projection sums attempt cost per objective and quest (NOT-1887)', () => {
+test('journal: live /board projection still sums attempt cost in the snapshot; the page shows none (NOT-1887 storage, NOT-1905 display)', () => {
   const repo = new MemoryRepository();
   const NOW = '2026-01-20T12:00:00-08:00';
   repo.upsertGoal({
@@ -340,13 +340,17 @@ test('journal: live /board projection sums attempt cost per objective and quest 
   assert.deepEqual(costs['mara/O2'], { usd: null, known_runs: 0, unknown_runs: 1 });
   assert.deepEqual(goal.quests[0].cost, { usd: 0.42, known_runs: 1, unknown_runs: 2 });
 
-  // Exit predicate end to end: both the objective row and its quest
-  // render $0.42; O2 (ended without cost) reads unknown, not $0.00.
-  const data = JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(renderPage(board))[1]);
+  // NOT-1905: the snapshot JSON still carries the cost aggregates
+  // above, but the rendered board shows no cost text anywhere.
+  const rendered = renderPage(board);
+  const data = JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(rendered)[1]);
   const quest = data.quests.find((q) => q.title === 'Costed quest work');
-  assert.equal(quest.cost, 'Cost $0.42 (1 run) + 2 unknown');
-  assert.equal(quest.tasks.find((t) => t.id === 'mara/O1').cost, 'Cost $0.42 (1 run) + 1 unknown');
-  assert.equal(quest.tasks.find((t) => t.id === 'mara/O2').cost, 'Cost unknown');
+  assert.equal(quest.cost, undefined, 'quest line shows no cost');
+  assert.equal(quest.tasks.find((t) => t.id === 'mara/O1').cost, undefined, 'task row shows no cost');
+  assert.equal(quest.tasks.find((t) => t.id === 'mara/O2').cost, undefined, 'task row shows no cost');
+  for (const needle of ['Cost $', 'Cost unknown', 'quest-cost']) {
+    assert.ok(!rendered.includes(needle), `page shows no ${needle}`);
+  }
 });
 
 test('journal: two attempts for one run count its cost once per objective and quest (NOT-1887)', () => {
@@ -393,8 +397,8 @@ test('journal: two attempts for one run count its cost once per objective and qu
   assert.deepEqual(goal.quests[0].cost, { usd: 0.42, known_runs: 1, unknown_runs: 1 });
   const data = JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(renderPage(board))[1]);
   const quest = data.quests.find((q) => q.title === 'Costed quest work');
-  assert.equal(quest.cost, 'Cost $0.42 (1 run) + 1 unknown');
-  assert.equal(quest.tasks.find((t) => t.id === 'mara/O1').cost, 'Cost $0.42 (1 run) + 1 unknown');
+  assert.equal(quest.cost, undefined, 'quest line shows no cost (NOT-1905)');
+  assert.equal(quest.tasks.find((t) => t.id === 'mara/O1').cost, undefined, 'task row shows no cost (NOT-1905)');
 });
 
 test('journal: same run named on two objectives sums per-objective costs into the quest total (NOT-1887)', () => {
@@ -448,9 +452,9 @@ test('journal: same run named on two objectives sums per-objective costs into th
   assert.deepEqual(goal.quests[0].cost, { usd: 0.84, known_runs: 2, unknown_runs: 2 });
   const data = JSON.parse(/<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(renderPage(board))[1]);
   const quest = data.quests.find((q) => q.title === 'Costed quest work');
-  assert.equal(quest.cost, 'Cost $0.84 (2 runs) + 2 unknown');
-  assert.equal(quest.tasks.find((t) => t.id === 'mara/O1').cost, 'Cost $0.42 (1 run) + 1 unknown');
-  assert.equal(quest.tasks.find((t) => t.id === 'mara/O2').cost, 'Cost $0.42 (1 run) + 1 unknown');
+  assert.equal(quest.cost, undefined, 'quest line shows no cost (NOT-1905)');
+  assert.equal(quest.tasks.find((t) => t.id === 'mara/O1').cost, undefined, 'task row shows no cost (NOT-1905)');
+  assert.equal(quest.tasks.find((t) => t.id === 'mara/O2').cost, undefined, 'task row shows no cost (NOT-1905)');
 });
 
 test('journal server: answer envelope intact, write on next load, If-None-Match reuse', async () => {
