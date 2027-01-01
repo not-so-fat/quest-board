@@ -592,11 +592,66 @@
           {
             "type": "object",
             "additionalProperties": true,
-            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked: (<tier>) <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check.",
+            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked: (<tier>) <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check. Recording creates no objectives from the result's leftovers or flagged scratch (NOT-1917): `children`/`created_children` are always empty, and readable leftover titles/reasons plus unkept scratch paths ride `leftovers`/`scratch_flagged` (and the objective.recorded event) for selective leader promotion.",
             "properties": {
               "warning": {
                 "type": "string",
                 "description": "Plain done-check warning for a non-pass grade on a done close (never Dealer-linked); absent on pass."
+              },
+              "leftovers": {
+                "type": "array",
+                "description": "Readable leftovers from the stored result, in order: title, proposed_id, link (when the leftover names an existing objective) and reason when given. Recording creates no objectives from them; the leader promotes selectively.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "properties": {
+                    "title": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "proposed_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "link": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              },
+              "scratch_flagged": {
+                "type": "array",
+                "description": "Flagged scratch paths (pending at run-end, then current at record) that the result did not keep. Retained as evidence of the record; recording creates no cleanup objectives from them.",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "children": {
+                "type": "array",
+                "description": "Always empty since NOT-1917: recording plans no child objectives.",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "created_children": {
+                "type": "array",
+                "description": "Always empty since NOT-1917: recording creates no child objectives.",
+                "items": {
+                  "type": "string"
+                }
               },
               "recorded_source": {
                 "type": [
