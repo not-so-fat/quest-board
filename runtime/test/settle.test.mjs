@@ -685,7 +685,7 @@ test('8 leftovers/scratch children, replay, injected-failure rollback then one-c
   } finally { await h.svc.close(); }
 });
 
-test('9 grading: mechanical unmet refuses; other grades grade without refusing', async () => {
+test('9 grading: every grade closes done with a warning when not pass (NOT-1905)', async () => {
   const h = await setup();
   try {
     const doneRecord = async (oid, { tier = null, check = null, resultOver = {}, probes = null, seed = null } = {}) => {
@@ -704,28 +704,60 @@ test('9 grading: mechanical unmet refuses; other grades grade without refusing',
     const gradeOf = async (oid, args) => {
       const res = await doneRecord(oid, args);
       assert.equal(res.status, 200, `${oid}: ${JSON.stringify(res.body)}`);
-      assert.equal(res.body.status, 'done', `${oid} flag-only grade closes done`);
-      return res.body.done_check_grade;
+      assert.equal(res.body.status, 'done', `${oid} grade closes done`);
+      const grade = res.body.done_check_grade;
+      // NOT-1905: a done close is never refused for its check. A pass
+      // carries no warning; unmet warns "checked and false" and
+      // ungraded/invalid/missing warn "not checked: <why>", each with
+      // the grade detail.
+      if (grade.state === 'pass') {
+        assert.equal(res.body.warning, undefined, `${oid} pass carries no warning`);
+      } else if (grade.state === 'unmet') {
+        assert.match(res.body.warning, /checked and false/, `${oid} unmet warning`);
+        assert.ok(res.body.warning.includes(grade.detail), `${oid} warning carries grade detail`);
+      } else {
+        // Spec wording is "not checked: <why>": the colon follows
+        // "not checked" and the reason (tier + grade detail) comes
+        // immediately after it.
+        assert.match(res.body.warning, /not checked: /, `${oid} ${grade.state} warning`);
+        assert.ok(
+          res.body.warning.includes(`not checked: (${grade.tier}) ${grade.detail}`),
+          `${oid} ${grade.state} warning is "not checked: <why>" with tier and detail: ${res.body.warning}`,
+        );
+      }
+      return grade;
     };
-    // NOT-1885: an unmet grade on a mechanical tier (file/merged/url)
-    // refuses the done record with a named code and stores nothing:
-    // no status change, no evidence, no children, no grade.
-    const refusedDone = async (oid, args) => {
+    // NOT-1905 (reversing NOT-1885): an unmet grade on a mechanical
+    // tier (file/merged/url) closes done like every other grade —
+    // status, evidence, children and the stored grade all land, and
+    // the response warns "checked and false" instead of refusing.
+    const acceptedUnmet = async (oid, args) => {
       const res = await doneRecord(oid, args);
-      assert.equal(res.status, 422, `${oid}: ${JSON.stringify(res.body)}`);
-      assert.equal(res.body.code, 'done_check_unmet', `${oid}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.status, 200, `${oid}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.status, 'done', `${oid} unmet closes done`);
+      assert.match(res.body.warning, /checked and false/, `${oid} warning`);
+      assert.equal(res.body.done_check_grade.state, 'unmet', `${oid} grade returned`);
+      assert.ok(
+        res.body.warning.includes(res.body.done_check_grade.detail),
+        `${oid} warning carries grade detail`,
+      );
       const stored = h.repo.getObjective(oid);
-      assert.equal(stored.status, 'active', `${oid} status unchanged`);
-      assert.equal(stored.version, 1, `${oid} version unchanged`);
-      assert.deepEqual(h.evidence(oid), [], `${oid} no evidence stored`);
-      assert.deepEqual(h.children(oid), [], `${oid} no children stored`);
-      assert.equal(stored.extra.done_grades, undefined, `${oid} no grade stored`);
-      assert.equal(stored.extra.last_record, undefined, `${oid} no last_record stored`);
+      assert.equal(stored.status, 'done', `${oid} stored status done`);
+      const run = `run-${oid.split('/')[1].toLowerCase()}`;
+      assert.equal(
+        stored.extra.done_grades?.[run]?.state, 'unmet',
+        `${oid} grade stored in done_grades`,
+      );
+      assert.equal(h.children(oid).length, 1, `${oid} planned child stored`);
+      assert.ok(
+        h.evidence(oid).some((l) => l.startsWith('done check unmet ')),
+        `${oid} grade evidence stored`,
+      );
       return res;
     };
     // file tier
     assert.equal((await gradeOf('mara/O21', { tier: 'file', probes: [{ file_exists: true }] })).state, 'pass');
-    await refusedDone('mara/O22', {
+    await acceptedUnmet('mara/O22', {
       tier: 'file', probes: [{ file_exists: false }],
       resultOver: { leftovers: [{ title: 'File leftover' }] },
     });
@@ -739,7 +771,7 @@ test('9 grading: mechanical unmet refuses; other grades grade without refusing',
     const floatGrade = await gradeOf('mara/O39', { tier: 'url', probes: [{ url_status: new PythonFloat(200) }] });
     assert.equal(floatGrade.state, 'invalid');
     assert.equal(floatGrade.detail, 'unusable url_status probe value 200.0');
-    await refusedDone('mara/O25', {
+    await acceptedUnmet('mara/O25', {
       tier: 'url', probes: [{ url_status: 404 }],
       resultOver: { leftovers: [{ title: 'Url leftover' }] },
     });
@@ -766,7 +798,7 @@ test('9 grading: mechanical unmet refuses; other grades grade without refusing',
     assert.equal((await gradeOf('mara/O32', {
       tier: 'merged', check: 'NOT-1600 merged', seed: seedMerge,
     })).state, 'pass');
-    await refusedDone('mara/O33', {
+    await acceptedUnmet('mara/O33', {
       tier: 'merged', check: 'NOT-1601 merged',
       resultOver: { leftovers: [{ title: 'Merged leftover' }] },
     });
@@ -779,28 +811,30 @@ test('9 grading: mechanical unmet refuses; other grades grade without refusing',
   } finally { await h.svc.close(); }
 });
 
-test('9b done record: explicit done with unmet file grade refuses and stores nothing; dealer-linked and non-done unchanged', async () => {
+test('9b done record: explicit done with unmet file grade closes with warning; dealer-linked and non-done unchanged (NOT-1905)', async () => {
   const h = await setup();
   try {
-    // Explicit status:'done' (not only a done result outcome) is refused
-    // before any child/evidence/grade write, even with a leftover planned.
+    // Explicit status:'done' with an unmet file grade closes done,
+    // stores its grade and children, and returns the plain warning
+    // instead of refusing (NOT-1905, reversing NOT-1885).
     h.repo.upsertObjective(objective('mara/O36', { done_tier: 'file', done_check: 'output exists' }));
     h.repo.upsertAttempt(mkAttempt('mara/O36/A1', 'run-o36'));
     h.storeResult(agentResult({
       run: 'run-o36', ledger: 'mara/O36', leftovers: [{ title: 'Explicit leftover' }],
     }));
-    const revisionBefore = h.repo.revision;
-    const refused = await h.postObj('record', {
+    const accepted = await h.postObj('record', {
       source: 'run-o36', status: 'done', probes: [{ file_exists: false }],
     }, { oid: 'mara/O36' });
-    assert.equal(refused.status, 422, JSON.stringify(refused.body));
-    assert.equal(refused.body.code, 'done_check_unmet');
-    assert.match(refused.body.message, /file/);
-    assert.equal(h.repo.revision, revisionBefore);
-    assert.equal(h.repo.getObjective('mara/O36').status, 'active');
-    assert.deepEqual(h.evidence('mara/O36'), []);
-    assert.deepEqual(h.children('mara/O36'), []);
-    assert.equal(h.repo.getObjective('mara/O36').extra.done_grades, undefined);
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+    assert.equal(accepted.body.status, 'done');
+    assert.match(accepted.body.warning, /checked and false/);
+    assert.equal(accepted.body.warning.includes(accepted.body.done_check_grade.detail), true);
+    assert.equal(h.repo.getObjective('mara/O36').status, 'done');
+    assert.equal(h.children('mara/O36').length, 1, 'planned child stored');
+    assert.equal(
+      h.repo.getObjective('mara/O36').extra.done_grades?.['run-o36']?.state, 'unmet',
+      'grade stored in done_grades',
+    );
     // A non-done record is not graded/refused: it closes as today.
     h.repo.upsertObjective(objective('mara/O37', { done_tier: 'file', done_check: 'output exists' }));
     h.repo.upsertAttempt(mkAttempt('mara/O37/A1', 'run-o37'));
@@ -811,9 +845,11 @@ test('9b done record: explicit done with unmet file grade refuses and stores not
     assert.equal(review.status, 200, JSON.stringify(review.body));
     assert.equal(review.body.status, 'review');
     assert.equal('done_check_grade' in review.body, false);
-    // Dealer-linked closes stay ungraded by this refusal: a mechanical
-    // tier grading unmet from merge evidence alone still closes when
-    // the record summary states the merge (existing dealer gate).
+    assert.equal(review.body.warning, undefined, 'non-done record carries no warning');
+    // Dealer-linked closes behave exactly as on main (NOT-1905):
+    // a mechanical tier grading unmet from merge evidence alone
+    // still closes when the record summary states the merge
+    // (existing dealer gate), with no warning added.
     h.repo.upsertObjective(objective('mara/O38', {
       done_tier: 'file', done_check: 'output exists', dealer_issue: 'NOT-1602',
     }));
@@ -827,6 +863,7 @@ test('9b done record: explicit done with unmet file grade refuses and stores not
     assert.equal(dealerDone.body.status, 'done');
     assert.equal(dealerDone.body.done_check_grade.state, 'unmet');
     assert.equal(dealerDone.body.done_check_grade.tier, 'file');
+    assert.equal(dealerDone.body.warning, undefined, 'dealer-linked close unchanged: no warning');
   } finally { await h.svc.close(); }
 });
 

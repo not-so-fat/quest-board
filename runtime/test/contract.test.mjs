@@ -192,8 +192,15 @@ test('5 OpenAPI walk regression: scopes, error codes, success and 401/403 per op
     'done_when_missing', 'not_implemented',
     'unauthorized', 'forbidden', 'not_found', 'validation_failed',
     'version_conflict', 'idempotency_required', 'store_unavailable', 'scheduler_conflict',
-    'done_check_unmet',
   ];
+  // NOT-1905: done_check_unmet is gone — a done close is never
+  // refused for its check; the record response warns instead.
+  assert.ok(!doc.info['x-error-codes'].includes('done_check_unmet'), 'x-error-codes drops done_check_unmet');
+  assert.ok(!doc.components.schemas.Error.properties.code.enum.includes('done_check_unmet'), 'Error enum drops done_check_unmet');
+  const recordResponse = doc.paths['/v1/leaders/{l}/objectives/{id}/record'].post.responses['200'].content['application/json'].schema;
+  assert.equal(recordResponse.$ref, '#/components/schemas/RecordedObjective', 'record response documents its warning field');
+  const warningProp = doc.components.schemas.RecordedObjective.allOf[1].properties.warning;
+  assert.equal(warningProp.type, 'string', 'RecordedObjective.warning is a string');
   for (const code of requiredCodes) {
     assert.ok(doc.info['x-error-codes'].includes(code), `x-error-codes ${code}`);
     assert.ok(doc.components.schemas.Error.properties.code.enum.includes(code), `enum ${code}`);
