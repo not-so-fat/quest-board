@@ -445,6 +445,12 @@ export function createHandlers(repo, clock, { mode = 'fake', doc = null } = {}) 
     createObjective(ctx) {
       const leader = ctx.params.l;
       const body = restoreIntLexemes(ctx.body ?? {}, ctx.floatPaths ?? null);
+      // NOT-1928: form=request is retired in fake mode exactly as in
+      // serve mode (the HTTP boundary normally refuses first).
+      if (body.form === 'request') {
+        throw new ApiError(422, 'unsupported_form',
+          'form=request is unsupported and retired: nothing was stored; deliver cross-leader messages through the host wake/inbox instead', 'form');
+      }
       // HF-1: the resolved label stamps session and raised_in once on
       // create — explicit body label wins, else the legacy token
       // session, else unlabeled.

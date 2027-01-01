@@ -16,6 +16,8 @@ import urllib.request
 SNAPSHOT_SCHEMA = "quest-board-snapshot/1"
 GROUPS = ("needs-you", "left-to-do", "in-flight", "waiting", "done")
 GOAL_STATES = ("active", "paused", "done")
+# NOT-1924: additive Quest owner state (see board-snapshot.mjs).
+LEAD_STATES = ("running", "ended", "unknown")
 
 
 class SnapshotError(ValueError):
@@ -111,6 +113,13 @@ def _validate_quest(quest, where):
         raise SnapshotError(f"{where}: group must be one of {GROUPS}, got {group!r}")
     for field in ("status", "waiting_on", "next", "updated", "check_by", "ask", "latest_answer", "session"):
         _optional_str(quest, field, where)
+    # NOT-1924 additive owner fields: absent on legacy snapshots.
+    _optional_str(quest, "lead", where)
+    lead_state = quest.get("lead_state")
+    if lead_state is not None and lead_state not in LEAD_STATES:
+        raise SnapshotError(
+            f"{where}: lead_state must be one of {LEAD_STATES!r}, got {lead_state!r}"
+        )
     evidence = quest.get("evidence", [])
     if evidence is not None and (
         not isinstance(evidence, list) or not all(isinstance(e, str) for e in evidence)

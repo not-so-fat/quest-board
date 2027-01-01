@@ -12,6 +12,10 @@ import { parsePythonJson, pythonFloatRepr } from './python-json.mjs';
 export const SNAPSHOT_SCHEMA = 'quest-board-snapshot/1';
 export const GROUPS = ['needs-you', 'left-to-do', 'in-flight', 'waiting', 'done'];
 export const GOAL_STATES = ['active', 'paused', 'done'];
+// NOT-1924: additive Quest owner state on snapshot quest entries,
+// derived from Sessions. `lead` is the Quest lead chat label or
+// null (unowned); `lead_state` is null exactly when unowned.
+export const LEAD_STATES = ['running', 'ended', 'unknown'];
 
 export class SnapshotError extends Error {
   constructor(message) {
@@ -209,6 +213,17 @@ function validateQuest(quest, where) {
   }
   for (const field of ['status', 'waiting_on', 'next', 'updated', 'check_by', 'ask', 'latest_answer', 'session']) {
     optionalStr(quest, field, where);
+  }
+  // NOT-1924 additive owner fields: absent on legacy snapshots,
+  // string-or-null `lead`, and `lead_state` one of the Sessions
+  // states (or null when there is no lead). Anything else is a
+  // malformed snapshot, refused like the other fields above.
+  optionalStr(quest, 'lead', where);
+  const leadState = quest.lead_state;
+  if (leadState !== null && leadState !== undefined && !LEAD_STATES.includes(leadState)) {
+    throw new SnapshotError(
+      `${where}: lead_state must be one of ${pyRepr(LEAD_STATES)}, got ${pyRepr(leadState)}`,
+    );
   }
   const evidence = quest.evidence ?? [];
   if (quest.evidence !== null && quest.evidence !== undefined

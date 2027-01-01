@@ -5,9 +5,12 @@
 // short ask is generic (no hard-coded variants), the selected
 // quest survives the 300 s refresh via location.hash, and an
 // expanded ask offers an answer box that posts the unchanged
-// POST /actions/answer envelope.
+// POST /actions/answer envelope. Quest rows carry the owner chat
+// suffix (NOT-1924) and the selected detail an owner line with an
+// optional Move to a new chat action behind the server's
+// move_to_new_chat support flag.
 (function () {
-const $=s=>document.querySelector(s),{goals,quests,misc}=JSON.parse($('#data').textContent)
+const $=s=>document.querySelector(s),model=JSON.parse($('#data').textContent),{goals,quests,misc}=model
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 const active=quests.filter(q=>!q.done),all=[...active,misc,...quests.filter(q=>q.done)]
 const waiting=all.flatMap(q=>q.tasks.filter(t=>t.ask).map(t=>[q,t]))
@@ -17,6 +20,17 @@ function mark(live){
  return '<svg role="img" aria-label="'+(live?'Active':'Planned')+'" class="symbol '+(live?'live':'planned')+'" viewBox="0 0 22 22"><title>'+(live?'Active':'Planned')+'</title><path d="M2 11 16 2 20 5 20 17 16 20Z"/>'+(live?'<path d="M15 3 15 19"/><path fill="currentColor" stroke="none" d="M6 11 10 7 14 11 10 15Z"/>':'<path d="M16 7 12 11 16 15"/>')+'</svg>'
 }
 function swatch(id){return goals[id]?'<span class="swatch" style="--hue:'+esc(goals[id][1])+'" title="'+esc(goals[id][0])+'"></span>':''}
+// NOT-1924 owner suffix, sketch: [marker] Quest title · chat A
+// (unknown) [goal swatch]. A running owner is named plainly; an
+// ended or unknown owner is flagged in words and by class so a
+// scan of the list shows where wakes would go nowhere. Unowned
+// quests (no lead, incl. legacy snapshots) carry no suffix.
+function leadSuffix(q){
+ if(!q.lead)return ''
+ const state=['running','ended','unknown'].includes(q.lead_state)?q.lead_state:'unknown'
+ const label=state==='running'?q.lead:q.lead+' ('+state+')'
+ return ' · <span class="quest-lead lead-'+state+'" title="Quest owner chat ('+state+')">'+esc(label)+'</span>'
+}
 $('.key').innerHTML='<span>'+mark(true)+' Active</span><span>'+mark(false)+' Planned</span>'
 $('.goals').innerHTML=Object.entries(goals).map(([id,g])=>'<span title="'+esc(g[2]||g[0])+'">'+swatch(id)+esc(g[0].replace(' (placeholder)',''))+'</span>').join('')
 const bang='<b title="Needs you">!</b>'
@@ -27,11 +41,43 @@ $('#needs').setAttribute('aria-label',waiting.length+' written asks. Next reques
 $('#needs').hidden=!waiting.length
 for(const q of all){
  const b=q.button=document.createElement('button');b.className='row'
- b.innerHTML='<span class=t>'+(q.tasks.some(t=>t.ask)?bang:q.tasks.some(t=>t.live)?mark(true):q.tasks.some(t=>t.planned)?mark(false):'')+esc(q.title)+'</span>'+swatch(q.goal)
+ b.innerHTML='<span class=t>'+(q.tasks.some(t=>t.ask)?bang:q.tasks.some(t=>t.live)?mark(true):q.tasks.some(t=>t.planned)?mark(false):'')+esc(q.title)+'</span>'+leadSuffix(q)+swatch(q.goal)
  $(q===misc?'#misc':q.done?'#completed':'#list').append(b)
  b.onclick=()=>show(q)
 }
 function shortAsk(t){return t.ask.length>90?t.ask.slice(0,89).trimEnd()+'…':t.ask}
+// NOT-1924 selected-detail owner line: inspect who owns the
+// selected Quest (chat label plus its Sessions state, or none
+// when unowned). The Move to a new chat button sits beside the
+// owner and renders only when the server advertised support
+// (model.move_to_new_chat, i.e. an action command is configured
+// on the board server); it posts the scoped identity -- leader,
+// goal and this Quest only -- through the board-server action
+// bridge. Creating the new chat and re-pointing the Quest stay
+// with that external handler: this renderer never launches a
+// chat or mutates ownership itself.
+function questOwnerLine(q){
+ const line=document.createElement('div');line.className='quest-owner'
+ const state=['running','ended','unknown'].includes(q.lead_state)?q.lead_state:'unknown'
+ line.innerHTML=q.lead
+  ?'Owner <span class="quest-lead lead-'+state+'">'+esc(q.lead)+' ('+state+')</span>'
+  :'Owner <span class="quest-lead">none</span>'
+ if(model.move_to_new_chat&&q.goal&&q.id!=='misc'){
+  const b=document.createElement('button');b.type='button';b.className='move-chat';b.textContent='Move to a new chat'
+  const status=document.createElement('span');status.className='move-chat-status';status.setAttribute('role','status')
+  b.onclick=async()=>{
+   b.disabled=true;status.textContent='Moving…'
+   try{
+    const r=await fetch('/actions/move-to-new-chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({leader:model.leader||'',goal_id:q.goal,quest_id:q.id,lead:q.lead||null})})
+    const data=await r.json().catch(()=>({}))
+    status.textContent=r.ok&&data.ok!==false?'Sent — refresh to see the new owner':'Failed'
+   }catch{status.textContent='Failed'}
+   b.disabled=false
+  }
+  line.append(b,status)
+ }
+ return line
+}
 function answerBox(q,t,row){
  const form=document.createElement('form');form.className='answer'
  form.innerHTML='<input name=answer aria-label="Your answer" placeholder="Your answer" autocomplete=off><button type=submit>Answer</button><span role=status></span>'
@@ -58,6 +104,7 @@ function show(q,focus){
  history.replaceState(null,'','#'+encodeURIComponent(q.id))
  syncJournalBackLink(q)
  page.innerHTML='<div class=goal>'+esc(goals[q.goal]?.[0]?.replace(' (placeholder)','')||'')+'</div><h1>'+knot+esc(q.title)+knot+'</h1><p>'+esc(q.summary)+'</p><h2>'+knot+'Objectives'+knot+'</h2>'
+ page.querySelector('p')?.after(questOwnerLine(q))
  for(const t of q.tasks){
   let row=document.createElement('div')
   row.className='task'+(t.done?' done':'')+(focus===t?' focus':'')

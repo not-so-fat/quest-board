@@ -109,3 +109,18 @@ header{padding:0 12px 9px;grid-template-columns:1fr auto;margin:0 1% 10px}
 @media(max-width:760px){.sessions{width:94%;margin:0 auto 20px}}
 .tack-journal-nav{display:block;width:min(1280px,94vw);margin:10px auto 0;min-height:0;border:0;padding:0;overflow:visible}
 .tack-journal-nav a{color:#ecece8;font-size:15px;letter-spacing:.6px}
+/* NOT-1924 Quest owner: the row suffix keeps the sketch's one
+   line ([marker] title · chat (state) [swatch]) at every width --
+   the title truncates inside its span instead of wrapping the
+   row; the detail owner line may wrap its button below. Ended
+   reads gold and struck through, unknown amber underlined, a
+   running owner plain: the two inactive states never look alike. */
+.row .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;max-width:100%}
+.quest-lead{white-space:nowrap;text-transform:none}
+.row .lead-running,.quest-owner .lead-running{color:#c9cdc9}
+.row .lead-ended,.quest-owner .lead-ended{color:var(--gold);text-decoration:line-through}
+.row .lead-unknown,.quest-owner .lead-unknown{color:#eac587;text-decoration:underline dotted}
+.quest-owner{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin:0 0 18px;font-size:18px;color:#c4c7c6}
+.move-chat{border:1px solid var(--line);padding:3px 12px;color:#e6e6e3;font-size:16px}
+.move-chat[disabled]{color:var(--faint)}
+.move-chat-status{color:var(--faint);font-size:15px}

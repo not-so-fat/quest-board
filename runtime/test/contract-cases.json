@@ -501,7 +501,7 @@
             },
             "json": {
               "code": "forbidden",
-              "message": "request tokens may only create form=request",
+              "message": "request tokens may not create objectives",
               "field": "form"
             }
           }
@@ -520,46 +520,39 @@
             }
           },
           "expect": {
-            "status": 201,
+            "status": 422,
             "headers": {
               "content-type": "application/json"
             },
             "json": {
-              "id": "mara/O3",
-              "leader": "mara",
-              "title": "Please do x",
-              "label": null,
-              "owner": "leader:mara",
-              "session": "claude:session-mara-2",
-              "raised_in": "claude:session-mara-2",
-              "status": "active",
-              "waiting_on": "none",
-              "check_by": null,
-              "goal_id": null,
-              "quest": "misc",
-              "no_goal_reason": null,
-              "parent": null,
-              "depends_on": [],
-              "keys": [],
-              "skip": false,
-              "action_class": null,
-              "done_tier": null,
-              "done_check": null,
-              "client": null,
-              "wake": false,
-              "handed_over": false,
-              "reported": false,
-              "ask": null,
-              "asked_at": null,
-              "proposal_ids": [],
-              "recommendations": null,
-              "dealer_issue": null,
-              "routine_id": null,
-              "routine_firing_id": null,
+              "code": "unsupported_form",
+              "message": "form=request is unsupported and retired: nothing was stored; deliver cross-leader messages through the host wake/inbox instead",
+              "field": "form"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "POST",
+            "path": "/v1/leaders/mara/objectives",
+            "token": "qs-fixture-mara-request",
+            "headers": {
+              "Idempotency-Key": "req-2"
+            },
+            "body": {
               "form": "request",
-              "version": 1,
-              "extra": {},
-              "revision": 30
+              "title": "Please do x"
+            }
+          },
+          "expect": {
+            "status": 422,
+            "headers": {
+              "content-type": "application/json"
+            },
+            "json": {
+              "code": "unsupported_form",
+              "message": "form=request is unsupported and retired: nothing was stored; deliver cross-leader messages through the host wake/inbox instead",
+              "field": "form"
             }
           }
         },
@@ -577,13 +570,13 @@
             }
           },
           "expect": {
-            "status": 403,
+            "status": 422,
             "headers": {
               "content-type": "application/json"
             },
             "json": {
-              "code": "forbidden",
-              "message": "routine tokens may only create form=routine",
+              "code": "unsupported_form",
+              "message": "form=request is unsupported and retired: nothing was stored; deliver cross-leader messages through the host wake/inbox instead",
               "field": "form"
             }
           }
@@ -607,7 +600,7 @@
               "content-type": "application/json"
             },
             "json": {
-              "id": "mara/O4",
+              "id": "mara/O3",
               "leader": "mara",
               "title": "Nightly fixture",
               "label": null,
@@ -641,7 +634,7 @@
               "form": "routine",
               "version": 1,
               "extra": {},
-              "revision": 32
+              "revision": 30
             }
           }
         }
