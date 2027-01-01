@@ -980,7 +980,7 @@ test('11 update override: merged-tier check named-link rule; canceled closes wit
   } finally { await h.svc.close(); }
 });
 
-test('12 quest close: open/no-done_when refusals, stored evidence keeps by, quest_close rows', async () => {
+test('12 quest close: no-done_when refusal, stored evidence keeps by, quest_close rows', async () => {
   const h = await setup();
   try {
     const close = async (qid, body) => {
@@ -990,9 +990,15 @@ test('12 quest close: open/no-done_when refusals, stored evidence keeps by, ques
         headers: { 'Idempotency-Key': h.key('qc'), 'If-Match': String(q.version) },
       });
     };
-    const openRefused = await close('mara/G1/Q1', { evidence: 'all shipped' });
-    assert.equal(openRefused.status, 409, JSON.stringify(openRefused.body));
-    assert.equal(openRefused.body.code, 'open_objectives');
+    // NOT-1932: a done close never refuses for open objectives.
+    // Closing leaves them unchanged for leader action.
+    h.repo.upsertQuest(quest('mara/G1/Q10'));
+    h.repo.upsertObjective(objective('mara/O91', { quest: 'mara/G1/Q10', status: 'active' }));
+    const closedWithOpen = await close('mara/G1/Q10', { evidence: 'finish line met anyway' });
+    assert.equal(closedWithOpen.status, 200, JSON.stringify(closedWithOpen.body));
+    assert.equal(closedWithOpen.body.state, 'done');
+    assert.equal(h.repo.getObjective('mara/O91').status, 'active',
+      'done close leaves open objectives unchanged');
     h.repo.upsertQuest(quest('mara/G1/Q2', { done_when: null }));
     const noLine = await close('mara/G1/Q2', { evidence: 'all shipped' });
     assert.equal(noLine.status, 422, JSON.stringify(noLine.body));

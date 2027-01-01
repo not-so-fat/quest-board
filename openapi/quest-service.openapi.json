@@ -32,7 +32,6 @@
       "result_missing",
       "result_locked",
       "not_latest_run",
-      "open_objectives",
       "done_when_missing",
       "not_implemented",
       "unauthorized",
@@ -106,7 +105,6 @@
               "result_missing",
               "result_locked",
               "not_latest_run",
-              "open_objectives",
               "done_when_missing",
               "not_implemented",
               "unauthorized",
@@ -238,10 +236,18 @@
               "null"
             ]
           },
+          "why": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "state": {
             "enum": [
               "active",
-              "done"
+              "paused",
+              "done",
+              "dropped"
             ]
           },
           "done_when": {
@@ -274,6 +280,48 @@
             "pattern": "^[^\\s:]+:\\S+$",
             "description": "Plain runtime:id routing hint after the Objective override. Empty or ended falls back to main."
           },
+          "owner_yes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuestOwnerYes"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The owner's recorded yes to the quest clarification (finish line, why and date). Absent/null means no yes is recorded yet; it is never a gate on work."
+          },
+          "stances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestStance"
+            },
+            "description": "One entry per open stance bearing on the quest: a link into the knowledge store plus a one-line position. Stance text itself is not stored here."
+          },
+          "pause_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "drop_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "done",
+              "dropped",
+              null
+            ],
+            "description": "How a closed quest closed: done (finish line met, with evidence) or dropped (owner agreed, with drop_reason). Null while open or paused."
+          },
           "version": {
             "type": "integer",
             "minimum": 1
@@ -283,6 +331,52 @@
           },
           "extra": {
             "type": "object"
+          }
+        }
+      },
+      "QuestOwnerYes": {
+        "type": "object",
+        "required": [
+          "answer",
+          "source",
+          "at"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The owner's yes, in the owner's words (one line)."
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Where the owner said it (for example the owner chat)."
+          },
+          "at": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Server-stamped record time."
+          }
+        }
+      },
+      "QuestStance": {
+        "type": "object",
+        "required": [
+          "link",
+          "position"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "link": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Link or id of the stance in the knowledge store. The stance text itself stays there."
+          },
+          "position": {
+            "type": "string",
+            "minLength": 1,
+            "description": "This quest's one-line position on the stance."
           }
         }
       },
@@ -1671,6 +1765,14 @@
               "additionalProperties": true
             }
           },
+          "missing_owner_yes": {
+            "type": "array",
+            "description": "Active or paused quests with no recorded owner yes (NOT-1932). A notice only: work on such a quest is still accepted, and misc carries no such notice.",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
           "warnings": {
             "type": "array",
             "description": "Named write warnings recomputed from stored rows (NOT-1927): ask_required, ask_needs_owner_wait, check_by_required, stale_ask, merged_check_unresolvable; absent when clean. Read-only; never refuses a write.",
@@ -1732,7 +1834,8 @@
               "owner_answered",
               "wait_date_passed",
               "quest_idle",
-              "quest_past_date"
+              "quest_past_date",
+              "quest_closed"
             ]
           },
           "since": {
@@ -2901,6 +3004,46 @@
             "format": "date",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
           },
+          "why": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_yes": {
+            "anyOf": [
+              {
+                "type": "object",
+                "required": [
+                  "answer"
+                ],
+                "additionalProperties": true,
+                "properties": {
+                  "answer": {
+                    "type": "string"
+                  },
+                  "owner_quote": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestStance"
+            }
+          },
           "lead": {
             "type": [
               "string",
@@ -2941,11 +3084,58 @@
             "format": "date",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
           },
+          "why": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_yes": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "answer": {
+                    "type": "string"
+                  },
+                  "owner_quote": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Record the owner's yes ({answer, source}; the server stamps at) or null to clear the recorded yes. Recording it changes no quest state."
+          },
+          "stances": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuestStance"
+            }
+          },
+          "pause_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "state": {
             "enum": [
               "active",
-              "done"
-            ]
+              "paused",
+              "done",
+              "dropped"
+            ],
+            "description": "Quest lifecycle transition via update: paused (requires pause_reason), active (resume a paused quest, clearing pause_reason; reopen a closed quest requires owner_quote + source). done/dropped are refused here; closing goes through POST /quests/{id}/close."
           },
           "lead": {
             "type": [
@@ -2962,6 +3152,12 @@
             ],
             "pattern": "^[^\\s:]+:\\S+$",
             "description": "Caller chat label (HF-1); names who is setting lead in Quest history, never a stored quest field."
+          },
+          "owner_quote": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
           }
         }
       },
@@ -2982,6 +3178,35 @@
               "string",
               "null"
             ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "done",
+              "dropped"
+            ],
+            "description": "Close outcome: done (default, finish line met) or dropped (owner agreed to drop)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a dropped close: the owner-agreed reason. Required with outcome dropped."
+          },
+          "owner_quote": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a dropped close: the owner's agreeing words. Required with source."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a dropped close: where the owner agreed. Required with owner_quote."
           }
         }
       },

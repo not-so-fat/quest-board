@@ -544,7 +544,8 @@ export function evaluate(ctx, obj, focus) {
   if (['done', 'canceled'].includes(status)) block('validation_failed', `${obj.id} is ${status}`);
   if (obj.handed_over && !obj.extra?.accepted_at) block('handed_over', `${obj.id} is handed over`);
 
-  if (quest && quest.state === 'done') block('closed_quest', `quest ${quest.id} is closed`);
+  if (quest && (quest.state === 'done' || quest.state === 'dropped')) block('closed_quest', `quest ${quest.id} is closed`);
+  else if (quest && quest.state === 'paused') block('paused_quest', `quest ${quest.id} is paused`);
   else if (obj.quest && obj.quest !== 'misc' && !quest) block('invalid_quest', `quest ${obj.quest} is missing`);
   if (goalId) {
     if (!goal) block('invalid_quest', `goal ${goalId} is missing`);
@@ -705,8 +706,11 @@ export function preflightCommon(ctx, obj) {
     throw new ApiError(422, 'on_hold', `${obj.id} is on hold`, 'status');
   }
   const [goal, goalId, quest] = goalFor(ctx, obj);
-  if (quest && quest.state === 'done') {
+  if (quest && (quest.state === 'done' || quest.state === 'dropped')) {
     throw new ApiError(422, 'closed_quest', `quest ${quest.id} is closed`, 'quest');
+  }
+  if (quest && quest.state === 'paused') {
+    throw new ApiError(422, 'paused_quest', `quest ${quest.id} is paused`, 'quest');
   }
   if (obj.quest && obj.quest !== 'misc' && !quest) {
     throw new ApiError(422, 'invalid_quest', `quest ${obj.quest} is missing`, 'quest');

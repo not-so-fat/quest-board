@@ -979,3 +979,50 @@ test('16 CLI equals-form flags, Python int spellings, inherited --set keys throu
   assert.ok(captured.body.includes('"effort": 1.0'), captured.body);
   assert.equal(JSON.parse(captured.body).toString, 'hello');
 });
+
+// NOT-1932 over the wire (fake mode shares the settle close and the
+// quest clarification writers): why/finish line/date and the owner
+// yes round-trip on create/update, pause/resume carry and clear
+// their reason, and a dropped close reads back its own outcome.
+test('17 NOT-1932 quest clarification fields, pause/resume and dropped close over HTTP', async (t) => {
+  const svc = await fakeSeeded(t);
+  seedTwoLeaders(svc.repo);
+  let k = 0;
+  const call = async (method, path, body = null, version = null) => {
+    k += 1;
+    const headers = { 'Idempotency-Key': `not1932-http-${k}` };
+    if (version != null) headers['If-Match'] = String(version);
+    return svc.request(method, path, { body, token: WRITE, headers });
+  };
+  const created = await call('POST', '/v1/leaders/mara/quests', {
+    goal_id: 'mara/G1', title: 'HTTP quest', why: 'wire round-trip',
+    done_when: 'read back over HTTP', by: '2026-03-01',
+    owner_yes: { answer: 'Yes, over HTTP', source: 'owner chat' },
+    stances: [{ link: 'knowledge:stances/http', position: 'wire facts decide' }],
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const qid = created.body.id;
+  assert.equal(created.body.why, 'wire round-trip');
+  assert.equal(created.body.owner_yes.answer, 'Yes, over HTTP');
+  assert.deepEqual(created.body.stances, [{ link: 'knowledge:stances/http', position: 'wire facts decide' }]);
+
+  const paused = await call('POST', `/v1/leaders/mara/quests/${qid}/update`,
+    { state: 'paused', pause_reason: 'parked over HTTP' }, created.body.version);
+  assert.equal(paused.status, 200, JSON.stringify(paused.body));
+  assert.equal(paused.body.state, 'paused');
+  assert.equal(paused.body.pause_reason, 'parked over HTTP');
+
+  const resumed = await call('POST', `/v1/leaders/mara/quests/${qid}/update`,
+    { state: 'active' }, paused.body.version);
+  assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+  assert.equal(resumed.body.pause_reason, null);
+
+  const dropped = await call('POST', `/v1/leaders/mara/quests/${qid}/close`, {
+    outcome: 'dropped', reason: 'owner agreed over HTTP',
+    owner_quote: 'drop it', source: 'owner chat',
+  }, resumed.body.version);
+  assert.equal(dropped.status, 200, JSON.stringify(dropped.body));
+  assert.equal(dropped.body.state, 'dropped');
+  assert.equal(dropped.body.outcome, 'dropped');
+  assert.equal(dropped.body.drop_reason, 'owner agreed over HTTP');
+});

@@ -16,6 +16,7 @@ from .errors import ApiError
 from .settle import format_write_warnings, newer_answer_check, write_warnings
 from .http_api import OPENAPI, FakeHandlers, _clean_record, _next_numbered, _objective_or_404, public_token
 from .repository import merge_objective_fields
+from .settle import normalize_owner_yes, validate_quest_stances, validate_quest_why
 
 _PLACEHOLDERS = {"", "?", "...", "todo", "tbd", "wip", "n/a", "none", "null"}
 
@@ -93,7 +94,7 @@ class ServiceHandlers(FakeHandlers):
         quest_rec = self.repo.get_quest(quest or "")
         if quest_rec is None or quest_rec.get("leader") != leader:
             raise _err(422, "invalid_quest", "quest does not name a quest of this leader", "quest")
-        if quest_rec.get("state") == "done":
+        if quest_rec.get("state") in ("done", "dropped"):
             raise _err(422, "closed_quest", "a closed quest takes no new objective", "quest")
         if quest_rec.get("state") != "active":
             raise _err(422, "invalid_quest", "quest is not active", "quest")
@@ -547,6 +548,15 @@ class ServiceHandlers(FakeHandlers):
                    "summary": body.get("summary"), "state": "active",
                    "done_when": body.get("done_when"), "by": body.get("by"), "done": None,
                    "version": 1, "extra": {}}
+            # NOT-1932: clarification fields are stamped only when
+            # supplied, so a quest created without them keeps its
+            # exact pre-existing shape (mirrors handlers.mjs).
+            if "why" in body:
+                rec["why"] = validate_quest_why(body["why"])
+            if "owner_yes" in body:
+                rec["owner_yes"] = normalize_owner_yes(body["owner_yes"], body, self.clock)
+            if "stances" in body:
+                rec["stances"] = validate_quest_stances(body["stances"])
             for k, v in body.items():
                 if k not in QUEST_FIELDS and k not in ("goal_id", "title"):
                     rec["extra"][k] = v
@@ -556,9 +566,17 @@ class ServiceHandlers(FakeHandlers):
 
     def updateQuest(self, ctx):
         leader, body = ctx["params"]["l"], dict(ctx["body"] or {})
-        mutable = {"title", "summary", "done_when", "by"}
+        # NOT-1932 (mirrors handlers.mjs serve): `state` may change
+        # here only as a pause, a resume or an owner-word reopen;
+        # closing (done/dropped) stays with its own endpoint.
+        # `owner_quote`/`source` ride along as the reopening owner's
+        # words and are never stored as quest fields; `session` is
+        # the caller's plain chat label, never a stored field.
+        mutable = {"title", "summary", "done_when", "by", "lead", "why",
+                   "owner_yes", "stances", "pause_reason", "state",
+                   "owner_quote", "source"}
         for k in body:
-            if k not in mutable:
+            if k != "session" and k not in mutable:
                 raise _err(422, "immutable_field", f"{k} cannot change via quest update", k)
         with self.repo.atomic():
             quest = self.repo.get_quest(ctx["params"]["id"])
@@ -566,12 +584,96 @@ class ServiceHandlers(FakeHandlers):
                 raise _err(404, "not_found", "quest not found", "id")
             if "title" in body and body["title"] is not None and not _readable(body["title"]):
                 raise _err(422, "title_required", "quest title must be readable", "title")
+            has_why = "why" in body
+            why_value = validate_quest_why(body["why"]) if has_why else None
+            has_owner_yes = "owner_yes" in body
+            owner_yes_value = (
+                normalize_owner_yes(body["owner_yes"], body, self.clock)
+                if has_owner_yes else None)
+            has_stances = "stances" in body
+            stances_value = validate_quest_stances(body["stances"]) if has_stances else None
+            current_state = quest.get("state") or "active"
+            closed = current_state in ("done", "dropped")
+            transition = None
+            pause_reason = None
+            reopen_words = None
+            if "state" in body:
+                desired = body["state"]
+                if desired not in ("active", "paused", "done", "dropped"):
+                    raise _err(422, "validation_failed",
+                               f"unknown quest state {desired}", "state")
+                if desired in ("done", "dropped"):
+                    raise _err(422, "immutable_field",
+                               "state cannot change via quest update", "state")
+                if desired == "paused":
+                    if closed:
+                        raise _err(422, "validation_failed",
+                                   "a closed quest cannot be paused", "state")
+                    if "pause_reason" in body:
+                        pause_reason = body["pause_reason"]
+                    elif current_state == "paused":
+                        pause_reason = quest.get("pause_reason")
+                    if not _readable(pause_reason):
+                        raise _err(422, "validation_failed",
+                                   "a paused quest needs a reason", "pause_reason")
+                    if current_state != "paused":
+                        transition = "pause"
+                elif current_state == "paused":
+                    transition = "resume"
+                elif closed:
+                    owner_quote, source = _require_owner_quote(body)
+                    reopen_words = {"owner_quote": owner_quote, "source": source}
+                    transition = "reopen"
+            elif "pause_reason" in body:
+                if current_state != "paused":
+                    raise _err(422, "validation_failed",
+                               "pause_reason is recorded by pausing the quest (state paused)",
+                               "pause_reason")
+                pause_reason = body["pause_reason"]
+                if not _readable(pause_reason):
+                    raise _err(422, "validation_failed",
+                               "a paused quest needs a reason", "pause_reason")
             rec = copy.deepcopy(quest)
             for k, v in body.items():
-                rec[k] = v
+                if k not in ("session", "owner_quote", "source"):
+                    rec[k] = copy.deepcopy(v)
+            if has_why:
+                rec["why"] = why_value
+            if has_owner_yes:
+                rec["owner_yes"] = owner_yes_value
+                if owner_yes_value:
+                    rec = self._history(rec, {
+                        "action": "owner_yes",
+                        "owner_quote": owner_yes_value["answer"],
+                        "source": owner_yes_value["source"],
+                        "at": owner_yes_value["at"],
+                    })
+            if has_stances:
+                rec["stances"] = stances_value
+            if transition == "pause" or (rec.get("state") == "paused" and pause_reason):
+                rec["pause_reason"] = pause_reason
+            if transition == "resume":
+                rec["pause_reason"] = None
+            if transition == "reopen":
+                rec["pause_reason"] = None
+                rec["outcome"] = None
+                rec["drop_reason"] = None
+                rec["done"] = None
+                rec = self._history(rec, {
+                    "action": "reopen", "owner_quote": reopen_words["owner_quote"],
+                    "source": reopen_words["source"], "at": self.clock.now_iso(),
+                })
             saved = self.repo.upsert_quest(rec)
             _event(self.repo, self.clock, "quest.updated", leader, saved["id"],
                    {"fields": sorted(body.keys())})
+            if transition == "pause":
+                _event(self.repo, self.clock, "quest.paused", leader, saved["id"],
+                       {"reason": pause_reason})
+            elif transition == "resume":
+                _event(self.repo, self.clock, "quest.resumed", leader, saved["id"], {})
+            elif transition == "reopen":
+                _event(self.repo, self.clock, "quest.reopened", leader, saved["id"],
+                       dict(reopen_words))
             return 200, _clean_record(saved), {}
 
     def createGoal(self, ctx):
@@ -644,7 +746,7 @@ class ServiceHandlers(FakeHandlers):
                 if quest is None or quest.get("leader") != leader:
                     diagnostics.append({"quest": qid, "code": "invalid_quest",
                                         "message": "not a quest of this leader"})
-                elif quest.get("state") == "done":
+                elif quest.get("state") in ("done", "dropped"):
                     diagnostics.append({"quest": qid, "code": "closed_quest",
                                         "message": "focus quest is closed"})
                 elif quest.get("state") != "active":
@@ -848,7 +950,7 @@ class ServiceHandlers(FakeHandlers):
                     qe = _clean_record(quest)
                     qe.pop("detail", None)
                     qe["status"] = quest.get("state", "active")
-                    qe["group"] = "done" if quest.get("state") == "done" else "left-to-do"
+                    qe["group"] = "done" if quest.get("state") in ("done", "dropped") else "left-to-do"
                     qe["signal_state"] = signal_state("run", quest["id"])
                     ev_bodies = []
                     for obj in objectives:
@@ -1042,6 +1144,13 @@ class ServiceHandlers(FakeHandlers):
                            "title": row.get("title", ""), "summary": row.get("summary"),
                            "state": row.get("state", "active"), "done_when": row.get("done_when"),
                            "by": row.get("by"), "done": row.get("done"), "version": 1, "extra": {}}
+                    # NOT-1932: clarification fields ride along when
+                    # the imported row carries them (legacy rows keep
+                    # their exact pre-existing shape).
+                    for k in ("why", "owner_yes", "stances", "pause_reason",
+                              "drop_reason", "outcome"):
+                        if k in row:
+                            rec[k] = copy.deepcopy(row[k])
                     for k, v in row.items():
                         if k not in QUEST_FIELDS:
                             rec["extra"][k] = v
@@ -1057,7 +1166,7 @@ class ServiceHandlers(FakeHandlers):
                         if q is None or q.get("leader") != leader:
                             diagnostics.append({"quest": qid, "code": "invalid_quest",
                                                 "message": "not a quest of this leader"})
-                        elif q.get("state") == "done":
+                        elif q.get("state") in ("done", "dropped"):
                             diagnostics.append({"quest": qid, "code": "closed_quest",
                                                 "message": "focus quest is closed"})
                         elif q.get("state") != "active":

@@ -16,10 +16,10 @@ import { ApiError } from './errors.mjs';
 import { ptDateOfTimestamp } from './clock.mjs';
 import { releaseRunClaims } from './attempt.mjs';
 import {
-  maybeLogQuestTakeover, workLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
+  maybeLogQuestTakeover, withQuestHistoryEntry, workLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
 } from './quest-lead.mjs';
 import { isValidSessionLabel, ledgerMatchesObjective, sessionLabelOf } from './session-label.mjs';
-import { commitObjectiveWrite, validateMergedObjective } from './lifecycle.mjs';
+import { commitObjectiveWrite, readable, validateMergedObjective } from './lifecycle.mjs';
 import { SchemaValidator, pyRepr } from './validation.mjs';
 import { pythonJsonDumpsSorted } from './import-staging.mjs';
 import { stringifyPreservingPythonFloats } from './python-json.mjs';
@@ -1645,8 +1645,53 @@ export function createSettleHandlers(repo, clock) {
     return repo.atomic(() => {
       const quest = repo.getQuest(ctx.params.id);
       if (quest == null) throw err(404, 'not_found', 'quest not found', 'id');
-      if (quest.state === 'done') return [200, clean(quest), {}];
+      if (quest.state === 'done' || quest.state === 'dropped') return [200, clean(quest), {}];
       const body = ctx.body ?? {};
+      // NOT-1932: two distinct close outcomes. `done` is the existing
+      // close (finish line met, one line of evidence). `dropped` is
+      // the owner-agreed drop: the reason plus the owner's agreeing
+      // words (owner_quote + source, the same record goal changes
+      // carry). Neither close touches the quest's objectives — open
+      // ones stay open and surface on the finished-but-open list
+      // (quest_closed) for leader action, and a done close is never
+      // refused for them.
+      const outcome = body.outcome ?? 'done';
+      if (!['done', 'dropped'].includes(outcome)) {
+        throw err(422, 'validation_failed', `unknown quest close outcome ${outcome}`, 'outcome');
+      }
+      if (outcome === 'dropped') {
+        const reason = body.reason ?? body.drop_reason ?? null;
+        if (!readable(reason)) {
+          throw err(422, 'validation_failed', 'a dropped quest needs the agreed reason', 'reason');
+        }
+        if (!readable(body.owner_quote)) {
+          throw err(422, 'owner_quote_required', 'owner_quote is required', 'owner_quote');
+        }
+        if (!readable(body.source)) {
+          throw err(422, 'owner_quote_required', 'source is required', 'source');
+        }
+        let rec = structuredClone(quest);
+        rec.state = 'dropped';
+        rec.outcome = 'dropped';
+        rec.drop_reason = reason;
+        rec.evidence = reason;
+        rec.pause_reason = null;
+        const extra = { ...(rec.extra ?? {}) };
+        extra.close_evidence = reason;
+        extra.drop_reason = reason;
+        extra.closed_date = clock.todayIso();
+        rec.extra = extra;
+        rec = withQuestHistoryEntry(rec, {
+          action: 'drop', reason, owner_quote: body.owner_quote,
+          source: body.source, at: clock.nowIso(),
+        });
+        const saved = repo.upsertQuest(rec);
+        appendEvent('quest.closed', quest.leader ?? null, quest.id,
+          { outcome: 'dropped', reason, evidence: reason });
+        appendEvent('quest.dropped', quest.leader ?? null, quest.id,
+          { reason, owner_quote: body.owner_quote, source: body.source });
+        return [200, clean(saved), {}];
+      }
       let evidence = body.evidence ?? null;
       if (!(typeof evidence === 'string' && evidence.trim())) {
         if (!body.done) {
@@ -1654,23 +1699,20 @@ export function createSettleHandlers(repo, clock) {
         }
         evidence = body.done;
       }
-      const open = repo.listObjectives(quest.leader ?? null)
-        .filter((o) => o.quest === quest.id && !['done', 'canceled'].includes(o.status));
-      if (open.length) {
-        throw err(409, 'open_objectives', `quest ${quest.id} still has open objectives`, 'id');
-      }
       if (!quest.done_when) {
         throw err(422, 'done_when_missing', 'quest has no done_when finish line', 'done_when');
       }
       const rec = structuredClone(quest);
       rec.state = 'done';
+      rec.outcome = 'done';
+      rec.pause_reason = null;
       rec.done = body.done || clock.todayIso();
       rec.evidence = evidence;
       const extra = { ...(rec.extra ?? {}) };
       extra.close_evidence = evidence;
       rec.extra = extra;
       const saved = repo.upsertQuest(rec);
-      appendEvent('quest.closed', quest.leader ?? null, quest.id, { evidence });
+      appendEvent('quest.closed', quest.leader ?? null, quest.id, { evidence, outcome: 'done' });
       return [200, clean(saved), {}];
     });
   }
