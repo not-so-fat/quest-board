@@ -1,6 +1,6 @@
 {
   "name": "@not-so-fat/quest-service",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Quest service Node 22 runtime (NOT-1661) released by tag (NOT-1670): quest-service serve|fake|tick|backup, the quest CLI and the quest-board board server. Node builtins only; no Python runtime. Independent of the root @not-so-fat/quest-board renderer package.",
   "type": "module",
   "license": "MIT",
