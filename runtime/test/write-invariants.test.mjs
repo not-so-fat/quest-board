@@ -467,6 +467,41 @@ test('NOT-1927 each wait/merged code on create and record succeeds with a named 
       `record warning string names ask_required: ${asked.body.warning}`);
     assert.equal(h.repo.getObjective('mara/REC1').waiting_on, 'owner');
     assert.ok((await h.workWarningCodes('mara/REC1')).includes('ask_required'));
+
+    // stale_ask on record: a non-terminal record keeps an ask that
+    // predates a recorded answer; the record stands with the named
+    // warning on the record and in the work view.
+    h.repo.upsertObjective(fullObjective('mara/REC2', {
+      waiting_on: 'owner', ask: 'Approve?', asked_at: '2026-12-27T12:00:00-08:00',
+      check_by: FUTURE,
+      extra: { answers: [{ date: '2026-12-28', text: 'already answered' }] },
+    }));
+    const staleRecorded = await h.postObj('mara/REC2', 'record', {
+      source: 'manual-stale', status: 'review',
+    });
+    h.assertWarns(staleRecorded, 'stale_ask', 'record stale_ask');
+    assert.ok(String(staleRecorded.body.warning ?? '').includes('stale_ask:'),
+      `record warning string names stale_ask: ${staleRecorded.body.warning}`);
+    assert.equal(h.repo.getObjective('mara/REC2').status, 'review');
+    assert.equal(h.repo.getObjective('mara/REC2').ask, 'Approve?');
+    assert.ok((await h.workWarningCodes('mara/REC2')).includes('stale_ask'));
+
+    // ask_needs_owner_wait on record: a non-terminal record keeps a
+    // concrete ask under a non-owner wait; it stands with the named
+    // warning on the record and in the work view.
+    h.repo.upsertObjective(fullObjective('mara/REC3', {
+      waiting_on: 'none', ask: 'Pick one?', asked_at: NOW, check_by: FUTURE,
+    }));
+    const needsOwner = await h.postObj('mara/REC3', 'record', {
+      source: 'manual-needs-owner', status: 'review',
+    });
+    h.assertWarns(needsOwner, 'ask_needs_owner_wait', 'record ask_needs_owner_wait');
+    assert.ok(String(needsOwner.body.warning ?? '').includes('ask_needs_owner_wait:'),
+      `record warning string names ask_needs_owner_wait: ${needsOwner.body.warning}`);
+    assert.equal(h.repo.getObjective('mara/REC3').status, 'review');
+    assert.equal(h.repo.getObjective('mara/REC3').waiting_on, 'none');
+    assert.equal(h.repo.getObjective('mara/REC3').ask, 'Pick one?');
+    assert.ok((await h.workWarningCodes('mara/REC3')).includes('ask_needs_owner_wait'));
   });
 });
 

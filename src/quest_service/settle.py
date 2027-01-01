@@ -258,15 +258,24 @@ def check_names_ref(record):
     return any(p.search(str(text)) for p in _CHECK_REF_PATTERNS)
 
 
-def write_warnings(record, *, stale=False):
+def write_warnings(record, *, stale=False, stale_error=None):
     """Named wait/merged-link warnings for a record, in write-rule
     order. `stale` is the caller's newer-answer verdict (the stale
     side needs the objective's answer events, which each caller
-    reads its own way)."""
+    reads its own way). `stale_error` carries the cause when that
+    answer-event read failed: the write still stands (NOT-1927),
+    but the failure is surfaced by name instead of being read as
+    "no newer answer"."""
     record = record or {}
     warnings = []
     open_row = record.get("status") not in ("done", "canceled")
     waiting_on = record.get("waiting_on")
+    if stale_error and readable_value(record.get("ask")):
+        warnings.append({
+            "code": "stale_ask_unverifiable",
+            "message": "could not check whether a newer answer exists: "
+                       f"{stale_error}",
+            "field": "ask"})
     if stale and readable_value(record.get("ask")):
         warnings.append({
             "code": "stale_ask",
@@ -305,18 +314,22 @@ def format_write_warnings(warnings):
     return [f"{w['code']}: {w['message']}" for w in warnings or []]
 
 
-def has_newer_answer(repo, record):
-    """Date-level stale check: an answer dated after the stored ask."""
+def newer_answer_check(repo, record):
+    """(is_stale, error) for the date-level stale check: an answer
+    dated after the stored ask. `error` is a cause string when the
+    answer-event read failed, so callers can surface it (as the
+    `stale_ask_unverifiable` warning) instead of silently treating
+    an unreadable event list as "no newer answer"."""
     record = record or {}
     asked = str(record.get("asked_at")
                 or (record.get("extra") or {}).get("ask_updated") or "")[:10]
     if not asked:
-        return False
+        return False, None
     answer_dates = []
     try:
         events = repo.list_objective_events(record.get("id") or "", "answer")
-    except Exception:
-        events = []
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
     for ev in events or []:
         extra = ev.get("extra") or {}
         d = str(extra.get("date") or ev.get("at") or "")[:10]
@@ -325,7 +338,20 @@ def has_newer_answer(repo, record):
     for ans in (record.get("extra") or {}).get("answers") or []:
         if isinstance(ans, dict) and ans.get("date"):
             answer_dates.append(str(ans["date"])[:10])
-    return any(d > asked for d in answer_dates)
+    return any(d > asked for d in answer_dates), None
+
+
+def has_newer_answer(repo, record):
+    """Date-level stale check: an answer dated after the stored ask.
+    An answer-event read failure raises with its cause rather than
+    reporting a guessed False; write callers that must stand despite
+    the failure use newer_answer_check and warn instead."""
+    stale, error = newer_answer_check(repo, record)
+    if error is not None:
+        raise RuntimeError(
+            f"could not read answer events for "
+            f"{(record or {}).get('id') or '?'}: {error}")
+    return stale
 
 
 # ---------- result validation (R46 / R49) ----------
@@ -1037,12 +1063,32 @@ class ServiceHandlers:
             out = clean(saved)
             # NOT-1927: named wait/merged warnings for the recorded
             # row ride `warnings` and fold into the plain `warning`
-            # string; they never refuse the record.
+            # string; they never refuse the record. The done-check
+            # warning (NOT-1905) leads that string — "checked and
+            # false" for a graded unmet, "not checked: <why>" for
+            # ungraded/invalid/missing, never Dealer-linked or on
+            # pass — with any wait warnings joined after it, as the
+            # OpenAPI contract promises. An answer-event read failure
+            # surfaces by name (stale_ask_unverifiable, with its
+            # cause) instead of a silent stale verdict.
+            stale, stale_error = newer_answer_check(repo, new)
             wait_warnings = format_write_warnings(write_warnings(
-                new, stale=has_newer_answer(repo, new)))
+                new, stale=stale, stale_error=stale_error))
+            parts = []
+            if grade is not None and not dealer_linked:
+                if grade.get("state") == "unmet":
+                    parts.append(
+                        f"done check checked and false ({grade.get('tier')}): "
+                        f"{grade.get('detail')}")
+                elif grade.get("state") in ("ungraded", "invalid", "missing"):
+                    parts.append(
+                        f"done check not checked: ({grade.get('tier')}) "
+                        f"{grade.get('detail')}")
+            parts.extend(wait_warnings)
             if wait_warnings:
                 out["warnings"] = wait_warnings
-                out["warning"] = "; ".join(wait_warnings)
+            if parts:
+                out["warning"] = "; ".join(parts)
             out["recorded_source"] = source
             out["children"] = [cid for cid, _t, _f in plan]
             out["created_children"] = created_ids

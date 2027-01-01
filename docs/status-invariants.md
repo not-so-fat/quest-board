@@ -157,6 +157,7 @@ through the read-side reviews and work warnings above.
 | `ask_needs_owner_wait` | A concrete ask needs `waiting_on` owner. The ask route sets `waiting_on` owner itself, so asking stays one call (and warns `check_by_required` when no `check_by` is stored or supplied). | No — warns. |
 | `check_by_required` | `waiting_on` owner or other needs `check_by`. | No — warns. |
 | `stale_ask` | An ask older than an answer cannot be kept. | No — warns. This is stale *stored wait data*. It is not the board review's pinned-ask `stale_ask`, which refuses a stale form decision when the ask instance has changed since it was rendered — a real concurrency conflict, like a version conflict, and still a refusal in `board-server.mjs`. |
+| `stale_ask_unverifiable` | The answer events needed for the `stale_ask` check could not be read. | No — warns, naming the failure and its cause (write responses only; the work view instead names unreadable objective events in its diagnostics and stays silent on `stale_ask` for that row). Never read an unreadable event list as "no newer answer". |
 | `merged_check_unresolvable` | `done_tier` `merged` needs a `done_check` naming a ticket, PR or Dealer link. | No — warns. (The Dealer-linked done gate in settlement is separate and unchanged: a Dealer-linked record done still needs merge evidence — that is the Dealer auto-close's own proof rule.) |
 | `dependency_invalid` | A write may not add a `depends_on` edge to a missing or canceled objective or one that closes a cycle. | Yes — HTTP 422 before anything is stored. |
 

@@ -13,7 +13,7 @@ from datetime import datetime
 
 from .domain import GOAL_FIELDS, OBJECTIVE_FIELDS, QUEST_FIELDS
 from .errors import ApiError
-from .settle import format_write_warnings, has_newer_answer, write_warnings
+from .settle import format_write_warnings, newer_answer_check, write_warnings
 from .http_api import OPENAPI, FakeHandlers, _clean_record, _next_numbered, _objective_or_404, public_token
 from .repository import merge_objective_fields
 
@@ -144,8 +144,10 @@ class ServiceHandlers(FakeHandlers):
                 and record.get("waiting_on") not in (None, "none"):
             raise _err(422, "validation_failed",
                        "status hold needs waiting_on none", "waiting_on")
-        stale = bool(_readable(record.get("ask"))
-                     and has_newer_answer(self.repo, record))
+        # An answer-event read failure surfaces by name with its
+        # cause (stale_ask_unverifiable) instead of a silent verdict.
+        stale, stale_error = newer_answer_check(self.repo, record) \
+            if _readable(record.get("ask")) else (False, None)
         props = record.get("proposal_ids") or []
         if props:
             if not isinstance(props, list) or len(set(props)) != len(props):
@@ -158,7 +160,7 @@ class ServiceHandlers(FakeHandlers):
                 if str(pid) not in ask:
                     raise _err(422, "proposal_ids_invalid",
                                "the ask must list every proposal id", "proposal_ids")
-        return write_warnings(record, stale=stale)
+        return write_warnings(record, stale=stale, stale_error=stale_error)
 
     def _base_objective(self, leader, body, oid, session):
         rec = {
