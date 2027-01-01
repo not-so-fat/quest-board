@@ -708,16 +708,22 @@ test('9 grading: every grade closes done with a warning when not pass (NOT-1905)
       const grade = res.body.done_check_grade;
       // NOT-1905: a done close is never refused for its check. A pass
       // carries no warning; unmet warns "checked and false" and
-      // ungraded/invalid/missing warn "not checked", each with the
-      // grade detail.
+      // ungraded/invalid/missing warn "not checked: <why>", each with
+      // the grade detail.
       if (grade.state === 'pass') {
         assert.equal(res.body.warning, undefined, `${oid} pass carries no warning`);
       } else if (grade.state === 'unmet') {
         assert.match(res.body.warning, /checked and false/, `${oid} unmet warning`);
         assert.ok(res.body.warning.includes(grade.detail), `${oid} warning carries grade detail`);
       } else {
-        assert.match(res.body.warning, /not checked/, `${oid} ${grade.state} warning`);
-        assert.ok(res.body.warning.includes(grade.detail), `${oid} warning carries the reason`);
+        // Spec wording is "not checked: <why>": the colon follows
+        // "not checked" and the reason (tier + grade detail) comes
+        // immediately after it.
+        assert.match(res.body.warning, /not checked: /, `${oid} ${grade.state} warning`);
+        assert.ok(
+          res.body.warning.includes(`not checked: (${grade.tier}) ${grade.detail}`),
+          `${oid} ${grade.state} warning is "not checked: <why>" with tier and detail: ${res.body.warning}`,
+        );
       }
       return grade;
     };

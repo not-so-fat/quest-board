@@ -592,7 +592,7 @@
           {
             "type": "object",
             "additionalProperties": true,
-            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked (<tier>): <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check.",
+            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked: (<tier>) <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check.",
             "properties": {
               "warning": {
                 "type": "string",

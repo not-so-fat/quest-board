@@ -1448,7 +1448,7 @@ export function createSettleHandlers(repo, clock) {
           warning = `done check checked and false (${grade.tier}): ${grade.detail}`;
         } else if (!dealerLinked
           && ['ungraded', 'invalid', 'missing'].includes(grade.state)) {
-          warning = `done check not checked (${grade.tier}): ${grade.detail}`;
+          warning = `done check not checked: (${grade.tier}) ${grade.detail}`;
         }
       }
 
