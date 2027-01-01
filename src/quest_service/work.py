@@ -27,7 +27,7 @@ known-but-expired and ignored.
 import copy
 import re
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .errors import ApiError
 
@@ -141,6 +141,70 @@ def _exhausted_by_numbers(body):
     return limit > 0 and used >= limit
 
 
+# ---------- NOT-1913 finished_open helpers ----------
+# Mirrors runtime/src/work.mjs: instants compare as datetimes and
+# render as whole-second ISO-8601 UTC; signal freshness does not
+# apply to this list (a day-old terminal signal is exactly a missed
+# completion), and settlement's own evidence lines never clear a row.
+
+_FINISHED_TERMINAL_RUN_STATES = TERMINAL_RUN_STATES | {"lost"}
+_SYSTEM_EVIDENCE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\s*PT)?\s+")
+_TIME_PART_RE = re.compile(r"[T ]\d{1,2}:\d{2}")
+
+
+def _fmt_utc(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_system_evidence_line(body):
+    if not isinstance(body, str):
+        return False
+    text = _SYSTEM_EVIDENCE_RE.sub("", body.strip(), count=1)
+    return text.startswith(("run-end ", "automated ",
+                              "interrupted done check ", "done check "))
+
+
+def _event_dt(ev):
+    extra = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+    return _parse_dt(ev.get("at") or ev.get("created_at")
+                     or extra.get("date") or ev.get("date"))
+
+
+def _result_dt(rec):
+    if not isinstance(rec, dict):
+        return None
+    result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+    extra = rec.get("extra") if isinstance(rec.get("extra"), dict) else {}
+    return _parse_dt(rec.get("received_at") or rec.get("stored_at")
+                     or rec.get("created_at") or rec.get("at")
+                     or result.get("received_at")
+                     or result.get("completed_at") or result.get("at")
+                     or extra.get("received_at") or extra.get("date"))
+
+
+def _is_newer_than_raw(asked_raw, other_raw):
+    asked_dt, other_dt = _parse_dt(asked_raw), _parse_dt(other_raw)
+    both_timed = (
+        isinstance(asked_raw, str) and isinstance(other_raw, str)
+        and _TIME_PART_RE.search(asked_raw)
+        and _TIME_PART_RE.search(other_raw))
+    if asked_dt is not None and other_dt is not None and both_timed:
+        return other_dt > asked_dt
+    asked_date, other_date = _parse_date(asked_raw), _parse_date(other_raw)
+    return bool(asked_date and other_date and other_date > asked_date)
+
+
+def _answer_raw(ans):
+    if isinstance(ans, str):
+        return ans
+    if not isinstance(ans, dict):
+        return None
+    extra = ans.get("extra") if isinstance(ans.get("extra"), dict) else {}
+    return ans.get("at") or ans.get("created_at") or extra.get("date") \
+        or ans.get("date")
+
+
 # ---------- evaluation context (one consistent read) ----------
 
 class _Ctx:
@@ -182,15 +246,31 @@ class _Ctx:
         focus_rec = None
         self.capped_clients = self._capped_clients()
         self.evidence_ids = set()
+        # NOT-1913: capture every objective event once (evidence,
+        # answers) plus per-objective read errors, mirroring the
+        # Node snapshot: an objective whose events cannot be read is
+        # named in diagnostics instead of silently reading clean.
+        self.objective_events = []
+        self.events_by_obj = {}
+        self.event_errors = []
         for o in self.objectives:
             try:
-                events = repo.list_objective_events(o["id"], "evidence")
-            except Exception:
+                events = repo.list_objective_events(o["id"]) or []
+            except Exception as exc:
+                self.event_errors.append(
+                    {"objective_id": o["id"], "message": str(exc)})
                 events = []
-            if events:
+            self.objective_events.extend(events)
+            self.events_by_obj.setdefault(o["id"], []).extend(events)
+            if any(isinstance(ev, dict) and ev.get("kind") == "evidence"
+                   for ev in events):
                 self.evidence_ids.add(o["id"])
             if (o.get("extra") or {}).get("evidence"):
                 self.evidence_ids.add(o["id"])
+        try:
+            self.journal_events = repo.list_events() or []
+        except Exception:
+            self.journal_events = []
 
     def _capped_clients(self):
         capped = set()
@@ -491,6 +571,334 @@ class _Ctx:
             if r not in out:
                 out.append(r)
         return out
+
+    # -- NOT-1913 finished-but-open (mirrors work.mjs) --
+    def linked_results(self, obj):
+        runs = set(self.linked_runs(obj))
+        attempt_ids = {a.get("id")
+                       for a in self.attempts_by_obj.get(obj["id"], [])}
+        out = []
+        for rec in self.results_by_run.values():
+            if not isinstance(rec, dict):
+                continue
+            result = rec.get("result") if isinstance(
+                rec.get("result"), dict) else {}
+            extra = rec.get("extra") if isinstance(
+                rec.get("extra"), dict) else {}
+            keys = (extra.get("idempotency_key"), extra.get("attempt_id"),
+                    result.get("idempotency_key"), result.get("attempt_id"))
+            if rec.get("run") in runs or rec.get("run") in attempt_ids \
+                    or any(k in runs or k in attempt_ids for k in keys) \
+                    or result.get("run") in runs \
+                    or result.get("run") in attempt_ids \
+                    or obj["id"] in (rec.get("objective_id"),
+                                     extra.get("objective_id"),
+                                     result.get("objective_id")):
+                out.append(rec)
+        return out
+
+    def finished_run_end_dt(self, obj):
+        cands = []
+        last = (obj.get("extra") or {}).get("last_run_end")
+        if isinstance(last, dict):
+            dt = _parse_dt(last.get("at"))
+            if dt is not None:
+                cands.append(dt)
+        for run in self.linked_runs(obj):
+            sig = self.run_signals.get(run)
+            if sig is not None \
+                    and _signal_state(sig) in _FINISHED_TERMINAL_RUN_STATES:
+                dt = _parse_dt(sig.get("observed_at"))
+                if dt is not None:
+                    cands.append(dt)
+            rec = self._result_for_run(run)
+            if rec is not None:
+                dt = _result_dt(rec)
+                if dt is not None:
+                    cands.append(dt)
+        for rec in self.linked_results(obj):
+            dt = _result_dt(rec)
+            if dt is not None:
+                cands.append(dt)
+        return max(cands) if cands else None
+
+    def run_ended_finished(self, run, obj):
+        if not run:
+            return False
+        last = (obj.get("extra") or {}).get("last_run_end")
+        if isinstance(last, dict) and last.get("run") == run:
+            return True
+        sig = self.run_signals.get(run)
+        if sig is not None \
+                and _signal_state(sig) in _FINISHED_TERMINAL_RUN_STATES:
+            return True
+        return self._result_for_run(run) is not None
+
+    def live_attempt_finished(self, obj):
+        for a in self.attempts_by_obj.get(obj["id"], []):
+            if a.get("state") in ("pending", "uncertain") \
+                    and not self.attempt_expired(a):
+                return True
+            if a.get("state") == "accepted":
+                if not a.get("run") \
+                        or not self.run_ended_finished(a.get("run"), obj):
+                    return True
+        return False
+
+    def dealer_done_dt(self, obj):
+        cands = []
+        for s in self.dealer_info(obj)["signals"]:
+            if _signal_state(s) not in ("done", "merged"):
+                continue
+            body = _signal_body(s)
+            for v in (s.get("observed_at"), body.get("done_at"),
+                      body.get("merged_at"), body.get("completed_at"),
+                      body.get("at")):
+                dt = _parse_dt(v)
+                if dt is not None:
+                    cands.append(dt)
+                    break
+        return max(cands) if cands else None
+
+    def owner_answer_dt(self, obj):
+        if any(e.get("objective_id") == obj["id"] for e in self.event_errors):
+            return None
+        ask = obj.get("ask")
+        if not (isinstance(ask, str) and ask.strip()):
+            return None
+        asked = obj.get("asked_at") \
+            or (obj.get("extra") or {}).get("ask_updated")
+        if asked is None:
+            return None
+        raws = []
+        for ev in self.events_by_obj.get(obj["id"], []):
+            if isinstance(ev, dict) and ev.get("kind") == "answer":
+                raws.append(_answer_raw(ev))
+        for source in ((obj.get("extra") or {}).get("answers"),
+                       obj.get("answers")):
+            for ans in source or []:
+                raws.append(_answer_raw(ans))
+        cands = []
+        for raw in raws:
+            if raw is not None and _is_newer_than_raw(asked, raw):
+                dt = _parse_dt(raw)
+                if dt is not None:
+                    cands.append(dt)
+        return max(cands) if cands else None
+
+    def leader_touch_dt(self, obj, include_answers=True):
+        cands = []
+        for ev in self.events_by_obj.get(obj["id"], []):
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("kind") == "evidence" \
+                    and not _is_system_evidence_line(ev.get("body")):
+                dt = _event_dt(ev)
+                if dt is not None:
+                    cands.append(dt)
+            elif ev.get("kind") == "answer" and include_answers:
+                dt = _event_dt(ev)
+                if dt is not None:
+                    cands.append(dt)
+        for je in self.journal_events:
+            if not isinstance(je, dict) or je.get("entity_id") != obj["id"]:
+                continue
+            if je.get("type") in ("objective.updated", "objective.recorded") \
+                    or (include_answers and je.get("type") == "objective.answer"):
+                dt = _parse_dt(je.get("at"))
+                if dt is not None:
+                    cands.append(dt)
+        for v in (obj.get("updated_at"), (obj.get("extra") or {}).get("updated_at")):
+            dt = _parse_dt(v)
+            if dt is not None:
+                cands.append(dt)
+        return max(cands) if cands else None
+
+    def touched_at_or_after(self, obj, since_dt, include_answers=True):
+        touch = self.leader_touch_dt(obj, include_answers)
+        return touch is not None and touch >= since_dt
+
+    def finished_objective_rows(self, obj):
+        if obj.get("status") in ("done", "canceled"):
+            return []
+        rows = []
+
+        def add(reason, dt, detail):
+            rows.append({"kind": "objective", "id": obj["id"],
+                         "reason": reason, "_dt": dt, "detail": detail})
+
+        run_dt = self.finished_run_end_dt(obj)
+        if run_dt is not None and not self.touched_at_or_after(obj, run_dt):
+            add("run_ended", run_dt,
+                f"a run ended for {obj['id']} and it is still open")
+        dealer_dt = self.dealer_done_dt(obj)
+        if dealer_dt is not None \
+                and not self.touched_at_or_after(obj, dealer_dt):
+            add("dealer_done", dealer_dt,
+                f"dealer signal says done or merged for {obj['id']} "
+                "and it is still open")
+        answer_dt = self.owner_answer_dt(obj)
+        if answer_dt is not None and not self.touched_at_or_after(
+                obj, answer_dt, include_answers=False):
+            add("owner_answered", answer_dt,
+                f"owner answered {obj['id']} and it is still open")
+        check_date = _parse_date(obj.get("check_by"))
+        today = _parse_date(self.today)
+        if check_date is not None and today is not None \
+                and check_date <= today:
+            since_dt = datetime(check_date.year, check_date.month,
+                                check_date.day, tzinfo=timezone.utc)
+            if not self.touched_at_or_after(obj, since_dt):
+                add("wait_date_passed", since_dt,
+                    f"check_by passed for {obj['id']} and it is still open")
+        return rows
+
+    def quest_close_dt(self, obj):
+        cands = []
+        extra = obj.get("extra") or {}
+        for v in (extra.get("done_date"), extra.get("done_at"),
+                  extra.get("closed_at"), extra.get("canceled_at"),
+                  extra.get("cancelled_at"), obj.get("updated_at"),
+                  extra.get("updated_at")):
+            dt = _parse_dt(v)
+            if dt is not None:
+                cands.append(dt)
+        for je in self.journal_events:
+            if not isinstance(je, dict) or je.get("entity_id") != obj["id"]:
+                continue
+            body = je.get("body") if isinstance(
+                je.get("body"), dict) else {}
+            if je.get("type") == "objective.recorded" \
+                    and body.get("status") in ("done", "canceled"):
+                dt = _parse_dt(je.get("at"))
+                if dt is not None:
+                    cands.append(dt)
+            elif je.get("type") == "objective.interrupted_grade" \
+                    and body.get("outcome") == "done":
+                dt = _parse_dt(je.get("at"))
+                if dt is not None:
+                    cands.append(dt)
+        return max(cands) if cands else None
+
+    def quest_creation_dt(self, quest):
+        extra = quest.get("extra") or {}
+        preferred = []
+        for v in (quest.get("created_at"), extra.get("created_at"),
+                  extra.get("date")):
+            dt = _parse_dt(v)
+            if dt is not None:
+                preferred.append(dt)
+        for je in self.journal_events:
+            if isinstance(je, dict) and je.get("entity_id") == quest.get("id") \
+                    and je.get("type") == "quest.created":
+                dt = _parse_dt(je.get("at"))
+                if dt is not None:
+                    preferred.append(dt)
+        for h in extra.get("history") or []:
+            dt = _parse_dt(h.get("at")) if isinstance(h, dict) else None
+            if dt is not None:
+                preferred.append(dt)
+        if preferred:
+            return min(preferred)
+        rest = []
+        for v in (quest.get("updated_at"), extra.get("updated_at")):
+            dt = _parse_dt(v)
+            if dt is not None:
+                rest.append(dt)
+        return min(rest) if rest else None
+
+    def quest_touch_dt(self, quest):
+        cands = []
+        for je in self.journal_events:
+            if not isinstance(je, dict) \
+                    or je.get("entity_id") != quest.get("id") \
+                    or je.get("type") != "quest.updated":
+                continue
+            dt = _parse_dt(je.get("at"))
+            if dt is not None:
+                cands.append(dt)
+        return max(cands) if cands else None
+
+    def finished_quest_rows(self, quest):
+        state = quest.get("state") or "active"
+        if state != "active":
+            return []
+        rows = []
+        in_quest = [o for o in self.objectives
+                    if o.get("leader") == quest.get("leader")
+                    and o.get("quest") == quest.get("id")]
+        open_objs = [o for o in in_quest
+                     if o.get("status") not in ("done", "canceled")]
+
+        def named_wait(o):
+            waiting = o.get("waiting_on")
+            waiting = str(waiting).strip().lower() \
+                if waiting is not None else None
+            return (waiting not in (None, "", "none")
+                    or bool(str(o.get("check_by") or "").strip()))
+
+        idle = not open_objs or all(
+            not self.live_attempt_finished(o) and not named_wait(o)
+            for o in open_objs)
+        if idle:
+            cands = []
+            for o in in_quest:
+                if o.get("status") in ("done", "canceled"):
+                    dt = self.quest_close_dt(o)
+                    if dt is not None:
+                        cands.append(dt)
+                dt = self.finished_run_end_dt(o)
+                if dt is not None:
+                    cands.append(dt)
+            since_dt = max(cands) if cands \
+                else self.quest_creation_dt(quest)
+            if since_dt is None:
+                acts = []
+                for o in in_quest:
+                    for v in (o.get("updated_at"),
+                              (o.get("extra") or {}).get("updated_at")):
+                        dt = _parse_dt(v)
+                        if dt is not None:
+                            acts.append(dt)
+                    for a in self.attempts_by_obj.get(o["id"], []):
+                        for v in (a.get("created_at"), a.get("updated_at")):
+                            dt = _parse_dt(v)
+                            if dt is not None:
+                                acts.append(dt)
+                since_dt = min(acts) if acts else self.now_dt
+            if since_dt is not None:
+                touch = self.quest_touch_dt(quest)
+                if touch is None or touch < since_dt:
+                    rows.append({
+                        "kind": "quest", "id": quest["id"],
+                        "reason": "quest_idle", "_dt": since_dt,
+                        "detail": f"quest {quest['id']} is idle and still open"})
+        by_date = _parse_date(quest.get("by"))
+        today = _parse_date(self.today)
+        if by_date is not None and today is not None and by_date < today:
+            since_dt = datetime(by_date.year, by_date.month, by_date.day,
+                                tzinfo=timezone.utc) \
+                + timedelta(days=1)
+            touch = self.quest_touch_dt(quest)
+            if touch is None or touch < since_dt:
+                rows.append({
+                    "kind": "quest", "id": quest["id"],
+                    "reason": "quest_past_date", "_dt": since_dt,
+                    "detail": f"quest {quest['id']} is past its by date "
+                              "and still open"})
+        return rows
+
+    def finished_open(self, visible, leader):
+        rows = []
+        for o in visible:
+            rows.extend(self.finished_objective_rows(o))
+        for q in self.quests.values():
+            if q.get("leader") == leader:
+                rows.extend(self.finished_quest_rows(q))
+        rows.sort(key=lambda r: (r["_dt"], r["id"], r["reason"]))
+        return [{"kind": r["kind"], "id": r["id"], "reason": r["reason"],
+                 "since": _fmt_utc(r["_dt"]), "detail": r["detail"]}
+                for r in rows]
 
     def other_open_key_holders(self, obj):
         holders = []
@@ -1015,6 +1423,7 @@ class ServeHandlers:
                 key=lambda x: x["id"])],
             "returned": returned,
             "due_checks": due_checks,
+            "finished_open": ectx.finished_open(visible, leader),
             "candidates": candidate_entries,
             "blocked": blocked,
             "missing_action_class": missing,
@@ -1032,6 +1441,22 @@ class ServeHandlers:
             "unknown_signals": list(unknown_inputs),
             "capped_clients": sorted(ectx.capped_clients),
         }
+        event_diags = []
+        for e in ectx.event_errors:
+            rec = ectx.by_id.get(e.get("objective_id")) or {}
+            if rec.get("leader") != leader:
+                continue
+            event_diags.append({
+                "id": e.get("objective_id"),
+                "objective_id": e.get("objective_id"),
+                "kind": "objective",
+                "code": "objective_events_unreadable",
+                "path": "/",
+                "message": f"objective events could not be read: {e.get('message')}",
+                "errors": [{"path": "/", "message": e.get("message")}],
+            })
+        if event_diags:
+            body["diagnostics"] = event_diags
         return 200, body, {}
 
     # ----- GET asks

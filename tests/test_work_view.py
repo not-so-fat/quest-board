@@ -958,6 +958,74 @@ class TestWorkView(ServeCase):
                             for r in self.blocked_reasons(w, "mara/Ofuture-wait")))
         self.assertIn("mara/Ofresh", self.cand_ids(w))
 
+    def test_finished_open_rows_match_node_fixture(self):
+        # NOT-1913: the Python work view returns the same six
+        # finished_open rows (kind/id/reason/since, in order) as the
+        # Node fixture of the same name in runtime/test/work.test.mjs.
+        self.add_goal("mara/G1")
+        self.add_obj("mara/O-run", title="Run ended fixture")
+        self.add_attempt("mara/O-run", "mara/O-run/A1", "run-ended-1",
+                         state="accepted")
+        self.repo.put_signal({
+            "kind": "run", "key": "run-ended-1", "leader": "mara",
+            "body": {"state": "complete"},
+            "observed_at": "2026-01-19T09:00:00-08:00",
+            "version": 1, "extra": {}})
+        self.add_obj("mara/O-dealer", title="Dealer done fixture",
+                     dealer_issue="dealer-1")
+        self.repo.put_signal({
+            "kind": "dealer-issue", "key": "dealer-1", "leader": "mara",
+            "body": {"state": "done"},
+            "observed_at": "2026-01-18T09:00:00-08:00",
+            "version": 1, "extra": {}})
+        self.add_obj("mara/O-answered", title="Owner answered fixture",
+                     waiting_on="owner", check_by="2026-02-01",
+                     ask="Fixture question?",
+                     asked_at="2026-01-17T09:00:00-08:00")
+        self.repo.put_objective_event({
+            "id": "mara/O-answered/A1", "objective_id": "mara/O-answered",
+            "leader": "mara", "kind": "answer", "body": "fixture answer",
+            "at": "2026-01-18T10:00:00-08:00",
+            "extra": {"date": "2026-01-18"}})
+        self.add_obj("mara/O-wait", title="Wait passed fixture",
+                     waiting_on="other", check_by="2026-01-19")
+        self.add_quest("mara/G1/Q-idle", by="2026-03-01")
+        self.add_obj("mara/O-idle-done", goal_id="mara/G1",
+                     quest="mara/G1/Q-idle", status="done", title="Idle done",
+                     extra={"done_date": "2026-01-15"})
+        self.add_obj("mara/O-idle-canceled", goal_id="mara/G1",
+                     quest="mara/G1/Q-idle", status="canceled",
+                     title="Idle canceled",
+                     extra={"canceled_at": "2026-01-16T09:00:00-08:00"})
+        self.add_obj("mara/O-idle-open", goal_id="mara/G1",
+                     quest="mara/G1/Q-idle", title="Idle open")
+        self.add_attempt("mara/O-idle-open", "mara/O-idle-open/A1",
+                         "idle-run", state="failed")
+        self.add_quest("mara/G1/Q-past", by="2026-01-10")
+        self.add_obj("mara/O-past-open", goal_id="mara/G1",
+                     quest="mara/G1/Q-past", title="Past open",
+                     waiting_on="other", check_by="2026-02-01")
+        w = self.work()
+        rows = [{k: r[k] for k in ("kind", "id", "reason", "since")}
+                for r in w["finished_open"]]
+        self.assertEqual([
+            {"kind": "quest", "id": "mara/G1/Q-past",
+             "reason": "quest_past_date", "since": "2026-01-11T00:00:00Z"},
+            {"kind": "quest", "id": "mara/G1/Q-idle",
+             "reason": "quest_idle", "since": "2026-01-16T17:00:00Z"},
+            {"kind": "objective", "id": "mara/O-dealer",
+             "reason": "dealer_done", "since": "2026-01-18T17:00:00Z"},
+            {"kind": "objective", "id": "mara/O-answered",
+             "reason": "owner_answered", "since": "2026-01-18T18:00:00Z"},
+            {"kind": "objective", "id": "mara/O-wait",
+             "reason": "wait_date_passed", "since": "2026-01-19T00:00:00Z"},
+            {"kind": "objective", "id": "mara/O-run",
+             "reason": "run_ended", "since": "2026-01-19T17:00:00Z"},
+        ], rows)
+        for row in w["finished_open"]:
+            self.assertTrue(row["detail"])
+            self.assertNotIn("\n", row["detail"])
+
     def test_work_view_shape_no_quarantine_quest_close_empty(self):
         self.add_obj("mara/O1")
         w = self.work()
