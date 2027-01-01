@@ -73,10 +73,13 @@ def _pt_stamp(clock):
 
 def _append_evidence(repo, clock, obj, text, kind="evidence"):
     existing = repo.list_objective_events(obj["id"])
+    # Recorded origin: settlement writes this line, so the work view
+    # can tell a system fact from a leader evidence line without
+    # judging the (user-controlled) wording of either.
     ev = {
         "id": f"{obj['id']}/E{len(existing) + 1}", "objective_id": obj["id"],
         "leader": obj.get("leader"), "kind": kind, "body": text,
-        "at": clock.now_iso(),
+        "at": clock.now_iso(), "origin": "settlement",
     }
     _event(repo, clock, f"objective.{kind}", obj.get("leader"), obj["id"], {"body": text})
     ev["seq"] = repo.revision

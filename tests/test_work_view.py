@@ -1026,6 +1026,97 @@ class TestWorkView(ServeCase):
             self.assertTrue(row["detail"])
             self.assertNotIn("\n", row["detail"])
 
+    def test_finished_open_repairs_match_node(self):
+        # NOT-1913 repair round: a leader evidence line clears its
+        # row regardless of wording, settlement evidence (recorded
+        # origin) does not clear its own row, a dealer signal for an
+        # objective with no dealer_issue creates no dealer_done row,
+        # and a failed journal read is diagnosed with its cause
+        # while unaffected rows still return. Mirrors the Node test
+        # of the same name in runtime/test/work.test.mjs.
+        self.add_goal("mara/G1")
+        self.add_obj("mara/O-run", title="Run ended fixture")
+        self.add_attempt("mara/O-run", "mara/O-run/A1", "run-ended-1",
+                         state="accepted")
+        self.repo.put_signal({
+            "kind": "run", "key": "run-ended-1", "leader": "mara",
+            "body": {"state": "complete"},
+            "observed_at": "2026-01-19T09:00:00-08:00",
+            "version": 1, "extra": {}})
+        self.add_obj("mara/O-dealer", title="Dealer done fixture",
+                     dealer_issue="dealer-1")
+        self.repo.put_signal({
+            "kind": "dealer-issue", "key": "dealer-1", "leader": "mara",
+            "body": {"state": "done"},
+            "observed_at": "2026-01-18T09:00:00-08:00",
+            "version": 1, "extra": {}})
+        self.add_obj("mara/O-dealer-unrelated",
+                     title="Unrelated dealer fixture")
+        self.repo.put_signal({
+            "kind": "dealer-issue", "key": "mara/O-dealer-unrelated",
+            "leader": "mara", "body": {"state": "done"},
+            "observed_at": "2026-01-18T09:00:00-08:00",
+            "version": 1, "extra": {}})
+        self.repo.put_signal({
+            "kind": "dealer-issue", "key": "dealer-unrelated-2",
+            "leader": "mara",
+            "body": {"state": "merged",
+                     "objective_id": "mara/O-dealer-unrelated"},
+            "observed_at": "2026-01-18T09:00:00-08:00",
+            "version": 1, "extra": {}})
+
+        def rows(w):
+            return [{k: r[k] for k in ("kind", "id", "reason", "since")}
+                    for r in w["finished_open"]]
+
+        def post(path, body, oid):
+            st, resp = req(self.port, "POST", path, body=body,
+                           token=MAIN_WRITE, headers={
+                               "Idempotency-Key": self.key("fo19"),
+                               "If-Match": str(
+                                   self.repo.get_objective(oid)["version"])})
+            self.assertLess(st, 400, resp)
+            return resp
+
+        w = self.work()
+        self.assertEqual([
+            {"kind": "objective", "id": "mara/O-dealer",
+             "reason": "dealer_done", "since": "2026-01-18T17:00:00Z"},
+            {"kind": "objective", "id": "mara/O-run",
+             "reason": "run_ended", "since": "2026-01-19T17:00:00Z"},
+        ], rows(w), "unrelated dealer signals create no dealer_done row")
+
+        post("/v1/leaders/mara/objectives/mara/O-run/run-end",
+             {"run": "run-ended-1", "state": "complete"}, "mara/O-run")
+        w = self.work()
+        self.assertIn(
+            {"kind": "objective", "id": "mara/O-run",
+             "reason": "run_ended", "since": "2026-01-20T20:00:00Z"},
+            rows(w), "settlement evidence does not clear its own row")
+
+        post("/v1/leaders/mara/objectives/mara/O-run/evidence",
+             {"body": "run-end review pending: stays open for a "
+                     "fixture reason"}, "mara/O-run")
+        w = self.work()
+        self.assertNotIn("mara/O-run", [r["id"] for r in rows(w)],
+                         "leader evidence clears regardless of wording")
+
+        def boom():
+            raise RuntimeError("fixture journal unreadable")
+
+        self.repo.list_events = boom
+        try:
+            w = self.work()
+        finally:
+            del self.repo.list_events
+        diags = w.get("diagnostics") or []
+        self.assertTrue(any(
+            d.get("code") == "journal_events_unreadable"
+            and "fixture journal unreadable" in str(d.get("message"))
+            for d in diags), diags)
+        self.assertIn("mara/O-dealer", [r["id"] for r in rows(w)],
+                      "unaffected rows still return")
+
     def test_work_view_shape_no_quarantine_quest_close_empty(self):
         self.add_obj("mara/O1")
         w = self.work()

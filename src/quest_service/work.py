@@ -148,8 +148,6 @@ def _exhausted_by_numbers(body):
 # completion), and settlement's own evidence lines never clear a row.
 
 _FINISHED_TERMINAL_RUN_STATES = TERMINAL_RUN_STATES | {"lost"}
-_SYSTEM_EVIDENCE_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\s*PT)?\s+")
 _TIME_PART_RE = re.compile(r"[T ]\d{1,2}:\d{2}")
 
 
@@ -157,12 +155,17 @@ def _fmt_utc(dt):
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _is_system_evidence_line(body):
-    if not isinstance(body, str):
+def _is_settlement_evidence(ev):
+    # Settlement marks its own evidence lines with a recorded origin
+    # at write time; the leader evidence endpoint accepts arbitrary
+    # text, so wording never decides this (a leader line reading
+    # "run-end review pending" still clears its row).
+    if not isinstance(ev, dict):
         return False
-    text = _SYSTEM_EVIDENCE_RE.sub("", body.strip(), count=1)
-    return text.startswith(("run-end ", "automated ",
-                              "interrupted done check ", "done check "))
+    extra = ev.get("extra") if isinstance(ev.get("extra"), dict) else {}
+    return (ev.get("origin") == "settlement"
+            or ev.get("_origin") == "settlement"
+            or extra.get("origin") == "settlement")
 
 
 def _event_dt(ev):
@@ -269,8 +272,13 @@ class _Ctx:
                 self.evidence_ids.add(o["id"])
         try:
             self.journal_events = repo.list_events() or []
-        except Exception:
+            self.journal_error = None
+        except Exception as exc:
+            # A failed journal read makes finished_open partial
+            # (leader touches may be missing); get_work names the
+            # cause in diagnostics instead of silently losing them.
             self.journal_events = []
+            self.journal_error = str(exc)
 
     def _capped_clients(self):
         capped = set()
@@ -646,8 +654,20 @@ class _Ctx:
         return False
 
     def dealer_done_dt(self, obj):
+        # dealer_done is only the signal for the objective's own
+        # dealer_issue: a signal keyed by (or naming) the objective
+        # id that dealer_info also matches for dispatch counts here
+        # only when it actually names that dealer_issue.
+        field = obj.get("dealer_issue")
+        if not field:
+            return None
         cands = []
-        for s in self.dealer_info(obj)["signals"]:
+        for s in self.signals_by_kind.get("dealer-issue", []):
+            body = _signal_body(s)
+            if not (s.get("key") == field
+                    or body.get("dealer_issue") == field
+                    or body.get("issue") == field):
+                continue
             if _signal_state(s) not in ("done", "merged"):
                 continue
             body = _signal_body(s)
@@ -692,7 +712,7 @@ class _Ctx:
             if not isinstance(ev, dict):
                 continue
             if ev.get("kind") == "evidence" \
-                    and not _is_system_evidence_line(ev.get("body")):
+                    and not _is_settlement_evidence(ev):
                 dt = _event_dt(ev)
                 if dt is not None:
                     cands.append(dt)
@@ -1454,6 +1474,16 @@ class ServeHandlers:
                 "path": "/",
                 "message": f"objective events could not be read: {e.get('message')}",
                 "errors": [{"path": "/", "message": e.get("message")}],
+            })
+        if getattr(ectx, "journal_error", None):
+            event_diags.append({
+                "id": None,
+                "kind": "journal",
+                "code": "journal_events_unreadable",
+                "path": "/",
+                "message": f"journal events could not be read: "
+                           f"{ectx.journal_error}",
+                "errors": [{"path": "/", "message": ectx.journal_error}],
             })
         if event_diags:
             body["diagnostics"] = event_diags

@@ -78,8 +78,14 @@ nothing is stored, there is no timer, and reads never mutate a row.
   completion. A row leaves when its objective or quest is closed
   or canceled, or when the leader writes to it at or after `since`
   (a record, an evidence line, an update, or an answer; settlement's
-  own evidence lines are system facts and never clear a row). The
-  triggering answer never clears `owner_answered`. The list is
+  own evidence lines — recorded with `origin: settlement` at write
+  time, never judged by their wording — are system facts and never
+  clear a row). The
+  triggering answer never clears `owner_answered`. A journal read
+  failure is named under `diagnostics` as
+  `journal_events_unreadable` with its cause, and the list is then
+  partial (journal-recorded touches may be missing) rather than
+  silently clean. The list is
   read-only computation over the same snapshot: it never refuses
   or delays a start, a close or any write, and both
   implementations return the same rows in the same order.

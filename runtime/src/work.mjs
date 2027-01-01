@@ -180,17 +180,22 @@ export function captureReadSnapshot(repo, leader = null, boardOnly = false) {
     // NOT-1913: journal events ride the same captured snapshot so
     // finished_open can see leader writes (objective.updated /
     // objective.recorded / quest.updated) and quest creation without
-    // a second read. Adapters without listEvents read as empty.
+    // a second read. Adapters without listEvents read as empty. A
+    // failed read is captured with its cause and named in the work
+    // response diagnostics: the finished_open list is then partial
+    // (leader touches may be missing), never silently so.
     let journalEvents = [];
+    let journalError = null;
     try {
       journalEvents = typeof repo.listEvents === 'function' ? (repo.listEvents() ?? []) : [];
-    } catch {
+    } catch (e) {
       journalEvents = [];
+      journalError = String(e?.message ?? e);
     }
     return {
       revision, objectives, goals, quests, attempts, claims, results,
       signals, objectiveEvents, eventErrors, focusRec, autoStartRec, focusHistoryRec,
-      journalEvents,
+      journalEvents, journalError,
     };
   });
 }
@@ -246,6 +251,7 @@ class WorkCtx {
     this.sessionSignals = new Map((this.signalsByKind.get('session') ?? []).map((s) => [s.key, s]));
     this.objectiveEvents = snap.objectiveEvents;
     this.journalEvents = snap.journalEvents ?? [];
+    this.journalError = snap.journalError ?? null;
     this.eventErrors = snap.eventErrors ?? [];
     this.focusRec = snap.focusRec;
     this.autoStartSetting = snap.autoStartRec;
@@ -599,10 +605,18 @@ class WorkCtx {
   }
 
   dealerDoneMs(obj) {
+    // dealer_done is only the signal for the objective's own
+    // dealer_issue: a signal keyed by (or naming) the objective id
+    // that dealerInfo also matches for dispatch purposes counts
+    // here only when it actually names that dealer_issue.
+    const field = obj.dealer_issue;
+    if (!field) return null;
     const cands = [];
-    for (const s of this.dealerInfo(obj).signals) {
-      if (!['done', 'merged'].includes(signalStateOf(s))) continue;
+    for (const s of this.signalsByKind.get('dealer-issue') ?? []) {
       const body = signalBody(s);
+      if (!(s.key === field || body.dealer_issue === field
+        || body.issue === field)) continue;
+      if (!['done', 'merged'].includes(signalStateOf(s))) continue;
       for (const v of [s.observed_at, body.done_at, body.merged_at, body.completed_at, body.at]) {
         const ms = finishedInstantMs(v);
         if (ms != null) { cands.push(ms); break; }
@@ -640,7 +654,7 @@ class WorkCtx {
     const cands = [];
     const push = (v) => { const ms = finishedInstantMs(v); if (ms != null) cands.push(ms); };
     for (const ev of this.objectiveEventsFor(obj.id)) {
-      if (ev.kind === 'evidence' && !isSystemEvidenceLine(ev.body)) {
+      if (ev.kind === 'evidence' && !isSettlementEvidence(ev)) {
         const ms = finishedEventMs(ev);
         if (ms != null) cands.push(ms);
       } else if (ev.kind === 'answer' && includeAnswers) {
@@ -846,11 +860,15 @@ function finishedResultMs(rec) {
 // Evidence lines settlement itself appends (run-end, record and
 // interrupted-grade lines) are system facts, not a leader saying
 // why the row stays open, so they never clear a finished_open row.
-function isSystemEvidenceLine(body) {
-  if (typeof body !== 'string') return false;
-  const text = body.trim()
-    .replace(/^\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\s*PT)?\s+/, '');
-  return /^(run-end |automated |interrupted done check |done check )/.test(text);
+// Settlement marks its lines with a recorded origin at write time;
+// the leader evidence endpoint accepts arbitrary text, so the
+// wording of a line must never decide this — a leader line reading
+// "run-end review pending" still clears, and only the recorded
+// origin distinguishes the two.
+function isSettlementEvidence(ev) {
+  if (!ev || typeof ev !== 'object') return false;
+  return ev.origin === 'settlement' || ev._origin === 'settlement'
+    || ev.extra?.origin === 'settlement';
 }
 
 function eventErrorDiagnostics(eventErrors) {
@@ -863,6 +881,22 @@ function eventErrorDiagnostics(eventErrors) {
     message: `objective events could not be read: ${e.message}`,
     errors: [{ path: '/', message: e.message }],
   }));
+}
+
+// NOT-1913: a failed journal read makes finished_open partial
+// (leader record/update touches and quest touches/creation may be
+// missing), so the read names its cause here instead of silently
+// returning rows as if every touch had been seen.
+function journalErrorDiagnostics(journalError) {
+  if (!journalError) return [];
+  return [{
+    id: null,
+    kind: 'journal',
+    code: 'journal_events_unreadable',
+    path: '/',
+    message: `journal events could not be read: ${journalError}`,
+    errors: [{ path: '/', message: journalError }],
+  }];
 }
 
 function callerOf(ectx, token, explicitLabel = undefined) {
@@ -1327,6 +1361,7 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
   const diagnostics = [
     ...ectx.diagnostics, ...claimParts.diagnostics, ...attemptParts.diagnostics,
     ...eventErrorDiagnostics(ectx.eventErrors),
+    ...journalErrorDiagnostics(ectx.journalError),
   ];
   // NOT-1768: read-derived status reviews, scoped by the same
   // route rule as every other listed row (Quest lead, else main) —

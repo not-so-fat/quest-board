@@ -1269,6 +1269,92 @@ test('17 finished_open: rows leave on close, cancel, and a leader evidence line 
   } finally { await c.svc.close(); }
 });
 
+test('19 finished_open repairs: leader wording clears, settlement does not, unrelated dealer signal ignored, journal failure diagnosed (NOT-1913)', async () => {
+  const c = await makeCase();
+  try {
+    finishedOpenFixture(c);
+    // A done dealer signal keyed by the objective id (and one naming
+    // it in its body) for an objective with no dealer_issue is not
+    // that objective's dealer signal and must not create a row.
+    c.addObj('mara/O-dealer-unrelated', { title: 'Unrelated dealer fixture' });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'mara/O-dealer-unrelated', leader: 'mara',
+      body: { state: 'done' }, observed_at: '2026-01-18T09:00:00-08:00',
+      version: 1, extra: {},
+    });
+    c.repo.putSignal({
+      kind: 'dealer-issue', key: 'dealer-unrelated-2', leader: 'mara',
+      body: { state: 'merged', objective_id: 'mara/O-dealer-unrelated' },
+      observed_at: '2026-01-18T09:00:00-08:00', version: 1, extra: {},
+    });
+    let w = await c.work();
+    assert.deepEqual(finishedRows(w), FINISHED_OPEN_SIX,
+      'unrelated dealer signals create no dealer_done row');
+
+    const post = async (path, body, oid) => {
+      const res = await c.svc.request('POST', path, {
+        body, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo19-${oid}-${Math.random()}`,
+          'If-Match': String(c.repo.getObjective(oid).version),
+        },
+      });
+      assert.ok(res.status < 400, `${path}: ${JSON.stringify(res.body)}`);
+      return res;
+    };
+
+    // Settlement's own run-end evidence (recorded origin settlement)
+    // does not clear the row it creates: since moves to the run end.
+    await post(
+      '/v1/leaders/mara/objectives/mara/O-run/run-end',
+      { run: 'run-ended-1', state: 'complete' }, 'mara/O-run',
+    );
+    w = await c.work();
+    assert.deepEqual(
+      finishedRows(w).find((r) => r.id === 'mara/O-run'),
+      {
+        kind: 'objective', id: 'mara/O-run', reason: 'run_ended',
+        since: '2026-01-20T20:00:00Z',
+      },
+      'settlement evidence does not clear its own row',
+    );
+
+    // A leader evidence line whose wording starts like a settlement
+    // line clears the row: the wording is the leader's, the origin
+    // (leader endpoint) is what counts.
+    await post(
+      '/v1/leaders/mara/objectives/mara/O-run/evidence',
+      { body: 'run-end review pending: stays open for a fixture reason' },
+      'mara/O-run',
+    );
+    w = await c.work();
+    assert.ok(!finishedRows(w).some((r) => r.id === 'mara/O-run'),
+      'leader evidence clears regardless of its wording');
+
+    // A failed journal read is diagnosed with its cause and the
+    // unaffected rows still return (the list is partial, not silent).
+    const repo = c.repo;
+    const original = repo.listEvents.bind(repo);
+    repo.listEvents = () => { throw new Error('fixture journal unreadable'); };
+    try {
+      w = await c.work();
+    } finally {
+      repo.listEvents = original;
+    }
+    assert.ok(
+      (w.diagnostics ?? []).some(
+        (d) => d.code === 'journal_events_unreadable'
+          && String(d.message).includes('fixture journal unreadable'),
+      ),
+      JSON.stringify(w.diagnostics),
+    );
+    assert.ok(finishedRows(w).some((r) => r.id === 'mara/O-dealer'),
+      'unaffected rows still return when the journal cannot be read');
+    assert.ok(finishedRows(w).some((r) => r.reason === 'quest_past_date'),
+      'quest rows still return when the journal cannot be read');
+  } finally { await c.svc.close(); }
+});
+
 test('18 finished_open: unreadable events are diagnosed, other rows return, start and done close still succeed (NOT-1913)', async () => {
   const c = await makeCase();
   try {
