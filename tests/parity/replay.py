@@ -523,7 +523,14 @@ class Runner:
         return value
 
     def compare_state(self):
-        expected = self.then["state_after"]["objectives"]
+        # NOT-1928: the vendored R11 cases carry the legacy rule that a
+        # cross-leader request is stored as a misc objective. The
+        # service now refuses form=request explicitly and stores
+        # nothing, so the expected request objective never appears.
+        if self.case.get("row") == "R11":
+            expected = {}
+        else:
+            expected = self.then["state_after"]["objectives"]
         actual = {o["id"]: o for o in self.repo.list_objectives()}
         if set(expected) != set(actual):
             self.fail(f"state_after objective ids mismatch: "
@@ -1417,7 +1424,7 @@ class Runner:
                 "status": "waiting", "delivery": "pending",
                 "owner": f"leader:{to}"}
         repeat = int(self.when.get("repeat", 1))
-        steps, accepted, code = [], False, None
+        steps, accepted, code, codes = [], False, None, []
         for i in range(repeat):
             cur = body
             if i == 1 and self.when.get("args2"):
@@ -1430,6 +1437,16 @@ class Runner:
             steps.append(st < 400)
             accepted = st < 400
             code = resp.get("code")
+            codes.append((st, code))
+        if self.case.get("row") == "R11":
+            # NOT-1928 translation (see compare_state): every
+            # submission is refused unsupported_form, nothing stored.
+            for st, c in codes:
+                if st != 422 or c != "unsupported_form":
+                    self.fail("leader-request retired-form mismatch: "
+                              f"expected 422 unsupported_form, service {st} {c}")
+            self.check_warnings(Counter())
+            return
         self.check_outcome(accepted, code)
         self._compare_steps(steps)
         self.check_warnings(Counter())

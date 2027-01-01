@@ -300,12 +300,20 @@ class TestHttpLayer(ServerCase):
         st, body, _ = req(self.port, "POST", "/v1/leaders/mara/objectives",
                           {"form": "new", "title": "x"}, token=REQUEST, headers=write_headers("req-1"))
         self.assertEqual(403, st, body)
+        self.assertEqual("request tokens may not create objectives", body.get("message"))
+        # NOT-1928: form=request is retired for every caller.
         st, body, _ = req(self.port, "POST", "/v1/leaders/mara/objectives",
                           {"form": "request", "title": "Please do x"}, token=REQUEST, headers=write_headers("req-2"))
-        self.assertEqual(201, st, body)
+        self.assertEqual(422, st, body)
+        self.assertEqual("unsupported_form", body.get("code"))
+        self.assertEqual("form", body.get("field"))
+        st, body, _ = req(self.port, "POST", "/v1/leaders/mara/objectives",
+                          {"form": "request", "title": "Please do x"}, token=REQUEST, headers=write_headers("req-2"))
+        self.assertEqual(422, st, body)
+        self.assertEqual("unsupported_form", body.get("code"))
         st, _, _ = req(self.port, "POST", "/v1/leaders/mara/objectives",
                        {"form": "request", "title": "x"}, token=ROUTINE, headers=write_headers("rou-1"))
-        self.assertEqual(403, st)
+        self.assertEqual(422, st)
         st, body, _ = req(self.port, "POST", "/v1/leaders/mara/objectives",
                           {"form": "routine", "title": "Nightly fixture"}, token=ROUTINE, headers=write_headers("rou-2"))
         self.assertEqual(201, st, body)
@@ -447,6 +455,151 @@ class TestDrift(unittest.TestCase):
         canon = json.loads(RESULT_SCHEMA.read_text())
         self.assertEqual(set(canon["required"]), set(comp["required"]))
         self.assertEqual(set(canon["properties"]), set(comp["properties"]))
+
+
+class TestBoardQuestLeadFreshness(unittest.TestCase):
+    """NOT-1924: the Python board's Quest lead_state is
+    freshness-aware like work.mjs -- a stale or unobserved live
+    session signal reads unknown, never running; a stale
+    confirmed-ended signal still reads ended."""
+
+    def test_stale_live_session_is_unknown_not_running(self):
+        from quest_service.clock import FixedClock
+        from quest_service.service import ServiceHandlers
+
+        now = "2026-01-20T12:00:00-08:00"
+        repo = InMemoryRepository()
+        repo.upsert_goal({
+            "id": "mara/G1", "leader": "mara", "title": "Fixture goal",
+            "state": "active", "version": 1, "extra": {},
+        })
+
+        def quest(n, lead):
+            repo.upsert_quest({
+                "id": f"mara/G1/Q{n}", "leader": "mara", "goal_id": "mara/G1",
+                "title": f"Quest {n}", "state": "active", "lead": lead,
+                "version": 1, "extra": {},
+            })
+
+        def session(key, state, observed_at):
+            record = {
+                "kind": "session", "key": key, "leader": "mara",
+                "body": {"state": state}, "version": 1, "extra": {},
+            }
+            if observed_at is not None:
+                record["observed_at"] = observed_at
+            repo.put_signal(record)
+
+        quest(1, "claude:stale-live")     # live 3h ago -> unknown
+        quest(2, "claude:fresh-live")     # live 30m ago -> running
+        quest(3, "claude:stale-ended")    # ended 3h ago -> ended
+        quest(4, "claude:unobserved")     # live, no observed_at -> unknown
+        quest(5, None)                    # unowned -> both null
+        session("claude:stale-live", "live", "2026-01-20T09:00:00-08:00")
+        session("claude:fresh-live", "live", "2026-01-20T11:30:00-08:00")
+        session("claude:stale-ended", "ended", "2026-01-20T09:00:00-08:00")
+        session("claude:unobserved", "live", None)
+
+        handlers = ServiceHandlers(repo, FixedClock(now))
+        status, board, _ = handlers.getBoard(
+            {"params": {"l": "mara"}, "headers": {}})
+        self.assertEqual(200, status)
+        by_id = {q["id"]: q for q in board["goals"][0]["quests"]}
+        self.assertEqual("unknown", by_id["mara/G1/Q1"]["lead_state"])
+        self.assertEqual("running", by_id["mara/G1/Q2"]["lead_state"])
+        self.assertEqual("ended", by_id["mara/G1/Q3"]["lead_state"])
+        self.assertEqual("unknown", by_id["mara/G1/Q4"]["lead_state"])
+        self.assertIsNone(by_id["mara/G1/Q5"]["lead"])
+        self.assertIsNone(by_id["mara/G1/Q5"]["lead_state"])
+
+    def _board_repo(self):
+        repo = InMemoryRepository()
+        repo.upsert_goal({
+            "id": "mara/G1", "leader": "mara", "title": "Fixture goal",
+            "state": "active", "version": 1, "extra": {},
+        })
+        repo.put_signal({
+            "kind": "session", "key": "claude:fresh-live", "leader": "mara",
+            "body": {"state": "live"}, "version": 1, "extra": {},
+            "observed_at": "2026-01-20T11:30:00-08:00",
+        })
+        return repo
+
+    def test_explicit_null_lead_ignores_extra_lead(self):
+        # NOT-1924 repair: a top-level lead that is present -- even
+        # explicitly null or empty -- is authoritative (mirrors the
+        # Node questLeadOf presence rule). Only a quest with no
+        # top-level lead falls back to a legacy extra.lead.
+        from quest_service.clock import FixedClock
+        from quest_service.service import ServiceHandlers
+
+        repo = self._board_repo()
+
+        def quest(n, fields, extra):
+            rec = {
+                "id": f"mara/G1/Q{n}", "leader": "mara", "goal_id": "mara/G1",
+                "title": f"Quest {n}", "state": "active",
+                "version": 1, "extra": extra,
+            }
+            rec.update(fields)
+            repo.upsert_quest(rec)
+
+        quest(1, {"lead": None}, {"lead": "claude:fresh-live"})   # unowned
+        quest(2, {}, {"lead": "claude:fresh-live"})                # legacy extra.lead
+        quest(3, {"lead": ""}, {"lead": "claude:fresh-live"})     # unowned
+
+        handlers = ServiceHandlers(repo, FixedClock("2026-01-20T12:00:00-08:00"))
+        status, board, _ = handlers.getBoard(
+            {"params": {"l": "mara"}, "headers": {}})
+        self.assertEqual(200, status)
+        by_id = {q["id"]: q for q in board["goals"][0]["quests"]}
+        self.assertIsNone(by_id["mara/G1/Q1"]["lead"])
+        self.assertIsNone(by_id["mara/G1/Q1"]["lead_state"])
+        self.assertEqual("claude:fresh-live", by_id["mara/G1/Q2"]["lead"])
+        self.assertEqual("running", by_id["mara/G1/Q2"]["lead_state"])
+        self.assertIsNone(by_id["mara/G1/Q3"]["lead"])
+        self.assertIsNone(by_id["mara/G1/Q3"]["lead_state"])
+
+    def test_conditional_board_expires_when_live_lead_ages_out(self):
+        # NOT-1924 repair: getBoard must not answer 304 from the
+        # revision alone once a cached fresh running lead has aged
+        # past the signal TTL, even though nothing was written.
+        from quest_service.clock import FixedClock
+        from quest_service.service import ServiceHandlers
+
+        repo = self._board_repo()
+        repo.upsert_quest({
+            "id": "mara/G1/Q1", "leader": "mara", "goal_id": "mara/G1",
+            "title": "Quest 1", "state": "active", "lead": "claude:fresh-live",
+            "version": 1, "extra": {},
+        })
+
+        fresh = ServiceHandlers(repo, FixedClock("2026-01-20T12:00:00-08:00"))
+        status, board, headers = fresh.getBoard(
+            {"params": {"l": "mara"}, "headers": {}})
+        self.assertEqual(200, status)
+        quest = board["goals"][0]["quests"][0]
+        self.assertEqual("running", quest["lead_state"])
+        etag = headers["ETag"]
+        revision = board["revision"]
+
+        # Immediate conditional revalidation still answers 304.
+        status, _, _ = fresh.getBoard(
+            {"params": {"l": "mara"}, "headers": {"if-none-match": etag}})
+        self.assertEqual(304, status)
+
+        # Advance the clock past the 3600s TTL with no write: the
+        # conditional read must revalidate in full and report the
+        # lead unknown instead of reusing the cached running board.
+        aged = ServiceHandlers(repo, FixedClock("2026-01-20T14:00:00-08:00"))
+        status, board, headers = aged.getBoard(
+            {"params": {"l": "mara"}, "headers": {"if-none-match": etag}})
+        self.assertEqual(200, status)
+        self.assertEqual(revision, board["revision"])
+        self.assertEqual(etag, headers["ETag"])
+        quest = board["goals"][0]["quests"][0]
+        self.assertEqual("claude:fresh-live", quest["lead"])
+        self.assertEqual("unknown", quest["lead_state"])
 
 
 if __name__ == "__main__":

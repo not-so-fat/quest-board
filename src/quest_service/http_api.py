@@ -288,6 +288,11 @@ class FakeHandlers:
     # objective writes
     def createObjective(self, ctx):
         leader, body, token = ctx["params"]["l"], ctx["body"] or {}, ctx["token"]
+        # NOT-1928: retired in fake mode exactly as in serve mode.
+        if body.get("form") == "request":
+            raise ApiError(422, "unsupported_form",
+                           "form=request is unsupported and retired: nothing was stored; "
+                           "deliver cross-leader messages through the host wake/inbox instead", "form")
         existing = [o["id"] for o in self.repo.list_objectives(leader)]
         oid = f"{leader}/O{_next_numbered(existing, leader + '/O')}"
         record = {
@@ -884,13 +889,20 @@ class QuestHandler(BaseHTTPRequestHandler):
         if route.opid == "submitResult" and token.get("run") and "signals" not in (token.get("scopes") or []) \
                 and "admin" not in (token.get("scopes") or []) and token["run"] != run:
             raise ApiError(403, "forbidden", "token is bound to a different run", "run")
-        # form restriction for request/routine tokens
+        # NOT-1928: form=request is retired as a creation path. Refuse
+        # explicitly before idempotency replay (a replayed submission
+        # never returns a stored success) and store nothing. Existing
+        # form=request rows stay readable; nothing is migrated.
         if route.opid == "createObjective":
             scopes = token.get("scopes") or []
+            form = (body or {}).get("form")
+            if form == "request":
+                raise ApiError(422, "unsupported_form",
+                               "form=request is unsupported and retired: nothing was stored; "
+                               "deliver cross-leader messages through the host wake/inbox instead", "form")
             if "admin" not in scopes and f"write:{leader}" not in scopes:
-                form = (body or {}).get("form")
-                if f"request:{leader}" in scopes and form != "request":
-                    raise ApiError(403, "forbidden", "request tokens may only create form=request", "form")
+                if f"request:{leader}" in scopes:
+                    raise ApiError(403, "forbidden", "request tokens may not create objectives", "form")
                 if f"routine:{leader}" in scopes and form != "routine":
                     raise ApiError(403, "forbidden", "routine tokens may only create form=routine", "form")
         # session required for write tokens on objective transitions

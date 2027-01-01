@@ -97,6 +97,11 @@
 .tack-quest-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;padding:10px 0;border-top:1px solid var(--tack-line)}
 .tack-quest-row:first-child{border-top:0;padding-top:2px}
 .tack-quest-title{font-size:16px}
+/* NOT-1924 owner suffix on Tack quest rows: one unbroken line,
+   ended struck through in the stuck red, unknown underlined. */
+.tack-quest-lead{font-size:14px;color:var(--tack-muted);white-space:nowrap}
+.tack-lead-ended{color:#d9534f;text-decoration:line-through}
+.tack-lead-unknown{color:#9a6b00;text-decoration:underline dotted}
 .tack-quest-state{margin-left:auto}
 .tack-quest-donewhen{display:block;width:100%;color:var(--tack-muted);font-size:14px}
 .tack-quest-progress{display:block;width:100%}

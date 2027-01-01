@@ -221,29 +221,40 @@ test('4 leftover on done anchor files in caller session; canceled/missing anchor
   } finally { await svc.close(); }
 });
 
-test('5 request/routine duplicate identity reuses one objective; different payload conflicts', async () => {
+test('5 routine duplicate identity reuses one objective; different payload conflicts; form=request retired', async () => {
   const { svc, repo, call } = await serve();
   try {
-    const payload = { id: 'mara/R1', form: 'request', title: 'Please do the thing', owner: 'leader:mara', quest: 'misc' };
-    const first = await call('POST', '/v1/leaders/mara/objectives', payload, { token: REQUEST });
+    const payload = { id: 'mara/R1', form: 'routine', title: 'Please do the thing', owner: 'leader:mara', quest: 'misc' };
+    const first = await call('POST', '/v1/leaders/mara/objectives', payload, { token: ROUTINE });
     assert.equal(first.status, 201, JSON.stringify(first.body));
     // create_hash is the Python canonical-JSON sha256 (sort_keys,
     // default separators) — the same stamp Python writes.
     assert.equal(repo.getObjective('mara/R1').extra.create_hash,
-      'bd10df0209ebe5ee3338c9d9f91928feae9612ea7b35537e6385f36b50aca8a9');
+      '643648cc091780ee03ba9c14bfd937e64559d783a5c097951a7819e5b7880863');
     const rev = repo.revision;
-    const replay = await call('POST', '/v1/leaders/mara/objectives', payload, { token: REQUEST });
+    const replay = await call('POST', '/v1/leaders/mara/objectives', payload, { token: ROUTINE });
     assert.equal(replay.status, 200, JSON.stringify(replay.body));
     assert.equal(replay.body.id, first.body.id);
     assert.equal(repo.revision, rev);
     assert.equal(repo.listObjectives('mara').filter((o) => o.id === 'mara/R1').length, 1);
 
     assertRefused(await call('POST', '/v1/leaders/mara/objectives',
-      { ...payload, title: 'Different thing' }, { token: REQUEST }), 409, 'payload_conflict', 'id');
+      { ...payload, title: 'Different thing' }, { token: ROUTINE }), 409, 'payload_conflict', 'id');
     assert.equal(repo.revision, rev);
     assertRefused(await call('POST', '/v1/leaders/mara/objectives', {
-      form: 'request', title: 'Missing id', quest: 'misc',
-    }, { token: REQUEST }), 422, 'validation_failed', 'id');
+      form: 'routine', title: 'Missing id', quest: 'misc',
+    }, { token: ROUTINE }), 422, 'validation_failed', 'id');
+
+    // NOT-1928: form=request creates nothing for any caller, and a
+    // request-only token creates no normal work either.
+    const revReq = repo.revision;
+    for (const token of [REQUEST, ROUTINE, WRITE]) {
+      assertRefused(await call('POST', '/v1/leaders/mara/objectives',
+        { form: 'request', id: 'mara/RQ-RET', title: 'Retired request', quest: 'misc' }, { token }),
+        422, 'unsupported_form', 'form');
+    }
+    assert.equal(repo.revision, revReq);
+    assert.equal(repo.getObjective('mara/RQ-RET'), null);
 
     const rp = { id: 'mara/RU1', form: 'routine', title: 'Nightly routine', quest: 'misc', routine_id: 'nightly', routine_firing_id: 'f-1' };
     const r1 = await call('POST', '/v1/leaders/mara/objectives', rp, { token: ROUTINE });
@@ -251,14 +262,18 @@ test('5 request/routine duplicate identity reuses one objective; different paylo
     const r2 = await call('POST', '/v1/leaders/mara/objectives', rp, { token: ROUTINE });
     assert.equal(r2.status, 200, JSON.stringify(r2.body));
 
-    // Form restriction: request/routine tokens may only create their
-    // own form (boundary rule, before the handler).
+    // Form restriction (boundary rule, before the handler): a
+    // request-only token creates nothing; a routine token creates
+    // only form=routine.
     const rev2 = repo.revision;
     assertRefused(await call('POST', '/v1/leaders/mara/objectives',
       { form: 'new', title: 'Wrong form title', quest: 'misc' }, { token: REQUEST }),
       403, 'forbidden', 'form');
     assertRefused(await call('POST', '/v1/leaders/mara/objectives',
-      { form: 'request', id: 'mara/RQ2', title: 'Wrong routine', quest: 'misc' }, { token: ROUTINE }),
+      { form: 'routine', id: 'mara/RQ2', title: 'Wrong scope', quest: 'misc' }, { token: REQUEST }),
+      403, 'forbidden', 'form');
+    assertRefused(await call('POST', '/v1/leaders/mara/objectives',
+      { form: 'new', id: 'mara/RQ3', title: 'Wrong routine', quest: 'misc' }, { token: ROUTINE }),
       403, 'forbidden', 'form');
     assert.equal(repo.revision, rev2);
   } finally { await svc.close(); }
@@ -598,16 +613,16 @@ test('12 unmet dependencies permit creation; goal/quest/focus owner rules; routi
   } finally { await svc.close(); }
 });
 
-test('13 request replay by another leader is 404 and leaks nothing; routine insert likewise', async () => {
+test('13 routine replay by another leader is 404 and leaks nothing; routine insert likewise', async () => {
   const { svc, repo, call } = await serve();
   try {
-    const payload = { id: 'jin/RX1', form: 'request', title: 'Jin requested work', owner: 'leader:jin', quest: 'misc' };
+    const payload = { id: 'jin/RX1', form: 'routine', title: 'Jin requested work', owner: 'leader:jin', quest: 'misc' };
     const first = await call('POST', '/v1/leaders/jin/objectives', payload, { token: JINWRITE });
     assert.equal(first.status, 201, JSON.stringify(first.body));
     assert.equal(first.body.leader, 'jin');
     const rev = repo.revision;
     // Same body and id from mara's namespace must not replay jin's record.
-    const cross = await call('POST', '/v1/leaders/mara/objectives', payload, { token: REQUEST });
+    const cross = await call('POST', '/v1/leaders/mara/objectives', payload, { token: WRITE });
     assertRefused(cross, 404, 'not_found', 'id');
     assert.ok(!JSON.stringify(cross.body).includes('jin'), JSON.stringify(cross.body));
     assert.equal(repo.revision, rev);
@@ -657,17 +672,17 @@ test('15 create_hash matches Python for integral floats (wire 1.0) and ints (wir
     assert.equal(canonicalJson({ effort: 1.0 }, floatPathsFromJsonText('{"effort":1.0}')), '{"effort": 1.0}');
     assert.equal(canonicalJson({ effort: 1.0 }), '{"effort": 1}');
     assert.equal(canonicalJson({ effort: 1.5 }), '{"effort": 1.5}');
-    const pyFloatHash = sha256Hex('{"effort": 1.0, "form": "request", "id": "mara/RF1", "quest": "misc", "title": "Float effort request"}');
-    const pyIntHash = sha256Hex('{"effort": 1, "form": "request", "id": "mara/RF2", "quest": "misc", "title": "Int effort request"}');
+    const pyFloatHash = sha256Hex('{"effort": 1.0, "form": "routine", "id": "mara/RF1", "quest": "misc", "title": "Float effort request"}');
+    const pyIntHash = sha256Hex('{"effort": 1, "form": "routine", "id": "mara/RF2", "quest": "misc", "title": "Int effort request"}');
     // Objectives as the Python service would have stamped them.
-    fresh('mara/RF1', { form: 'request', quest: 'misc', extra: { create_hash: pyFloatHash } });
-    fresh('mara/RF2', { form: 'request', quest: 'misc', extra: { create_hash: pyIntHash } });
+    fresh('mara/RF1', { form: 'routine', quest: 'misc', extra: { create_hash: pyFloatHash } });
+    fresh('mara/RF2', { form: 'routine', quest: 'misc', extra: { create_hash: pyIntHash } });
 
     const rawPost = async (raw, key) => {
       const res = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json', Authorization: `Bearer ${REQUEST}`,
+          'Content-Type': 'application/json', Authorization: `Bearer ${ROUTINE}`,
           'Idempotency-Key': key,
         },
         body: raw,
@@ -675,64 +690,64 @@ test('15 create_hash matches Python for integral floats (wire 1.0) and ints (wir
       return { status: res.status, body: await res.json() };
     };
     const rev = repo.revision;
-    const floatReplay = await rawPost('{"id":"mara/RF1","form":"request","title":"Float effort request","quest":"misc","effort":1.0}', 'rf1');
+    const floatReplay = await rawPost('{"id":"mara/RF1","form":"routine","title":"Float effort request","quest":"misc","effort":1.0}', 'rf1');
     assert.equal(floatReplay.status, 200, JSON.stringify(floatReplay.body));
     assert.equal(floatReplay.body.id, 'mara/RF1');
-    const intReplay = await rawPost('{"id":"mara/RF2","form":"request","title":"Int effort request","quest":"misc","effort":1}', 'rf2');
+    const intReplay = await rawPost('{"id":"mara/RF2","form":"routine","title":"Int effort request","quest":"misc","effort":1}', 'rf2');
     assert.equal(intReplay.status, 200, JSON.stringify(intReplay.body));
     assert.equal(repo.revision, rev);
 
     // New creations stamp the Python hash of the wire lexemes, nested too.
-    const created = await rawPost('{"id":"mara/RF3","form":"request","title":"Nested float request","quest":"misc","effort":1.0,"meta":{"score":2.0}}', 'rf3');
+    const created = await rawPost('{"id":"mara/RF3","form":"routine","title":"Nested float request","quest":"misc","effort":1.0,"meta":{"score":2.0}}', 'rf3');
     assert.equal(created.status, 201, JSON.stringify(created.body));
     assert.equal(repo.getObjective('mara/RF3').extra.create_hash,
-      sha256Hex('{"effort": 1.0, "form": "request", "id": "mara/RF3", "meta": {"score": 2.0}, "quest": "misc", "title": "Nested float request"}'));
-    const createdInt = await rawPost('{"id":"mara/RF4","form":"request","title":"Nested int request","quest":"misc","effort":1}', 'rf4');
+      sha256Hex('{"effort": 1.0, "form": "routine", "id": "mara/RF3", "meta": {"score": 2.0}, "quest": "misc", "title": "Nested float request"}'));
+    const createdInt = await rawPost('{"id":"mara/RF4","form":"routine","title":"Nested int request","quest":"misc","effort":1}', 'rf4');
     assert.equal(createdInt.status, 201, JSON.stringify(createdInt.body));
     assert.equal(repo.getObjective('mara/RF4').extra.create_hash,
-      sha256Hex('{"effort": 1, "form": "request", "id": "mara/RF4", "quest": "misc", "title": "Nested int request"}'));
+      sha256Hex('{"effort": 1, "form": "routine", "id": "mara/RF4", "quest": "misc", "title": "Nested int request"}'));
 
     // Cross-type replay is a different Python payload: float-created
     // then int-submitted (and vice versa) must conflict, not replay.
     // Python hashes 1 and 1.0 differently, so wire type governs.
-    const floatCreated = await rawPost('{"id":"mara/RF5","form":"request","title":"Cross type request","quest":"misc","effort":1.0}', 'rf5');
+    const floatCreated = await rawPost('{"id":"mara/RF5","form":"routine","title":"Cross type request","quest":"misc","effort":1.0}', 'rf5');
     assert.equal(floatCreated.status, 201, JSON.stringify(floatCreated.body));
     const revCross = repo.revision;
-    const floatSameReplay = await rawPost('{"id":"mara/RF5","form":"request","title":"Cross type request","quest":"misc","effort":1.0}', 'rf5-replay');
+    const floatSameReplay = await rawPost('{"id":"mara/RF5","form":"routine","title":"Cross type request","quest":"misc","effort":1.0}', 'rf5-replay');
     assert.equal(floatSameReplay.status, 200, JSON.stringify(floatSameReplay.body));
     assert.equal(repo.revision, revCross);
-    const floatToInt = await rawPost('{"id":"mara/RF5","form":"request","title":"Cross type request","quest":"misc","effort":1}', 'rf5-int');
+    const floatToInt = await rawPost('{"id":"mara/RF5","form":"routine","title":"Cross type request","quest":"misc","effort":1}', 'rf5-int');
     assertRefused(floatToInt, 409, 'payload_conflict', 'id');
     assert.equal(repo.revision, revCross);
     // Same Idempotency-Key with the other lexeme conflicts at the
     // HTTP layer too (Python hashes the parsed body), never a
     // cached 200.
-    const floatSameKeyInt = await rawPost('{"id":"mara/RF5","form":"request","title":"Cross type request","quest":"misc","effort":1}', 'rf5');
+    const floatSameKeyInt = await rawPost('{"id":"mara/RF5","form":"routine","title":"Cross type request","quest":"misc","effort":1}', 'rf5');
     assertRefused(floatSameKeyInt, 409, 'payload_conflict', 'Idempotency-Key');
     assert.equal(repo.revision, revCross);
 
-    const intCreated = await rawPost('{"id":"mara/RF6","form":"request","title":"Cross type int request","quest":"misc","effort":1}', 'rf6');
+    const intCreated = await rawPost('{"id":"mara/RF6","form":"routine","title":"Cross type int request","quest":"misc","effort":1}', 'rf6');
     assert.equal(intCreated.status, 201, JSON.stringify(intCreated.body));
     const revCross2 = repo.revision;
-    const intSameReplay = await rawPost('{"id":"mara/RF6","form":"request","title":"Cross type int request","quest":"misc","effort":1}', 'rf6-replay');
+    const intSameReplay = await rawPost('{"id":"mara/RF6","form":"routine","title":"Cross type int request","quest":"misc","effort":1}', 'rf6-replay');
     assert.equal(intSameReplay.status, 200, JSON.stringify(intSameReplay.body));
     assert.equal(repo.revision, revCross2);
-    const intToFloat = await rawPost('{"id":"mara/RF6","form":"request","title":"Cross type int request","quest":"misc","effort":1.0}', 'rf6-float');
+    const intToFloat = await rawPost('{"id":"mara/RF6","form":"routine","title":"Cross type int request","quest":"misc","effort":1.0}', 'rf6-float');
     assertRefused(intToFloat, 409, 'payload_conflict', 'id');
     assert.equal(repo.revision, revCross2);
 
     // Nested numbers are wire-typed too.
-    const nestedCreated = await rawPost('{"id":"mara/RF7","form":"request","title":"Nested cross request","quest":"misc","meta":{"score":2.0}}', 'rf7');
+    const nestedCreated = await rawPost('{"id":"mara/RF7","form":"routine","title":"Nested cross request","quest":"misc","meta":{"score":2.0}}', 'rf7');
     assert.equal(nestedCreated.status, 201, JSON.stringify(nestedCreated.body));
     const revCross3 = repo.revision;
-    const nestedCross = await rawPost('{"id":"mara/RF7","form":"request","title":"Nested cross request","quest":"misc","meta":{"score":2}}', 'rf7-int');
+    const nestedCross = await rawPost('{"id":"mara/RF7","form":"routine","title":"Nested cross request","quest":"misc","meta":{"score":2}}', 'rf7-int');
     assertRefused(nestedCross, 409, 'payload_conflict', 'id');
     assert.equal(repo.revision, revCross3);
 
     // Seeded Python-stamped records: cross-type replay conflicts too.
-    const seededCross = await rawPost('{"id":"mara/RF1","form":"request","title":"Float effort request","quest":"misc","effort":1}', 'rf1-int');
+    const seededCross = await rawPost('{"id":"mara/RF1","form":"routine","title":"Float effort request","quest":"misc","effort":1}', 'rf1-int');
     assertRefused(seededCross, 409, 'payload_conflict', 'id');
-    const seededCross2 = await rawPost('{"id":"mara/RF2","form":"request","title":"Int effort request","quest":"misc","effort":1.0}', 'rf2-float');
+    const seededCross2 = await rawPost('{"id":"mara/RF2","form":"routine","title":"Int effort request","quest":"misc","effort":1.0}', 'rf2-float');
     // Same value, different lexeme: still a conflict.
     assertRefused(seededCross2, 409, 'payload_conflict', 'id');
 
@@ -760,7 +775,7 @@ test('15 create_hash matches Python for integral floats (wire 1.0) and ints (wir
     // in-memory creation stamps the int hash: wire-int replays,
     // wire-float conflicts.
     const handlers = createServeLifecycleHandlers(repo, clock);
-    const directBody = { id: 'mara/RF9', form: 'request', title: 'Direct handler cross request', quest: 'misc', effort: 1 };
+    const directBody = { id: 'mara/RF9', form: 'routine', title: 'Direct handler cross request', quest: 'misc', effort: 1 };
     const [hs1] = repo.atomic(() => handlers.createObjective({
       params: { l: 'mara' }, body: { ...directBody }, token: { session: 'claude:s3' },
       floatPaths: floatPathsFromJsonText('{"effort":1.0}'),
@@ -869,7 +884,7 @@ test('16 duplicate JSON keys are last-wins; unsafe integers keep distinct wire i
       const res = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json', Authorization: `Bearer ${REQUEST}`,
+          'Content-Type': 'application/json', Authorization: `Bearer ${ROUTINE}`,
           'Idempotency-Key': key,
         },
         body: raw,
@@ -881,7 +896,7 @@ test('16 duplicate JSON keys are last-wins; unsafe integers keep distinct wire i
     // Float-created, then a duplicate-key body whose final effort is
     // the int 1: Python hashes the int and conflicts, by create hash
     // under a fresh key and by cached response under the same key.
-    const dupBase = '"id":"mara/RF11","form":"request","title":"Duplicate key request","quest":"misc"';
+    const dupBase = '"id":"mara/RF11","form":"routine","title":"Duplicate key request","quest":"misc"';
     const created = await rawPost(`{${dupBase},"effort":1.0}`, 'rf11');
     assert.equal(created.status, 201, JSON.stringify(created.body));
     const rev = repo.revision;
@@ -896,11 +911,11 @@ test('16 duplicate JSON keys are last-wins; unsafe integers keep distinct wire i
 
     // Large integers that collapse to one JS Number are distinct
     // Python payloads: the neighbour value conflicts both ways.
-    const bigBase = '"id":"mara/RF12","form":"request","title":"Big int request","quest":"misc"';
+    const bigBase = '"id":"mara/RF12","form":"routine","title":"Big int request","quest":"misc"';
     const bigCreated = await rawPost(`{${bigBase},"effort":9007199254740992}`, 'rf12');
     assert.equal(bigCreated.status, 201, JSON.stringify(bigCreated.body));
     assert.equal(repo.getObjective('mara/RF12').extra.create_hash,
-      sha256Hex('{"effort": 9007199254740992, "form": "request", "id": "mara/RF12", "quest": "misc", "title": "Big int request"}'));
+      sha256Hex('{"effort": 9007199254740992, "form": "routine", "id": "mara/RF12", "quest": "misc", "title": "Big int request"}'));
     const revBig = repo.revision;
     assertRefused(await rawPost(`{${bigBase},"effort":9007199254740993}`, 'rf12-next'), 409, 'payload_conflict', 'id');
     assert.equal(repo.revision, revBig);
@@ -915,7 +930,7 @@ test('16 duplicate JSON keys are last-wins; unsafe integers keep distinct wire i
     // never the collapsed JS Number ...92, and a duplicate-key body
     // whose final occurrence is ...93 creates that value, replays
     // against plain ...93 and conflicts against ...92.
-    const big93Base = '"id":"mara/RF13","form":"request","title":"Big int exact request","quest":"misc"';
+    const big93Base = '"id":"mara/RF13","form":"routine","title":"Big int exact request","quest":"misc"';
     const exactCreated = await rawPost(`{${big93Base},"effort":9007199254740993}`, 'rf13');
     assert.equal(exactCreated.status, 201, exactCreated.text);
     assert.ok(exactCreated.text.includes('"effort":9007199254740993'), exactCreated.text);
@@ -926,7 +941,7 @@ test('16 duplicate JSON keys are last-wins; unsafe integers keep distinct wire i
     assertRefused(await rawPost(`{${big93Base},"effort":9007199254740992}`, 'rf13'), 409, 'payload_conflict', 'Idempotency-Key');
     assert.equal(repo.revision, revExact);
 
-    const dupBigBase = '"id":"mara/RF14","form":"request","title":"Dup big int request","quest":"misc"';
+    const dupBigBase = '"id":"mara/RF14","form":"routine","title":"Dup big int request","quest":"misc"';
     const dupBigCreated = await rawPost(`{${dupBigBase},"effort":9007199254740992,"effort":9007199254740993}`, 'rf14');
     assert.equal(dupBigCreated.status, 201, dupBigCreated.text);
     assert.ok(dupBigCreated.text.includes('"effort":9007199254740993'), dupBigCreated.text);
@@ -944,7 +959,7 @@ test('17 duplicate-key and unsafe-integer identity on routine, SQLite and direct
   // occurrence is an int after an earlier float, and neighbour
   // integers beyond Number.MAX_SAFE_INTEGER — must conflict (never
   // replay) on every create surface, while the exact wire payload
-  // still replays. Test 16 covers form=request over HTTP on the
+  // still replays. Test 16 covers form=routine over HTTP on the
   // memory store; this scenario covers form=routine over HTTP, a
   // SQLite-backed serve store across close/reopen, and the direct
   // handler / insertRoutineObjective surfaces fed JSON.parse'd
@@ -988,13 +1003,13 @@ test('17 duplicate-key and unsafe-integer identity on routine, SQLite and direct
     seed(sqliteRepo);
     try {
       const post = (raw, key) => sqliteSvc.request('POST', '/v1/leaders/mara/objectives', {
-        token: REQUEST, headers: { 'Idempotency-Key': key }, rawBody: raw,
+        token: ROUTINE, headers: { 'Idempotency-Key': key }, rawBody: raw,
       });
-      const sBase = '{"id":"mara/RS1","form":"request","title":"Sqlite dup request","quest":"misc"';
+      const sBase = '{"id":"mara/RS1","form":"routine","title":"Sqlite dup request","quest":"misc"';
       assert.equal((await post(`${sBase},"effort":1.0}`, 'rs1')).status, 201);
       assertRefused(await post(`${sBase},"effort":1.0,"effort":1}`, 'rs1-dup'), 409, 'payload_conflict', 'id');
       assertRefused(await post(`${sBase},"effort":1.0,"effort":1}`, 'rs1'), 409, 'payload_conflict', 'Idempotency-Key');
-      const sbBase = '{"id":"mara/RS2","form":"request","title":"Sqlite big request","quest":"misc"';
+      const sbBase = '{"id":"mara/RS2","form":"routine","title":"Sqlite big request","quest":"misc"';
       const created = await post(`${sbBase},"effort":9007199254740993}`, 'rs2');
       assert.equal(created.status, 201, created.text);
       assert.ok(created.text.includes('"effort":9007199254740993'), created.text);
@@ -1007,9 +1022,9 @@ test('17 duplicate-key and unsafe-integer identity on routine, SQLite and direct
     const reopenedSvc = await startService({ mode: 'serve', repo: reopened });
     try {
       const post = (raw, key) => reopenedSvc.request('POST', '/v1/leaders/mara/objectives', {
-        token: REQUEST, headers: { 'Idempotency-Key': key }, rawBody: raw,
+        token: ROUTINE, headers: { 'Idempotency-Key': key }, rawBody: raw,
       });
-      const sbBase = '{"id":"mara/RS2","form":"request","title":"Sqlite big request","quest":"misc"';
+      const sbBase = '{"id":"mara/RS2","form":"routine","title":"Sqlite big request","quest":"misc"';
       assert.equal((await post(`${sbBase},"effort":9007199254740993}`, 'rs2-replay')).status, 200);
       assertRefused(await post(`${sbBase},"effort":9007199254740992}`, 'rs2-next2'), 409, 'payload_conflict', 'id');
       assertRefused(await post(`${sbBase},"effort":9007199254740992}`, 'rs2'), 409, 'payload_conflict', 'Idempotency-Key');
@@ -1133,7 +1148,7 @@ test('18 direct handler new/child/leftover/update surfaces persist exact big int
   assert.equal(repo.getObjective(rec1.id).extra.meta.score, -9007199254740993n);
 });
 
-test('19 canonical keys sort by Unicode code point (Python sort_keys), request and routine replay', async () => {
+test('19 canonical keys sort by Unicode code point (Python sort_keys), routine replay', async () => {
   const { svc, repo, fresh } = await serve();
   try {
     // Python json.dumps(..., sort_keys=True) orders strings by code
@@ -1145,21 +1160,21 @@ test('19 canonical keys sort by Unicode code point (Python sort_keys), request a
       '{"meta": {"\\ue000": 3, "\\ud800\\udc00": 4}}',
     );
     // Python fixtures: json.dumps(body, sort_keys=True) + sha256.
-    const pyRequestHash = '342d51c662f645dc4055b234d065572f3836ce170c7f6e6e3b5c57199b03f310';
+    const pyRequestHash = 'f1b1eb303dce55d1ce10c72672816f633e4d803db69dab85be3f1c8b7de7d033';
     const pyRoutineHash = '0e564701c4cd7f5670fe71faf6a9231782e8a288ef3cfe9bfa6dd56a05267f69';
     assert.equal(
-      sha256Hex('{"form": "request", "id": "mara/RU1", "quest": "misc", "title": "Unicode keys request", "\\ue000": 1, "\\ud800\\udc00": 2}'),
+      sha256Hex('{"form": "routine", "id": "mara/RU1", "quest": "misc", "title": "Unicode keys request", "\\ue000": 1, "\\ud800\\udc00": 2}'),
       pyRequestHash,
     );
     // Objectives as the Python service would have stamped them.
-    fresh('mara/RU1', { form: 'request', quest: 'misc', extra: { create_hash: pyRequestHash } });
+    fresh('mara/RU1', { form: 'routine', quest: 'misc', extra: { create_hash: pyRequestHash } });
     fresh('mara/RU2', { form: 'routine', quest: 'misc', extra: { create_hash: pyRoutineHash } });
 
     const rawPost = async (raw, key) => {
       const res = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json', Authorization: `Bearer ${REQUEST}`,
+          'Content-Type': 'application/json', Authorization: `Bearer ${ROUTINE}`,
           'Idempotency-Key': key,
         },
         body: raw,
@@ -1168,7 +1183,7 @@ test('19 canonical keys sort by Unicode code point (Python sort_keys), request a
     };
     const rev = repo.revision;
     const replay = await rawPost(
-      '{"id":"mara/RU1","form":"request","title":"Unicode keys request","quest":"misc","\ue000":1,"\u{10000}":2}',
+      '{"id":"mara/RU1","form":"routine","title":"Unicode keys request","quest":"misc","\ue000":1,"\u{10000}":2}',
       'ru1',
     );
     assert.equal(replay.status, 200, JSON.stringify(replay.body));
@@ -1177,12 +1192,12 @@ test('19 canonical keys sort by Unicode code point (Python sort_keys), request a
 
     // A fresh Node creation stamps the Python (code-point) hash.
     const created = await rawPost(
-      '{"id":"mara/RU3","form":"request","title":"Unicode keys request","quest":"misc","\ue000":1,"\u{10000}":2}',
+      '{"id":"mara/RU3","form":"routine","title":"Unicode keys request","quest":"misc","\ue000":1,"\u{10000}":2}',
       'ru3',
     );
     assert.equal(created.status, 201, JSON.stringify(created.body));
     assert.equal(repo.getObjective('mara/RU3').extra.create_hash,
-      sha256Hex('{"form": "request", "id": "mara/RU3", "quest": "misc", "title": "Unicode keys request", "\\ue000": 1, "\\ud800\\udc00": 2}'));
+      sha256Hex('{"form": "routine", "id": "mara/RU3", "quest": "misc", "title": "Unicode keys request", "\\ue000": 1, "\\ud800\\udc00": 2}'));
     assert.equal(repo.getObjective('mara/RU3').extra['\ue000'], 1);
     assert.equal(repo.getObjective('mara/RU3').extra['\u{10000}'], 2);
 
@@ -1209,7 +1224,7 @@ test('20 objective creation preserves a __proto__ extra key as own data, prototy
       const res = await fetch(`${svc.baseUrl}/v1/leaders/mara/objectives`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json', Authorization: `Bearer ${REQUEST}`,
+          'Content-Type': 'application/json', Authorization: `Bearer ${ROUTINE}`,
           'Idempotency-Key': key,
         },
         body: raw,
@@ -1217,7 +1232,7 @@ test('20 objective creation preserves a __proto__ extra key as own data, prototy
       const text = await res.text();
       return { status: res.status, body: text ? JSON.parse(text) : null, text };
     };
-    const raw = '{"id":"mara/RP1","form":"request","title":"Proto key request","quest":"misc","__proto__":{"polluted":"yes"}}';
+    const raw = '{"id":"mara/RP1","form":"routine","title":"Proto key request","quest":"misc","__proto__":{"polluted":"yes"}}';
     const created = await rawPost(raw, 'rp1');
     assert.equal(created.status, 201, JSON.stringify(created.body));
     // Response carries the key as data, verbatim.
@@ -1300,9 +1315,9 @@ test('overflow exponents survive objective response and SQLite restart', async (
   try {
     const res = await fetch(svc.baseUrl + '/v1/leaders/mara/objectives', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + REQUEST,
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ROUTINE,
         'Idempotency-Key': 'overflow' },
-      body: '{"id":"mara/EXP","form":"request","quest":"misc","title":"Range","bounds":[-1e400,1e400]}',
+      body: '{"id":"mara/EXP","form":"routine","quest":"misc","title":"Range","bounds":[-1e400,1e400]}',
     });
     assert.equal(res.status, 201);
     const body = await res.json();

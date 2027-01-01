@@ -1,5 +1,6 @@
 // Serve-mode objective lifecycle port of src/quest_service/service.py
-// (NOT-1653): create (new / child / leftover / request / routine),
+// (NOT-1653): create (new / child / leftover / routine; form=request
+// retired in NOT-1928 — refused unsupported_form, nothing stored),
 // update, evidence, ask/answer, reported, hold/resume and
 // handover/accept. Every handler runs in one repository transaction
 // and is leader-scoped: an objective owned by another leader is a
@@ -702,13 +703,13 @@ export function createServeLifecycleHandlers(repo, clock) {
     return rec;
   }
 
-  function createRequestRoutine(ctx, leader, body, token, form) {
+  function createRoutine(ctx, leader, body, token) {
     const givenId = body.id;
     if (!readable(givenId)) {
-      throw err(422, 'validation_failed', 'request/routine creation needs the given id', 'id');
+      throw err(422, 'validation_failed', 'routine creation needs the given id', 'id');
     }
     const quest = body.quest || 'misc';
-    const canonicalBody = { ...structuredClone(body), quest, form };
+    const canonicalBody = { ...structuredClone(body), quest, form: 'routine' };
     const floatPaths = ctx.floatPaths ?? null;
     const existing = repo.getObjective(givenId);
     if (existing) {
@@ -787,8 +788,15 @@ export function createServeLifecycleHandlers(repo, clock) {
         throw err(422, 'title_required', 'a readable label or title is required', 'title');
       }
       return repo.atomic(() => {
-        if (form === 'request' || form === 'routine') {
-          return createRequestRoutine(ctx, leader, body, token, form);
+        if (form === 'request') {
+          // NOT-1928: retired creation path (the HTTP boundary refuses
+          // first; direct handler callers get the same explicit answer).
+          // Nothing is stored and no delivered/created event is recorded.
+          throw err(422, 'unsupported_form',
+            'form=request is unsupported and retired: nothing was stored; deliver cross-leader messages through the host wake/inbox instead', 'form');
+        }
+        if (form === 'routine') {
+          return createRoutine(ctx, leader, body, token);
         }
         if (form === 'child') return createChild(leader, body, token);
         if (form === 'leftover') return createLeftover(leader, body, token);
