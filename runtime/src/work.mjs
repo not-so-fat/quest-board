@@ -19,7 +19,7 @@
 import { freezeRecord, isImmutableRecord } from './python-json.mjs';
 import { ApiError } from './errors.mjs';
 import { isValidSessionLabel } from './session-label.mjs';
-import { workLeadOf, routeForLead } from './quest-lead.mjs';
+import { questLeadOf, workLeadOf, routeForLead } from './quest-lead.mjs';
 import { isStaleByUpdatedAt } from './settle.mjs';
 import {
   invalidRowDiagnostic, partitionStoredRows, renderedEntryErrors, storedRowErrors,
@@ -1798,15 +1798,6 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   });
   const reviewCodes = reviewCodesByObjective(
     computeStatusReviews(boardStatusSnap, { objectives }));
-  // The public ETag is revision-only. Any client may still hold a
-  // pre-midnight image while a check is due, even after another
-  // client refreshed. Reuse the encoded image, but send its body.
-  timing.hasDueReview = Array.from(reviewCodes.values()).some(
-    (codes) => codes.includes('check_due'));
-  if (ifNoneMatch === etag && !timing.hasDueReview) {
-    return [304, {}, { ETag: etag }];
-  }
-
   const signals = snap.signals.filter((s) => s.leader === leader || s.leader == null);
   const focusSetting = snap.focusHistoryRec ?? {};
   const focusRec = snap.focusRec ?? {};
@@ -1816,6 +1807,41 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
   // 'unknown' instead of its stored state, so an old terminal
   // signal never reads as current on the live board either.
   const nowDt = parseDt(clock.nowIso());
+  const signalFresh = (sig) => {
+    if (!sig || !nowDt) return false;
+    const observed = parseDt(sig.observed_at);
+    if (!observed) return false;
+    const ageSeconds = (nowDt.getTime() - observed.getTime()) / 1000;
+    return ageSeconds >= 0 && ageSeconds <= RUN_SIGNAL_TTL_SECONDS;
+  };
+  const leadSignal = (lead) => signals.find((s) => {
+    if (s.kind !== 'session') return false;
+    const b = s.body && typeof s.body === 'object' && !Array.isArray(s.body) ? s.body : {};
+    return [s.key, b.session, b.id, b.key].includes(lead);
+  });
+  // The public ETag is revision-only. Any client may still hold a
+  // pre-midnight image while a check is due, even after another
+  // client refreshed. Reuse the encoded image, but send its body.
+  // NOT-1924: the same holds when a Quest lead's live session signal
+  // has aged out of its freshness window -- a cached `running` lead
+  // must revalidate in full and read `unknown`, never 304.
+  timing.hasDueReview = Array.from(reviewCodes.values()).some(
+    (codes) => codes.includes('check_due'));
+  const hasStaleLead = quests.some((quest) => {
+    const { lead } = questLeadOf(quest);
+    if (!lead) return false;
+    const sig = leadSignal(lead);
+    if (!sig || signalFresh(sig)) return false;
+    const b = sig.body && typeof sig.body === 'object' && !Array.isArray(sig.body) ? sig.body : {};
+    const rawState = String(b.state || b.status || b.phase || '').toLowerCase();
+    if (b.confirmed_gone || b.gone_confirmed || b.gone === true
+      || GONE_STATES.has(rawState)) return false;
+    return LIVE_RUN_STATES.has(rawState) || b.alive === true || b.live === true;
+  });
+  if (ifNoneMatch === etag && !timing.hasDueReview && !hasStaleLead) {
+    return [304, {}, { ETag: etag }];
+  }
+
   timing.nextSignalChange = Infinity;
   for (const sig of signals) {
     const start = parseDt(sig.observed_at)?.getTime();
@@ -1830,13 +1856,6 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
     timing.nextSignalChange = Math.min(
       timing.nextSignalChange, nextPtMidnightMs(nowDt.getTime()));
   }
-  const signalFresh = (sig) => {
-    if (!sig || !nowDt) return false;
-    const observed = parseDt(sig.observed_at);
-    if (!observed) return false;
-    const ageSeconds = (nowDt.getTime() - observed.getTime()) / 1000;
-    return ageSeconds >= 0 && ageSeconds <= RUN_SIGNAL_TTL_SECONDS;
-  };
 
   const signalState = (kind, key) => {
     if (!key) return 'unknown';
@@ -1851,6 +1870,34 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
     if (run) return signalState('run', run);
     if (obj.dealer_issue) return signalState('dealer-issue', obj.dealer_issue);
     return 'unknown';
+  };
+
+  // NOT-1924: the Quest owner for the board -- the lead chat wakes
+  // go to (normalized through questLeadOf, so a legacy extra.lead
+  // counts) plus its state from the Sessions signals captured
+  // above. Confirmed-gone evidence reads `ended` however old the
+  // signal is (an ended chat does not un-end; the routing rules in
+  // quest-lead.mjs treat it the same way). A live state needs a
+  // fresh signal, exactly like every other board signal state: a
+  // stale or unobserved session, or a state we cannot read as
+  // live, is `unknown` -- never a fabricated `running`. No lead
+  // is unowned: lead and lead_state both null.
+  const questLead = (quest) => {
+    const { lead } = questLeadOf(quest);
+    if (!lead) return { lead: null, lead_state: null };
+    const sig = leadSignal(lead);
+    if (!sig) return { lead, lead_state: 'unknown' };
+    const b = sig.body && typeof sig.body === 'object' && !Array.isArray(sig.body) ? sig.body : {};
+    const rawState = String(b.state || b.status || b.phase || '').toLowerCase();
+    if (b.confirmed_gone || b.gone_confirmed || b.gone === true
+      || GONE_STATES.has(rawState)) {
+      return { lead, lead_state: 'ended' };
+    }
+    if (!signalFresh(sig)) return { lead, lead_state: 'unknown' };
+    if (LIVE_RUN_STATES.has(rawState) || b.alive === true || b.live === true) {
+      return { lead, lead_state: 'running' };
+    }
+    return { lead, lead_state: 'unknown' };
   };
 
   const objectiveEntry = (obj) => {
@@ -1970,6 +2017,9 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
       const updated = questUpdated(quest);
       if (updated) qe.updated = updated;
       qe.cost = questCost(quest.id);
+      const owner = questLead(quest);
+      qe.lead = owner.lead;
+      qe.lead_state = owner.lead_state;
       const storedQuestErrors = storedRowErrors('quest', quest);
       const questErrors = storedQuestErrors.length
         ? storedQuestErrors : renderedEntryErrors('BoardQuest', qe);

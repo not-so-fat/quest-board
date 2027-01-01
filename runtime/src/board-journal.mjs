@@ -3,10 +3,18 @@
 // runtime/assets/board.js renders it):
 //
 //   { goals:  { <goal id>: [banner, colour, title] },
-//     quests: [ { id, title, summary, goal, done, tasks: [task] } ],
-//     misc:   { id, title, summary, tasks: [task] },
+//     quests: [ { id, title, summary, goal, done, lead, lead_state, tasks: [task] } ],
+//     misc:   { id, title, summary, lead, lead_state, tasks: [task] },
 //     owner }
 //   task = { id, label, ask, live, planned, done, worker }
+//
+// NOT-1924: each quest also carries its owner chat (`lead`, the
+// wake routing hint, null when unowned) and `lead_state`
+// (running/ended/unknown from Sessions, unowned when there is no
+// lead) so the journal row can flag an inactive owner at scan
+// time. Legacy snapshots without the additive fields derive the
+// state from the snapshot's session signals; a lead with neither
+// a producer state nor a signal reads unknown.
 //
 // Only what the journal shows leaves the server: no evidence, run
 // logs, timestamps, sessions or raw records. Marks follow the
@@ -26,6 +34,7 @@
 // in `objective_events_unreadable` diagnostics is treated the same
 // way here, so no surface presents an unverifiable ask as pending.
 import { isOwnerRequest } from './status-invariants.mjs';
+import { questLeadOf } from './quest-lead.mjs';
 
 // Mockup goal palette, in goal order, for goals without a colour.
 export const GOAL_COLOURS = [
@@ -37,6 +46,32 @@ export const ASK_SHORT = 90;
 export const MISC_SUMMARY = 'I keep these tasks outside the larger quests. Only unfinished work appears here.';
 
 const OPEN_HIDDEN = new Set(['done', 'canceled']);
+// NOT-1924: Quest owner states. The producer's additive
+// `lead_state` wins; a legacy/partial snapshot without one derives
+// the state from its Sessions signals, and a lead with no signal
+// at all is `unknown` (flagged, never silently running). No lead
+// is `unowned` -- wakes fall back to the leader's main chat.
+const LEAD_STATES = new Set(['running', 'ended', 'unknown']);
+const LEAD_GONE = new Set([
+  'gone', 'dead', 'confirmed_gone', 'confirmed-gone', 'ended',
+  'canceled', 'cancelled',
+]);
+const LEAD_LIVE = new Set([
+  'running', 'live', 'pending', 'accepted', 'uncertain',
+  'active', 'in-flight', 'inflight', 'queued', 'open',
+]);
+
+function questOwner(quest, sessionStates) {
+  const { lead } = questLeadOf(quest);
+  if (!lead) return { lead: null, lead_state: 'unowned' };
+  if (LEAD_STATES.has(quest.lead_state)) {
+    return { lead, lead_state: quest.lead_state };
+  }
+  const raw = String(sessionStates.get(lead) || '').toLowerCase();
+  if (LEAD_GONE.has(raw)) return { lead, lead_state: 'ended' };
+  if (LEAD_LIVE.has(raw)) return { lead, lead_state: 'running' };
+  return { lead, lead_state: 'unknown' };
+}
 const RUN_ENDED = new Set(['completed', 'done', 'failed', 'canceled', 'closed', 'lost']);
 const WORKERS = { codex: 'Codex', claude: 'Claude', cursor: 'Cursor', muse: 'Muse' };
 
@@ -144,6 +179,14 @@ export function journalModel(snapshot, { complete = false } = {}) {
   const asRead = (o) => (o && unreadableIds.has(String(o.id)) && o.ask_unverifiable !== true
     ? { ...o, ask_unverifiable: true }
     : o);
+  // Sessions states by label, for deriving a partial snapshot's
+  // Quest owner state when the producer carried no lead_state.
+  const sessionStates = new Map();
+  for (const sig of (snapshot && snapshot.signals) || []) {
+    if (sig && sig.kind === 'session' && sig.key) {
+      sessionStates.set(String(sig.key), sig.state ? String(sig.state) : '');
+    }
+  }
   const goals = {};
   const quests = [];
   const miscObjectives = [];
@@ -182,6 +225,7 @@ export function journalModel(snapshot, { complete = false } = {}) {
         summary: str(q.summary),
         goal: goal.id,
         done: state === 'done' || q.group === 'done',
+        ...questOwner(q, sessionStates),
         tasks: complete ? completeTasks(mine) : visibleTasks(mine),
         updated: str(q.updated) || str(q.done),
       });
@@ -221,6 +265,8 @@ export function journalModel(snapshot, { complete = false } = {}) {
       summary: MISC_SUMMARY,
       goal: '',
       done: false,
+      lead: null,
+      lead_state: 'unowned',
       tasks: visibleTasks(miscObjectives, { openOnly: true }),
     },
   };

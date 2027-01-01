@@ -410,17 +410,31 @@ test('8 scopes: missing/wrong token, request/routine form limits, leader binding
     body: { form: 'new', title: 'x' }, token: REQUEST, headers: { 'Idempotency-Key': 'req-1' },
   });
   assert.equal(reqBad.status, 403, JSON.stringify(reqBad.body));
-  assert.equal(reqBad.body.code, 'forbidden');
-  assert.equal(reqBad.body.field, 'form');
-  const reqOk = await svc.request('POST', '/v1/leaders/mara/objectives', {
+  assert.deepEqual(reqBad.body, {
+    code: 'forbidden',
+    message: 'request tokens may not create objectives',
+    field: 'form',
+  });
+  // NOT-1928: form=request is retired — an explicit unsupported
+  // refusal, never a stored objective or a delivery acknowledgement.
+  const revReq = svc.repo.revision;
+  const reqRetired = await svc.request('POST', '/v1/leaders/mara/objectives', {
     body: { form: 'request', title: 'Please do x' }, token: REQUEST, headers: { 'Idempotency-Key': 'req-2' },
   });
-  assert.equal(reqOk.status, 201, JSON.stringify(reqOk.body));
+  assert.equal(reqRetired.status, 422, JSON.stringify(reqRetired.body));
+  assert.deepEqual(reqRetired.body, {
+    code: 'unsupported_form',
+    message: 'form=request is unsupported and retired: nothing was stored; deliver cross-leader messages through the host wake/inbox instead',
+    field: 'form',
+  });
+  assert.equal(svc.repo.revision, revReq, 'retired form=request must store nothing');
   const rouBad = await svc.request('POST', '/v1/leaders/mara/objectives', {
     body: { form: 'request', title: 'x' }, token: ROUTINE, headers: { 'Idempotency-Key': 'rou-1' },
   });
-  assert.equal(rouBad.status, 403);
+  assert.equal(rouBad.status, 422, JSON.stringify(rouBad.body));
+  assert.equal(rouBad.body.code, 'unsupported_form');
   assert.equal(rouBad.body.field, 'form');
+  assert.equal(svc.repo.revision, revReq);
   const rouOk = await svc.request('POST', '/v1/leaders/mara/objectives', {
     body: { form: 'routine', title: 'Nightly fixture' }, token: ROUTINE, headers: { 'Idempotency-Key': 'rou-2' },
   });
@@ -435,6 +449,83 @@ test('8 scopes: missing/wrong token, request/routine form limits, leader binding
   assert.equal(cross.status, 403, JSON.stringify(cross.body));
   assert.equal(cross.body.code, 'forbidden');
   assert.equal(cross.body.field, 'leader');
+});
+
+test('8b retired form=request (NOT-1928): request and ordinary tokens store nothing on submit or replay; pre-existing request rows stay readable', async (t) => {
+  const svc = await startService({ mode: 'serve' });
+  t.after(() => svc.close());
+  seedTwoLeaders(svc.repo);
+
+  // A pre-existing cross-leader request row stays readable, untouched.
+  const legacy = structuredClone(svc.repo.getObjective('mara/O1'));
+  legacy.id = 'mara/R-OLD';
+  legacy.form = 'request';
+  legacy.quest = 'misc';
+  legacy.goal_id = null;
+  legacy.title = 'Pre-retirement cross-leader request';
+  svc.repo.upsertObjective(legacy);
+  const workBefore = await svc.request('GET', '/v1/leaders/mara/work', { token: READ });
+  assert.equal(workBefore.status, 200, JSON.stringify(workBefore.body));
+  const workTextBefore = JSON.stringify(workBefore.body);
+  assert.ok(workTextBefore.includes('mara/R-OLD'), 'pre-existing request row is in the work view');
+
+  const revision = svc.repo.revision;
+  const eventsBefore = svc.repo.listEvents(0).length;
+  const body = { form: 'request', id: 'mara/R-NEW', title: 'Cross-leader request body must not persist', quest: 'misc' };
+  for (const [token, key] of [[REQUEST, 'retired-req-1'], [WRITE, 'retired-write-1']]) {
+    const first = await svc.request('POST', '/v1/leaders/mara/objectives', {
+      body, token, headers: { 'Idempotency-Key': key },
+    });
+    assert.equal(first.status, 422, JSON.stringify(first.body));
+    assert.deepEqual(first.body, {
+      code: 'unsupported_form',
+      message: 'form=request is unsupported and retired: nothing was stored; deliver cross-leader messages through the host wake/inbox instead',
+      field: 'form',
+    });
+    assert.ok(!JSON.stringify(first.body).includes('R-NEW'), 'refusal never acknowledges a created id');
+    // Replay under the same key and body: same explicit refusal.
+    const replay = await svc.request('POST', '/v1/leaders/mara/objectives', {
+      body, token, headers: { 'Idempotency-Key': key },
+    });
+    assert.equal(replay.status, 422, JSON.stringify(replay.body));
+    assert.deepEqual(replay.body, first.body);
+  }
+  assert.equal(svc.repo.revision, revision, 'no revision move: nothing stored');
+  assert.equal(svc.repo.listEvents(0).length, eventsBefore, 'no event implying delivery');
+  assert.equal(svc.repo.getObjective('mara/R-NEW'), null, 'no misc entry persists');
+  assert.ok(!svc.repo.listObjectives('mara').some((o) => o.title === body.title));
+
+  // Request-only credentials still cannot create normal work.
+  for (const form of ['new', 'routine', 'child', 'leftover']) {
+    const refused = await svc.request('POST', '/v1/leaders/mara/objectives', {
+      body: { form, id: `mara/R-BAD-${form}`, title: 'Normal work via request token', quest: 'misc' },
+      token: REQUEST, headers: { 'Idempotency-Key': `retired-req-bad-${form}` },
+    });
+    assert.equal(refused.status, 403, `${form}: ${JSON.stringify(refused.body)}`);
+    assert.equal(refused.body.code, 'forbidden');
+    assert.equal(refused.body.field, 'form');
+  }
+  assert.equal(svc.repo.revision, revision);
+
+  // Ordinary authorized objectives and routines still work.
+  const ordinary = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'new', title: 'Ordinary authorized objective', goal_id: 'mara/G1', quest: 'mara/G1/Q1' },
+    token: WRITE, headers: { 'Idempotency-Key': 'retired-ordinary-1' },
+  });
+  assert.equal(ordinary.status, 201, JSON.stringify(ordinary.body));
+  const routine = await svc.request('POST', '/v1/leaders/mara/objectives', {
+    body: { form: 'routine', id: 'mara/ROU-1', title: 'Routine still works', quest: 'misc' },
+    token: ROUTINE, headers: { 'Idempotency-Key': 'retired-routine-1' },
+  });
+  assert.equal(routine.status, 201, JSON.stringify(routine.body));
+
+  // The legacy row is still directly readable and in the work view.
+  const got = await svc.request('GET', '/v1/leaders/mara/objectives/mara/R-OLD', { token: READ });
+  assert.equal(got.status, 200, JSON.stringify(got.body));
+  assert.equal(got.body.form, 'request');
+  const workAfter = await svc.request('GET', '/v1/leaders/mara/work', { token: READ });
+  assert.equal(workAfter.status, 200, JSON.stringify(workAfter.body));
+  assert.ok(JSON.stringify(workAfter.body).includes('mara/R-OLD'), 'legacy request row remains in the work view');
 });
 
 test('9 revoked access: created token works, revocation is 401 thereafter; pre-revoked seed is 401', async (t) => {
@@ -644,9 +735,9 @@ test('13 raw duplicate keys and unsafe integers keep wire identity through the h
   // by create hash under a fresh key and by cached response under
   // the same key — when the final duplicate value is the int 1,
   // and neighbour integers ...92/...93 must never replay as one.
-  const dup = (id, title) => `"id":"${id}","form":"request","title":"${title}","quest":"misc"`;
+  const dup = (id, title) => `"id":"${id}","form":"routine","title":"${title}","quest":"misc"`;
   const raw = (svc, text, key) => svc.request('POST', '/v1/leaders/mara/objectives', {
-    token: REQUEST, rawBody: text, headers: { 'Idempotency-Key': key },
+    token: ROUTINE, rawBody: text, headers: { 'Idempotency-Key': key },
   });
 
   const svc = await startService({ mode: 'serve' });
@@ -689,8 +780,8 @@ test('13 raw duplicate keys and unsafe integers keep wire identity through the h
   assert.ok(big93.text.includes('"effort":9007199254740993'), big93.text);
   assert.equal(svc.repo.getObjective('mara/RH3').extra.effort, 9007199254740993n);
   const viaBody = await svc.request('POST', '/v1/leaders/mara/objectives', {
-    token: REQUEST,
-    body: { id: 'mara/RH4', form: 'request', title: 'Harness bigint body', quest: 'misc', effort: 9007199254740993n },
+    token: ROUTINE,
+    body: { id: 'mara/RH4', form: 'routine', title: 'Harness bigint body', quest: 'misc', effort: 9007199254740993n },
     headers: { 'Idempotency-Key': 'rh4' },
   });
   assert.equal(viaBody.status, 201, viaBody.text);
@@ -728,7 +819,7 @@ test('14 CLI --set preserves wire float and unsafe integer identity on create re
   t.after(() => svc.close());
   seedTwoLeaders(svc.repo);
   const cli = (args) => runCli('bin/quest.mjs', [
-    '--base-url', svc.baseUrl, '--token', REQUEST, 'objectives', 'create', '--leader', 'mara',
+    '--base-url', svc.baseUrl, '--token', ROUTINE, 'objectives', 'create', '--leader', 'mara',
     ...args,
   ]);
   const refuse = (res, field) => {
@@ -738,33 +829,33 @@ test('14 CLI --set preserves wire float and unsafe integer identity on create re
   };
 
   const created = await cli([
-    '--form', 'request', '--title', 'CLI dup request',
+    '--form', 'routine', '--title', 'CLI dup request',
     '--set', 'id="mara/RC1"', '--set', 'quest="misc"', '--set', 'effort=1.0',
     '--idempotency-key', 'rc1',
   ]);
   assert.equal(created.status, 0, `stdout: ${created.stdout} stderr: ${created.stderr}`);
   const rev = svc.repo.revision;
   refuse(await cli([
-    '--form', 'request', '--title', 'CLI dup request',
+    '--form', 'routine', '--title', 'CLI dup request',
     '--set', 'id="mara/RC1"', '--set', 'quest="misc"', '--set', 'effort=1.0', '--set', 'effort=1',
     '--idempotency-key', 'rc1-dup',
   ]), 'id');
   assert.equal(svc.repo.revision, rev);
   refuse(await cli([
-    '--form', 'request', '--title', 'CLI dup request',
+    '--form', 'routine', '--title', 'CLI dup request',
     '--set', 'id="mara/RC1"', '--set', 'quest="misc"', '--set', 'effort=1.0', '--set', 'effort=1',
     '--idempotency-key', 'rc1',
   ]), 'Idempotency-Key');
   assert.equal(svc.repo.revision, rev);
   const replay = await cli([
-    '--form', 'request', '--title', 'CLI dup request',
+    '--form', 'routine', '--title', 'CLI dup request',
     '--set', 'id="mara/RC1"', '--set', 'quest="misc"', '--set', 'effort=1.0',
     '--idempotency-key', 'rc1-replay',
   ]);
   assert.equal(replay.status, 0, `stdout: ${replay.stdout} stderr: ${replay.stderr}`);
 
   const big = await cli([
-    '--form', 'request', '--title', 'CLI big request',
+    '--form', 'routine', '--title', 'CLI big request',
     '--set', 'id="mara/RC2"', '--set', 'quest="misc"', '--set', 'effort=9007199254740993',
     '--idempotency-key', 'rc2',
   ]);
@@ -773,7 +864,7 @@ test('14 CLI --set preserves wire float and unsafe integer identity on create re
   assert.equal(svc.repo.getObjective('mara/RC2').extra.effort, 9007199254740993n);
   const revBig = svc.repo.revision;
   refuse(await cli([
-    '--form', 'request', '--title', 'CLI big request',
+    '--form', 'routine', '--title', 'CLI big request',
     '--set', 'id="mara/RC2"', '--set', 'quest="misc"', '--set', 'effort=9007199254740992',
     '--idempotency-key', 'rc2-next',
   ]), 'id');
@@ -789,8 +880,8 @@ test('15 CLI --set inherited-property keys stay valid JSON and Python int spelli
   t.after(() => svc.close());
   seedTwoLeaders(svc.repo);
   const created = await runCli('bin/quest.mjs', [
-    '--base-url', svc.baseUrl, '--token', REQUEST, 'objectives', 'create', '--leader', 'mara',
-    '--form', 'request', '--title', 'CLI inherited key request',
+    '--base-url', svc.baseUrl, '--token', ROUTINE, 'objectives', 'create', '--leader', 'mara',
+    '--form', 'routine', '--title', 'CLI inherited key request',
     '--set', 'id="mara/RC3"', '--set', 'quest="misc"', '--set', 'effort=1.0',
     '--set', 'toString=hello', '--set', 'constructor=world',
     '--idempotency-key', 'rc3',

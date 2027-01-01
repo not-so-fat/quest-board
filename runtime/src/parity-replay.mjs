@@ -481,7 +481,15 @@ export class Runner {
     // new "not created" evidence lines when comparing evidence.
     // Every other case compares verbatim.
     const legacyRecordChildren = this.case.row === 'R47' || this.case.row === 'R48';
+    // NOT-1928: the vendored R11 cases carry the legacy agent-box rule
+    // that a cross-leader request is stored as a misc objective. The
+    // service now refuses form=request explicitly and stores nothing,
+    // so the expected request objective never appears.
+    const legacyRequest = this.case.row === 'R11';
     let expected = this.then.state_after.objectives;
+    if (legacyRequest) {
+      expected = {};
+    }
     if (legacyRecordChildren) {
       const leader = this.given.caller?.leader;
       const givenIds = new Set(
@@ -1252,7 +1260,7 @@ export class Runner {
       goal_id: 'none', quest: 'misc', no_goal_reason: what, status: 'waiting',
       delivery: 'pending', owner: `leader:${to}` };
     const repeat = parseInt(this.when.repeat ?? 1, 10);
-    const steps = []; let accepted = false; let code = null;
+    const steps = []; const codes = []; let accepted = false; let code = null;
     for (let i = 0; i < repeat; i += 1) {
       let cur = body;
       if (i === 1 && this.when.args2) {
@@ -1261,7 +1269,19 @@ export class Runner {
           no_goal_reason: opts2['--what'] ?? what };
       }
       const [st, resp] = await this.req('POST', `/v1/leaders/${to}/objectives`, cur, { secret: this.caller() });
-      steps.push(st < 400); accepted = st < 400; code = resp.code;
+      steps.push(st < 400); accepted = st < 400; code = resp.code; codes.push([st, resp.code]);
+    }
+    if (this.case.row === 'R11') {
+      // NOT-1928 translation (see compareState): every submission —
+      // first, replay, or different-payload repeat — is refused
+      // unsupported_form and stores nothing.
+      for (const [st, c] of codes) {
+        if (st !== 422 || c !== 'unsupported_form') {
+          this.fail(`leader-request retired-form mismatch: expected 422 unsupported_form, service ${st} ${c}`);
+        }
+      }
+      this.checkWarnings(counter());
+      return;
     }
     this.checkOutcome(accepted, code);
     this._compareSteps(steps);

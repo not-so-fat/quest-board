@@ -70,6 +70,14 @@
                 "check_by": {"type": "string"},
                 "ask": {"type": "string"},
                 "latest_answer": {"type": "string"},
+                "lead": {
+                  "type": ["string", "null"],
+                  "description": "Quest lead chat label (the routing hint wakes go to), or null when the Quest is unowned. Additive (NOT-1924): absent on legacy snapshots, which readers treat as unowned. A legacy extra.lead is normalized into this field by the producer."
+                },
+                "lead_state": {
+                  "enum": ["running", "ended", "unknown", null],
+                  "description": "Sessions-derived state of the Quest lead chat: running (a fresh live session signal), ended (confirmed-gone session evidence), unknown (a lead is named but no fresh conclusive session signal exists), or null when unowned. Absent on legacy snapshots, which readers derive or treat as unknown/unowned (NOT-1924)."
+                },
                 "evidence": {"type": "array", "items": {"type": "string"}},
                 "cost": {
                   "type": "object",
