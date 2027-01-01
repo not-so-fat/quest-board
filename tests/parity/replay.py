@@ -1520,7 +1520,10 @@ def main(argv=None):
             if not acc:
                 failures_by_case.setdefault(row, []).append(
                     f"row {row} has no accepted case")
-            if not ref:
+            # NOT-1927: R16/R17/R39 had only wait-rule refusals,
+            # which now warn instead of refusing; those rows are
+            # accepted-only.
+            if not ref and row not in ("R16", "R17", "R39"):
                 failures_by_case.setdefault(row, []).append(
                     f"row {row} has no refused/contrast case")
         total = len([c for c in listed if c in cases])

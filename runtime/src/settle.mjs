@@ -207,15 +207,22 @@ export function mergeEvidence(repo, obj) {
   return mergeDetail(repo, obj, out);
 }
 
+// NOT-1927: the merged-tier named-link rule warns instead of
+// refusing (fake-mode update path): returns the named warning, or
+// null when the check names a link. The serve path gets the same
+// warning from lifecycle.mjs validation at commit.
 export function validateMergedCheck(record) {
-  if (['done', 'canceled'].includes(record?.status)) return;
-  if (record?.done_tier !== 'merged') return;
-  if (record?.dealer_issue) return;
+  if (['done', 'canceled'].includes(record?.status)) return null;
+  if (record?.done_tier !== 'merged') return null;
+  if (record?.dealer_issue) return null;
   if (!hasNamedLink(record?.done_check)) {
-    throw err(422, 'merged_check_unresolvable',
-      'done_check for a merged-tier objective must name a ticket, pull request or Dealer link',
-      'done_check');
+    return {
+      code: 'merged_check_unresolvable',
+      message: 'done_check for a merged-tier objective must name a ticket, pull request or Dealer link',
+      field: 'done_check',
+    };
   }
+  return null;
 }
 
 // ---------- result validation (R46 / R49) ----------
@@ -1100,7 +1107,7 @@ export function createSettleHandlers(repo, clock) {
       rec.status = outcome;
       rec.waiting_on = 'none';
       rec.extra = newExtra;
-      commitObjectiveWrite(repo, rec, obj, { touchedFields: ['status', 'waiting_on'] });
+      const savedGrade = commitObjectiveWrite(repo, rec, obj, { touchedFields: ['status', 'waiting_on'] });
       const already = evidenceLines(repo, obj.id, 'evidence')
         .some((l) => l.includes('interrupted done check ') && l.includes(`attempt ${aid}`));
       if (!already) appendEvidence(repo, clock, obj, line);
@@ -1108,7 +1115,14 @@ export function createSettleHandlers(repo, clock) {
       else releaseRunClaims(repo, { objectiveId: obj.id, run: null });
       appendEvent('objective.interrupted_grade', obj.leader ?? null, obj.id,
         { attempt_id: aid, outcome, grade_state: grade.state });
-      return [200, structuredClone(record), {}];
+      const gradeOut = structuredClone(record);
+      // NOT-1927: a kept ask under the settled waiting_on none (or
+      // any other wait/merged problem) warns by name here instead
+      // of refusing the grade.
+      if (Array.isArray(savedGrade?.warnings) && savedGrade.warnings.length) {
+        gradeOut.warnings = [...savedGrade.warnings];
+      }
+      return [200, gradeOut, {}];
     });
   }
 
@@ -1200,17 +1214,16 @@ export function createSettleHandlers(repo, clock) {
         }
       }
 
-      const effectiveAsk = askReq || (obj.ask ?? null);
       let finalWaiting;
       if (waitingReq) finalWaiting = waitingReq;
       else if (askReq) finalWaiting = 'owner';
       else finalWaiting = obj.waiting_on || 'none';
       if (askReq) finalWaiting = 'owner';
-      if (finalWaiting === 'owner' || waitingReq === 'owner') {
-        if (!(typeof effectiveAsk === 'string' && effectiveAsk.trim())) {
-          throw err(422, 'ask_required', 'waiting_on owner needs a concrete ask', 'ask');
-        }
-      }
+      // NOT-1927: waiting_on owner with no concrete ask records
+      // as-is and warns `ask_required` (below, from the merged-row
+      // validation) instead of refusing the record. The run-source
+      // override next still settles the wait to none when the
+      // record itself names no wait.
       if (isRunSource && !dealerLinked && !askReq && !waitingReq) {
         finalWaiting = 'none';
       }
@@ -1607,7 +1620,19 @@ export function createSettleHandlers(repo, clock) {
         out.done_check_grade = grade;
         out.grade = grade;
       }
-      if (warning !== null) out.warning = warning;
+      // NOT-1927: named wait/merged warnings from the merged-row
+      // validation ride `warnings` (attached at commit, carried by
+      // clean above) and fold into the plain `warning` string, so a
+      // record that warns for a wait reason names its code there
+      // too — with a done grade, after the grade warning.
+      const waitWarnings = Array.isArray(out.warnings) && out.warnings.length
+        ? out.warnings : [];
+      if (warning !== null) {
+        out.warning = waitWarnings.length
+          ? `${warning}; ${waitWarnings.join('; ')}` : warning;
+      } else if (waitWarnings.length) {
+        out.warning = waitWarnings.join('; ');
+      }
       out.unverified = finalStatus === 'done' && effectiveResult != null
         && typeof effectiveResult === 'object'
         ? structuredClone(effectiveResult.unverified || [])

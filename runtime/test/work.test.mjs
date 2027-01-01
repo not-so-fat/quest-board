@@ -1662,3 +1662,44 @@ test('22 NOT-1919 nonempty Quest lead routes every Objective first; versioned ch
     } finally { await c.svc.close(); }
   }
 });
+
+test('NOT-1927 work view warnings name each wait/merged code for visible rows and stay absent when clean', async () => {
+  const c = await makeCase();
+  try {
+    c.addObj('mara/WARN1', { waiting_on: 'owner', ask: null, check_by: '2026-02-01' });
+    c.addObj('mara/WARN2', { waiting_on: 'other', check_by: null });
+    c.addObj('mara/WARN3', {
+      waiting_on: 'none', ask: 'Approve?', asked_at: '2026-01-10T12:00:00-08:00',
+      check_by: '2026-02-01',
+    });
+    c.addObj('mara/WARN4', {
+      waiting_on: 'owner', ask: 'Approve?', asked_at: '2026-01-10T12:00:00-08:00',
+      check_by: '2026-02-01',
+    });
+    c.answer('mara/WARN4', '2026-01-12');
+    c.addObj('mara/WARN5', {
+      done_tier: 'merged', done_check: 'work looks merged', waiting_on: 'none',
+      check_by: '2026-02-01',
+    });
+    c.addObj('mara/CLEAN1', { waiting_on: 'none', check_by: '2026-02-01' });
+
+    const w = await c.work();
+    const codesFor = (oid) => (w.warnings ?? [])
+      .filter((row) => row.objective_id === oid).map((row) => row.code);
+    assert.deepEqual(codesFor('mara/WARN1'), ['ask_required']);
+    assert.deepEqual(codesFor('mara/WARN2'), ['check_by_required']);
+    assert.deepEqual(codesFor('mara/WARN3'), ['ask_needs_owner_wait']);
+    assert.deepEqual(codesFor('mara/WARN4'), ['stale_ask']);
+    assert.deepEqual(codesFor('mara/WARN5'), ['merged_check_unresolvable']);
+    assert.deepEqual(codesFor('mara/CLEAN1'), []);
+    // Every warning row names its objective in the shared shape.
+    for (const row of w.warnings ?? []) {
+      assert.equal(row.group, row.objective_id);
+      assert.deepEqual(row.objective_ids, [row.objective_id]);
+      assert.ok(typeof row.message === 'string' && row.message.length > 0);
+    }
+    // The existing read-side reviews are unchanged by the new list.
+    assert.ok((w.status_reviews ?? []).some(
+      (r) => r.code === 'owner_wait_without_ask' && r.objective_ids.includes('mara/WARN1')));
+  } finally { await c.svc.close(); }
+});

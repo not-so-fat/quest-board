@@ -60,7 +60,13 @@ nothing is stored, there is no timer, and reads never mutate a row.
   scoped with the existing route rule — the Quest lead if one is
   live, else main (legacy session visibility otherwise). Existing
   keys (`due_checks`, `blocked`, `candidates`, `groups`) keep their
-  current content; dispatch eligibility is unchanged.
+  current content; dispatch eligibility is unchanged. Alongside the
+  reviews, `warnings` (absent when clean) names the write-rule
+  warnings recomputed from visible stored rows — `ask_required`,
+  `ask_needs_owner_wait`, `check_by_required`, `stale_ask`,
+  `merged_check_unresolvable` — in `{code, group, objective_id,
+  objective_ids, message}` rows sorted by objective id then code
+  order (NOT-1927; see Write rules).
 - **Finished but open** (NOT-1913, work view only, not a status
   review): `finished_open` lists `{kind, id, reason, since, detail}`
   rows sorted by `since`, then `id`, for facts that look finished
@@ -127,32 +133,51 @@ nothing is stored, there is no timer, and reads never mutate a row.
   dependency on it reads as missing, i.e. `dependency_broken`.
   Neither failure yields an empty clean result for the row.
 
-## Write rules (NOT-1769)
+## Write rules (NOT-1769, NOT-1927)
 
 Every objective write passes through one commit function
 (`commitObjectiveWrite` in `runtime/src/lifecycle.mjs`), which runs
-these rules against the merged row and refuses with HTTP 422 and
-the rule's code before anything is stored — no version move, no
-objective event, no journal event. Imports are the one exemption:
+these rules against the merged row. The wait and merged-link rules
+warn instead of refusing (NOT-1927, extending NOT-1905): an
+otherwise valid write is stored and carries the named warning(s) in
+its response `warnings` list (`"<code>: <message>"`; on a settle
+record the same text also folds into the plain `warning` string),
+and the work view recomputes the same codes from the stored row on
+each read (`warnings` entries `{code, group, objective_id,
+objective_ids, message}` for visible rows, alongside — unchanged —
+`status_reviews`). No event is lost: a warned write stores its row,
+its objective events and its journal event exactly like a clean
+one, under the same version move. Imports are the one exemption:
 activation stages legacy rows as they are, and those rows surface
-through the read-side reviews above.
+through the read-side reviews and work warnings above.
 
-| Code | Write rule |
-|---|---|
-| `ask_required` | `waiting_on` owner needs a concrete ask. |
-| `ask_needs_owner_wait` | A concrete ask needs `waiting_on` owner. The ask route sets `waiting_on` owner itself, so asking stays one call (and requires `check_by`). |
-| `check_by_required` | `waiting_on` owner or other needs `check_by`. |
-| `stale_ask` | An ask older than an answer cannot be kept. |
-| `dependency_invalid` | A write may not add a `depends_on` edge to a missing or canceled objective or one that closes a cycle. |
+| Code | Write rule | Refused? |
+|---|---|---|
+| `ask_required` | `waiting_on` owner needs a concrete ask. | No — warns. (The ask route itself still refuses a body with no ask: that is a malformed ask request, code `ask_required`.) |
+| `ask_needs_owner_wait` | A concrete ask needs `waiting_on` owner. The ask route sets `waiting_on` owner itself, so asking stays one call (and warns `check_by_required` when no `check_by` is stored or supplied). | No — warns. |
+| `check_by_required` | `waiting_on` owner or other needs `check_by`. | No — warns. |
+| `stale_ask` | An ask older than an answer cannot be kept. | No — warns. This is stale *stored wait data*. It is not the board review's pinned-ask `stale_ask`, which refuses a stale form decision when the ask instance has changed since it was rendered — a real concurrency conflict, like a version conflict, and still a refusal in `board-server.mjs`. |
+| `merged_check_unresolvable` | `done_tier` `merged` needs a `done_check` naming a ticket, PR or Dealer link. | No — warns. (The Dealer-linked done gate in settlement is separate and unchanged: a Dealer-linked record done still needs merge evidence — that is the Dealer auto-close's own proof rule.) |
+| `dependency_invalid` | A write may not add a `depends_on` edge to a missing or canceled objective or one that closes a cycle. | Yes — HTTP 422 before anything is stored. |
 
-A legacy row that already violates a rule accepts a write that
-touches none of the status fields (`ask`, `asked_at`, `waiting_on`,
-`check_by`, `status`, `depends_on`); a write that touches any of
-them must leave the row valid. The ask/check_by rules guard open
-rows, as the read-side invariants do: a done/canceled row is
-history and its stored wait fields are inert. Canceling or closing
-an objective that others depend on succeeds and writes nothing to
-the dependents; the read side reports `dependency_broken`.
+Invalid bodies, scope violations and version conflicts also still
+refuse before anything is stored; none of the warnings above turns
+a refusal of one of those kinds into a success, and a warning never
+suppresses them (a write that both warns and breaks a hard rule
+refuses, storing nothing).
+
+A legacy row that already violates a wait/merged rule accepts any
+write; a status-touching write that leaves it violating succeeds
+with the named warning(s), and the read-side reviews and work
+warnings keep naming the problem until a fixing write lands. The
+ask/check_by rules guard open rows, as the read-side invariants do:
+a done/canceled row is history and its stored wait fields are
+inert. Canceling or closing an objective that others depend on
+succeeds and writes nothing to the dependents; the read side
+reports `dependency_broken`. An answer, a done close and a cancel
+are never refused for a wait or merged-link problem on the row they
+touch (a pre-existing broken dependency edge on that same row is a
+`dependency_invalid` refusal, above).
 
 ## Non-goals (follow-up tickets)
 

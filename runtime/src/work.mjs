@@ -37,6 +37,7 @@ import {
   isPastCheckBy, linkedResultsFor, normalizeStatusSnapshot,
   hasNewerAnswer, reviewCodesByObjective, waitingOnOf,
 } from './status-invariants.mjs';
+import { checkNamesRef, readable } from './lifecycle.mjs';
 import { nextPtMidnightMs } from './clock.mjs';
 
 export { TERMINAL_RUN_STATES };
@@ -1234,6 +1235,62 @@ export function answeredAfterAsk(ectx, obj) {
   return hasNewerAnswer(obj, snap);
 }
 
+// NOT-1927: named write warnings recomputed from the stored row on
+// each work read, in the same vocabulary the write path warns with
+// (lifecycle.mjs). The wait/merged predicates mirror the write
+// validation exactly (readable ask/check_by, open-row guards); the
+// stale side uses the shared newer-answer predicate and stays
+// silent when the objective's events could not be read (named in
+// diagnostics instead). Existing `status_reviews` are unchanged —
+// this list names the write-rule codes, including check_by_required
+// and merged_check_unresolvable, which have no review code.
+const WRITE_WARNING_ORDER = [
+  'stale_ask', 'check_by_required', 'ask_required',
+  'ask_needs_owner_wait', 'merged_check_unresolvable',
+];
+
+export function objectiveWriteWarnings(ectx, obj) {
+  const warnings = [];
+  const warn = (code, message) => warnings.push({ code, message });
+  const open = !['done', 'canceled'].includes(obj.status);
+  const waitingOn = waitingOnOf(obj);
+  if (readable(obj.ask) && !ectx.eventErrors.some((e) => e.objective_id === obj.id)
+    && hasNewerAnswer(obj, ectx.statusSnapshot())) {
+    warn('stale_ask',
+      'ask is still set but a newer answer exists; clear ask instead of asking again');
+  }
+  if (open && ['owner', 'other'].includes(waitingOn) && !readable(obj.check_by)) {
+    warn('check_by_required', 'waiting_on owner/other needs check_by');
+  }
+  if (open && waitingOn === 'owner' && !readable(obj.ask)) {
+    warn('ask_required', 'waiting_on owner needs a concrete ask');
+  }
+  if (open && readable(obj.ask) && waitingOn !== 'owner') {
+    warn('ask_needs_owner_wait', 'a concrete ask needs waiting_on owner');
+  }
+  if (open && obj.done_tier === 'merged' && !checkNamesRef(obj)) {
+    warn('merged_check_unresolvable',
+      'done_tier merged needs a done_check naming a ticket, PR or Dealer link');
+  }
+  return warnings;
+}
+
+export function workWriteWarnings(ectx, objectives) {
+  const rows = [];
+  for (const obj of objectives) {
+    for (const w of objectiveWriteWarnings(ectx, obj)) {
+      rows.push({
+        code: w.code, group: String(obj.id), objective_id: obj.id,
+        objective_ids: [String(obj.id)], message: w.message,
+      });
+    }
+  }
+  const order = new Map(WRITE_WARNING_ORDER.map((c, i) => [c, i]));
+  rows.sort((a, b) => (a.objective_id < b.objective_id ? -1 : a.objective_id > b.objective_id ? 1 : 0)
+    || (order.get(a.code) - order.get(b.code)));
+  return rows;
+}
+
 // ----- GET /work (serve) -----
 export function serveGetWork(repo, clock, leader, token, explicitLabel = undefined) {
   const snap = captureReadSnapshot(repo, leader);
@@ -1375,6 +1432,10 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
   // the caller only sees reviews for objectives visible to them,
   // and a grouped dependency review lists only those objectives.
   const statusReviews = computeStatusReviews(ectx.statusSnapshot(), { objectives: visibleObjs });
+  // NOT-1927: named write warnings for the same visible rows, in
+  // write-rule codes (details in objectiveWriteWarnings). Absent
+  // when clean so healthy work responses keep their frozen shape.
+  const writeWarnings = workWriteWarnings(ectx, visibleObjs);
 
   const body = {
     leader,
@@ -1410,6 +1471,7 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
     capped_clients: [...ectx.cappedClients].sort(),
   };
   if (diagnostics.length) body.diagnostics = diagnostics;
+  if (writeWarnings.length) body.warnings = writeWarnings;
   return [200, body, {}];
 }
 

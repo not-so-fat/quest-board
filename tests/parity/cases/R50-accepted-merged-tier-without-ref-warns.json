@@ -41,16 +41,17 @@
     "objectives": [
       {
         "action_class": "internal",
-        "ask": null,
-        "check_by": "2026-12-30",
+        "done_check": "the change is merged and green",
+        "done_tier": "merged",
         "goal_id": "personal/G1",
-        "id": "vague-ask",
+        "id": "merged-item",
         "leader": "personal",
         "owner": "leader:personal",
         "quest": "personal/G1/Q1",
+        "session": "claude-rc:fixture-main",
         "status": "active",
-        "title": "Vague Ask",
-        "waiting_on": "owner"
+        "title": "Merged Item",
+        "waiting_on": "none"
       }
     ],
     "result": null,
@@ -63,32 +64,33 @@
       "sessions": []
     }
   },
-  "id": "R17-refused-owner-wait-needs-concrete-ask",
-  "kind": "refused",
-  "row": "R17",
-  "rule": "waiting_on owner needs a concrete ask.",
+  "id": "R50-accepted-merged-tier-without-ref-warns",
+  "kind": "accepted",
+  "row": "R50",
+  "rule": "An open merged-tier check naming no link warns (merged_check_unresolvable) instead of refusing (NOT-1927).",
   "then": {
-    "accepted": false,
-    "refusal": "vague-ask: item vague-ask: waiting_on owner needs a concrete ask; set ask: <imperative action for the owner> or waiting_on: none",
+    "accepted": true,
     "state_after": {
       "attempts": [],
       "objectives": {
-        "personal/vague-ask": {
+        "personal/merged-item": {
           "action_class": "internal",
-          "check_by": "2026-12-30",
+          "done_check": "the change is merged and green",
+          "done_tier": "merged",
           "goal_id": "personal/G1",
-          "id": "vague-ask",
+          "id": "merged-item",
           "owner": "leader:personal",
           "quest": "personal/G1/Q1",
+          "session": "claude-rc:fixture-main",
           "status": "active",
-          "title": "Vague Ask",
-          "waiting_on": "owner"
+          "title": "Merged Item",
+          "waiting_on": "none"
         }
       }
     },
     "view": {
       "problems": [
-        "vague-ask: item vague-ask: waiting_on owner needs a concrete ask; set ask: <imperative action for the owner> or waiting_on: none"
+        "merged-item: merged check names no ticket or pull request (name a ticket label such as NOT-1234 or a pull request such as owner/repo#123 in done_check, or link dealer_issue)"
       ]
     },
     "warnings": []

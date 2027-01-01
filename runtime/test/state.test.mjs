@@ -307,22 +307,28 @@ test('7 merged-record revalidation and waiting rules via ask then update', async
       ask: 'Approve the plan?', asked_at: '2026-01-10T00:00:00-08:00', waiting_on: 'owner',
       check_by: '2026-01-20', extra: { answers: [{ date: '2026-01-12', text: 'Ship it anyway.' }] },
     });
-    // NOT-1769: an empty update touches no status field, so a legacy
-    // row already violating a write rule accepts it; a status-touching
-    // write must leave the row valid, so moving check_by revalidates
-    // and refuses the stale ask.
-    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/A9/update', { check_by: '2026-01-21' }, { version: versionOf('mara/A9') }),
-      422, 'stale_ask', 'ask');
+    // NOT-1769/NOT-1927: an empty update touches no status field, so
+    // a legacy row already violating a write rule accepts it; a
+    // status-touching write revalidates but now warns (stale_ask)
+    // instead of refusing, and the write stands.
+    const stale = await call('POST', '/v1/leaders/mara/objectives/mara/A9/update', { check_by: '2026-01-21' }, { version: versionOf('mara/A9') });
+    assert.equal(stale.status, 200, JSON.stringify(stale.body));
+    assert.ok((stale.body.warnings ?? []).some((w) => w.startsWith('stale_ask:')),
+      `warnings name stale_ask: ${JSON.stringify(stale.body.warnings)}`);
 
     fresh('mara/W1');
-    const rev = repo.revision;
-    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/W1/update', { waiting_on: 'owner' }, { version: versionOf('mara/W1') }),
-      422, 'check_by_required', 'check_by');
-    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/W1/update', { waiting_on: 'other' }, { version: versionOf('mara/W1') }),
-      422, 'check_by_required', 'check_by');
-    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/W1/update',
-      { waiting_on: 'owner', check_by: '2026-01-22' }, { version: versionOf('mara/W1') }), 422, 'ask_required', 'ask');
-    assert.equal(repo.revision, rev);
+    const waitOwner = await call('POST', '/v1/leaders/mara/objectives/mara/W1/update', { waiting_on: 'owner' }, { version: versionOf('mara/W1') });
+    assert.equal(waitOwner.status, 200, JSON.stringify(waitOwner.body));
+    assert.ok((waitOwner.body.warnings ?? []).some((w) => w.startsWith('check_by_required:')),
+      `warnings name check_by_required: ${JSON.stringify(waitOwner.body.warnings)}`);
+    const waitOther = await call('POST', '/v1/leaders/mara/objectives/mara/W1/update', { waiting_on: 'other' }, { version: versionOf('mara/W1') });
+    assert.equal(waitOther.status, 200, JSON.stringify(waitOther.body));
+    assert.ok((waitOther.body.warnings ?? []).some((w) => w.startsWith('check_by_required:')));
+    const noAsk = await call('POST', '/v1/leaders/mara/objectives/mara/W1/update',
+      { waiting_on: 'owner', check_by: '2026-01-22' }, { version: versionOf('mara/W1') });
+    assert.equal(noAsk.status, 200, JSON.stringify(noAsk.body));
+    assert.ok((noAsk.body.warnings ?? []).some((w) => w.startsWith('ask_required:')),
+      `warnings name ask_required: ${JSON.stringify(noAsk.body.warnings)}`);
 
     const asked = await call('POST', '/v1/leaders/mara/objectives/mara/W1/ask',
       { ask: 'Which fixture colour?', check_by: '2026-01-22' }, { version: versionOf('mara/W1') });
@@ -359,9 +365,13 @@ test('8 proposal_ids and merged-tier rules', async () => {
     assert.equal(repo.revision, rev);
 
     fresh('mara/M1');
-    assertRefused(await call('POST', '/v1/leaders/mara/objectives/mara/M1/update',
-      { done_tier: 'merged', done_check: 'looks fine to me' }, { version: versionOf('mara/M1') }),
-      422, 'merged_check_unresolvable', 'done_check');
+    // NOT-1927: a merged-tier check naming no link warns by name
+    // instead of refusing; the write stands.
+    const vagueMerged = await call('POST', '/v1/leaders/mara/objectives/mara/M1/update',
+      { done_tier: 'merged', done_check: 'looks fine to me' }, { version: versionOf('mara/M1') });
+    assert.equal(vagueMerged.status, 200, JSON.stringify(vagueMerged.body));
+    assert.ok((vagueMerged.body.warnings ?? []).some((w) => w.startsWith('merged_check_unresolvable:')),
+      `warnings name merged_check_unresolvable: ${JSON.stringify(vagueMerged.body.warnings)}`);
     const merged = await call('POST', '/v1/leaders/mara/objectives/mara/M1/update',
       { done_tier: 'merged', done_check: 'Lands with NOT-1608' }, { version: versionOf('mara/M1') });
     assert.equal(merged.status, 200, JSON.stringify(merged.body));
