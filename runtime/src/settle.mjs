@@ -548,7 +548,12 @@ function resultLocked(repo, run) {
 // the record event, the recorded evidence lines and
 // `extra.last_record` carry each leftover's readable title and
 // reason plus the unkept scratch paths, so nothing is lost and no
-// work is created. Validation is unchanged — a non-list `leftovers`
+// work is created. Every leftover entry is kept in that evidence,
+// even when two entries share a proposed id (explicitly, or via
+// the same title slug): proposed ids here are labels for the
+// leader's selective promotion, not created objectives, so a
+// collision must never drop an entry or its distinct reason.
+// Validation is unchanged — a non-list `leftovers`
 // or an unlinked leftover without a title still refuses the whole
 // record — and a leftover naming an existing objective by `link`
 // stays an explicit link (a Dealer assignment may still bind to it).
@@ -582,7 +587,6 @@ function collectRecordLeftovers(obj, result, scratchPaths) {
   if (!Array.isArray(leftovers)) {
     throw err(422, 'result_invalid', 'leftovers must be a list', '/leftovers');
   }
-  const seenIds = new Set();
   leftovers.forEach((entry, i) => {
     const parsed = parseLeftover(entry);
     const reason = parsed.reason != null && String(parsed.reason).trim()
@@ -601,8 +605,6 @@ function collectRecordLeftovers(obj, result, scratchPaths) {
       throw err(422, 'result_invalid', `leftover ${i} needs a title`, `/leftovers/${i}/title`);
     }
     const cid = String(parsed.id || `${obj.id}-${slugify(title)}`);
-    if (seenIds.has(cid)) return;
-    seenIds.add(cid);
     entries.push({ title: String(title), proposed_id: cid, link: null, reason });
   });
   const kept = keptPaths(result);

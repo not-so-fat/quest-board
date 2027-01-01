@@ -2308,3 +2308,68 @@ test('23 NOT-1919 Quest lead routes promoted follow-ups; versioned change moves 
     assert.deepEqual(h.repo.getObjective(doneId).extra.recorded_sources, ['run-1919d']);
   } finally { await h.svc.close(); }
 });
+
+// NOT-1917 (repair): two leftovers sharing a proposed id — explicitly,
+// or implicitly via the same title slug — must both survive in the
+// record evidence. Deduping on the proposed id dropped the second
+// entry (and its distinct reason) from the response, the
+// objective.recorded event, the evidence lines and last_record.
+test('24 NOT-1917 leftovers sharing a proposed id or title both survive record evidence with distinct reasons', async () => {
+  const h = await setup();
+  try {
+    h.repo.upsertObjective(objective('mara/O1923'));
+    h.repo.upsertAttempt(mkAttempt('mara/O1923/A1', 'run-1923'));
+    const originalLeftovers = [
+      { title: 'Shared proposal one', id: 'mara/O1923-shared', reason: 'because alpha' },
+      { title: 'Shared proposal two', id: 'mara/O1923-shared', reason: 'because beta' },
+      { title: 'Duplicate title leftover', reason: 'title reason one' },
+      { title: 'Duplicate title leftover', reason: 'title reason two' },
+    ];
+    h.storeResult(agentResult({
+      run: 'run-1923', ledger: 'mara/O1923', outcome: 'done', status: 'complete',
+      leftovers: originalLeftovers,
+    }));
+    const countBefore = h.repo.listObjectives().length;
+    const expected = [
+      ['Shared proposal one', 'mara/O1923-shared', 'because alpha'],
+      ['Shared proposal two', 'mara/O1923-shared', 'because beta'],
+      ['Duplicate title leftover', 'mara/O1923-duplicate-title-leftover', 'title reason one'],
+      ['Duplicate title leftover', 'mara/O1923-duplicate-title-leftover', 'title reason two'],
+    ];
+    const summarize = (entries) => entries.map((l) => [l.title, l.proposed_id, l.reason]);
+    for (let i = 0; i < 2; i += 1) {
+      const res = await h.postObj('record', { source: 'run-1923' }, { oid: 'mara/O1923' });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.deepEqual(res.body.created_children, [], 'record creates no children');
+      assert.deepEqual(
+        summarize(res.body.leftovers ?? []), expected,
+        'response keeps every leftover entry, including shared proposed ids/titles with distinct reasons',
+      );
+    }
+    assert.equal(h.repo.listObjectives().length, countBefore, 'Objective count unchanged by recording twice');
+    assert.deepEqual(h.children('mara/O1923'), [], 'no children were created');
+    assert.equal(h.repo.getObjective('mara/O1923-shared'), null, 'shared proposed id was not created');
+    // Event read-back and last_record carry the same four entries.
+    const events = h.recordedEvents('mara/O1923');
+    assert.equal(events.length, 2, 'one record event per record call');
+    for (const ev of events) {
+      assert.deepEqual(summarize(ev.body.leftovers), expected, 'record event keeps both shared-id entries');
+    }
+    assert.deepEqual(
+      summarize(h.repo.getObjective('mara/O1923').extra.last_record.leftovers), expected,
+      'last_record keeps both shared-id entries',
+    );
+    // Evidence: one readable line per distinct reason, exactly once across the replay.
+    const lines = h.evidence('mara/O1923');
+    for (const [, , reason] of expected) {
+      assert.equal(lines.filter((l) => l.includes(reason)).length, 1, `evidence carries ${reason} exactly once`);
+    }
+    for (const [title] of expected) {
+      assert.ok(lines.some((l) => l.includes(`leftover not created: ${title}`)), `evidence carries ${title}`);
+    }
+    // The original result is intact and still readable verbatim.
+    const got = await h.svc.request('GET', '/v1/runs/run-1923/result', { token: READ });
+    assert.equal(got.status, 200, JSON.stringify(got.body));
+    assert.deepEqual(got.body.result.leftovers, originalLeftovers, 'stored result leftovers unchanged');
+  } finally { await h.svc.close(); }
+});
