@@ -472,7 +472,27 @@ export class Runner {
   }
 
   compareState() {
-    const expected = this.then.state_after.objectives;
+    // NOT-1917: the vendored R47/R48 cases carry the legacy
+    // agent-box rule that recording creates one child per leftover
+    // / unkept scratch path. The Node service intentionally creates
+    // none (the entries stay readable evidence on the parent), so
+    // translate exactly those expectations here: drop the expected
+    // legacy children of a seeded given objective, and drop the
+    // new "not created" evidence lines when comparing evidence.
+    // Every other case compares verbatim.
+    const legacyRecordChildren = this.case.row === 'R47' || this.case.row === 'R48';
+    let expected = this.then.state_after.objectives;
+    if (legacyRecordChildren) {
+      const leader = this.given.caller?.leader;
+      const givenIds = new Set(
+        (this.given.objectives ?? []).map((o) => fq(o.leader || leader, o.id)),
+      );
+      expected = Object.fromEntries(Object.entries(expected).filter(([oid, exp]) => {
+        if (givenIds.has(oid)) return true;
+        const parent = exp.parent ? fq(leaderOf(oid), exp.parent) : null;
+        return !(parent && givenIds.has(parent));
+      }));
+    }
     const actual = Object.fromEntries(this.repo.listObjectives().map((o) => [o.id, o]));
     const expIds = Object.keys(expected);
     const actIds = Object.keys(actual);
@@ -483,7 +503,12 @@ export class Runner {
       const rec = actual[oid];
       if (!rec) continue;
       for (const [key, expVal] of Object.entries(exp)) {
-        const actVal = this._svcField(rec, key, oid);
+        let actVal = this._svcField(rec, key, oid);
+        if (legacyRecordChildren && key === 'evidence' && Array.isArray(actVal)) {
+          actVal = actVal.filter(
+            (v) => !(typeof v === 'string' && v.includes('not created:')),
+          );
+        }
         let expNorm = this._expectedField(key, expVal, oid);
         if (key === 'waiting_on' && expNorm === 'run' && this.when.op.startsWith('attempt-')) {
           const held = this.repo.listAttempts(oid).some((a) => a.state === 'accepted' && a.run);
