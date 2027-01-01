@@ -337,14 +337,25 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
             // response verbatim (replayed:false).
             const obj = params.id ? repo.getObjective(params.id) : null;
             const att = params.aid ? repo.getAttempt(params.aid) : null;
-            // NOT-1930: on a closed objective the handler's closed
-            // guard precedes the latest-attempt check, so this
-            // pre-check stands down there (a cached grade replay
-            // mutates nothing; a new key reaches the handler's 422).
-            if (obj && att && att.objective_id === obj.id
-              && !['done', 'canceled'].includes(obj.status)) {
+            // NOT-1930: mirror the handler's ordering before any
+            // cached replay. On a closed objective the closed guard
+            // precedes the latest-attempt check, so a superseded
+            // attempt is the closed 422 (field status) — the cache
+            // must not rescue it with the stored 200 grade (a new
+            // key reaches the same handler refusal). A still-latest
+            // attempt on a closed objective falls through to the
+            // cached replay: the handler replays its durable grade
+            // there, including a grade that itself closed it.
+            if (obj && att && att.objective_id === obj.id) {
               const attempts = repo.listAttempts(obj.id);
-              if (!attempts.length || attempts[attempts.length - 1].id !== params.aid) {
+              const isLatest = attempts.length > 0
+                && attempts[attempts.length - 1].id === params.aid;
+              if (['done', 'canceled'].includes(obj.status)) {
+                if (!isLatest) {
+                  throw new ApiError(422, 'validation_failed',
+                    `objective is ${obj.status}`, 'status');
+                }
+              } else if (!isLatest) {
                 throw new ApiError(409, 'not_latest_attempt',
                   `attempt ${params.aid} is not the latest attempt of ${obj.id}`, 'aid');
               }

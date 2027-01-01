@@ -943,15 +943,27 @@ class QuestHandler(BaseHTTPRequestHandler):
                         # (replayed=False).
                         obj = repo.get_objective(params.get("id") or "")
                         att = repo.get_attempt(params.get("aid") or "")
-                        # NOT-1930: on a closed objective the handler's
-                        # closed guard precedes the latest-attempt
-                        # check, so this pre-check stands down there
-                        # (a cached grade replay mutates nothing; a
-                        # new key reaches the handler's 422).
-                        if obj and att and att.get("objective_id") == obj.get("id") \
-                                and obj.get("status") not in ("done", "canceled"):
+                        # NOT-1930: mirror the handler's ordering
+                        # before any cached replay. On a closed
+                        # objective the closed guard precedes the
+                        # latest-attempt check, so a superseded
+                        # attempt is the closed 422 (field status)
+                        # — the cache must not rescue it with the
+                        # stored 200 grade (a new key reaches the
+                        # same handler refusal). A still-latest
+                        # attempt on a closed objective falls
+                        # through to the cached replay: the handler
+                        # replays its durable grade there, including
+                        # a grade that itself closed it.
+                        if obj and att and att.get("objective_id") == obj.get("id"):
                             attempts = repo.list_attempts(obj["id"])
-                            if not attempts or attempts[-1].get("id") != params.get("aid"):
+                            is_latest = bool(attempts) and attempts[-1].get("id") == params.get("aid")
+                            if obj.get("status") in ("done", "canceled"):
+                                if not is_latest:
+                                    raise ApiError(422, "validation_failed",
+                                                   f"objective is {obj.get('status')}",
+                                                   "status")
+                            elif not is_latest:
                                 raise ApiError(409, "not_latest_attempt",
                                                f"attempt {params.get('aid')} is not the latest attempt of {obj['id']}",
                                                "aid")
