@@ -32,7 +32,7 @@ import { RESOLVED_ATTEMPT_STATES, TERMINAL_RUN_STATES, runEndedByAttemptEvidence
 // traversal, status reviews) live in one invariant table; this
 // module only scopes rows and renders them.
 import {
-  askTimeOf, computeStatusReviews, depReasonsFromSnapshot, hasConcreteAsk,
+  askTimeOf, computeStatusReviews, depReasonsFromSnapshot,
   hasDueWait, isAskUnverifiable, isCheckDue, isNewerThanAsk, isOwnerRequest,
   isPastCheckBy, linkedResultsFor, normalizeStatusSnapshot,
   hasNewerAnswer, reviewCodesByObjective, waitingOnOf,
@@ -630,7 +630,14 @@ class WorkCtx {
     // note names the objective): no answer is guessed from a
     // partial history, matching the status invariants.
     if (this.eventErrors.some((e) => e.objective_id === obj.id)) return null;
-    if (!hasConcreteAsk(obj)) return null;
+    // No concrete-ask gate: the normal answer write clears the
+    // stored ask when it records the answer (lifecycle.mjs
+    // answerObjective), so requiring one here would drop exactly
+    // the rows this reason exists for. The ask time survives as
+    // asked_at (falling back to the ask_updated stamp the answer
+    // write leaves), and a row still needs an answer newer than
+    // that ask time — an objective that was never asked has no
+    // ask time and no row.
     const asked = askTimeOf(obj);
     if (asked == null) return null;
     const raws = [];

@@ -683,9 +683,14 @@ class _Ctx:
     def owner_answer_dt(self, obj):
         if any(e.get("objective_id") == obj["id"] for e in self.event_errors):
             return None
-        ask = obj.get("ask")
-        if not (isinstance(ask, str) and ask.strip()):
-            return None
+        # No concrete-ask gate: the normal answer write clears the
+        # stored ask when it records the answer (service.py
+        # answerObjective), so requiring one here would drop
+        # exactly the rows this reason exists for. The ask time
+        # survives as asked_at (falling back to the ask_updated
+        # stamp the answer write leaves), and a row still needs an
+        # answer newer than that ask time — an objective that was
+        # never asked has no ask time and no row.
         asked = obj.get("asked_at") \
             or (obj.get("extra") or {}).get("ask_updated")
         if asked is None:

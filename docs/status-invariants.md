@@ -67,7 +67,10 @@ nothing is stored, there is no timer, and reads never mutate a row.
   run-end settled, or a stored result), `dealer_done` (the stored
   `dealer-issue` signal for the objective's `dealer_issue` says
   done or merged), `owner_answered` (newest answer newer than the
-  ask), `wait_date_passed` (`check_by` today or earlier, `since` at
+  ask — the normal answer write clears the stored ask as it records
+  the answer, so the ask time is the surviving `asked_at`/`ask_updated`
+  trace and the row counts from that; an objective never asked has
+  no ask time and no row), `wait_date_passed` (`check_by` today or earlier, `since` at
   the start of that date), `quest_idle` (active quest whose open
   objectives have no live attempt and no named wait, or that has no
   open objective) and `quest_past_date` (active quest whose `by`

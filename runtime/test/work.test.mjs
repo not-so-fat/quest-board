@@ -1355,6 +1355,56 @@ test('19 finished_open repairs: leader wording clears, settlement does not, unre
   } finally { await c.svc.close(); }
 });
 
+test('20 finished_open: a normal answer through the endpoint still rows owner_answered (NOT-1913)', async () => {
+  const c = await makeCase();
+  try {
+    // A normal owner answer stores an answer event and clears the
+    // stored ask (state.test.mjs test 9). The owner_answered row
+    // must survive that: the ask time remains as asked_at (and the
+    // ask_updated stamp), so the answer is still newer than the ask.
+    c.addObj('mara/O-normal-answer', {
+      title: 'Normal answer fixture', waiting_on: 'owner', check_by: '2026-02-01',
+      ask: 'Fixture question?', asked_at: '2026-01-17T09:00:00-08:00',
+    });
+    let w = await c.work();
+    assert.deepEqual(finishedRows(w), [], 'no row before the answer');
+    const ans = await c.svc.request(
+      'POST', '/v1/leaders/mara/objectives/mara/O-normal-answer/answer',
+      {
+        body: { body: 'fixture normal answer' }, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo20-${Math.random()}`,
+          'If-Match': String(c.repo.getObjective('mara/O-normal-answer').version),
+        },
+      },
+    );
+    assert.equal(ans.status, 200, JSON.stringify(ans.body));
+    const stored = c.repo.getObjective('mara/O-normal-answer');
+    assert.equal(stored.ask, null, 'the answer endpoint clears the stored ask');
+    assert.equal(stored.waiting_on, 'none');
+    w = await c.work();
+    assert.deepEqual(finishedRows(w), [{
+      kind: 'objective', id: 'mara/O-normal-answer', reason: 'owner_answered',
+      since: '2026-01-20T20:00:00Z',
+    }], 'the triggering answer does not clear its own row');
+    // A leader evidence line at/after the answer still clears it.
+    const ev = await c.svc.request(
+      'POST', '/v1/leaders/mara/objectives/mara/O-normal-answer/evidence',
+      {
+        body: { body: 'fixture: stays open after the normal answer' },
+        token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': `fo20-ev-${Math.random()}`,
+          'If-Match': String(c.repo.getObjective('mara/O-normal-answer').version),
+        },
+      },
+    );
+    assert.equal(ev.status, 200, JSON.stringify(ev.body));
+    w = await c.work();
+    assert.deepEqual(finishedRows(w), [], 'leader evidence at/after since clears');
+  } finally { await c.svc.close(); }
+});
+
 test('18 finished_open: unreadable events are diagnosed, other rows return, start and done close still succeed (NOT-1913)', async () => {
   const c = await makeCase();
   try {

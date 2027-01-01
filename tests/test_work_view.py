@@ -1117,6 +1117,50 @@ class TestWorkView(ServeCase):
         self.assertIn("mara/O-dealer", [r["id"] for r in rows(w)],
                       "unaffected rows still return")
 
+    def test_finished_open_normal_answer_still_rows(self):
+        # NOT-1913 repair: a normal owner answer through the
+        # endpoint stores the answer and clears the stored ask.
+        # The owner_answered row must still appear (the ask time
+        # remains as asked_at); mirrors the Node test of the same
+        # name in runtime/test/work.test.mjs.
+        self.add_obj("mara/O-normal-answer",
+                     title="Normal answer fixture",
+                     waiting_on="owner", check_by="2026-02-01",
+                     ask="Fixture question?",
+                     asked_at="2026-01-17T09:00:00-08:00")
+
+        def rows(w):
+            return [{k: r[k] for k in ("kind", "id", "reason", "since")}
+                    for r in w["finished_open"]]
+
+        def post(path, body, oid):
+            st, resp = req(self.port, "POST", path, body=body,
+                           token=MAIN_WRITE, headers={
+                               "Idempotency-Key": self.key("fo20"),
+                               "If-Match": str(
+                                   self.repo.get_objective(oid)["version"])})
+            self.assertLess(st, 400, resp)
+            return resp
+
+        self.assertEqual([], rows(self.work()),
+                         "no row before the answer")
+        post("/v1/leaders/mara/objectives/mara/O-normal-answer/answer",
+             {"body": "fixture normal answer"}, "mara/O-normal-answer")
+        stored = self.repo.get_objective("mara/O-normal-answer")
+        self.assertIsNone(stored.get("ask"),
+                          "the answer endpoint clears the stored ask")
+        self.assertEqual("none", stored.get("waiting_on"))
+        self.assertEqual([
+            {"kind": "objective", "id": "mara/O-normal-answer",
+             "reason": "owner_answered", "since": "2026-01-20T20:00:00Z"},
+        ], rows(self.work()),
+            "the triggering answer does not clear its own row")
+        post("/v1/leaders/mara/objectives/mara/O-normal-answer/evidence",
+             {"body": "fixture: stays open after the normal answer"},
+             "mara/O-normal-answer")
+        self.assertEqual([], rows(self.work()),
+                         "leader evidence at/after since clears")
+
     def test_work_view_shape_no_quarantine_quest_close_empty(self):
         self.add_obj("mara/O1")
         w = self.work()
