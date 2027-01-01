@@ -19,7 +19,7 @@
 import { freezeRecord, isImmutableRecord } from './python-json.mjs';
 import { ApiError } from './errors.mjs';
 import { isValidSessionLabel } from './session-label.mjs';
-import { workLeadOf, routeForLead } from './quest-lead.mjs';
+import { questLeadOf, workLeadOf, routeForLead } from './quest-lead.mjs';
 import { isStaleByUpdatedAt } from './settle.mjs';
 import {
   invalidRowDiagnostic, partitionStoredRows, renderedEntryErrors, storedRowErrors,
@@ -1773,6 +1773,38 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
     return 'unknown';
   };
 
+  // NOT-1924: the Quest owner for the board -- the lead chat wakes
+  // go to (normalized through questLeadOf, so a legacy extra.lead
+  // counts) plus its state from the Sessions signals captured
+  // above. Confirmed-gone evidence reads `ended` however old the
+  // signal is (an ended chat does not un-end; the routing rules in
+  // quest-lead.mjs treat it the same way). A live state needs a
+  // fresh signal, exactly like every other board signal state: a
+  // stale or unobserved session, or a state we cannot read as
+  // live, is `unknown` -- never a fabricated `running`. No lead
+  // is unowned: lead and lead_state both null.
+  const questLead = (quest) => {
+    const { lead } = questLeadOf(quest);
+    if (!lead) return { lead: null, lead_state: null };
+    const sig = signals.find((s) => {
+      if (s.kind !== 'session') return false;
+      const b = s.body && typeof s.body === 'object' && !Array.isArray(s.body) ? s.body : {};
+      return [s.key, b.session, b.id, b.key].includes(lead);
+    });
+    if (!sig) return { lead, lead_state: 'unknown' };
+    const b = sig.body && typeof sig.body === 'object' && !Array.isArray(sig.body) ? sig.body : {};
+    const rawState = String(b.state || b.status || b.phase || '').toLowerCase();
+    if (b.confirmed_gone || b.gone_confirmed || b.gone === true
+      || GONE_STATES.has(rawState)) {
+      return { lead, lead_state: 'ended' };
+    }
+    if (!signalFresh(sig)) return { lead, lead_state: 'unknown' };
+    if (LIVE_RUN_STATES.has(rawState) || b.alive === true || b.live === true) {
+      return { lead, lead_state: 'running' };
+    }
+    return { lead, lead_state: 'unknown' };
+  };
+
   const objectiveEntry = (obj) => {
     const state = objectiveSignal(obj);
     const codes = reviewCodes.get(String(obj.id)) ?? [];
@@ -1890,6 +1922,9 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
       const updated = questUpdated(quest);
       if (updated) qe.updated = updated;
       qe.cost = questCost(quest.id);
+      const owner = questLead(quest);
+      qe.lead = owner.lead;
+      qe.lead_state = owner.lead_state;
       const storedQuestErrors = storedRowErrors('quest', quest);
       const questErrors = storedQuestErrors.length
         ? storedQuestErrors : renderedEntryErrors('BoardQuest', qe);

@@ -1191,8 +1191,15 @@ function goalCardsHtml(model, { leader, progress = {}, journalQuestHref, goalHre
       const doneWhen = q.doneWhen
         ? `<span class="tack-quest-donewhen">Done when ${esc(q.doneWhen)}</span>`
         : (q.summary ? `<span class="tack-quest-donewhen">${esc(q.summary)}</span>` : '');
+      // NOT-1924: the owner chat rides the row so a scan shows
+      // where wakes go; ended/unknown owners are flagged in
+      // words, a running owner is named plainly.
+      const leadState = ['running', 'ended', 'unknown'].includes(q.lead_state) ? q.lead_state : 'unknown';
+      const leadHtml = q.lead
+        ? `<span class="tack-quest-lead tack-lead-${esc(leadState)}"> · ${esc(q.lead)}${leadState === 'running' ? '' : ` (${esc(leadState)})`}</span>`
+        : '';
       return `<li class="tack-quest-row">`
-        + `<a class="tack-quest-title" href="${esc(questHref(q, id))}" data-quest-key="${esc(scopedKey(leader, q.id))}">${esc(q.title)}</a>`
+        + `<a class="tack-quest-title" href="${esc(questHref(q, id))}" data-quest-key="${esc(scopedKey(leader, q.id))}">${esc(q.title)}</a>${leadHtml}`
         + `<span class="tack-badge tack-quest-state" data-state="${esc(state)}">${BOARD_STATE_LABELS[state] || 'Open'}</span>`
         + doneWhen
         + `<span class="tack-quest-progress">${pipsHtml(q.tasks, p)}</span>`
@@ -3825,7 +3832,12 @@ export function createBoardServer({
   const reviewActionResults = new Map();
   let rendered = { snapshot: null, html: '' };
   const pageFor = (snapshot) => {
-    if (rendered.snapshot !== snapshot) rendered = { snapshot, html: renderPage(snapshot) };
+    if (rendered.snapshot !== snapshot) {
+      // NOT-1924: the journal's Move-to-a-new-chat action is
+      // advertised only when an action command (the external
+      // handler that creates the new chat) is configured.
+      rendered = { snapshot, html: renderPage(snapshot, { moveToNewChat: Boolean(actionCmd) }) };
+    }
     return rendered.html;
   };
   let renderedTack = { snapshot: null, html: '' };
@@ -5228,7 +5240,7 @@ export function createBoardServer({
               backParams.delete('quest');
               backParams.set('leader', scopeParam || 'all');
               const backHref = `/tack?${backParams.toString()}`;
-              send(200, renderPage(scopedSnapshot, { backHref, backLeader: targetLeader }), 'text/html; charset=utf-8', jHeaders);
+              send(200, renderPage(scopedSnapshot, { backHref, backLeader: targetLeader, moveToNewChat: Boolean(actionCmd) }), 'text/html; charset=utf-8', jHeaders);
               return;
             }
             const { scope, entries } = await loadScoped(scopeParam);
@@ -5833,6 +5845,58 @@ export function createBoardServer({
         if (typeof headerKey === 'string' && headerKey && payload.idempotency_key === undefined) {
           payload.idempotency_key = headerKey;
         }
+        // NOT-1924 Move to a new chat (optional, board-side only):
+        // the journal's selected-detail button posts here only when
+        // this server advertised support (an action command is
+        // configured). Contract: payload {leader, goal_id,
+        // quest_id, lead?} names exactly the selected Quest under
+        // its leader; the scoped validation below runs before any
+        // dispatch so a cross-leader or mismatched identity can
+        // never reach the handler. With support, the existing
+        // envelope below forwards {action:'move-to-new-chat',
+        // snapshot_schema, payload} to the action command, which
+        // owns creating the new chat and re-pointing the Quest --
+        // this renderer launches nothing and mutates no ownership.
+        // Without an action command the valid-scope request keeps
+        // the definitive 501 at the end of this handler.
+        if (action === 'move-to-new-chat') {
+          const leaderName = String(payload.leader || primaryLeader || '');
+          if (grants.length && !grants.some((g) => g.leader === leaderName)) {
+            sendActionError(403, 'leader is not authorized on this board', true, { code: 'forbidden', field: 'leader' });
+            return;
+          }
+          if (!leaderName) {
+            sendActionError(422, 'leader is required', true, { code: 'validation_failed', field: 'leader' });
+            return;
+          }
+          const goalId = String(payload.goal_id ?? payload.goal ?? '');
+          const questId = String(payload.quest_id ?? payload.quest ?? '');
+          if (!goalId) {
+            sendActionError(422, 'goal_id is required', true, { code: 'validation_failed', field: 'goal_id' });
+            return;
+          }
+          if (!questId) {
+            sendActionError(422, 'quest_id is required', true, { code: 'validation_failed', field: 'quest_id' });
+            return;
+          }
+          const leaderPrefix = (id) => (id.includes('/') ? id.split('/')[0] : null);
+          if (leaderPrefix(goalId) && leaderPrefix(goalId) !== leaderName) {
+            sendActionError(403, 'goal_id is not authorized for this leader', true, { code: 'forbidden', field: 'goal_id' });
+            return;
+          }
+          if (leaderPrefix(questId) && leaderPrefix(questId) !== leaderName) {
+            sendActionError(403, 'quest_id is not authorized for this leader', true, { code: 'forbidden', field: 'quest_id' });
+            return;
+          }
+          if (goalId.includes('/') && questId.includes('/')
+            && !questId.startsWith(`${goalId}/`)) {
+            sendActionError(422, 'quest_id does not belong to goal_id', true, { code: 'validation_failed', field: 'quest_id' });
+            return;
+          }
+          payload.leader = leaderName;
+          payload.goal_id = goalId;
+          payload.quest_id = questId;
+        }
         if (!actionCmd) {
           // No action command: optional when the live quest
           // service is configured. A goal-first new task
@@ -5987,6 +6051,10 @@ export function createBoardServer({
 
   server.boardConfig = {
     snapshotCmd, actionCmd, host, port, questUrl, leader: primaryLeader, questTimeout,
+    // NOT-1924: the Move-to-a-new-chat journal action exists only
+    // behind a configured action command (see the contract note at
+    // the /actions handler).
+    moveToNewChat: Boolean(actionCmd),
     tack: tackEnabled,
     // Grant leader names only — tokens never leave the server.
     leaders: grants.map((g) => g.leader),

@@ -18,6 +18,15 @@ from .repository import merge_objective_fields
 
 _PLACEHOLDERS = {"", "?", "...", "todo", "tbd", "wip", "n/a", "none", "null"}
 
+# NOT-1924: Sessions states for the board's additive Quest owner
+# fields (mirrors work.mjs questLead). The Python board projection
+# has no signal-freshness window, so a stored live state reads
+# running here; confirmed-gone reads ended either way.
+_LEAD_GONE_STATES = {"gone", "dead", "confirmed_gone", "confirmed-gone",
+                     "ended", "canceled", "cancelled"}
+_LEAD_LIVE_STATES = {"running", "live", "pending", "accepted", "uncertain",
+                     "active", "in-flight", "inflight", "queued", "open"}
+
 
 def _readable(value):
     return isinstance(value, str) and value.strip().lower() not in _PLACEHOLDERS \
@@ -718,6 +727,37 @@ class ServiceHandlers(FakeHandlers):
                     return signal_state("dealer-issue", obj["dealer_issue"])
                 return "unknown"
 
+            def quest_lead(quest):
+                # NOT-1924: additive Quest owner + Sessions state.
+                lead = quest.get("lead")
+                if not lead:
+                    extra = quest.get("extra")
+                    lead = extra.get("lead") if isinstance(extra, dict) else None
+                if not lead:
+                    return None, None
+                sig = sig_by.get(("session", lead))
+                if sig is None:
+                    for s in signals:
+                        if s.get("kind") != "session":
+                            continue
+                        body = s.get("body") if isinstance(s.get("body"), dict) else {}
+                        if lead in (s.get("key"), body.get("session"),
+                                    body.get("id"), body.get("key")):
+                            sig = s
+                            break
+                if sig is None:
+                    return lead, "unknown"
+                body = sig.get("body") if isinstance(sig.get("body"), dict) else {}
+                raw = str(body.get("state") or body.get("status")
+                          or body.get("phase") or "").lower()
+                if body.get("confirmed_gone") or body.get("gone_confirmed") \
+                        or body.get("gone") is True or raw in _LEAD_GONE_STATES:
+                    return lead, "ended"
+                if raw in _LEAD_LIVE_STATES or body.get("alive") is True \
+                        or body.get("live") is True:
+                    return lead, "running"
+                return lead, "unknown"
+
             def objective_entry(obj):
                 oe = _clean_record(obj)
                 if oe.get("detail") is None:
@@ -762,6 +802,7 @@ class ServiceHandlers(FakeHandlers):
                                 if isinstance(ev.get("body"), str):
                                     ev_bodies.append(ev["body"])
                     qe["evidence"] = ev_bodies[:20]
+                    qe["lead"], qe["lead_state"] = quest_lead(quest)
                     qentries.append(qe)
                 entry["quests"] = qentries
                 oentries = []

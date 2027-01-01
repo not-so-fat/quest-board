@@ -13,13 +13,17 @@
 // Run: timeout 300 node --test runtime/test/quest-owner.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FixedClock } from '../src/clock.mjs';
 import { startService } from '../src/harness.mjs';
 import { MemoryRepository } from '../src/repository.mjs';
 import { SqliteRepository } from '../src/sqlite_repository.mjs';
+import { serveGetBoard } from '../src/work.mjs';
+import { journalModel, needsCount } from '../src/board-journal.mjs';
+import { validateSnapshot } from '../src/board-snapshot.mjs';
+import { createBoardServer } from '../src/board-server.mjs';
 
 const NOW = '2026-01-20T12:00:00-08:00';
 const CHAT_A = 'claude:chat-a';
@@ -512,3 +516,291 @@ for (const [name, ended] of [
     } finally { await h.svc.close(); }
   });
 }
+
+// ----------------------------------------------------------------
+// NOT-1924: board snapshot Quest owner + Sessions state, journal
+// row/detail rendering, and the optional Move to a new chat action.
+// ----------------------------------------------------------------
+
+test('NOT-1924 snapshot: quest lead_state is running/ended/unknown/unowned from Sessions, legacy extra.lead normalized, refresh recovers', async () => {
+  const h = await setup();
+  try {
+    const STALE = 'claude:stale-chat';
+    const STALE_ENDED = 'claude:stale-ended';
+    const addQ = (n, lead, extra = {}) => h.repo.upsertQuest({
+      id: `personal/G1/Q${n}`, leader: 'personal', goal_id: 'personal/G1',
+      title: `Quest ${n}`, summary: null, state: 'active',
+      done_when: null, by: null, done: null,
+      ...(lead !== undefined ? { lead } : {}),
+      version: 1, extra,
+    });
+    addQ(1, CHAT_A); // live session -> running
+    addQ(2, OLD_CHAT); // ended session -> ended
+    addQ(3, CHAT_C); // no session signal -> unknown
+    addQ(4, null); // unowned
+    addQ(5, undefined, { lead: CHAT_B }); // legacy extra.lead, live -> running
+    addQ(6, STALE); // stale live session -> unknown (freshness-aware)
+    addQ(7, STALE_ENDED); // stale ended session -> ended (confirmed gone)
+    h.signal('session', CHAT_A, { state: 'live' });
+    h.signal('session', CHAT_B, { state: 'live' });
+    h.signal('session', OLD_CHAT, { state: 'ended' });
+    h.repo.putSignal({
+      kind: 'session', key: STALE, leader: 'personal',
+      body: { state: 'live' }, observed_at: '2026-01-20T09:00:00-08:00', version: 1, extra: {},
+    });
+    h.repo.putSignal({
+      kind: 'session', key: STALE_ENDED, leader: 'personal',
+      body: { state: 'ended' }, observed_at: '2026-01-20T09:00:00-08:00', version: 1, extra: {},
+    });
+
+    const clock = new FixedClock(NOW);
+    const [status, board] = serveGetBoard(h.repo, clock, 'personal', undefined);
+    assert.equal(status, 200);
+    // Additive schema: the richer board still validates as
+    // quest-board-snapshot/1.
+    validateSnapshot(board);
+    const byId = Object.fromEntries(
+      board.goals.flatMap((g) => g.quests).map((q) => [q.id, q]),
+    );
+    assert.deepEqual(
+      [byId['personal/G1/Q1'].lead, byId['personal/G1/Q1'].lead_state],
+      [CHAT_A, 'running'],
+    );
+    assert.deepEqual(
+      [byId['personal/G1/Q2'].lead, byId['personal/G1/Q2'].lead_state],
+      [OLD_CHAT, 'ended'],
+    );
+    assert.deepEqual(
+      [byId['personal/G1/Q3'].lead, byId['personal/G1/Q3'].lead_state],
+      [CHAT_C, 'unknown'],
+    );
+    assert.deepEqual(
+      [byId['personal/G1/Q4'].lead, byId['personal/G1/Q4'].lead_state],
+      [null, null],
+    );
+    assert.deepEqual(
+      [byId['personal/G1/Q5'].lead, byId['personal/G1/Q5'].lead_state],
+      [CHAT_B, 'running'],
+      'legacy extra.lead is normalized to the additive lead field',
+    );
+    assert.equal(byId['personal/G1/Q6'].lead_state, 'unknown', 'stale live session reads unknown, not running');
+    assert.equal(byId['personal/G1/Q7'].lead_state, 'ended', 'stale confirmed-ended session still reads ended');
+
+    // Recover on refresh: a fresh live session for the unknown lead
+    // (and reviving the ended one) changes the very next read.
+    h.signal('session', CHAT_C, { state: 'live' });
+    h.signal('session', OLD_CHAT, { state: 'live' });
+    const [, board2] = serveGetBoard(h.repo, clock, 'personal', undefined);
+    const byId2 = Object.fromEntries(
+      board2.goals.flatMap((g) => g.quests).map((q) => [q.id, q]),
+    );
+    assert.equal(byId2['personal/G1/Q3'].lead_state, 'running', 'unknown recovers to running on refresh');
+    assert.equal(byId2['personal/G1/Q2'].lead_state, 'running', 'ended recovers to running on refresh');
+  } finally { await h.svc.close(); }
+});
+
+test('NOT-1924 schema: legacy and partial snapshots validate, a bogus lead_state is refused', () => {
+  const base = {
+    schema: 'quest-board-snapshot/1', generated_at: NOW, leader: 'personal',
+    goals: [{
+      id: 'personal/G1', title: 'Goal',
+      quests: [{ id: 'personal/G1/Q1', title: 'Quest' }],
+      objectives: [], done: [],
+    }],
+  };
+  validateSnapshot(base); // legacy: no lead/lead_state at all
+  const withLead = structuredClone(base);
+  withLead.goals[0].quests[0].lead = CHAT_A;
+  withLead.goals[0].quests[0].lead_state = 'ended';
+  validateSnapshot(withLead); // additive fields validate
+  const bogus = structuredClone(withLead);
+  bogus.goals[0].quests[0].lead_state = 'sleeping';
+  assert.throws(() => validateSnapshot(bogus), /lead_state/);
+  const bogusLead = structuredClone(withLead);
+  bogusLead.goals[0].quests[0].lead = 42;
+  assert.throws(() => validateSnapshot(bogusLead), /lead/);
+});
+
+test('NOT-1924 journal model: legacy/partial snapshots render unowned or unknown, producer state wins, asks intact', () => {
+  const mk = (quests, signals = []) => ({
+    schema: 'quest-board-snapshot/1', generated_at: NOW, leader: 'personal',
+    goals: [{
+      id: 'personal/G1', title: 'Goal', state: 'active',
+      quests, objectives: [{
+        id: 'personal/O1', title: 'Ask objective', status: 'waiting',
+        waiting_on: 'owner', quest: 'personal/G1/Q1', ask: 'Approve?',
+      }], done: [],
+    }],
+    signals,
+  });
+  // Legacy: no lead fields at all -> unowned, objectives/asks intact.
+  let model = journalModel(mk([{ id: 'personal/G1/Q1', title: 'Legacy quest', status: 'active' }]));
+  assert.equal(model.quests[0].lead, null);
+  assert.equal(model.quests[0].lead_state, 'unowned');
+  assert.equal(model.quests[0].tasks[0].ask, 'Approve?', 'ask survives on a legacy snapshot');
+  assert.equal(needsCount(model), 1);
+  assert.equal(model.misc.lead_state, 'unowned');
+
+  // Partial: lead present, lead_state and session signal absent ->
+  // unknown (the sketch's "(unknown)" flag).
+  model = journalModel(mk([{ id: 'personal/G1/Q1', title: 'Partial quest', status: 'active', lead: CHAT_A }]));
+  assert.deepEqual([model.quests[0].lead, model.quests[0].lead_state], [CHAT_A, 'unknown']);
+
+  // Partial derivation from Sessions signals when lead_state absent.
+  model = journalModel(mk(
+    [{ id: 'personal/G1/Q1', title: 'Ended quest', status: 'active', lead: CHAT_A }],
+    [{ kind: 'session', key: CHAT_A, state: 'ended' }],
+  ));
+  assert.equal(model.quests[0].lead_state, 'ended');
+  model = journalModel(mk(
+    [{ id: 'personal/G1/Q1', title: 'Live quest', status: 'active', lead: CHAT_A }],
+    [{ kind: 'session', key: CHAT_A, state: 'live' }],
+  ));
+  assert.equal(model.quests[0].lead_state, 'running');
+
+  // Producer lead_state wins over a contradicting signal row.
+  model = journalModel(mk(
+    [{ id: 'personal/G1/Q1', title: 'Producer quest', status: 'active', lead: CHAT_A, lead_state: 'ended' }],
+    [{ kind: 'session', key: CHAT_A, state: 'live' }],
+  ));
+  assert.equal(model.quests[0].lead_state, 'ended');
+
+  // Legacy extra.lead is the owner when no top-level lead exists.
+  model = journalModel(mk([{
+    id: 'personal/G1/Q1', title: 'Extra quest', status: 'active',
+    extra: { lead: CHAT_B }, lead_state: 'running',
+  }]));
+  assert.deepEqual([model.quests[0].lead, model.quests[0].lead_state], [CHAT_B, 'running']);
+});
+
+test('NOT-1924 journal assets: row suffix sketch, distinct ended/unknown flags, move action wired in board.js', () => {
+  const root = join(import.meta.dirname, '..');
+  const js = readFileSync(join(root, 'assets', 'board.js'), 'utf8');
+  const css = readFileSync(join(root, 'assets', 'board.css'), 'utf8');
+  // Sketch: [marker] Quest title · chat A (unknown) [goal swatch] --
+  // the marker branch and the swatch stay untouched, the owner
+  // suffix is appended inside the title span before the swatch.
+  assert.ok(js.includes("esc(q.title)+'</span>'+leadSuffix(q)"), 'row appends the owner suffix after the title');
+  assert.ok(js.includes('quest-lead'), 'board.js draws the quest-lead span');
+  assert.ok(js.includes("' ('"), 'ended/unknown are flagged in words');
+  assert.ok(css.includes('.lead-ended{'), 'ended has its own flag style');
+  assert.ok(css.includes('.lead-unknown{'), 'unknown has its own flag style');
+  assert.ok(!css.includes('.lead-ended{') || css.match(/\.lead-ended\{([^}]*)\}/)[1]
+    !== css.match(/\.lead-unknown\{([^}]*)\}/)[1], 'ended and unknown flags differ');
+  assert.ok(css.includes('.row .t{') && css.includes('white-space:nowrap'), 'quest rows keep one line');
+  // Selected detail: owner line plus the optional move action.
+  assert.ok(js.includes('quest-owner'), 'selected detail shows the owner line');
+  assert.ok(js.includes('Move to a new chat'), 'move action label present');
+  assert.ok(js.includes("/actions/move-to-new-chat"), 'move posts through the scoped action bridge');
+  assert.ok(js.includes('move_to_new_chat'), 'move renders only behind the support flag');
+});
+
+async function listenOn(server) {
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+async function closeServer(server) {
+  server.closeAllConnections?.();
+  await new Promise((r) => server.close(r));
+}
+function dataOfPage(page) {
+  const m = /<script id="data" type="application\/json">([\s\S]*?)<\/script>/.exec(page);
+  assert.ok(m, 'page embeds journal data');
+  return JSON.parse(m[1]);
+}
+
+test('NOT-1924 move action: absent by default (501 without the bridge), dispatches only the selected Quest through the enabled bridge, rejects invalid scope', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'quest-owner-move-'));
+  const boardFile = join(dir, 'board.json');
+  const captureFile = join(dir, 'captured.json');
+  writeFileSync(boardFile, JSON.stringify({
+    schema: 'quest-board-snapshot/1', generated_at: NOW, leader: 'personal', revision: 3,
+    goals: [{
+      id: 'personal/G1', title: 'Fixture goal', state: 'active',
+      quests: [{
+        id: 'personal/G1/Q1', title: 'Owner quest', status: 'active',
+        summary: 'Flagged owner quest', lead: CHAT_A, lead_state: 'unknown',
+      }],
+      objectives: [{
+        id: 'personal/O1', title: 'Ask objective', status: 'waiting',
+        waiting_on: 'owner', quest: 'personal/G1/Q1', ask: 'Approve?',
+      }],
+      done: [],
+    }],
+    signals: [],
+  }));
+  const actionScript = join(dir, 'action.mjs');
+  writeFileSync(actionScript, `
+import { readFileSync, writeFileSync } from 'node:fs';
+const envelope = JSON.parse(readFileSync(0, 'utf8') || '{}');
+writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify(envelope));
+process.stdout.write(JSON.stringify({ ok: true, moved: envelope.payload?.quest_id }));
+`);
+  const post = (base, payload) => fetch(`${base}/actions/move-to-new-chat`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  try {
+    // Default: no action command -> no support flag in the page data
+    // and the bridge answers a definitive 501 for a valid scope.
+    const bare = createBoardServer({ snapshotCmd: `cat ${boardFile}` });
+    const bareBase = await listenOn(bare);
+    try {
+      const page = await (await fetch(`${bareBase}/`)).text();
+      const data = dataOfPage(page);
+      assert.equal(data.move_to_new_chat, undefined, 'move action absent by default');
+      assert.equal(data.quests[0].lead_state, 'unknown');
+      const refused = await post(bareBase, {
+        leader: 'personal', goal_id: 'personal/G1', quest_id: 'personal/G1/Q1', lead: CHAT_A,
+      });
+      assert.equal(refused.status, 501);
+      const refusedBody = await refused.json();
+      assert.equal(refusedBody.definitive, true);
+    } finally { await closeServer(bare); }
+
+    // Enabled bridge: the page advertises support and the action
+    // dispatches exactly the selected Quest identity.
+    const board = createBoardServer({
+      snapshotCmd: `cat ${boardFile}`, actionCmd: `node ${actionScript}`,
+    });
+    const base = await listenOn(board);
+    try {
+      const page = await (await fetch(`${base}/`)).text();
+      const data = dataOfPage(page);
+      assert.equal(data.move_to_new_chat, true, 'move action advertised when the bridge is configured');
+      assert.equal(data.leader, 'personal');
+
+      const ok = await post(base, {
+        leader: 'personal', goal_id: 'personal/G1', quest_id: 'personal/G1/Q1', lead: CHAT_A,
+      });
+      assert.equal(ok.status, 200, await ok.clone().text());
+      const moved = await ok.json();
+      assert.equal(moved.moved, 'personal/G1/Q1');
+      const envelope = JSON.parse(readFileSync(captureFile, 'utf8'));
+      assert.equal(envelope.action, 'move-to-new-chat');
+      assert.deepEqual(
+        [envelope.payload.leader, envelope.payload.goal_id, envelope.payload.quest_id, envelope.payload.lead],
+        ['personal', 'personal/G1', 'personal/G1/Q1', CHAT_A],
+        'bridge envelope carries leader, goal and the selected Quest only',
+      );
+
+      // Invalid scopes are rejected before dispatch: capture stays.
+      const before = readFileSync(captureFile, 'utf8');
+      for (const [payload, status] of [
+        [{ leader: 'jin', goal_id: 'personal/G1', quest_id: 'personal/G1/Q1' }, 403],
+        [{ leader: 'personal', goal_id: 'personal/G2', quest_id: 'personal/G1/Q1' }, 422],
+        [{ leader: 'personal', goal_id: 'personal/G1' }, 422],
+        [{ leader: 'personal', quest_id: 'personal/G1/Q1' }, 422],
+        [{ leader: 'personal', goal_id: 'jin/G1', quest_id: 'jin/G1/Q9' }, 403],
+      ]) {
+        const res = await post(base, payload);
+        assert.equal(res.status, status, JSON.stringify(payload));
+        const body = await res.json();
+        assert.equal(body.ok, false);
+        assert.equal(body.definitive, true, 'scope refusal never ran the action');
+      }
+      assert.equal(readFileSync(captureFile, 'utf8'), before, 'rejected scopes never reach the action command');
+    } finally { await closeServer(board); }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
