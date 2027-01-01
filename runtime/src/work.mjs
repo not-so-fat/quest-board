@@ -684,8 +684,39 @@ class WorkCtx {
     return touch != null && touch >= sinceMs;
   }
 
+  // NOT-1932: when a quest closed (done or dropped), for the
+  // quest_closed finished-but-open row. The journal close events are
+  // the primary fact; the stored close dates and the quest's own
+  // update stamp cover rows closed before journal capture. Newest
+  // wins so a reopen-then-close-again quest rows from its latest
+  // close, matching the newest-fact rule of every other row.
+  questClosedMs(quest) {
+    const cands = [];
+    const push = (v) => { const ms = finishedInstantMs(v); if (ms != null) cands.push(ms); };
+    const pushDate = (v) => {
+      const d = parseDateStr(v);
+      if (d) cands.push(Date.parse(`${d}T00:00:00Z`));
+      else push(v);
+    };
+    for (const je of this.journalEvents) {
+      if (je.entity_id !== quest.id) continue;
+      if (['quest.closed', 'quest.dropped'].includes(je.type)) push(je.at);
+    }
+    pushDate(quest.done);
+    pushDate(quest.extra?.closed_date);
+    pushDate(quest.extra?.done_date);
+    push(quest.updated_at);
+    push(quest.extra?.updated_at);
+    return cands.length ? Math.max(...cands) : null;
+  }
+
   finishedObjectiveRows(obj) {
     if (['done', 'canceled'].includes(obj.status)) return [];
+    const objQuest = obj.quest && obj.quest !== 'misc' ? this.quests.get(obj.quest) : null;
+    // NOT-1932: a paused quest stays off the finished-but-open list
+    // entirely — nobody works on it, so its objectives row nothing
+    // there either. Resume restores the rows from their stored facts.
+    if (objQuest && objQuest.state === 'paused') return [];
     const rows = [];
     const add = (reason, ms, detail) => rows.push({
       kind: 'objective', id: obj.id, reason, _ms: ms, detail,
@@ -710,6 +741,16 @@ class WorkCtx {
       const ms = Date.parse(`${checkDate}T00:00:00Z`);
       if (!Number.isNaN(ms) && !this.touchedAtOrAfter(obj, ms)) {
         add('wait_date_passed', ms, `check_by passed for ${obj.id} and it is still open`);
+      }
+    }
+    // NOT-1932: an open objective on a closed quest (done or dropped)
+    // is finished-but-open for leader action; closing the quest
+    // touched no objective, so the row stands until the leader
+    // writes to the objective or the quest reopens.
+    if (objQuest && (objQuest.state === 'done' || objQuest.state === 'dropped')) {
+      const ms = this.questClosedMs(objQuest);
+      if (ms != null && !this.touchedAtOrAfter(obj, ms)) {
+        add('quest_closed', ms, `${obj.id} is open on closed quest ${objQuest.id}`);
       }
     }
     return rows;
@@ -753,6 +794,11 @@ class WorkCtx {
     const cands = [];
     for (const je of this.journalEvents) {
       if (je.entity_id !== quest.id || je.type !== 'quest.updated') continue;
+      // NOT-1932: a pause/resume/reopen transition write (its fields
+      // carry `state`) is the leader changing eligibility, not
+      // dismissing the row — resume restores finished-but-open
+      // eligibility from the stored facts, so it must not clear them.
+      if (Array.isArray(je.body?.fields) && je.body.fields.includes('state')) continue;
       const ms = finishedInstantMs(je.at);
       if (ms != null) cands.push(ms);
     }
@@ -1035,8 +1081,12 @@ function evaluate(ectx, obj, focus) {
     block('handed_over', `${obj.id} is handed over`);
   }
 
-  if (quest && quest.state === 'done') {
+  if (quest && (quest.state === 'done' || quest.state === 'dropped')) {
     block('closed_quest', `quest ${quest.id} is closed`);
+  } else if (quest && quest.state === 'paused') {
+    // NOT-1932: a paused quest is kept and nobody works on it; its
+    // objectives leave the candidates until the leader resumes it.
+    block('paused_quest', `quest ${quest.id} is paused`);
   } else if (obj.quest && obj.quest !== 'misc' && !quest) {
     block('invalid_quest', `quest ${obj.quest} is missing`);
   }
@@ -1226,6 +1276,21 @@ export function questCloseRowsFromSnapshot(quests, objectives, leader, today) {
   return rows;
 }
 
+// NOT-1932: a quest carries a recorded owner yes when `owner_yes`
+// holds an answer (object, bare string, or legacy true). The yes is
+// a notice only — never a gate — so this predicate only feeds the
+// missing-answer list in the work view.
+export function hasRecordedOwnerYes(quest) {
+  const yes = quest?.owner_yes;
+  if (typeof yes === 'string') return yes.trim().length > 0;
+  if (yes === true) return true;
+  if (yes && typeof yes === 'object' && !Array.isArray(yes)) {
+    const answer = yes.answer ?? yes.owner_quote;
+    return typeof answer === 'string' && answer.trim().length > 0;
+  }
+  return false;
+}
+
 export function answeredAfterAsk(ectx, obj) {
   // Compatibility wrapper (NOT-1768): the answer side of
   // ask_superseded, from the shared invariant module.
@@ -1376,6 +1441,20 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
   // and a grouped dependency review lists only those objectives.
   const statusReviews = computeStatusReviews(ectx.statusSnapshot(), { objectives: visibleObjs });
 
+  // NOT-1932: quests with no recorded owner yes, as a notice only.
+  // Active and paused quests carry it (resume restores the work);
+  // closed quests do not; `misc` is not a quest and never rows here.
+  const missingOwnerYes = [...snap.quests]
+    .filter((q) => q.leader === leader && q.id !== 'misc'
+      && (q.state ?? 'active') !== 'done' && (q.state ?? 'active') !== 'dropped'
+      && !hasRecordedOwnerYes(q))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map((q) => ({
+      id: q.id, quest_id: q.id, quest: q.id, leader,
+      reason: 'owner_yes_missing',
+      detail: `quest ${q.id} has no recorded owner yes`,
+    }));
+
   const body = {
     leader,
     revision: ectx.revision,
@@ -1390,6 +1469,7 @@ export function serveGetWork(repo, clock, leader, token, explicitLabel = undefin
     returned,
     due_checks: dueChecks,
     finished_open: ectx.finishedOpen(visibleObjs, leader),
+    missing_owner_yes: missingOwnerYes,
     status_reviews: statusReviews,
     candidates: candidateEntries,
     blocked,
@@ -1877,7 +1957,7 @@ export function serveGetBoard(repo, clock, leader, ifNoneMatch, timing = {}) {
       const qe = cleanRecord(quest);
       delete qe.detail;
       qe.status = quest.state === undefined ? 'active' : quest.state;
-      qe.group = quest.state === 'done' ? 'done' : 'left-to-do';
+      qe.group = (quest.state === 'done' || quest.state === 'dropped') ? 'done' : 'left-to-do';
       qe.signal_state = signalState('run', quest.id);
       const evBodies = [];
       for (const obj of objectives) {

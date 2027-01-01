@@ -385,7 +385,7 @@ export function validateGoalQuest(repo, leader, goalId, quest, noGoalReason) {
   if (!questRec || questRec.leader !== leader) {
     throw err(422, 'invalid_quest', 'quest does not name a quest of this leader', 'quest');
   }
-  if (questRec.state === 'done') {
+  if (questRec.state === 'done' || questRec.state === 'dropped') {
     throw err(422, 'closed_quest', 'a closed quest takes no new objective', 'quest');
   }
   if (questRec.state !== 'active') {

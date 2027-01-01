@@ -1390,3 +1390,137 @@ test('updateObjective enforces a presented If-Match inside the transaction (stal
   assert.equal(retried.version, 3);
   assert.deepEqual(repo.getObjective('mara/O1').extra.knowledge_uploads, [...first, ...stale]);
 });
+
+// NOT-1932: a quest round-trips its why, finish line, date and recorded
+// owner yes, plus stance links with one line of position each. Stance
+// text itself stays in the knowledge store: an entry carrying text is
+// refused and stored nothing. Legacy seeded quests without the new
+// fields stay usable with no migration.
+test('21 NOT-1932 quest why, finish line, date, owner yes and stance links round-trip', async () => {
+  const { svc, repo, call } = await serve();
+  try {
+    const created = await call('POST', '/v1/leaders/mara/quests', {
+      goal_id: 'mara/G1', title: 'Why quest', why: 'agents keep losing context',
+      done_when: 'a fresh reader can plan from the quest alone', by: '2026-03-01',
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const qid = created.body.id;
+    assert.equal(created.body.why, 'agents keep losing context');
+    assert.equal(created.body.done_when, 'a fresh reader can plan from the quest alone');
+    assert.equal(created.body.by, '2026-03-01');
+    assert.equal(created.body.owner_yes ?? null, null, 'no owner yes recorded yet');
+    assert.deepEqual(created.body.stances ?? [], []);
+    assert.equal(created.body.state, 'active');
+
+    const yes = await call('POST', `/v1/leaders/mara/quests/${qid}/update`, {
+      owner_yes: { answer: 'Yes, build it', source: 'owner chat' },
+    }, { version: repo.getQuest(qid).version });
+    assert.equal(yes.status, 200, JSON.stringify(yes.body));
+    assert.equal(yes.body.owner_yes.answer, 'Yes, build it');
+    assert.equal(yes.body.owner_yes.source, 'owner chat');
+    assert.ok(String(yes.body.owner_yes.at).startsWith('2026-01-15'), 'server stamps the yes');
+    assert.equal(yes.body.state, 'active', 'recording the yes changes no state');
+    assert.equal(yes.body.why, 'agents keep losing context', 'why survives the yes write');
+
+    const stances = [
+      { link: 'knowledge:stances/context-loss', position: 'context loss is the main failure' },
+      { link: 'knowledge:stances/clarify-first', position: 'clarify before work starts' },
+    ];
+    const withStances = await call('POST', `/v1/leaders/mara/quests/${qid}/update`, { stances },
+      { version: repo.getQuest(qid).version });
+    assert.equal(withStances.status, 200, JSON.stringify(withStances.body));
+    assert.deepEqual(withStances.body.stances, stances);
+
+    const edited = await call('POST', `/v1/leaders/mara/quests/${qid}/update`, {
+      stances: [
+        { link: 'knowledge:stances/context-loss', position: 'context loss, measured weekly' },
+        stances[1],
+      ],
+    }, { version: repo.getQuest(qid).version });
+    assert.equal(edited.status, 200, JSON.stringify(edited.body));
+    assert.deepEqual(edited.body.stances, [
+      { link: 'knowledge:stances/context-loss', position: 'context loss, measured weekly' },
+      stances[1],
+    ], 'editing one stance leaves the other intact');
+
+    // Stance text stays in the knowledge store: a text-carrying entry
+    // is refused and the stored stances are unchanged.
+    const rev = repo.revision;
+    assertRefused(await call('POST', `/v1/leaders/mara/quests/${qid}/update`, {
+      stances: [{ link: 'knowledge:stances/context-loss', position: 'x', text: 'the full stance text' }],
+    }, { version: repo.getQuest(qid).version }), 422, 'validation_failed');
+    assert.equal(repo.revision, rev);
+    assert.deepEqual(repo.getQuest(qid).stances, edited.body.stances);
+
+    // A legacy quest seeded without the new fields is still listed and
+    // accepts the same writes with no migration or re-approval.
+    const legacy = repo.getQuest('mara/G1/Q2');
+    assert.equal(legacy.state, 'active');
+    const legacyUpdated = await call('POST', '/v1/leaders/mara/quests/mara/G1/Q2/update', {
+      why: 'drafted for a quest that predates why',
+    }, { version: legacy.version });
+    assert.equal(legacyUpdated.status, 200, JSON.stringify(legacyUpdated.body));
+    assert.equal(legacyUpdated.body.why, 'drafted for a quest that predates why');
+    assert.equal(legacyUpdated.body.state, 'active');
+  } finally { await svc.close(); }
+});
+
+// NOT-1932: pause needs a reason and resume clears it; dropping needs
+// the owner-agreed reason and leaves open objectives alone; the owner
+// word reopens a closed quest. Distinct outcomes read back.
+test('22 NOT-1932 quest pause/resume, drop with owner agreement, and owner reopen', async () => {
+  const { svc, repo, call } = await serve();
+  try {
+    const qid = 'mara/G1/Q1';
+    // Pause without a reason is refused and stores nothing.
+    let rev = repo.revision;
+    assertRefused(await call('POST', `/v1/leaders/mara/quests/${qid}/update`, { state: 'paused' },
+      { version: repo.getQuest(qid).version }), 422, 'validation_failed', 'pause_reason');
+    assert.equal(repo.revision, rev);
+    assert.equal(repo.getQuest(qid).state, 'active');
+
+    const paused = await call('POST', `/v1/leaders/mara/quests/${qid}/update`,
+      { state: 'paused', pause_reason: 'waiting on the owner pastoral care slot' },
+      { version: repo.getQuest(qid).version });
+    assert.equal(paused.status, 200, JSON.stringify(paused.body));
+    assert.equal(paused.body.state, 'paused');
+    assert.equal(paused.body.pause_reason, 'waiting on the owner pastoral care slot');
+
+    const resumed = await call('POST', `/v1/leaders/mara/quests/${qid}/update`, { state: 'active' },
+      { version: repo.getQuest(qid).version });
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+    assert.equal(resumed.body.state, 'active');
+    assert.equal(resumed.body.pause_reason, null, 'resume clears the pause reason');
+
+    // Drop needs a reason agreed with the owner (quote + source).
+    rev = repo.revision;
+    assertRefused(await call('POST', `/v1/leaders/mara/quests/${qid}/close`,
+      { outcome: 'dropped', reason: 'superseded by the new quest' },
+      { version: repo.getQuest(qid).version }), 422, 'owner_quote_required', 'owner_quote');
+    assert.equal(repo.revision, rev);
+
+    // mara/O1 is still open on Q1: dropping succeeds and does not
+    // touch the objective.
+    const dropped = await call('POST', `/v1/leaders/mara/quests/${qid}/close`, {
+      outcome: 'dropped', reason: 'superseded by the new quest',
+      owner_quote: 'drop it, the new quest covers it', source: 'owner chat',
+    }, { version: repo.getQuest(qid).version });
+    assert.equal(dropped.status, 200, JSON.stringify(dropped.body));
+    assert.equal(dropped.body.state, 'dropped');
+    assert.equal(dropped.body.outcome, 'dropped');
+    assert.equal(dropped.body.drop_reason, 'superseded by the new quest');
+    assert.equal(repo.getObjective('mara/O1').status, 'active', 'open objective unchanged by the drop');
+
+    // Reopening is the owner word: silent reopen is refused, the
+    // recorded word reopens and clears the drop outcome.
+    assertRefused(await call('POST', `/v1/leaders/mara/quests/${qid}/update`, { state: 'active' },
+      { version: repo.getQuest(qid).version }), 422, 'owner_quote_required', 'owner_quote');
+    const reopened = await call('POST', `/v1/leaders/mara/quests/${qid}/update`, {
+      state: 'active', owner_quote: 'bring it back', source: 'owner chat',
+    }, { version: repo.getQuest(qid).version });
+    assert.equal(reopened.status, 200, JSON.stringify(reopened.body));
+    assert.equal(reopened.body.state, 'active');
+    assert.equal(reopened.body.outcome, null);
+    assert.equal(reopened.body.drop_reason, null);
+  } finally { await svc.close(); }
+});

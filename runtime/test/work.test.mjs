@@ -1662,3 +1662,152 @@ test('22 NOT-1919 nonempty Quest lead routes every Objective first; versioned ch
     } finally { await c.svc.close(); }
   }
 });
+
+// NOT-1932: before the owner yes the work view shows the missing
+// answer while still accepting the quest's work; recording the yes
+// clears the notice without changing quest state. Misc work keeps
+// its semantics (no quest, no yes notice).
+test('23 NOT-1932 work shows missing owner yes, accepts work, recording clears notice', async () => {
+  const c = await makeCase();
+  try {
+    c.addGoal('mara/G1');
+    const qid = 'mara/G1/Q1';
+    c.addQuest(qid, { why: 'fixture why', by: '2026-03-01' });
+    c.addObj('mara/O-yes', {
+      title: 'Quest work before yes', goal_id: 'mara/G1', quest: qid, no_goal_reason: null,
+    });
+    c.addObj('mara/O-misc', { title: 'Misc fixture work' });
+    let w = await c.work();
+    assert.ok(
+      (w.missing_owner_yes ?? []).some((r) => r.quest_id === qid && r.reason === 'owner_yes_missing'),
+      `missing owner yes notice, got ${JSON.stringify(w.missing_owner_yes)}`,
+    );
+    assert.ok(!(w.missing_owner_yes ?? []).some((r) => r.quest_id === 'misc'));
+    assert.ok(c.candIds(w).includes('mara/O-yes'), 'work is accepted before the yes');
+    assert.ok(w.miscellaneous.some((o) => o.id === 'mara/O-misc'), 'misc semantics preserved');
+
+    const res = await c.svc.request('POST', `/v1/leaders/mara/quests/${qid}/update`, {
+      body: { owner_yes: { answer: 'Yes, go ahead', source: 'owner chat' } },
+      token: MAIN_WRITE,
+      headers: {
+        'Idempotency-Key': 'owner-yes',
+        'If-Match': String(c.repo.getQuest(qid).version),
+      },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(c.repo.getQuest(qid).state, 'active', 'recording the yes changes no state');
+
+    w = await c.work();
+    assert.ok(!(w.missing_owner_yes ?? []).some((r) => r.quest_id === qid),
+      'recording the yes clears the notice');
+    assert.ok(c.candIds(w).includes('mara/O-yes'), 'work still accepted after the yes');
+  } finally { await c.svc.close(); }
+});
+
+// NOT-1932: a paused quest stays off finished-but-open even when its
+// date has passed and all its objectives are finished; resume
+// restores finished-but-open eligibility.
+test('24 NOT-1932 paused quest stays off finished_open; resume restores it', async () => {
+  const c = await makeCase();
+  try {
+    c.addGoal('mara/G1');
+    const qid = 'mara/G1/Q7';
+    c.addQuest(qid, { by: '2026-01-10' });
+    c.addObj('mara/O-paused-done', {
+      goal_id: 'mara/G1', quest: qid, status: 'done', title: 'Paused quest done work',
+      extra: { done_date: '2026-01-15' },
+    });
+    const questCall = async (body, key) => {
+      const res = await c.svc.request('POST', `/v1/leaders/mara/quests/${qid}/update`, {
+        body, token: MAIN_WRITE,
+        headers: { 'Idempotency-Key': key, 'If-Match': String(c.repo.getQuest(qid).version) },
+      });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      return res.body;
+    };
+    // Sanity: active + overdue + all-finished rows the quest.
+    let w = await c.work();
+    assert.ok(finishedRows(w).some((r) => r.id === qid && r.reason === 'quest_past_date'),
+      'active overdue quest rows finished_open');
+
+    const paused = await questCall(
+      { state: 'paused', pause_reason: 'owner asked to park it' }, 'not1932-pause');
+    assert.equal(paused.state, 'paused');
+    w = await c.work();
+    assert.ok(!finishedRows(w).some((r) => r.id === qid),
+      `paused quest stays off finished_open, got ${JSON.stringify(finishedRows(w))}`);
+    assert.ok(!(w.quest_close ?? []).some((r) => r.quest_id === qid),
+      'paused quest stays off quest_close too');
+
+    const resumed = await questCall({ state: 'active' }, 'not1932-resume');
+    assert.equal(resumed.state, 'active');
+    assert.equal(resumed.pause_reason, null);
+    w = await c.work();
+    assert.ok(finishedRows(w).some((r) => r.id === qid && r.reason === 'quest_past_date'),
+      'resume restores finished_open eligibility');
+  } finally { await c.svc.close(); }
+});
+
+// NOT-1932: dropping a quest reads back a distinct outcome from a
+// done close; open objectives are unchanged and appear on
+// finished-but-open (quest_closed) for leader action; the owner word
+// reopens and the row leaves.
+test('25 NOT-1932 dropped vs done outcomes distinct; open objectives row quest_closed', async () => {
+  const c = await makeCase();
+  try {
+    c.addGoal('mara/G1');
+    const droppedQ = 'mara/G1/Q8';
+    const doneQ = 'mara/G1/Q9';
+    c.addQuest(droppedQ, { by: '2026-03-01' });
+    c.addObj('mara/O-drop-open', {
+      goal_id: 'mara/G1', quest: droppedQ, title: 'Still open on dropped quest',
+      waiting_on: 'other', check_by: '2026-03-01',
+    });
+    c.addQuest(doneQ, { done_when: 'finish line met' });
+    c.addObj('mara/O-done1932', {
+      goal_id: 'mara/G1', quest: doneQ, status: 'done', title: 'Done quest work',
+    });
+    // Done close with evidence reads back its own outcome.
+    let res = await c.svc.request('POST', `/v1/leaders/mara/quests/${doneQ}/close`, {
+      body: { evidence: 'finish line met by fixture' }, token: MAIN_WRITE,
+      headers: { 'Idempotency-Key': 'not1932-close-done', 'If-Match': String(c.repo.getQuest(doneQ).version) },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.state, 'done');
+    assert.equal(res.body.outcome, 'done');
+
+    res = await c.svc.request('POST', `/v1/leaders/mara/quests/${droppedQ}/close`, {
+      body: {
+        outcome: 'dropped', reason: 'owner agreed: scope moved elsewhere',
+        owner_quote: 'drop the old quest', source: 'owner chat',
+      },
+      token: MAIN_WRITE,
+      headers: { 'Idempotency-Key': 'not1932-drop', 'If-Match': String(c.repo.getQuest(droppedQ).version) },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.state, 'dropped');
+    assert.equal(res.body.outcome, 'dropped');
+    assert.notEqual(res.body.outcome, c.repo.getQuest(doneQ).outcome);
+    assert.equal(res.body.drop_reason, 'owner agreed: scope moved elsewhere');
+    assert.equal(c.repo.getObjective('mara/O-drop-open').status, 'active',
+      'open objective unchanged by the drop');
+
+    let w = await c.work();
+    assert.ok(finishedRows(w).some(
+      (r) => r.kind === 'objective' && r.id === 'mara/O-drop-open' && r.reason === 'quest_closed',
+    ), `open objective on dropped quest rows finished_open, got ${JSON.stringify(finishedRows(w))}`);
+    assert.ok(!c.candIds(w).includes('mara/O-drop-open'), 'closed quest takes no fresh work');
+
+    // Owner reopen: the quest_closed row leaves with the drop outcome.
+    res = await c.svc.request('POST', `/v1/leaders/mara/quests/${droppedQ}/update`, {
+      body: { state: 'active', owner_quote: 'bring it back', source: 'owner chat' },
+      token: MAIN_WRITE,
+      headers: { 'Idempotency-Key': 'not1932-reopen', 'If-Match': String(c.repo.getQuest(droppedQ).version) },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.state, 'active');
+    w = await c.work();
+    assert.ok(!finishedRows(w).some((r) => r.id === 'mara/O-drop-open' && r.reason === 'quest_closed'),
+      'reopen clears the quest_closed row');
+  } finally { await c.svc.close(); }
+});
