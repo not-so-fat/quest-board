@@ -16,7 +16,7 @@ import { ApiError } from './errors.mjs';
 import { ptDateOfTimestamp } from './clock.mjs';
 import { releaseRunClaims } from './attempt.mjs';
 import {
-  maybeLogQuestTakeover, workLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
+  maybeLogQuestTakeover, questLeadOf, workLeadOf, sessionConfirmedGoneInRepo, sessionIsMainInRepo,
 } from './quest-lead.mjs';
 import { isValidSessionLabel, ledgerMatchesObjective, sessionLabelOf } from './session-label.mjs';
 import { commitObjectiveWrite, validateMergedObjective } from './lifecycle.mjs';
@@ -580,8 +580,12 @@ function childRecord(parent, cid, title, session, form = 'leftover', ownership =
   // owns the work (lead absent/empty or confirmed ended), the
   // NOT-1734 caller rule is kept exactly: lead/session/raised_in
   // all take the caller's resolved label (null when unlabeled).
-  // Pre-existing children are never restamped here — this record
-  // is only written for a child being created now.
+  // NOT-1919: a nonempty, not-confirmed-ended Quest lead outranks
+  // the live parent lead for newly created children (ownership
+  // passed in by the caller); misc and empty/lead-less Quests keep
+  // the NOT-1774 rule above. Pre-existing children are never
+  // restamped here — this record is only written for a child being
+  // created now.
   const sess = session ?? null;
   const ownerLead = ownership ? ownership.lead : sess;
   const ownerSession = ownership ? ownership.session : sess;
@@ -1252,10 +1256,21 @@ export function createSettleHandlers(repo, clock) {
       // children (see childRecord). "Live" is the routing rule:
       // a valid label that is not confirmed gone in Session
       // evidence. No live parent lead -> caller fallback (NOT-1734).
+      // NOT-1919: a nonempty Quest lead that is not confirmed ended
+      // outranks the live parent lead (unknown stays queued to it,
+      // matching workLeadOf); misc and empty/lead-less Quests, and a
+      // confirmed-ended Quest lead, keep the NOT-1774 rule.
       const childLabel = sessionLabelOf(body, token);
+      const questRec = (obj.quest && obj.quest !== 'misc') ? repo.getQuest(obj.quest) : null;
+      const questLeadRaw = questRec ? questLeadOf(questRec).lead : null;
+      const liveQuestLead = (typeof questLeadRaw === 'string' && isValidSessionLabel(questLeadRaw)
+        && !sessionConfirmedGoneInRepo(repo, questLeadRaw)) ? questLeadRaw : null;
       const liveParentLead = (typeof obj.lead === 'string' && isValidSessionLabel(obj.lead)
         && !sessionConfirmedGoneInRepo(repo, obj.lead)) ? obj.lead : null;
-      const childOwnership = liveParentLead ? {
+      const childOwnership = liveQuestLead ? {
+        lead: liveQuestLead,
+        session: liveQuestLead,
+      } : liveParentLead ? {
         lead: liveParentLead,
         session: (typeof obj.session === 'string' && isValidSessionLabel(obj.session))
           ? obj.session : liveParentLead,
