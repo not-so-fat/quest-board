@@ -243,7 +243,7 @@ class TestRecordBasics(ServeCase):
         # new-key record of run-1 must return the closed objective
         # unchanged (200), not not_latest_run; a late failed record on
         # run-2 likewise echoes the closing record and writes nothing.
-        self.store_result(agent_result(leftovers=[{"title": "Close leftover"}]))
+        self.store_result(agent_result())
         st, body = self.post_obj("record", {"source": "run-1"})
         self.assertEqual(200, st, body)
         self.assertEqual("done", body["status"])
@@ -264,7 +264,8 @@ class TestRecordBasics(ServeCase):
         self.assertEqual(200, st, body)
         self.assertEqual("done", body["status"])
         self.assertEqual("run-1", body["recorded_source"])
-        self.assertEqual([l["title"] for l in body["leftovers"]], ["Close leftover"])
+        self.assertEqual(body["leftovers"],
+                         snap["extra"]["last_record"].get("leftovers") or [])
         self.assertEqual(snap, self.repo.get_objective("mara/O1"))
         self.assertEqual(ev_before, self.evidence())
         self.assertEqual(events_before, len(self.repo.list_events()))

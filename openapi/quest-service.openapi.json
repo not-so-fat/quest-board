@@ -592,7 +592,7 @@
           {
             "type": "object",
             "additionalProperties": true,
-            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked: (<tier>) <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check. Recording creates no objectives from the result's leftovers or flagged scratch (NOT-1917): `children`/`created_children` are always empty, and readable leftover titles/reasons plus unkept scratch paths ride `leftovers`/`scratch_flagged` (and the objective.recorded event) for selective leader promotion.",
+            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked: (<tier>) <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check. Recording creates no objectives from the result's leftovers or flagged scratch (NOT-1917): `children`/`created_children` are always empty, and readable leftover titles/reasons plus unkept scratch paths ride `leftovers`/`scratch_flagged` (and the objective.recorded event) for selective leader promotion. When the objective is already `done`/`canceled`, recording is a no-op (NOT-1930): nothing is written and no objective.recorded event is emitted; `recorded_source`, `leftovers` and `scratch_flagged` then echo the closing record (`extra.last_record`), not the requested source's stored result.",
             "properties": {
               "warning": {
                 "type": "string",
@@ -600,7 +600,7 @@
               },
               "leftovers": {
                 "type": "array",
-                "description": "Readable leftovers from the stored result, in order: title, proposed_id, link (when the leftover names an existing objective) and reason when given. Recording creates no objectives from them; the leader promotes selectively.",
+                "description": "Readable leftovers from the stored result, in order: title, proposed_id, link (when the leftover names an existing objective) and reason when given. Recording creates no objectives from them; the leader promotes selectively. On an already-closed objective this echoes the closing record's leftovers and no objective.recorded event is written (NOT-1930).",
                 "items": {
                   "type": "object",
                   "additionalProperties": true,
@@ -634,7 +634,7 @@
               },
               "scratch_flagged": {
                 "type": "array",
-                "description": "Flagged scratch paths (pending at run-end, then current at record) that the result did not keep. Retained as evidence of the record; recording creates no cleanup objectives from them.",
+                "description": "Flagged scratch paths (pending at run-end, then current at record) that the result did not keep. Retained as evidence of the record; recording creates no cleanup objectives from them. On an already-closed objective this echoes the closing record's scratch and no objective.recorded event is written (NOT-1930).",
                 "items": {
                   "type": "string"
                 }
@@ -657,7 +657,8 @@
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "description": "Source recorded by this call. On an already-closed objective, the closing record's source: the call recorded nothing new (NOT-1930)."
               },
               "done_check_grade": {
                 "type": "object",
