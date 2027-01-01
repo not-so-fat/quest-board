@@ -148,9 +148,9 @@ that commit.
   credential-shaped co-author trailer). It runs as part of
   `tests/run.sh`.
 - Packed artifact: `npm pack --dry-run --json` from the repository
-  root — 13 files: `LICENSE`, `README.md`, `package.json`,
-  `bin/quest-board.js`, and nine files under `src/quest_board/`
-  (five Python modules, the assets package marker, CSS and JS).
+  root — 14 files: `LICENSE`, `README.md`, `package.json`,
+  `bin/quest-board.js`, and ten files under `src/quest_board/`
+  (five Python modules, the assets package marker, CSS, JS and the SVG favicon).
   No tests, no `quest_service`, no caches, no generated version
   file, no VCS or configuration files. `bash tests/tack-install.sh`
   re-checks this inventory on every run against an exact allowlist
@@ -313,7 +313,7 @@ that commit.
 
 - `bash tests/owner-free.sh` — passed (tree scan plus fixture
   self-tests).
-- `npm pack --dry-run --json` — the 13-file inventory above.
+- `npm pack --dry-run --json` — the 14-file inventory above.
 - `bash tests/tack-install.sh` — passed in this session (macOS):
   pack, exact-inventory assertions (plus the defective-pack
   self-test), offline `--ignore-scripts` install from the packed

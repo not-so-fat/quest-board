@@ -33,5 +33,5 @@ fallback_version = "0.1.0"
 where = ["src"]
 
 [tool.setuptools.package-data]
-quest_board = ["assets/*.css", "assets/*.js"]
+quest_board = ["assets/*.css", "assets/*.js", "assets/*.svg"]
 quest_service = ["data/*.json", "data/fake-fixtures/*.json"]

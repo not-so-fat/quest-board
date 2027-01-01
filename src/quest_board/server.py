@@ -35,7 +35,11 @@ from .snapshot import (
 )
 
 ACTION_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
-ASSETS = {"board.css": "text/css; charset=utf-8", "board.js": "text/javascript; charset=utf-8"}
+ASSETS = {
+    "board.css": "text/css; charset=utf-8",
+    "board.js": "text/javascript; charset=utf-8",
+    "favicon.svg": "image/svg+xml",
+}
 
 
 class BoardHandler(BaseHTTPRequestHandler):

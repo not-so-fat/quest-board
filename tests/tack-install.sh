@@ -130,6 +130,7 @@ expected = {
     "src/quest_board/assets/__init__.py",
     "src/quest_board/assets/board.css",
     "src/quest_board/assets/board.js",
+    "src/quest_board/assets/favicon.svg",
 }
 problems = []
 for path in sorted(expected.difference(files)):
@@ -142,7 +143,7 @@ print("packed files: " + ", ".join(sorted(files)))
 sys.exit(1 if problems else 0)
 PY
 if python3 -I "$WORK/check-inventory.py" "$WORK/pack.json"; then
-  ok "tarball matches the exact reviewed 13-file inventory"
+  ok "tarball matches the exact reviewed 14-file inventory"
 else
   fail "tarball inventory"
 fi
