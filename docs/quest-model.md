@@ -36,34 +36,53 @@ Goal → Quest → Objective → run.
 | Objective | One step of a quest: an outcome and a check. |
 | run | One attempt by one executor on one objective. |
 
+## Simpler than before
+
+The design adds one thing: a computed finished-but-open list, and a wake that
+delivers each new row to the session that owns it. Everything else on this page
+removes a rule or turns a refusal into a warning.
+
+It adds no lease, timer, cap, expiry job, grading tier or approval gate, and no
+path that closes work without the leader. A proposal that needs one of these is
+outside this design.
+
 ## Quests
 
-**Clarify first.** The leader clarifies a quest before it starts work. A tiny
-quest is fine. The owner's guidance is "don't make it too strict".
+**Clarify first.** Before work starts, the leader writes the finish line, the
+why and the date, and asks the owner for a yes. A tiny quest is fine. The
+owner's guidance is "don't make it too strict".
+
+The yes is the owner's answer, recorded on the quest. It is not a state and
+not a gate: work on a quest that has no yes yet is never refused, and the work
+view says the yes is missing.
 
 **`misc` is the exception.** It holds only small tasks that the owner asks for
 or approves. Work that needs more than one step gets a quest.
 
-**Lifecycle.**
+**A quest is open or closed.**
 
-| State | How it starts | What it means |
+| The quest is | How | What it means |
 | --- | --- | --- |
-| draft | The leader writes the finish line, the why and the date. | Proposed. The owner has not said yes. |
-| active | The owner says yes. | Work proceeds. |
-| paused | The leader or the owner pauses it, with a reason. | Kept, and nobody works on it. |
-| done | The finish line is met. | Closed with one line of evidence. |
-| dropped | The owner agrees to drop it. | Closed, and its open objectives are canceled in the same step. |
+| active | The leader creates it. | Work proceeds. |
+| paused | The leader or the owner pauses it, with a reason. The leader tells the owner. | Kept, and nobody works on it. It stays off the finished-but-open list. |
+| closed as done | The finish line is met. | Closed with one line of evidence. |
+| closed as dropped | The owner agrees to drop it. | Closed with the reason. |
 
-The owner's yes is a soft gate: "don't make it too strict to have bug to stop
-you to do anything". Work started on a draft quest is reported and never refused.
+Pause is the only addition here, and it is one stored reason. Drop is a word
+on the close that exists today. Closing a quest does not touch its objectives:
+any that are still open show on the finished-but-open list, and the leader
+cancels them.
 
-**The date.** When a quest reaches its date and is not done, the leader either
-gives it a new date with a reason, or asks the owner whether to drop it.
-A quest never stays active past its date in silence.
+**The date.** A quest that passes its date shows on the finished-but-open
+list. The leader gives it a new date with a reason, or asks the owner whether
+to drop it.
 
 **Ongoing duties are quests too.** A duty gets a finish line that can be
 measured over a window. Example: the known issues are solved, and then seven
 days pass with no new bug.
+
+**Quests that exist today stay active.** Where one has no finish line, the
+leader drafts it and asks the owner once. Nothing is migrated or re-approved.
 
 ## Objectives
 
@@ -85,18 +104,20 @@ Objectives are the steps of a quest, and the list changes as the leader learns.
 | --- | --- |
 | The leader promises something in chat that it will not finish in this reply | Yes, created before the reply is sent |
 | A worker's result lists a leftover | No. It stays in the run result until the leader promotes it |
-| A one-call hand-off, such as a request to another leader | No |
+| A message to another leader | No. It travels through the host's wake delivery and inbox |
 | An objective hits a problem: a failed run, a held ticket, a missing answer | No new row. The problem is a state of that objective |
 
 ## The quest manager
 
 A leader session manages its quests. It keeps each quest until the quest is
-complete or explicitly paused. On every look at a quest it covers four things:
+closed or paused. On every look at a quest it covers four things:
 
 1. Work in flight: what is running, and what has returned.
 2. Health: problems on its objectives.
 3. Plan gaps: what the finish line needs that no objective covers.
 4. New requests that belong to the quest.
+
+These four are the leader's habit. The service stores nothing for them.
 
 Naming one session per quest is future scope. A coding queue such as Dealer is
 one executor among others. It reports like any executor and stays a separate
@@ -105,51 +126,65 @@ concept from the quest manager.
 ## Completion
 
 Finished work left open has been the largest loss, and checks that refused a
-true close the second. Work closed too early was rare. So closing is easy,
-noticing is computed, and nothing refuses.
+true close the second. Work closed too early was rare. So only the leader
+closes, closing is easy, noticing is computed, and nothing refuses.
 
-1. **The leader closes an objective in the turn it sees the outcome is true.**
-   One line of evidence is enough: a run result, a merge, a file, the owner's
-   answer, or a fact the leader read. An executor reports and never closes.
+1. **Only the leader closes an objective.** It closes in the turn it sees the
+   outcome is true, with one line of evidence. No executor, no supervisor and
+   no signal closes anything. A run that ended, a merge, a file, an answer or
+   a date can only put the objective on the list in rule 3.
 2. **Close on the objective's own outcome, never on a stand-in.** "The parent
    merged" or "the deploy shipped" can suggest a close and cannot make one.
    When the outcome is "live" or "the owner is happy with it", the objective
    stays open and names that wait.
-3. **Every leader turn starts from a computed finished-but-open list.** The
-   service works it out from stored state: a run ended, linked work merged, a
-   file exists, the owner answered, or a wait's date passed. The leader clears
-   the list in that turn, with a close or one line on why not. The list is a
-   prompt and never a lock.
+3. **One computed finished-but-open list.** The service works it out from
+   stored state on each read: an open objective whose run ended, whose linked
+   work merged, whose file exists, whose owner answered or whose wait date
+   passed; an open objective on a closed quest; and an active quest whose
+   objectives are all closed or whose date passed. The host sends each new row
+   once, as a wake, to the session that owns the objective. The leader clears
+   a row with a close, or with one line on why not. The list is a prompt and
+   never a lock.
 4. **The quest is checked at every objective close.** The leader answers two
    questions: is the finish line met now, and if not, what is the next step?
-   An active quest with nothing running and no named wait is itself on the
-   list in rule 3. The leader closes the quest with evidence and tells the
-   owner. The owner's word reopens it.
-5. **No check ever refuses.** A check that cannot be evaluated changes nothing:
-   the close goes through and the record says "not checked" with the reason.
-   A check that was evaluated and is false is recorded as "checked and false",
-   and the close still stands. One bad field on one objective never stops
-   another objective.
+   The leader closes a finished quest with evidence and tells the owner. The
+   owner's word reopens it.
+5. **An owner answer, a close and a cancel are never refused.** A check that
+   is false or cannot be evaluated leaves a warning on the record, and the
+   close stands. The other rules about waits, such as a wait with no ask or no
+   date, also only warn. One bad field on one objective never stops another
+   objective.
 6. **Done stays done.** Only the leader or the owner reopens. A late run end,
    a lost run or a scheduled pass never moves a closed objective.
 
-The rule has no list of accepted evidence sources and no step that belongs to
-one executor. Both caused refused closes before.
+The rule has no list of accepted evidence sources, no step that belongs to one
+executor and no grade that a close must reach. Each of these caused refused
+closes before.
+
+**Proof of concept first.** The list (NOT-1913), its wake (NOT-1914) and a
+daily report on how rows were handled (NOT-1915) run for seven days beside the
+lists the work view has today. The report compares against the completion
+baseline measured before the change. If finished work stops being left open,
+the older lists that the new one covers are deleted. If it does not, the list
+is removed and this section is rewritten.
 
 ## What is stored
 
 **On the quest**
 
 - The finish line, the why and the date.
-- The owner's decisions and answers.
-- Open stances that bear on the quest.
+- The owner's decisions and answers, including the yes.
+- For each open stance that bears on the quest: a link and a one-line
+  position. The stance itself stays in the knowledge store.
+- A pause reason, while it is paused.
 - Its objectives, with their dependencies.
 
 **On each objective**
 
 - The outcome and the check.
 - The status.
-- A short result summary, with links when they exist. A pull request is optional.
+- The closing evidence line, with links when they exist. A pull request is
+  optional.
 
 **Kept out**
 
@@ -157,7 +192,8 @@ one executor. Both caused refused closes before.
 | --- | --- |
 | Run logs | The run executor |
 | Chat transcripts | The chat |
-| Messages between leaders | The message transport |
+| Messages between leaders | The host's wake delivery and inbox |
+| The text of a stance | The knowledge store |
 | Raw worker leftovers | The run result, until the leader promotes one |
 
 ## Board
@@ -170,32 +206,38 @@ shows no cost and no agent per objective.
 The quest service keeps these rules. It already owns admission, state
 transitions and closure (see Owns in the [architecture](../ARCHITECTURE.md)),
 so no module boundary changes. A caller such as a host only wires commands to
-the service, and a leader's instructions explain the model without enforcing it.
+the service and delivers wakes, and a leader's instructions explain the model
+without enforcing it.
 
 The service refuses a request only when it cannot store it faithfully: a caller
-outside its scope, a malformed body, a version conflict, or a dependency on a
-missing objective or a cycle. Every rule on this page that needs judgment is a
-soft gate. It returns a warning and shows in the work view.
+outside its scope, a malformed body, a version conflict, or a new dependency on
+a missing objective or one that closes a cycle. Every rule on this page that
+needs judgment returns a warning and shows in the work view.
 
 ## Not yet true in the service
 
-As of runtime 0.3.0. Each row leaves this table in the pull request that closes it.
+As of runtime 0.3.1. Each row leaves this table in the pull request that closes it.
+
+**To remove**
 
 | Design | Today |
 | --- | --- |
-| No check refuses a close | An unmet `file`, `merged` or `url` check refuses a `done` close with 422 `done_check_unmet` |
-| Quests start as draft and become active on the owner's yes | A quest is created `active`. There is no draft or paused state |
-| A quest stores its why | A quest has `done_when` and `by`. The why is stored on the goal only |
-| Dropping a quest cancels its open objectives in one step | A quest closes as `done` only, and its objectives are untouched |
-| A quest past its date is re-dated with a reason or raised to the owner | The work view carries the quest's date, and nothing flags a quest that has passed it |
+| Wait rules only warn | A write that breaks `ask_required`, `ask_needs_owner_wait`, `check_by_required` or `stale_ask` is refused with 422 |
+| A check that names no link only warns | A write to an objective with `done_tier` `merged` is refused with 422 when its check names no ticket or pull request |
 | Leftovers stay in the run result until promoted | Recording a result creates one objective per leftover line |
-| A request to another leader is not an objective | A request is stored as an objective with `form: request` under `misc` |
-| One computed finished-but-open list | The work view lists due checks, blocked rows, candidates, status reviews and quest-close rows separately. None of them reads ended runs or merged linked work as "finished but open" |
-| The quest is checked at every objective close | The record response does not return the quest's finish line or its remaining objectives |
+| A message to another leader is not an objective | A request is stored as an objective with `form: request` under `misc` |
 | Done stays done | A run end that arrives after a close has moved closed objectives back to review |
-| The objective carries a short result summary with links | The closing evidence line is free text among the other evidence lines |
-| One read gives a fresh agent a whole quest | Quest fields, answers, stances and objectives come from separate reads |
-| The board shows no cost per objective | Objective and quest rows show a cost line |
+| One finished-but-open list | The work view lists due checks, blocked rows, candidates, status reviews and quest-close rows separately. The ones the new list covers go after the proof of concept |
+
+**To add**
+
+| Design | Today |
+| --- | --- |
+| One computed finished-but-open list, sent as a wake | None of today's lists reads ended runs or merged linked work as "finished but open" (NOT-1913, NOT-1914, NOT-1915) |
+| A quest stores its why and the owner's yes | A quest has `done_when` and `by`. The why is stored on the goal only |
+| A quest can be paused with a reason | A quest is `active` or `done` |
+| A quest can close as dropped | A quest closes as `done` only |
+| A quest stores a link and one line per open stance | Stances are not linked from a quest |
 
 See also [objective status invariants](status-invariants.md) for the stored
 wait fields and the reviews derived from them.
