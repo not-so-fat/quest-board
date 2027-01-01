@@ -2,6 +2,7 @@
 
 Track work with the quest service and open the board to see progress and answer questions.
 For module boundaries, interfaces and releases, see [ARCHITECTURE.md](ARCHITECTURE.md).
+For how quests and objectives work, see the [quest model](docs/quest-model.md).
 
 ## Install
 
