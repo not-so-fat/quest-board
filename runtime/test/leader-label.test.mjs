@@ -200,7 +200,7 @@ test('1 shared credential: A creates, B updates/child/leftover/work, raised_in i
   } finally { await svc.close(); }
 });
 
-test('4 work query labels are validated (no malformed/empty fallback to token main) and settlement children stamp the resolved label', async () => {
+test('4 work query labels are validated (no malformed/empty fallback to token main) and recording creates no settlement children (NOT-1917)', async () => {
   const { svc, repo, call, versionOf } = await setup();
   try {
     // A malformed or empty explicit /work (and /asks) query label is
@@ -216,9 +216,10 @@ test('4 work query labels are validated (no malformed/empty fallback to token ma
       assert.equal(badAsks.body.code, 'validation_failed', `asks ${JSON.stringify(suffix)}`);
     }
 
-    // Settlement children (leftover/scratch) take the record caller's
-    // resolved label, stamped once as both session and raised_in at
-    // the child's creation — never the parent's chat.
+    // NOT-1917: recording a result with a leftover creates NO
+    // settlement child, whatever label the recorder carries; the
+    // leftover stays readable on the response/event/evidence and
+    // the recorded parent is never restamped.
     const seedChildRun = (oid, run, leftoverTitle) => {
       repo.upsertObjective(fullObjective(oid, { session: CHAT_A, raised_in: CHAT_A }));
       repo.upsertAttempt({
@@ -242,9 +243,8 @@ test('4 work query labels are validated (no malformed/empty fallback to token ma
       source: 'rrun-settle-b', session: CHAT_B,
     }, { version: versionOf('personal/O-settle-b') });
     assert.equal(recB.status, 200, JSON.stringify(recB.body));
-    assert.equal(childOf('personal/O-settle-b').length, 1);
-    assert.equal(childOf('personal/O-settle-b')[0].session, CHAT_B, 'explicit B label stamps the settlement child');
-    assert.equal(childOf('personal/O-settle-b')[0].raised_in, CHAT_B, 'child raised_in is stamped once from the resolved label, not the parent');
+    assert.equal(childOf('personal/O-settle-b').length, 0, 'no settlement child created from the leftover');
+    assert.deepEqual(recB.body.leftovers.map((l) => l.title), ['B settlement leftover']);
     assert.equal(repo.getObjective('personal/O-settle-b').session, CHAT_A, 'record never restamps the recorded objective');
     assert.equal(repo.getObjective('personal/O-settle-b').raised_in, CHAT_A);
 
@@ -253,9 +253,8 @@ test('4 work query labels are validated (no malformed/empty fallback to token ma
       source: 'rrun-settle-null', session: null,
     }, { version: versionOf('personal/O-settle-null') });
     assert.equal(recNull.status, 200, JSON.stringify(recNull.body));
-    assert.equal(childOf('personal/O-settle-null').length, 1);
-    assert.equal(childOf('personal/O-settle-null')[0].session, null, 'explicit null label leaves the settlement child unlabeled, not the parent chat');
-    assert.equal(childOf('personal/O-settle-null')[0].raised_in, null);
+    assert.equal(childOf('personal/O-settle-null').length, 0, 'unlabeled record also creates no child');
+    assert.deepEqual(recNull.body.leftovers.map((l) => l.title), ['Null settlement leftover']);
   } finally { await svc.close(); }
 });
 
@@ -422,7 +421,7 @@ test('3 bare and full ledger ids settle rrun-2ff968706c385a1e9bfd7e28a0320a3b; o
   } finally { await svc.close(); }
 });
 
-test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + prepare without override, Quest-lead precedence, unlabeled and ended-lead fallback', async () => {
+test('5 promoted follow-ups route to their owning chat (NOT-1734 ownership via explicit promotion, NOT-1917): /work + prepare without override, Quest-lead precedence, unlabeled and ended-lead fallback', async () => {
   const { svc, repo, call, versionOf } = await setup();
   try {
     const SIDE = 'orca:side';
@@ -453,10 +452,9 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     // A stored result on a main parent under a Quest with no lead,
     // recorded twice as orca:side (replay included).
     const seedParent = (oid, run, questId, leftoverTitle) => {
-      // NOT-1774: these NOT-1734 cases deliberately seed NO live
-      // parent lead (lead null), so the recording chat remains the
-      // fallback owner. The live-parent-lead precedence case is
-      // added at the end of this test.
+      // These cases deliberately seed NO live parent lead (lead
+      // null), so the promoting chat remains the fallback owner.
+      // The live-parent-lead precedence case is added at the end.
       repo.upsertObjective(fullObjective(oid, {
         session: MAIN, raised_in: MAIN, lead: null, quest: questId,
         goal_id: 'personal/G1',
@@ -486,6 +484,18 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
       assert.equal(kid.raised_in, label, `${kid.id} raised_in`);
       assert.equal(kid.lead, label, `${kid.id} lead is the recording chat`);
     };
+    // NOT-1917: record creates nothing; the leader promotes a
+    // leftover selectively through the real explicit create path
+    // (form leftover under the parent), stamping the promoting
+    // chat as session/raised_in/lead.
+    const promote = async (parentOid, title, { session, lead } = {}) => {
+      const body = { form: 'leftover', title, parent: parentOid };
+      if (session !== undefined) body.session = session;
+      if (lead !== undefined) body.lead = lead;
+      const res = await call('POST', '/v1/leaders/personal/objectives', body);
+      assert.equal(res.status, 201, JSON.stringify(res.body));
+      return res.body;
+    };
 
     // --- no Quest lead: the recording side chat keeps its follow-up ---
     seedParent('personal/O-follow', 'rrun-follow-1', 'personal/G1/Q1', 'Fix the paint peeling');
@@ -494,14 +504,20 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
         scratch_flagged: ['tmp/scratch.txt'],
       });
       assert.equal(rec.status, 200, JSON.stringify(rec.body));
+      assert.deepEqual(rec.body.created_children, [], 'record creates no children');
     }
+    assert.deepEqual(childrenOf('personal/O-follow'), [], 'no settlement children after records');
+    // The leader promotes the leftover and the scratch cleanup
+    // selectively, as the side chat.
+    const promoted = await promote('personal/O-follow', 'Fix the paint peeling', { session: SIDE, lead: SIDE });
+    const promotedScratch = await promote('personal/O-follow', 'Clean up scratch leftover tmp/scratch.txt', { session: SIDE, lead: SIDE });
     const kids = childrenOf('personal/O-follow');
-    assert.equal(kids.length, 2, 'leftover + scratch child exist once after replay');
+    assert.deepEqual(kids.map((k) => k.id).sort(), [promoted.id, promotedScratch.id].sort());
     kids.forEach((k) => assertStamped(k, SIDE));
     assert.equal(repo.getObjective('personal/O-follow').session, MAIN, 'parent stays main');
     assert.equal(repo.getObjective('personal/O-follow').lead, null, 'parent lead stays null (fallback case)');
 
-    const leftoverId = kids.find((k) => !k.id.includes('cleanup')).id;
+    const leftoverId = promoted.id;
     assert.ok(candIds(await workAs(SIDE)).includes(leftoverId), 'side sees its follow-up in /work');
     assert.ok(!candIds(await workAs(OTHER)).includes(leftoverId), 'another live chat does not see it in /work');
     const denied = await prepare(leftoverId, OTHER);
@@ -521,8 +537,11 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     seedParent('personal/O-follow-led', 'rrun-follow-2', 'personal/G1/Q2', 'Zebra quantum archive');
     const recLed = await recordAs('personal/O-follow-led', 'rrun-follow-2', SIDE);
     assert.equal(recLed.status, 200, JSON.stringify(recLed.body));
+    assert.deepEqual(childrenOf('personal/O-follow-led'), [], 'record created no child');
+    const ledKid = await promote('personal/O-follow-led', 'Zebra quantum archive', { session: SIDE, lead: SIDE });
     const ledKids = childrenOf('personal/O-follow-led');
     assert.equal(ledKids.length, 1);
+    assert.equal(ledKids[0].id, ledKid.id);
     assertStamped(ledKids[0], SIDE);
     assert.equal(repo.getQuest('personal/G1/Q2').lead, QUESTLEAD, 'Quest lead itself is unchanged');
     assert.ok(candIds(await workAs(SIDE)).includes(ledKids[0].id),
@@ -539,11 +558,14 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     seedParent('personal/O-follow-unlabeled', 'rrun-follow-3', 'personal/G1/Q1', 'Mango river ledger');
     const recUnlabeled = await recordAs('personal/O-follow-unlabeled', 'rrun-follow-3', null);
     assert.equal(recUnlabeled.status, 200, JSON.stringify(recUnlabeled.body));
+    assert.deepEqual(childrenOf('personal/O-follow-unlabeled'), [], 'record created no child');
+    const unlabeledPromoted = await promote('personal/O-follow-unlabeled', 'Mango river ledger');
     const unlabeledKids = childrenOf('personal/O-follow-unlabeled');
     assert.equal(unlabeledKids.length, 1);
+    assert.equal(unlabeledKids[0].id, unlabeledPromoted.id);
     assert.equal(unlabeledKids[0].session, null);
     assert.equal(unlabeledKids[0].raised_in, null);
-    assert.equal(unlabeledKids[0].lead, null, 'unlabeled record creates no synthetic active lead');
+    assert.ok(!unlabeledKids[0].lead, 'unlabeled promotion creates no synthetic active lead');
     assert.ok(candIds(await workAs(MAIN)).includes(unlabeledKids[0].id),
       'main fallback still selects the unlabeled follow-up');
     assert.ok(!candIds(await workAs(SIDE)).includes(unlabeledKids[0].id));
@@ -557,8 +579,11 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     seedParent('personal/O-follow-ended', 'rrun-follow-4', 'personal/G1/Q1', 'Velvet harbor ticket');
     const recEnded = await recordAs('personal/O-follow-ended', 'rrun-follow-4', ENDED);
     assert.equal(recEnded.status, 200, JSON.stringify(recEnded.body));
+    assert.deepEqual(childrenOf('personal/O-follow-ended'), [], 'record created no child');
+    const endedPromoted = await promote('personal/O-follow-ended', 'Velvet harbor ticket', { session: ENDED, lead: ENDED });
     const endedKids = childrenOf('personal/O-follow-ended');
     assert.equal(endedKids.length, 1);
+    assert.equal(endedKids[0].id, endedPromoted.id);
     assertStamped(endedKids[0], ENDED);
     assert.ok(candIds(await workAs(MAIN)).includes(endedKids[0].id),
       'confirmed-ended child lead falls back to main (no Quest lead here)');
@@ -571,7 +596,7 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     const endedPrepared = await prepare(endedKids[0].id, MAIN);
     assert.equal(endedPrepared.status, 200, JSON.stringify(endedPrepared.body));
 
-    // --- NOT-1774: a LIVE parent lead owns the follow-up ---
+    // --- a LIVE parent lead owns the follow-up the leader promotes ---
     const PARENTCHAT = 'orca:parent-live';
     repo.putSignal({
       kind: 'session', key: PARENTCHAT, leader: 'personal',
@@ -597,11 +622,17 @@ test('5 settlement follow-ups route to the recording chat (NOT-1734): /work + pr
     });
     const recLive = await recordAs('personal/O-follow-liveparent', 'rrun-follow-5', SIDE);
     assert.equal(recLive.status, 200, JSON.stringify(recLive.body));
+    assert.deepEqual(childrenOf('personal/O-follow-liveparent'), [], 'record created no child');
+    // The owning chat promotes the leftover selectively.
+    const livePromoted = await promote('personal/O-follow-liveparent', 'Live parent follow-up', {
+      session: PARENTCHAT, lead: PARENTCHAT,
+    });
     const liveKids = childrenOf('personal/O-follow-liveparent');
     assert.equal(liveKids.length, 1);
-    assert.equal(liveKids[0].lead, PARENTCHAT, 'live parent lead owns the settlement child');
-    assert.equal(liveKids[0].session, PARENTCHAT, 'live parent session owns the settlement child');
-    assert.equal(liveKids[0].raised_in, SIDE, 'raised_in keeps recording-chat provenance');
+    assert.equal(liveKids[0].id, livePromoted.id);
+    assert.equal(liveKids[0].lead, PARENTCHAT, 'live parent lead owns the promoted follow-up');
+    assert.equal(liveKids[0].session, PARENTCHAT, 'live parent session owns the promoted follow-up');
+    assert.equal(liveKids[0].raised_in, PARENTCHAT, 'raised_in stamps the promoting chat');
     assert.ok(candIds(await workAs(PARENTCHAT)).includes(liveKids[0].id),
       'owning parent chat selects its follow-up in /work');
     assert.ok(!candIds(await workAs(SIDE)).includes(liveKids[0].id),
