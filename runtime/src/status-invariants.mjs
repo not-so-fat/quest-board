@@ -398,23 +398,26 @@ export function depReasonsFromSnapshot(snapInput, obj) {
   return dependencyProblems(obj, snapInput).map((p) => p.message);
 }
 
-// NOT-1769: the write side of the same table. Every objective write
-// passes through one commit function (lifecycle.mjs
-// `commitObjectiveWrite`) that runs these rules against the merged
-// row and refuses before anything is stored:
+// NOT-1769/NOT-1927: the write side of the same table. Every
+// objective write passes through one commit function
+// (lifecycle.mjs `commitObjectiveWrite`) that runs these rules
+// against the merged row:
 //   ask_required        waiting_on owner needs a concrete ask
 //   ask_needs_owner_wait a concrete ask needs waiting_on owner
 //   check_by_required   waiting_on owner/other needs check_by
 //   stale_ask           an ask older than an answer cannot be kept
 //   dependency_invalid  no new edge to a missing/canceled objective,
 //                       and no edge that closes a cycle
-// A legacy row that already violates a rule accepts a write that
-// touches none of the status fields below; a write that touches any
-// of them must leave the row valid (the ask/check_by rules guard
-// open rows, as the read-side invariants do). Canceling an
-// objective others depend on is not a write to the dependents:
-// their rows are left alone and the read side reports
-// `dependency_broken`.
+// The wait rules warn by name instead of refusing (the write
+// stands; the work view recomputes the codes); only
+// dependency_invalid refuses. (The merged-tier named-link rule,
+// merged_check_unresolvable, warns the same way from lifecycle /
+// settle validation.) A legacy row that already violates a wait
+// rule accepts any write, warned where a status field is touched;
+// the ask/check_by rules guard open rows, as the read-side
+// invariants do. Canceling an objective others depend on is not a
+// write to the dependents: their rows are left alone and the read
+// side reports `dependency_broken`.
 export const STATUS_WRITE_FIELDS = Object.freeze([
   'ask', 'asked_at', 'waiting_on', 'check_by', 'status', 'depends_on',
 ]);

@@ -31,11 +31,14 @@ test('every vendored parity case passes against Node HTTP + SQLite', async (t) =
 test('coverage rows have accepted and refused/contrast cases', () => {
   const cases = loadCases();
   const coverage = JSON.parse(readFileSync(join(PARITY_DIR, 'coverage.json'), 'utf8'));
+  // NOT-1927: R16/R17/R39 had only wait-rule refusals, which now
+  // warn instead of refusing; those rows are accepted-only.
+  const warnedOnlyRows = new Set(['R16', 'R17', 'R39']);
   for (const [row, spec] of Object.entries(coverage.rows ?? {})) {
     const accepted = spec.accepted ?? [];
     const refused = spec.refused_or_contrast ?? [];
     assert.ok(accepted.length > 0, `${row}: accepted`);
-    assert.ok(refused.length > 0, `${row}: refused_or_contrast`);
+    assert.ok(refused.length > 0 || warnedOnlyRows.has(row), `${row}: refused_or_contrast`);
     for (const cid of [...accepted, ...refused]) {
       assert.ok(cid in cases, `${row}: ${cid} vendored`);
       assert.equal(cases[cid].row, row, `${row}: ${cid} row`);

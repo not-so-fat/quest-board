@@ -204,9 +204,14 @@ def insert_routine_objective(repo, clock, leader, body, session,
     rec = base_routine_objective(leader, body, given_id, session)
     rec["extra"] = dict(rec.get("extra") or {})
     rec["extra"]["create_hash"] = payload_hash
-    if validate_merged is not None:
-        validate_merged(rec)
+    warnings = validate_merged(rec) if validate_merged is not None else None
     saved = repo.upsert_objective(rec)
+    if warnings:
+        # NOT-1927: named warnings ride the returned copy only;
+        # they are never stored on the row.
+        from .settle import format_write_warnings
+        saved = dict(saved)
+        saved["warnings"] = format_write_warnings(warnings)
     _event(repo, clock, "objective.created", leader, given_id,
            {"form": body.get("form") or "routine"})
     return 201, saved, True
@@ -249,13 +254,23 @@ def _validate_goal_quest_routine(repo, leader, goal_id, quest, no_goal_reason):
 
 
 def _validate_merged_routine(repo, record):
-    """Merged-record checks a freshly fired routine objective needs."""
+    """Merged-record checks a freshly fired routine objective went
+    through as refusals. NOT-1927: they warn instead — a fired
+    routine objective with a vague merged check or a missing
+    check_by is created carrying the named warnings, never refused.
+    Returns warning dicts."""
     from .settle import validate_merged_check
-    validate_merged_check(record)
+    warnings = []
+    merged_warning = validate_merged_check(record)
+    if merged_warning:
+        warnings.append(merged_warning)
     if record.get("waiting_on") in ("owner", "other") \
             and not _readable(record.get("check_by")):
-        raise _err(422, "check_by_required",
-                   "waiting_on owner/other needs check_by", "check_by")
+        warnings.append({
+            "code": "check_by_required",
+            "message": "waiting_on owner/other needs check_by",
+            "field": "check_by"})
+    return warnings
 
 
 # ---------- handlers ----------

@@ -423,8 +423,19 @@ export function advisories(record) {
 
 function withAdvisories(record) {
   const out = clean(record);
-  out.warnings = advisories(record);
+  // Write warnings attached by commitObjectiveWrite (named wait /
+  // merged-link codes) lead; the advisory strings follow. The
+  // attached warnings are transient response data, never stored.
+  const writeWarnings = Array.isArray(record?.warnings) ? record.warnings : [];
+  out.warnings = [...writeWarnings, ...advisories(record)];
   return out;
+}
+
+// Named write warnings as plain strings ("<code>: <message>"), the
+// shape responses carry in `warnings` (and, joined, in the settle
+// record's plain `warning` string).
+export function formatObjectiveWarnings(warnings) {
+  return (warnings ?? []).map((w) => `${w.code}: ${w.message}`);
 }
 
 // Whether a write touches any status field. Explicit touchedFields
@@ -443,6 +454,8 @@ function statusFieldsTouched(record, previous, touchedFields) {
 }
 
 export function validateMergedObjective(repo, record, { previous = null, touchedFields = null } = {}) {
+  const warnings = [];
+  const warn = (code, message, field) => warnings.push({ code, message, field });
   const statusTouched = statusFieldsTouched(record, previous, touchedFields);
   if (record?.asked_at != null) {
     const iso = normalizeAskedAt(record.asked_at);
@@ -455,24 +468,49 @@ export function validateMergedObjective(repo, record, { previous = null, touched
   if (record.status === 'hold' && record.waiting_on != null && record.waiting_on !== 'none') {
     throw err(422, 'validation_failed', 'status hold needs waiting_on none', 'waiting_on');
   }
-  // NOT-1769 write rules (docs/status-invariants.md). A legacy row
-  // that already violates one accepts a write touching no status
-  // field; a status-touching write must leave the row valid.
+  // NOT-1927 (extending NOT-1905): the wait rules and the merged-link
+  // rule warn instead of refusing. An otherwise valid write stands
+  // and carries a named warning; the work view recomputes the same
+  // codes from the stored row. Hard refusals stay for what cannot be
+  // stored faithfully: a new dependency edge to a missing/canceled
+  // objective or one closing a cycle (`dependency_invalid`, below),
+  // malformed fields, and proposals naming no ask — plus, outside
+  // this validator, scope, version conflicts and invalid bodies.
+  // The board review's pinned-ask `stale_ask` is a different signal:
+  // it refuses a decision rendered for an ask instance that has
+  // since changed (a real concurrency conflict), and stays a refusal
+  // in board-server.mjs.
   if (statusTouched) {
     if (readable(record.ask)) {
       const asked = String(record.asked_at || record.extra?.ask_updated || '').slice(0, 10);
       if (asked) {
-        const answerDates = [];
-        for (const ev of repo.listObjectiveEvents(record.id || '', 'answer')) {
-          const d = String(ev.extra?.date || ev.at || '').slice(0, 10);
-          if (d) answerDates.push(d);
+        // NOT-1927 repair: an answer-event read failure surfaces by
+        // name with its cause (stale_ask_unverifiable, mirroring the
+        // Python newer_answer_check) instead of refusing the write
+        // or silently reading as "no newer answer".
+        let answerEvents = null;
+        let staleError = null;
+        try {
+          answerEvents = repo.listObjectiveEvents(record.id || '', 'answer') ?? [];
+        } catch (e) {
+          staleError = String(e?.message ?? e);
         }
-        for (const ans of record.extra?.answers ?? []) {
-          if (ans && typeof ans === 'object' && ans.date) answerDates.push(String(ans.date).slice(0, 10));
-        }
-        if (answerDates.some((d) => d > asked)) {
-          throw err(422, 'stale_ask',
-            'ask is still set but a newer answer exists; clear ask instead of asking again', 'ask');
+        if (staleError != null) {
+          warn('stale_ask_unverifiable',
+            `could not check whether a newer answer exists: ${staleError}`, 'ask');
+        } else {
+          const answerDates = [];
+          for (const ev of answerEvents) {
+            const d = String(ev.extra?.date || ev.at || '').slice(0, 10);
+            if (d) answerDates.push(d);
+          }
+          for (const ans of record.extra?.answers ?? []) {
+            if (ans && typeof ans === 'object' && ans.date) answerDates.push(String(ans.date).slice(0, 10));
+          }
+          if (answerDates.some((d) => d > asked)) {
+            warn('stale_ask',
+              'ask is still set but a newer answer exists; clear ask instead of asking again', 'ask');
+          }
         }
       }
     }
@@ -482,14 +520,14 @@ export function validateMergedObjective(repo, record, { previous = null, touched
     // with a final owner ask (parity R42) carries no check_by duty.
     const open = !['done', 'canceled'].includes(record.status);
     if (open && ['owner', 'other'].includes(record.waiting_on) && !readable(record.check_by)) {
-      throw err(422, 'check_by_required', 'waiting_on owner/other needs check_by', 'check_by');
+      warn('check_by_required', 'waiting_on owner/other needs check_by', 'check_by');
     }
     if (open && record.waiting_on === 'owner' && !readable(record.ask)) {
-      throw err(422, 'ask_required', 'waiting_on owner needs a concrete ask', 'ask');
+      warn('ask_required', 'waiting_on owner needs a concrete ask', 'ask');
     }
     if (readable(record.ask) && record.waiting_on !== 'owner'
       && !['done', 'canceled'].includes(record.status)) {
-      throw err(422, 'ask_needs_owner_wait', 'a concrete ask needs waiting_on owner', 'waiting_on');
+      warn('ask_needs_owner_wait', 'a concrete ask needs waiting_on owner', 'waiting_on');
     }
     const depProblem = dependencyEdgeProblem(record, (id) => repo.getObjective(id));
     if (depProblem) {
@@ -515,27 +553,44 @@ export function validateMergedObjective(repo, record, { previous = null, touched
   }
   if (!['done', 'canceled'].includes(record.status)
       && record.done_tier === 'merged' && !checkNamesRef(record)) {
-    throw err(422, 'merged_check_unresolvable',
+    warn('merged_check_unresolvable',
       'done_tier merged needs a done_check naming a ticket, PR or Dealer link', 'done_check');
   }
+  return warnings;
 }
 
-// The single commit function for objective writes (NOT-1769):
-// validate the merged row, then store it. Every objective write
-// path — lifecycle handlers, settle/record paths, fake-mode
+// The single commit function for objective writes (NOT-1769,
+// NOT-1927): validate the merged row, then store it. Every objective
+// write path — lifecycle handlers, settle/record paths, fake-mode
 // create/update and routine creation — stores through here, so a
-// refusal (422 with the violated rule's code) happens before
-// anything is stored and no event is appended by the caller.
+// hard refusal (422: dependency_invalid, malformed fields) happens
+// before anything is stored and no event is appended by the caller,
+// while a wait/merged-link problem warns: the write stands and the
+// returned record carries its named warnings in `warnings`.
 // Imports are the one exemption: activation stages legacy rows as
 // they are. `previous` is the stored row being replaced (null on
 // create); `touchedFields` names the fields the write sets, and
-// status-write rules apply only when one of STATUS_WRITE_FIELDS is
-// touched (or inferred by diff when omitted). `extraValidate` runs
-// after the shared rules (the routine firing validator).
+// status-write warnings apply only when one of STATUS_WRITE_FIELDS
+// is touched (or inferred by diff when omitted). `extraValidate`
+// runs after the shared rules (the routine firing validator) and
+// may return further warnings, merged in by code. The attached
+// `warnings` live only on the returned clone — never in the store.
 export function commitObjectiveWrite(repo, record, previous = null, { touchedFields = null, extraValidate = null } = {}) {
-  validateMergedObjective(repo, record, { previous, touchedFields });
-  if (extraValidate) extraValidate(record);
-  return repo.upsertObjective(record);
+  const warnings = validateMergedObjective(repo, record, { previous, touchedFields });
+  if (extraValidate) {
+    const extraWarnings = extraValidate(record);
+    if (Array.isArray(extraWarnings)) {
+      const seen = new Set(warnings.map((w) => w.code));
+      for (const w of extraWarnings) {
+        if (w && !seen.has(w.code)) { warnings.push(w); seen.add(w.code); }
+      }
+    }
+  }
+  const saved = repo.upsertObjective(record);
+  if (warnings.length && saved && typeof saved === 'object') {
+    saved.warnings = formatObjectiveWarnings(warnings);
+  }
+  return saved;
 }
 
 // ---- base records ----
@@ -889,10 +944,18 @@ export function createServeLifecycleHandlers(repo, clock) {
         ev.seq = repo.revision;
         ev.revision = repo.revision;
         repo.putObjectiveEvent(ev);
+        let saved = null;
         if (merged) {
-          commitObjectiveWrite(repo, merged, obj, { touchedFields: ['ask', 'waiting_on'] });
+          saved = commitObjectiveWrite(repo, merged, obj, { touchedFields: ['ask', 'waiting_on'] });
         }
-        return [200, clean(ev), {}];
+        const out = clean(ev);
+        // An answer is never refused for a wait/merged problem on
+        // the row it touches (NOT-1927); any named warnings ride
+        // the answer response (the stored answer is unaffected).
+        if (Array.isArray(saved?.warnings) && saved.warnings.length) {
+          out.warnings = [...saved.warnings];
+        }
+        return [200, out, {}];
       });
     },
 

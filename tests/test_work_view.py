@@ -1172,6 +1172,57 @@ class TestWorkView(ServeCase):
         self.assertNotIn("quarantined", w)
         self.assertEqual([], w["quest_close"])
 
+    def test_work_view_write_warnings(self):
+        # NOT-1927: named wait/merged warnings recomputed from the
+        # stored rows; absent when clean.
+        self.add_obj("mara/O1")
+        w = self.work()
+        self.assertNotIn("warnings", w)
+        self.add_obj("mara/WARN1", waiting_on="owner")
+        self.add_obj("mara/WARN2", waiting_on="owner", check_by="2027-01-02",
+                     ask="Which fixture colour?")
+        self.add_obj("mara/WARN3", done_tier="merged",
+                     done_check="looks fine to me")
+        w = self.work()
+        codes = {(r["objective_id"], r["code"]) for r in w.get("warnings") or []}
+        self.assertIn(("mara/WARN1", "ask_required"), codes)
+        self.assertIn(("mara/WARN1", "check_by_required"), codes)
+        self.assertIn(("mara/WARN3", "merged_check_unresolvable"), codes)
+        self.assertNotIn(("mara/WARN2", "ask_required"), codes)
+        self.assertNotIn(("mara/WARN2", "check_by_required"), codes)
+
+    def test_work_view_stale_ask_uses_captured_events_when_second_read_fails(self):
+        # NOT-1927 repair: the work-warning stale check must use the
+        # events captured in the read snapshot. If the snapshot read
+        # (unfiltered) succeeds but a second filtered answer read
+        # fails, stale_ask must still be named from the captured
+        # events — never silently omitted as "no newer answer".
+        self.add_obj("mara/WARNSTALE", waiting_on="owner",
+                     check_by="2027-01-02", ask="Approve the fixture?",
+                     asked_at="2026-01-10T09:00:00-08:00")
+        self.answer("mara/WARNSTALE", "2026-01-12")
+        original = self.repo.list_objective_events
+
+        def flaky(objective_id, kind=None):
+            if kind == "answer":
+                raise RuntimeError("second answer read unavailable")
+            return original(objective_id, kind)
+
+        self.repo.list_objective_events = flaky
+        try:
+            w = self.work()
+        finally:
+            del self.repo.list_objective_events
+        codes = {(r["objective_id"], r["code"]) for r in w.get("warnings") or []}
+        self.assertIn(("mara/WARNSTALE", "stale_ask"), codes, w.get("warnings"))
+        # The snapshot read succeeded, so no unreadable-events
+        # diagnostic is expected for this objective.
+        diags = w.get("diagnostics") or []
+        self.assertFalse(any(
+            d.get("code") == "objective_events_unreadable"
+            and d.get("objective_id") == "mara/WARNSTALE"
+            for d in diags), diags)
+
 
 class TestClaims(ServeCase):
     def test_manual_claim_opens_attempt_and_takes_all_keys(self):
