@@ -450,9 +450,12 @@ test('5 record: latest run required, outcome maps to status, explicit status win
     assert.equal(explicit.body.status, 'waiting');
     assert.equal(explicit.body.waiting_on, 'other');
     // A non-run (dealer-shaped) source records with the automated line.
-    const dealer = await h.postObj('record', { source: 'NOT-9999', status: 'review' });
+    // Fresh objective: mara/O1 is already done above, and settlement
+    // never moves a closed objective (NOT-1930, test 26).
+    h.repo.upsertObjective(objective('mara/O50'));
+    const dealer = await h.postObj('record', { source: 'NOT-9999', status: 'review' }, { oid: 'mara/O50' });
     assert.equal(dealer.status, 200, JSON.stringify(dealer.body));
-    const lines = h.evidence().filter((l) => l.includes('automated NOT-9999:'));
+    const lines = h.evidence('mara/O50').filter((l) => l.includes('automated NOT-9999:'));
     assert.deepEqual(lines, ['2026-01-15 13:00 PT automated NOT-9999: recorded review']);
   } finally { await h.svc.close(); }
 });
@@ -2007,8 +2010,8 @@ test('21 NOT-1917 record creates no children from leftovers or pending/current s
       'first record: pending (run-end) and current (record body) unkept scratch survive; kept path excluded',
     );
     assert.deepEqual(
-      responses[1].body.scratch_flagged, ['tmp/current.txt'],
-      'replay: pending scratch was consumed by the first record; the current path rides again',
+      responses[1].body.scratch_flagged, ['tmp/pending.txt', 'tmp/current.txt'],
+      'replay on the now-done objective is a no-op (NOT-1930): scratch reads from the close last_record',
     );
     assert.equal(h.repo.listObjectives().length, countBefore, 'Objective count unchanged by recording twice');
     assert.deepEqual(
@@ -2017,8 +2020,10 @@ test('21 NOT-1917 record creates no children from leftovers or pending/current s
     );
     assert.equal(h.repo.getObjective('mara/O1917-second'), null, 'proposed leftover id was not created');
     // Event read-back: titles and reasons readable on the record event.
+    // Exactly one event: the replay lands on the now-done objective and
+    // settlement writes nothing there (NOT-1930).
     const events = h.recordedEvents('mara/O1917');
-    assert.equal(events.length, 2, 'one record event per record call');
+    assert.equal(events.length, 1, 'one record event; replay on closed is a no-op');
     const evBody = events[events.length - 1].body;
     assert.deepEqual(
       evBody.leftovers.map((l) => [l.title, l.reason]),
@@ -2026,10 +2031,9 @@ test('21 NOT-1917 record creates no children from leftovers or pending/current s
       'event carries both leftover titles with their reasons',
     );
     assert.equal(evBody.leftovers[2].link, 'mara/O1917-linked', 'explicit link preserved on the event');
-    assert.deepEqual(evBody.scratch_flagged, ['tmp/current.txt'], 'replay event still carries current scratch');
     assert.deepEqual(
-      events[0].body.scratch_flagged, ['tmp/pending.txt', 'tmp/current.txt'],
-      'first record event carries the pending scratch path',
+      evBody.scratch_flagged, ['tmp/pending.txt', 'tmp/current.txt'],
+      'record event carries the pending and current scratch paths',
     );
     // Evidence read-back: one readable line per entry, exactly once.
     const lines = h.evidence('mara/O1917');
@@ -2040,7 +2044,7 @@ test('21 NOT-1917 record creates no children from leftovers or pending/current s
     // The parent retains the same readable summary in extra.
     const lastRecord = h.repo.getObjective('mara/O1917').extra.last_record;
     assert.deepEqual(lastRecord.leftovers.map((l) => l.title), ['First leftover', 'Second leftover', 'Linked leftover']);
-    assert.deepEqual(lastRecord.scratch_flagged, ['tmp/current.txt'], 'last_record retains the replayed current scratch');
+    assert.deepEqual(lastRecord.scratch_flagged, ['tmp/pending.txt', 'tmp/current.txt'], 'last_record retains the closing record scratch');
     // The original result is intact and still readable verbatim.
     const got = await h.svc.request('GET', '/v1/runs/run-1917/result', { token: READ });
     assert.equal(got.status, 200, JSON.stringify(got.body));
@@ -2350,8 +2354,10 @@ test('24 NOT-1917 leftovers sharing a proposed id or title both survive record e
     assert.deepEqual(h.children('mara/O1923'), [], 'no children were created');
     assert.equal(h.repo.getObjective('mara/O1923-shared'), null, 'shared proposed id was not created');
     // Event read-back and last_record carry the same four entries.
+    // Exactly one event: the replay lands on the now-done objective
+    // and settlement writes nothing there (NOT-1930).
     const events = h.recordedEvents('mara/O1923');
-    assert.equal(events.length, 2, 'one record event per record call');
+    assert.equal(events.length, 1, 'one record event; replay on closed is a no-op');
     for (const ev of events) {
       assert.deepEqual(summarize(ev.body.leftovers), expected, 'record event keeps both shared-id entries');
     }
@@ -2418,5 +2424,182 @@ test('25 NOT-1917 substring leftover reasons sharing title and proposed id both 
       'longer reason evidence line exactly once');
     assert.equal(lines.filter((l) => l.endsWith('— because alpha')).length, 1,
       'shorter substring reason evidence line exactly once');
+  } finally { await h.svc.close(); }
+});
+
+// NOT-1930 (quest-model rule 6, "Done stays done"): a late or lost run
+// settlement never moves a closed (done/canceled) objective. runEnd
+// already guarded done/canceled; the record path did not — a failed
+// outcome recorded after a done close moved the objective back to
+// review, appended evidence and overwrote the close metadata. Every
+// delivery below (run-end success/failure/lost with cost, repeated
+// ends, a failed-outcome record on a newer attempt, interrupted
+// grading, and a scheduled routine pass) must leave status, version,
+// close metadata (extra.last_record), evidence and events unchanged,
+// and the objective absent from finished_open after each read.
+// Attempt cost recording stays idempotent (stored once), the same
+// ends on an OPEN objective still reach review, and only an explicit
+// updateObjective reopen (status patch, scoped token + If-Match)
+// restores closed work to settlement.
+test('26 NOT-1930 closed objectives stay closed after late/lost settlement, repeated ends and a scheduled pass', async () => {
+  const h = await setup();
+  try {
+    const workFinishedOpenIds = async () => {
+      const work = await h.svc.request('GET', '/v1/leaders/mara/work', { token: READ });
+      assert.equal(work.status, 200, JSON.stringify(work.body).slice(0, 300));
+      return (work.body.finished_open ?? []).map((r) => r.id);
+    };
+    const snapshot = (oid) => structuredClone(h.repo.getObjective(oid));
+    const assertUnchanged = async (oid, before, label) => {
+      assert.deepEqual(h.repo.getObjective(oid), before, `${label}: objective row unchanged`);
+      assert.equal(h.repo.getObjective(oid).status, before.status, `${label}: status unchanged`);
+      assert.deepEqual(
+        h.repo.getObjective(oid).extra?.last_record, before.extra?.last_record,
+        `${label}: close metadata (last_record) unchanged`,
+      );
+      assert.deepEqual(h.evidence(oid), beforeEvidence.get(oid), `${label}: evidence unchanged`);
+      assert.ok(
+        !(await workFinishedOpenIds()).includes(oid),
+        `${label}: absent from finished_open`,
+      );
+    };
+    const beforeEvidence = new Map();
+    const remember = (oid) => beforeEvidence.set(oid, h.evidence(oid));
+
+    // --- close done, then deliver every late end ---
+    h.storeResult(agentResult({ outcome: 'done', status: 'complete' }));
+    const closed = await h.postObj('record', { source: 'run-1' });
+    assert.equal(closed.status, 200, JSON.stringify(closed.body));
+    assert.equal(closed.body.status, 'done');
+    const doneSnap = snapshot('mara/O1');
+    remember('mara/O1');
+    assert.ok(!(await workFinishedOpenIds()).includes('mara/O1'), 'done objective not finished_open after close');
+
+    // run-end success carries the run cost: stored once on the attempt,
+    // objective untouched.
+    const endOk = await h.postObj('run-end', { run: 'run-1', state: 'complete', cost_usd: 0.42 });
+    assert.equal(endOk.status, 200, JSON.stringify(endOk.body));
+    assert.equal(h.repo.getAttempt('mara/O1/A1').cost_usd, 0.42, 'cost recorded on closed objective attempt');
+    await assertUnchanged('mara/O1', doneSnap, 'run-end success');
+    // run-end failure with a different cost: first cost wins (idempotent).
+    const endFail = await h.postObj('run-end', { run: 'run-1', state: 'failed', cost_usd: 9.99 });
+    assert.equal(endFail.status, 200, JSON.stringify(endFail.body));
+    assert.equal(h.repo.getAttempt('mara/O1/A1').cost_usd, 0.42, 'cost stored once, replay overwrites nothing');
+    await assertUnchanged('mara/O1', doneSnap, 'run-end failure');
+    // run-end lost.
+    const endLost = await h.postObj('run-end', { run: 'run-1', state: 'lost', node: 'node-a' });
+    assert.equal(endLost.status, 200, JSON.stringify(endLost.body));
+    await assertUnchanged('mara/O1', doneSnap, 'run-end lost');
+    // Repeated record of the closing result.
+    const replay = await h.postObj('record', { source: 'run-1' });
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(replay.body.status, 'done', 'replayed record reports the closed status');
+    await assertUnchanged('mara/O1', doneSnap, 'repeated record');
+    // A newer attempt fails and its record arrives late: still closed.
+    h.repo.upsertAttempt(mkAttempt('mara/O1/A2', 'run-2'));
+    h.storeResult(agentResult({
+      run: 'run-2', outcome: 'failed', status: 'failed', summary: 'late failure',
+    }));
+    const lateRecord = await h.postObj('record', { source: 'run-2' });
+    assert.equal(lateRecord.status, 200, JSON.stringify(lateRecord.body));
+    assert.equal(lateRecord.body.status, 'done', 'late failed record cannot move done to review');
+    await assertUnchanged('mara/O1', doneSnap, 'late failed record');
+    const lateEnd = await h.postObj('run-end', { run: 'run-2', state: 'failed', cost_usd: 1.25 });
+    assert.equal(lateEnd.status, 200, JSON.stringify(lateEnd.body));
+    assert.equal(h.repo.getAttempt('mara/O1/A2').cost_usd, 1.25, 'late run-end still records attempt cost once');
+    await assertUnchanged('mara/O1', doneSnap, 'late failed run-end');
+    // Interrupted grading of the newer (complete) attempt refuses on a
+    // closed objective and mutates nothing.
+    h.repo.upsertAttempt(mkAttempt('mara/O1/A2', 'run-2', { state: 'complete' }));
+    const graded = await h.svc.request(
+      'POST', '/v1/leaders/mara/objectives/mara/O1/attempts/mara/O1/A2/grade-interrupted', {
+        body: {}, token: WRITE,
+        headers: { 'Idempotency-Key': h.key('grade'), 'If-Match': String(h.repo.getObjective('mara/O1').version) },
+      },
+    );
+    assert.equal(graded.status, 422, JSON.stringify(graded.body));
+    assert.equal(graded.body.code, 'validation_failed');
+    await assertUnchanged('mara/O1', doneSnap, 'interrupted grading on closed');
+
+    // --- scheduled pass: a due routine tick creates its next firing's
+    // objective but never touches the closed one ---
+    const routine = await h.svc.request('POST', '/v1/leaders/mara/routines', {
+      body: {
+        id: 'morning-check', title: 'Morning check', schedule: 'daily 06:00',
+        timezone: 'America/Los_Angeles',
+        instructions: 'Run the morning check and report what changed.',
+        done_tier: 'verified', done_check: 'the check run is verified by a stored result',
+      },
+      token: WRITE, headers: { 'Idempotency-Key': h.key('routine') },
+    });
+    assert.equal(routine.status, 201, JSON.stringify(routine.body));
+    const tick = (now) => h.svc.request('POST', '/v1/leaders/mara/routines/tick', {
+      body: now ? { now } : {}, token: WRITE, headers: { 'Idempotency-Key': h.key('tick') },
+    });
+    // The routine is created at the fixed noon clock, so its first
+    // due slot is the next day's 06:00.
+    const firstTick = await tick('2026-01-16T13:00:00-08:00');
+    assert.equal(firstTick.status, 200, JSON.stringify(firstTick.body));
+    assert.equal(firstTick.body.fired.length, 1, 'first tick fires the routine');
+    const routineOid = firstTick.body.fired[0].objective_id;
+    const routineClose = await h.postObj('record', { source: 'NOT-CLOSE-1', status: 'done' }, { oid: routineOid });
+    assert.equal(routineClose.status, 200, JSON.stringify(routineClose.body));
+    assert.equal(routineClose.body.status, 'done');
+    const routineSnap = snapshot(routineOid);
+    remember(routineOid);
+    const againTick = await tick();
+    assert.equal(againTick.status, 200, JSON.stringify(againTick.body));
+    await assertUnchanged(routineOid, routineSnap, 'scheduled tick (already fired)');
+    const nextDayTick = await tick('2026-01-17T13:00:00-08:00');
+    assert.equal(nextDayTick.status, 200, JSON.stringify(nextDayTick.body));
+    assert.equal(nextDayTick.body.fired.length, 1, 'next-day tick fires a fresh objective');
+    assert.notEqual(nextDayTick.body.fired[0].objective_id, routineOid);
+    await assertUnchanged(routineOid, routineSnap, 'scheduled tick (next firing)');
+
+    // --- canceled stays canceled under the same deliveries ---
+    h.repo.upsertObjective(objective('mara/O2'));
+    h.repo.upsertAttempt(mkAttempt('mara/O2/A1', 'run-c1'));
+    h.storeResult(agentResult({ run: 'run-c1', ledger: 'mara/O2' }));
+    const canceled = await h.postObj('record', { source: 'run-c1', status: 'canceled' }, { oid: 'mara/O2' });
+    assert.equal(canceled.status, 200, JSON.stringify(canceled.body));
+    assert.equal(canceled.body.status, 'canceled');
+    const canceledSnap = snapshot('mara/O2');
+    remember('mara/O2');
+    h.repo.upsertAttempt(mkAttempt('mara/O2/A2', 'run-c2'));
+    h.storeResult(agentResult({
+      run: 'run-c2', ledger: 'mara/O2', outcome: 'failed', status: 'failed', summary: 'late failure',
+    }));
+    const lateCancelRecord = await h.postObj('record', { source: 'run-c2' }, { oid: 'mara/O2' });
+    assert.equal(lateCancelRecord.status, 200, JSON.stringify(lateCancelRecord.body));
+    assert.equal(lateCancelRecord.body.status, 'canceled', 'late failed record cannot move canceled');
+    await assertUnchanged('mara/O2', canceledSnap, 'late failed record on canceled');
+    const cancelLost = await h.postObj('run-end', { run: 'run-c2', state: 'lost' }, { oid: 'mara/O2' });
+    assert.equal(cancelLost.status, 200, JSON.stringify(cancelLost.body));
+    await assertUnchanged('mara/O2', canceledSnap, 'lost run-end on canceled');
+
+    // --- the same ends on OPEN objectives still reach review ---
+    h.repo.upsertObjective(objective('mara/O3'));
+    h.repo.upsertAttempt(mkAttempt('mara/O3/A1', 'run-3'));
+    h.storeResult(agentResult({
+      run: 'run-3', ledger: 'mara/O3', outcome: 'failed', status: 'failed', summary: 'failed work',
+    }));
+    const openRecord = await h.postObj('record', { source: 'run-3' }, { oid: 'mara/O3' });
+    assert.equal(openRecord.status, 200, JSON.stringify(openRecord.body));
+    assert.equal(openRecord.body.status, 'review', 'failed record on an open objective reaches review');
+    h.repo.upsertObjective(objective('mara/O4'));
+    h.repo.upsertAttempt(mkAttempt('mara/O4/A1', 'run-4'));
+    const openEnd = await h.postObj('run-end', { run: 'run-4', state: 'complete' }, { oid: 'mara/O4' });
+    assert.equal(openEnd.status, 200, JSON.stringify(openEnd.body));
+    assert.equal(openEnd.body.status, 'review', 'run-end on an open objective reaches review');
+
+    // --- only an explicit authorized reopen restores closed work ---
+    const reopen = await h.postObj('update', { status: 'active' });
+    assert.equal(reopen.status, 200, JSON.stringify(reopen.body));
+    assert.equal(reopen.body.status, 'active', 'explicit update reopens the done objective');
+    // After reopening, settlement applies again: the still-latest
+    // failed record now lands in review.
+    const afterReopen = await h.postObj('record', { source: 'run-2' });
+    assert.equal(afterReopen.status, 200, JSON.stringify(afterReopen.body));
+    assert.equal(afterReopen.body.status, 'review', 'settlement applies again after explicit reopen');
   } finally { await h.svc.close(); }
 });

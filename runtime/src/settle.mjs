@@ -1148,6 +1148,27 @@ export function createSettleHandlers(repo, clock) {
           `source ${pyFmt(source)} is not the latest run of ${obj.id}`, 'source');
       }
 
+      // NOT-1930 (quest-model rule 6, "Done stays done"): settlement
+      // never moves a closed objective. A late or lost run end, a
+      // repeated record, or a newer attempt's failed outcome arriving
+      // after a done/canceled close returns the objective unchanged —
+      // no status, waiting, evidence, event, version or close-metadata
+      // (extra.last_record) write — mirroring the runEnd closed guard
+      // above. Only an explicit authorized reopen (updateObjective
+      // status patch) restores closed work to settlement. The
+      // response keeps the record shape, with the readable leftovers
+      // and scratch from the close's own last_record.
+      if (['done', 'canceled'].includes(obj.status)) {
+        const closedLast = isPlainRecord(obj.extra?.last_record) ? obj.extra.last_record : {};
+        const out = clean(obj);
+        out.recorded_source = source;
+        out.children = [];
+        out.created_children = [];
+        out.leftovers = structuredClone(closedLast.leftovers ?? []);
+        out.scratch_flagged = [...(closedLast.scratch_flagged ?? [])];
+        return [200, out, {}];
+      }
+
       if (dealerLinked) result = null;
 
       let finalStatus;
