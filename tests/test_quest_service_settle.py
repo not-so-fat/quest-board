@@ -238,6 +238,37 @@ class TestRecordBasics(ServeCase):
         self.assertEqual(200, st, body)
         self.assertEqual("done", body["status"])
 
+    def test_closed_objective_older_replay_and_late_record_are_noops(self):
+        # NOT-1930: close done from run-1, add a newer attempt, then a
+        # new-key record of run-1 must return the closed objective
+        # unchanged (200), not not_latest_run; a late failed record on
+        # run-2 likewise echoes the closing record and writes nothing.
+        self.store_result(agent_result(leftovers=[{"title": "Close leftover"}]))
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+        snap = copy.deepcopy(self.repo.get_objective("mara/O1"))
+        ev_before = self.evidence()
+        events_before = len(self.repo.list_events())
+        self.repo.upsert_attempt(attempt("mara/O1/A2", run="run-2"))
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+        self.assertEqual("run-1", body["recorded_source"])
+        self.assertEqual(snap, self.repo.get_objective("mara/O1"))
+        self.assertEqual(ev_before, self.evidence())
+        self.assertEqual(events_before, len(self.repo.list_events()))
+        self.store_result(agent_result(run="run-2", outcome="failed",
+                                       status="failed", summary="late failure"))
+        st, body = self.post_obj("record", {"source": "run-2"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+        self.assertEqual("run-1", body["recorded_source"])
+        self.assertEqual([l["title"] for l in body["leftovers"]], ["Close leftover"])
+        self.assertEqual(snap, self.repo.get_objective("mara/O1"))
+        self.assertEqual(ev_before, self.evidence())
+        self.assertEqual(events_before, len(self.repo.list_events()))
+
     def test_outcome_to_status_mapping(self):
         cases = [("done", "done"), ("partial", "review"), ("blocked", "review"),
                  ("failed", "review")]

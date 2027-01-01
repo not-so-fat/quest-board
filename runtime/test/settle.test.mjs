@@ -2433,10 +2433,18 @@ test('25 NOT-1917 substring leftover reasons sharing title and proposed id both 
 // outcome recorded after a done close moved the objective back to
 // review, appended evidence and overwrote the close metadata. Every
 // delivery below (run-end success/failure/lost with cost, repeated
-// ends, a failed-outcome record on a newer attempt, interrupted
-// grading, and a scheduled routine pass) must leave status, version,
-// close metadata (extra.last_record), evidence and events unchanged,
-// and the objective absent from finished_open after each read.
+// ends, a failed-outcome record on a newer attempt, an older-run
+// replay after a newer attempt exists, interrupted grading, and a
+// scheduled routine pass) must leave status, version, close metadata
+// (extra.last_record), evidence and events unchanged, and the
+// objective absent from finished_open after each read. Runs are
+// started through the service admission path (POST .../attempts), not
+// seeded attempt rows; only the post-close newer attempt is seeded,
+// because the service refuses fresh starts on a closed objective (the
+// seeded row stands for a concurrent/imported attempt recorded before
+// the close landed). A no-op record on a closed objective echoes the
+// closing record: recorded_source/leftovers/scratch_flagged come from
+// extra.last_record and no new objective.recorded event is written.
 // Attempt cost recording stays idempotent (stored once), the same
 // ends on an OPEN objective still reach review, and only an explicit
 // updateObjective reopen (status patch, scoped token + If-Match)
@@ -2444,12 +2452,31 @@ test('25 NOT-1917 substring leftover reasons sharing title and proposed id both 
 test('26 NOT-1930 closed objectives stay closed after late/lost settlement, repeated ends and a scheduled pass', async () => {
   const h = await setup();
   try {
+    const startRun = async (oid, run) => {
+      const res = await h.svc.request('POST', `/v1/leaders/mara/objectives/${oid}/attempts`, {
+        body: { run }, token: WRITE,
+        headers: { 'Idempotency-Key': h.key('start'), 'If-Match': String(h.repo.getObjective(oid).version) },
+      });
+      assert.equal(res.status, 201, `service start of ${run} for ${oid}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.run, run, 'service-started attempt carries the run');
+      return res.body;
+    };
+    const refuseStart = async (oid, run) => {
+      const res = await h.svc.request('POST', `/v1/leaders/mara/objectives/${oid}/attempts`, {
+        body: { run }, token: WRITE,
+        headers: { 'Idempotency-Key': h.key('start'), 'If-Match': String(h.repo.getObjective(oid).version) },
+      });
+      assert.equal(res.status, 422, `service refuses a fresh start on closed ${oid}: ${JSON.stringify(res.body)}`);
+      assert.equal(res.body.code, 'validation_failed');
+      return res;
+    };
     const workFinishedOpenIds = async () => {
       const work = await h.svc.request('GET', '/v1/leaders/mara/work', { token: READ });
       assert.equal(work.status, 200, JSON.stringify(work.body).slice(0, 300));
       return (work.body.finished_open ?? []).map((r) => r.id);
     };
     const snapshot = (oid) => structuredClone(h.repo.getObjective(oid));
+    const beforeRecorded = new Map();
     const assertUnchanged = async (oid, before, label) => {
       assert.deepEqual(h.repo.getObjective(oid), before, `${label}: objective row unchanged`);
       assert.equal(h.repo.getObjective(oid).status, before.status, `${label}: status unchanged`);
@@ -2458,68 +2485,104 @@ test('26 NOT-1930 closed objectives stay closed after late/lost settlement, repe
         `${label}: close metadata (last_record) unchanged`,
       );
       assert.deepEqual(h.evidence(oid), beforeEvidence.get(oid), `${label}: evidence unchanged`);
+      assert.equal(
+        h.recordedEvents(oid).length, beforeRecorded.get(oid),
+        `${label}: no new objective.recorded event`,
+      );
       assert.ok(
         !(await workFinishedOpenIds()).includes(oid),
         `${label}: absent from finished_open`,
       );
     };
     const beforeEvidence = new Map();
-    const remember = (oid) => beforeEvidence.set(oid, h.evidence(oid));
+    const remember = (oid) => {
+      beforeEvidence.set(oid, h.evidence(oid));
+      beforeRecorded.set(oid, h.recordedEvents(oid).length);
+    };
 
     // --- close done, then deliver every late end ---
-    h.storeResult(agentResult({ outcome: 'done', status: 'complete' }));
-    const closed = await h.postObj('record', { source: 'run-1' });
+    const DOID = 'mara/O30';
+    h.repo.upsertObjective(objective(DOID, { waiting_on: 'none' }));
+    const att1 = await startRun(DOID, 'run-1');
+    h.storeResult(agentResult({
+      ledger: DOID, leftovers: [{ title: 'Done close leftover' }],
+    }));
+    const closed = await h.postObj('record', { source: 'run-1' }, { oid: DOID });
     assert.equal(closed.status, 200, JSON.stringify(closed.body));
     assert.equal(closed.body.status, 'done');
-    const doneSnap = snapshot('mara/O1');
-    remember('mara/O1');
-    assert.ok(!(await workFinishedOpenIds()).includes('mara/O1'), 'done objective not finished_open after close');
+    assert.deepEqual(
+      closed.body.leftovers.map((l) => l.title), ['Done close leftover'],
+      'closing record carries its leftovers',
+    );
+    const doneSnap = snapshot(DOID);
+    remember(DOID);
+    assert.ok(!(await workFinishedOpenIds()).includes(DOID), 'done objective not finished_open after close');
 
     // run-end success carries the run cost: stored once on the attempt,
     // objective untouched.
-    const endOk = await h.postObj('run-end', { run: 'run-1', state: 'complete', cost_usd: 0.42 });
+    const endOk = await h.postObj('run-end', { run: 'run-1', state: 'complete', cost_usd: 0.42 }, { oid: DOID });
     assert.equal(endOk.status, 200, JSON.stringify(endOk.body));
-    assert.equal(h.repo.getAttempt('mara/O1/A1').cost_usd, 0.42, 'cost recorded on closed objective attempt');
-    await assertUnchanged('mara/O1', doneSnap, 'run-end success');
+    assert.equal(h.repo.getAttempt(att1.id).cost_usd, 0.42, 'cost recorded on closed objective attempt');
+    await assertUnchanged(DOID, doneSnap, 'run-end success');
     // run-end failure with a different cost: first cost wins (idempotent).
-    const endFail = await h.postObj('run-end', { run: 'run-1', state: 'failed', cost_usd: 9.99 });
+    const endFail = await h.postObj('run-end', { run: 'run-1', state: 'failed', cost_usd: 9.99 }, { oid: DOID });
     assert.equal(endFail.status, 200, JSON.stringify(endFail.body));
-    assert.equal(h.repo.getAttempt('mara/O1/A1').cost_usd, 0.42, 'cost stored once, replay overwrites nothing');
-    await assertUnchanged('mara/O1', doneSnap, 'run-end failure');
+    assert.equal(h.repo.getAttempt(att1.id).cost_usd, 0.42, 'cost stored once, replay overwrites nothing');
+    await assertUnchanged(DOID, doneSnap, 'run-end failure');
     // run-end lost.
-    const endLost = await h.postObj('run-end', { run: 'run-1', state: 'lost', node: 'node-a' });
+    const endLost = await h.postObj('run-end', { run: 'run-1', state: 'lost', node: 'node-a' }, { oid: DOID });
     assert.equal(endLost.status, 200, JSON.stringify(endLost.body));
-    await assertUnchanged('mara/O1', doneSnap, 'run-end lost');
+    await assertUnchanged(DOID, doneSnap, 'run-end lost');
     // Repeated record of the closing result.
-    const replay = await h.postObj('record', { source: 'run-1' });
+    const replay = await h.postObj('record', { source: 'run-1' }, { oid: DOID });
     assert.equal(replay.status, 200, JSON.stringify(replay.body));
     assert.equal(replay.body.status, 'done', 'replayed record reports the closed status');
-    await assertUnchanged('mara/O1', doneSnap, 'repeated record');
-    // A newer attempt fails and its record arrives late: still closed.
-    h.repo.upsertAttempt(mkAttempt('mara/O1/A2', 'run-2'));
+    assert.equal(replay.body.recorded_source, 'run-1', 'replay echoes the closing source');
+    await assertUnchanged(DOID, doneSnap, 'repeated record');
+    // A newer attempt exists after the close. The service refuses a
+    // fresh start on a closed objective, so the concurrent/imported
+    // attempt row is seeded; from here a new-key record of the older
+    // run-1 must still be a no-op, not not_latest_run.
+    await refuseStart(DOID, 'run-2');
+    h.repo.upsertAttempt(mkAttempt(`${DOID}/A2`, 'run-2'));
+    const olderReplay = await h.postObj('record', { source: 'run-1' }, { oid: DOID });
+    assert.equal(olderReplay.status, 200, JSON.stringify(olderReplay.body));
+    assert.equal(olderReplay.body.status, 'done', 'older-run replay reports the closed status');
+    assert.equal(olderReplay.body.recorded_source, 'run-1', 'older replay echoes the closing source, not a new recording');
+    await assertUnchanged(DOID, doneSnap, 'older-run replay after newer attempt');
+    // The newer attempt fails and its record arrives late: still closed.
     h.storeResult(agentResult({
-      run: 'run-2', outcome: 'failed', status: 'failed', summary: 'late failure',
+      run: 'run-2', ledger: DOID, outcome: 'failed', status: 'failed', summary: 'late failure',
     }));
-    const lateRecord = await h.postObj('record', { source: 'run-2' });
+    const lateRecord = await h.postObj('record', { source: 'run-2' }, { oid: DOID });
     assert.equal(lateRecord.status, 200, JSON.stringify(lateRecord.body));
     assert.equal(lateRecord.body.status, 'done', 'late failed record cannot move done to review');
-    await assertUnchanged('mara/O1', doneSnap, 'late failed record');
-    const lateEnd = await h.postObj('run-end', { run: 'run-2', state: 'failed', cost_usd: 1.25 });
+    assert.equal(lateRecord.body.recorded_source, 'run-1', 'late record does not claim the new source was recorded');
+    assert.deepEqual(
+      lateRecord.body.leftovers, doneSnap.extra.last_record.leftovers,
+      'late record leftovers echo the closing record, not the late result',
+    );
+    assert.deepEqual(
+      lateRecord.body.scratch_flagged, doneSnap.extra.last_record.scratch_flagged ?? [],
+      'late record scratch echoes the closing record',
+    );
+    await assertUnchanged(DOID, doneSnap, 'late failed record');
+    const lateEnd = await h.postObj('run-end', { run: 'run-2', state: 'failed', cost_usd: 1.25 }, { oid: DOID });
     assert.equal(lateEnd.status, 200, JSON.stringify(lateEnd.body));
-    assert.equal(h.repo.getAttempt('mara/O1/A2').cost_usd, 1.25, 'late run-end still records attempt cost once');
-    await assertUnchanged('mara/O1', doneSnap, 'late failed run-end');
+    assert.equal(h.repo.getAttempt(`${DOID}/A2`).cost_usd, 1.25, 'late run-end still records attempt cost once');
+    await assertUnchanged(DOID, doneSnap, 'late failed run-end');
     // Interrupted grading of the newer (complete) attempt refuses on a
     // closed objective and mutates nothing.
-    h.repo.upsertAttempt(mkAttempt('mara/O1/A2', 'run-2', { state: 'complete' }));
+    h.repo.upsertAttempt(mkAttempt(`${DOID}/A2`, 'run-2', { state: 'complete' }));
     const graded = await h.svc.request(
-      'POST', '/v1/leaders/mara/objectives/mara/O1/attempts/mara/O1/A2/grade-interrupted', {
+      'POST', `/v1/leaders/mara/objectives/${DOID}/attempts/${DOID}/A2/grade-interrupted`, {
         body: {}, token: WRITE,
-        headers: { 'Idempotency-Key': h.key('grade'), 'If-Match': String(h.repo.getObjective('mara/O1').version) },
+        headers: { 'Idempotency-Key': h.key('grade'), 'If-Match': String(h.repo.getObjective(DOID).version) },
       },
     );
     assert.equal(graded.status, 422, JSON.stringify(graded.body));
     assert.equal(graded.body.code, 'validation_failed');
-    await assertUnchanged('mara/O1', doneSnap, 'interrupted grading on closed');
+    await assertUnchanged(DOID, doneSnap, 'interrupted grading on closed');
 
     // --- scheduled pass: a due routine tick creates its next firing's
     // objective but never touches the closed one ---
@@ -2557,48 +2620,91 @@ test('26 NOT-1930 closed objectives stay closed after late/lost settlement, repe
     await assertUnchanged(routineOid, routineSnap, 'scheduled tick (next firing)');
 
     // --- canceled stays canceled under the same deliveries ---
-    h.repo.upsertObjective(objective('mara/O2'));
-    h.repo.upsertAttempt(mkAttempt('mara/O2/A1', 'run-c1'));
-    h.storeResult(agentResult({ run: 'run-c1', ledger: 'mara/O2' }));
-    const canceled = await h.postObj('record', { source: 'run-c1', status: 'canceled' }, { oid: 'mara/O2' });
+    const COID = 'mara/O2';
+    h.repo.upsertObjective(objective(COID, { waiting_on: 'none' }));
+    await startRun(COID, 'run-c1');
+    h.storeResult(agentResult({
+      run: 'run-c1', ledger: COID, leftovers: [{ title: 'Cancel close leftover' }],
+    }));
+    const canceled = await h.postObj('record', { source: 'run-c1', status: 'canceled' }, { oid: COID });
     assert.equal(canceled.status, 200, JSON.stringify(canceled.body));
     assert.equal(canceled.body.status, 'canceled');
-    const canceledSnap = snapshot('mara/O2');
-    remember('mara/O2');
-    h.repo.upsertAttempt(mkAttempt('mara/O2/A2', 'run-c2'));
+    const canceledSnap = snapshot(COID);
+    remember(COID);
+    await refuseStart(COID, 'run-c2');
+    h.repo.upsertAttempt(mkAttempt(`${COID}/A2`, 'run-c2'));
+    // run-end success on the newer attempt: cost stores once, row untouched.
+    const cEndOk = await h.postObj('run-end', { run: 'run-c2', state: 'complete', cost_usd: 0.7 }, { oid: COID });
+    assert.equal(cEndOk.status, 200, JSON.stringify(cEndOk.body));
+    assert.equal(h.repo.getAttempt(`${COID}/A2`).cost_usd, 0.7, 'cost stored once on canceled objective attempt');
+    await assertUnchanged(COID, canceledSnap, 'canceled run-end success');
+    // run-end failure repeats with a different cost: first cost wins.
+    const cEndFail = await h.postObj('run-end', { run: 'run-c2', state: 'failed', cost_usd: 9.9 }, { oid: COID });
+    assert.equal(cEndFail.status, 200, JSON.stringify(cEndFail.body));
+    assert.equal(h.repo.getAttempt(`${COID}/A2`).cost_usd, 0.7, 'canceled cost stored once, replay overwrites nothing');
+    await assertUnchanged(COID, canceledSnap, 'canceled run-end failure');
+    // run-end lost.
+    const cancelLost = await h.postObj('run-end', { run: 'run-c2', state: 'lost', node: 'node-a' }, { oid: COID });
+    assert.equal(cancelLost.status, 200, JSON.stringify(cancelLost.body));
+    await assertUnchanged(COID, canceledSnap, 'lost run-end on canceled');
+    // Repeated record of the closing source, now an older run.
+    const cReplay = await h.postObj('record', { source: 'run-c1' }, { oid: COID });
+    assert.equal(cReplay.status, 200, JSON.stringify(cReplay.body));
+    assert.equal(cReplay.body.status, 'canceled', 'older replay reports the closed status');
+    assert.equal(cReplay.body.recorded_source, 'run-c1', 'older replay echoes the closing source');
+    await assertUnchanged(COID, canceledSnap, 'older replay on canceled');
+    // Success record on the newer run.
     h.storeResult(agentResult({
-      run: 'run-c2', ledger: 'mara/O2', outcome: 'failed', status: 'failed', summary: 'late failure',
+      run: 'run-c2', ledger: COID, outcome: 'done', status: 'complete', summary: 'late success',
     }));
-    const lateCancelRecord = await h.postObj('record', { source: 'run-c2' }, { oid: 'mara/O2' });
+    const cLateOk = await h.postObj('record', { source: 'run-c2' }, { oid: COID });
+    assert.equal(cLateOk.status, 200, JSON.stringify(cLateOk.body));
+    assert.equal(cLateOk.body.status, 'canceled', 'late success record cannot move canceled');
+    assert.equal(cLateOk.body.recorded_source, 'run-c1', 'late success does not claim the new source was recorded');
+    assert.deepEqual(
+      cLateOk.body.leftovers, canceledSnap.extra.last_record.leftovers,
+      'late success leftovers echo the closing record',
+    );
+    await assertUnchanged(COID, canceledSnap, 'late success record on canceled');
+    // Failure record on the newer run.
+    h.storeResult(agentResult({
+      run: 'run-c2', ledger: COID, outcome: 'failed', status: 'failed', summary: 'late failure',
+    }));
+    const lateCancelRecord = await h.postObj('record', { source: 'run-c2' }, { oid: COID });
     assert.equal(lateCancelRecord.status, 200, JSON.stringify(lateCancelRecord.body));
     assert.equal(lateCancelRecord.body.status, 'canceled', 'late failed record cannot move canceled');
-    await assertUnchanged('mara/O2', canceledSnap, 'late failed record on canceled');
-    const cancelLost = await h.postObj('run-end', { run: 'run-c2', state: 'lost' }, { oid: 'mara/O2' });
-    assert.equal(cancelLost.status, 200, JSON.stringify(cancelLost.body));
-    await assertUnchanged('mara/O2', canceledSnap, 'lost run-end on canceled');
+    await assertUnchanged(COID, canceledSnap, 'late failed record on canceled');
+    // Repeated ends: another lost run-end and another failed record.
+    const cEndAgain = await h.postObj('run-end', { run: 'run-c2', state: 'lost', node: 'node-b' }, { oid: COID });
+    assert.equal(cEndAgain.status, 200, JSON.stringify(cEndAgain.body));
+    await assertUnchanged(COID, canceledSnap, 'repeated lost run-end on canceled');
+    const cRecordAgain = await h.postObj('record', { source: 'run-c2' }, { oid: COID });
+    assert.equal(cRecordAgain.status, 200, JSON.stringify(cRecordAgain.body));
+    assert.equal(cRecordAgain.body.status, 'canceled');
+    await assertUnchanged(COID, canceledSnap, 'repeated failed record on canceled');
 
     // --- the same ends on OPEN objectives still reach review ---
-    h.repo.upsertObjective(objective('mara/O3'));
-    h.repo.upsertAttempt(mkAttempt('mara/O3/A1', 'run-3'));
+    h.repo.upsertObjective(objective('mara/O3', { waiting_on: 'none' }));
+    await startRun('mara/O3', 'run-3');
     h.storeResult(agentResult({
       run: 'run-3', ledger: 'mara/O3', outcome: 'failed', status: 'failed', summary: 'failed work',
     }));
     const openRecord = await h.postObj('record', { source: 'run-3' }, { oid: 'mara/O3' });
     assert.equal(openRecord.status, 200, JSON.stringify(openRecord.body));
     assert.equal(openRecord.body.status, 'review', 'failed record on an open objective reaches review');
-    h.repo.upsertObjective(objective('mara/O4'));
-    h.repo.upsertAttempt(mkAttempt('mara/O4/A1', 'run-4'));
+    h.repo.upsertObjective(objective('mara/O4', { waiting_on: 'none' }));
+    await startRun('mara/O4', 'run-4');
     const openEnd = await h.postObj('run-end', { run: 'run-4', state: 'complete' }, { oid: 'mara/O4' });
     assert.equal(openEnd.status, 200, JSON.stringify(openEnd.body));
     assert.equal(openEnd.body.status, 'review', 'run-end on an open objective reaches review');
 
     // --- only an explicit authorized reopen restores closed work ---
-    const reopen = await h.postObj('update', { status: 'active' });
+    const reopen = await h.postObj('update', { status: 'active' }, { oid: DOID });
     assert.equal(reopen.status, 200, JSON.stringify(reopen.body));
     assert.equal(reopen.body.status, 'active', 'explicit update reopens the done objective');
     // After reopening, settlement applies again: the still-latest
     // failed record now lands in review.
-    const afterReopen = await h.postObj('record', { source: 'run-2' });
+    const afterReopen = await h.postObj('record', { source: 'run-2' }, { oid: DOID });
     assert.equal(afterReopen.status, 200, JSON.stringify(afterReopen.body));
     assert.equal(afterReopen.body.status, 'review', 'settlement applies again after explicit reopen');
   } finally { await h.svc.close(); }
