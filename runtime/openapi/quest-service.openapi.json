@@ -682,7 +682,7 @@
           {
             "type": "object",
             "additionalProperties": true,
-            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked: (<tier>) <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check. Recording creates no objectives from the result's leftovers or flagged scratch (NOT-1917): `children`/`created_children` are always empty, and readable leftover titles/reasons plus unkept scratch paths ride `leftovers`/`scratch_flagged` (and the objective.recorded event) for selective leader promotion. Wait and merged-link problems on the recorded row warn instead of refusing (NOT-1927): `warnings` carries each named code as \"<code>: <message>\" (ask_required, ask_needs_owner_wait, check_by_required, stale_ask, merged_check_unresolvable), and the same text folds into `warning` (after any done-check warning).",
+            "description": "Record response: the objective plus settlement fields. `warning` is present on a done close whose done check did not pass: 'done check checked and false (<tier>): <detail>' for a graded unmet check, or 'done check not checked: (<tier>) <detail>' when the check could not be graded (ungraded, invalid or missing). A pass grade and Dealer-linked closes carry no warning. A done close is never refused because of its check. Recording creates no objectives from the result's leftovers or flagged scratch (NOT-1917): `children`/`created_children` are always empty, and readable leftover titles/reasons plus unkept scratch paths ride `leftovers`/`scratch_flagged` (and the objective.recorded event) for selective leader promotion. Wait and merged-link problems on the recorded row warn instead of refusing (NOT-1927): `warnings` carries each named code as \"<code>: <message>\" (ask_required, ask_needs_owner_wait, check_by_required, stale_ask, merged_check_unresolvable), and the same text folds into `warning` (after any done-check warning). When the objective is already `done`/`canceled`, recording is a no-op (NOT-1930): nothing is written and no objective.recorded event is emitted; `recorded_source`, `leftovers` and `scratch_flagged` then echo the closing record (`extra.last_record`), not the requested source's stored result.",
             "properties": {
               "warning": {
                 "type": "string",
@@ -690,7 +690,7 @@
               },
               "leftovers": {
                 "type": "array",
-                "description": "Readable leftovers from the stored result, in order: title, proposed_id, link (when the leftover names an existing objective) and reason when given. Recording creates no objectives from them; the leader promotes selectively.",
+                "description": "Readable leftovers from the stored result, in order: title, proposed_id, link (when the leftover names an existing objective) and reason when given. Recording creates no objectives from them; the leader promotes selectively. On an already-closed objective this echoes the closing record's leftovers and no objective.recorded event is written (NOT-1930).",
                 "items": {
                   "type": "object",
                   "additionalProperties": true,
@@ -724,7 +724,7 @@
               },
               "scratch_flagged": {
                 "type": "array",
-                "description": "Flagged scratch paths (pending at run-end, then current at record) that the result did not keep. Retained as evidence of the record; recording creates no cleanup objectives from them.",
+                "description": "Flagged scratch paths (pending at run-end, then current at record) that the result did not keep. Retained as evidence of the record; recording creates no cleanup objectives from them. On an already-closed objective this echoes the closing record's scratch and no objective.recorded event is written (NOT-1930).",
                 "items": {
                   "type": "string"
                 }
@@ -747,7 +747,8 @@
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "description": "Source recorded by this call. On an already-closed objective, the closing record's source: the call recorded nothing new (NOT-1930)."
               },
               "done_check_grade": {
                 "type": "object",
@@ -8179,7 +8180,7 @@
             }
           }
         },
-        "description": "Pre-resume grading of one interrupted (lost, failed or capped) attempt, keyed by objective and attempt. Reuses done-check grading semantics without requiring a successful run result and without settlement side effects beyond the single durable grade: a pass closes the objective done with check evidence; an unmet, unavailable or invalid check lands in review with an explicit review reason. Grading the same latest attempt again replays the stored grade (replayed=true) with no new evidence, no new attempt and no further status change; the latest-attempt check runs before any replay, so a superseded (non-latest) attempt is refused 409 not_latest_attempt even when a grade is already stored for it; Dealer-linked objectives are graded from merge evidence alone, never from probes or a run result."
+        "description": "Pre-resume grading of one interrupted (lost, failed or capped) attempt, keyed by objective and attempt. Reuses done-check grading semantics without requiring a successful run result and without settlement side effects beyond the single durable grade: a pass closes the objective done with check evidence; an unmet, unavailable or invalid check lands in review with an explicit review reason. Grading the same latest attempt again replays the stored grade (replayed=true) with no new evidence, no new attempt and no further status change; the latest-attempt check runs before any replay, so a superseded (non-latest) attempt is refused 409 not_latest_attempt even when a grade is already stored for it; on a done/canceled objective the closed refusal (422 validation_failed, field status) precedes the latest-attempt refusal and nothing is written, except that a stored grade for the still-latest attempt still replays (NOT-1930); Dealer-linked objectives are graded from merge evidence alone, never from probes or a run result."
       }
     },
     "/v1/leaders/{l}/objectives/{id}/run-end": {

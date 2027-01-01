@@ -238,6 +238,192 @@ class TestRecordBasics(ServeCase):
         self.assertEqual(200, st, body)
         self.assertEqual("done", body["status"])
 
+    def test_closed_objective_older_replay_and_late_record_are_noops(self):
+        # NOT-1930: close done from run-1, add a newer attempt, then a
+        # new-key record of run-1 must return the closed objective
+        # unchanged (200), not not_latest_run; a late failed record on
+        # run-2 likewise echoes the closing record and writes nothing.
+        self.store_result(agent_result())
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+        snap = copy.deepcopy(self.repo.get_objective("mara/O1"))
+        ev_before = self.evidence()
+        events_before = len(self.repo.list_events())
+        self.repo.upsert_attempt(attempt("mara/O1/A2", run="run-2"))
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+        self.assertEqual("run-1", body["recorded_source"])
+        self.assertEqual(snap, self.repo.get_objective("mara/O1"))
+        self.assertEqual(ev_before, self.evidence())
+        self.assertEqual(events_before, len(self.repo.list_events()))
+        self.store_result(agent_result(run="run-2", outcome="failed",
+                                       status="failed", summary="late failure"))
+        st, body = self.post_obj("record", {"source": "run-2"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("done", body["status"])
+        self.assertEqual("run-1", body["recorded_source"])
+        self.assertEqual(body["leftovers"],
+                         snap["extra"]["last_record"].get("leftovers") or [])
+        self.assertEqual(snap, self.repo.get_objective("mara/O1"))
+        self.assertEqual(ev_before, self.evidence())
+        self.assertEqual(events_before, len(self.repo.list_events()))
+
+    def test_canceled_objective_stays_canceled_and_closed_grade_precedes_latest(self):
+        # NOT-1930 (Python mirror of Node test 26's canceled leg):
+        # close canceled from run-1, add attempt run-2, then deliver
+        # run-end success/failure/lost, success and
+        # failure records, an older-run replay, repeated ends, and
+        # interrupted grading of the older attempt. Status, evidence,
+        # events and close metadata stay unchanged throughout; the
+        # grading refusal is the closed 422 (field status) before any
+        # not_latest_attempt refusal.
+        self.store_result(agent_result(leftovers=[{"title": "Cancel close leftover"}]))
+        st, body = self.post_obj("record", {"source": "run-1", "status": "canceled"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("canceled", body["status"])
+        snap = copy.deepcopy(self.repo.get_objective("mara/O1"))
+        ev_before = self.evidence()
+        events_before = len(self.repo.list_events())
+
+        def unchanged(label):
+            self.assertEqual(snap, self.repo.get_objective("mara/O1"), label)
+            self.assertEqual(ev_before, self.evidence(), label)
+            self.assertEqual(events_before, len(self.repo.list_events()), label)
+
+        self.repo.upsert_attempt(attempt("mara/O1/A2", run="run-2"))
+        st, body = self.post_obj("run-end", {"run": "run-2", "state": "complete"})
+        self.assertEqual(200, st, body)
+        unchanged("run-end success on canceled")
+        st, body = self.post_obj("run-end", {"run": "run-2", "state": "failed"})
+        self.assertEqual(200, st, body)
+        unchanged("run-end failure on canceled")
+        st, body = self.post_obj("run-end", {"run": "run-2", "state": "lost", "node": "node-a"})
+        self.assertEqual(200, st, body)
+        unchanged("lost run-end on canceled")
+        st, body = self.post_obj("record", {"source": "run-1"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("canceled", body["status"])
+        self.assertEqual("run-1", body["recorded_source"])
+        unchanged("older replay on canceled")
+        self.store_result(agent_result(run="run-2", outcome="done", status="complete",
+                                       summary="late success"))
+        st, body = self.post_obj("record", {"source": "run-2"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("canceled", body["status"])
+        self.assertEqual("run-1", body["recorded_source"])
+        self.assertEqual(body["leftovers"],
+                         snap["extra"]["last_record"].get("leftovers") or [])
+        unchanged("late success record on canceled")
+        self.store_result(agent_result(run="run-2", outcome="failed", status="failed",
+                                       summary="late failure"))
+        st, body = self.post_obj("record", {"source": "run-2"})
+        self.assertEqual(200, st, body)
+        self.assertEqual("canceled", body["status"])
+        unchanged("late failed record on canceled")
+        st, body = self.post_obj("run-end", {"run": "run-2", "state": "lost", "node": "node-b"})
+        self.assertEqual(200, st, body)
+        unchanged("repeated lost run-end on canceled")
+        st, body = req(
+            self.port, "POST",
+            "/v1/leaders/mara/objectives/mara/O1/attempts/mara/O1/A1/grade-interrupted",
+            {}, token=WRITE, headers=self.headers("mara/O1", "grade"))
+        self.assertEqual(422, st, body)
+        self.assertEqual("validation_failed", body["code"])
+        self.assertEqual("status", body.get("field"))
+        unchanged("interrupted grading of older attempt on canceled")
+
+    def test_closed_same_key_cached_grade_replay_refuses_closed(self):
+        # NOT-1930 regression (closed-grade-same-key-cache-bypass,
+        # Python mirror of Node settle test 27): grade A1 while open
+        # (unmet -> review), replay same-key while still latest, add
+        # A2 and close done from it. Repeating the original grading
+        # request with the same Idempotency-Key must be the closed
+        # 422 (field status), never the cached 200 grade; a new key
+        # reaches the same handler refusal. A still-latest passing
+        # grade that itself closed its objective still replays 200.
+        self.repo.upsert_objective(objective(
+            "mara/O1", waiting_on="none", done_tier="file",
+            done_check="fixture output file exists"))
+        self.repo.upsert_attempt(attempt("mara/O1/A1", run="run-1", state="failed"))
+        url = "/v1/leaders/mara/objectives/mara/O1/attempts/mara/O1/A1/grade-interrupted"
+        body = {"probes": [{"file_exists": False}]}
+        orig = {"Idempotency-Key": "grade-closed-samekey",
+                "If-Match": str(self.repo.get_objective("mara/O1")["version"])}
+        st, resp = req(self.port, "POST", url, body, token=WRITE, headers=orig)
+        self.assertEqual(200, st, resp)
+        self.assertEqual("review", resp["outcome"])
+        self.assertFalse(resp["replayed"])
+        st, resp = req(self.port, "POST", url, body, token=WRITE, headers=orig)
+        self.assertEqual(200, st, resp)
+        self.assertTrue(resp["replayed"])
+        self.repo.upsert_attempt(attempt("mara/O1/A2", run="run-2", state="failed"))
+        self.store_result(agent_result(run="run-2"))
+        st, resp = self.post_obj("record", {"source": "run-2", "status": "done"})
+        self.assertEqual(200, st, resp)
+        self.assertEqual("done", resp["status"])
+        snap = copy.deepcopy(self.repo.get_objective("mara/O1"))
+        ev_before = self.evidence()
+        st, resp = req(self.port, "POST", url, body, token=WRITE, headers=orig)
+        self.assertEqual(422, st, resp)
+        self.assertEqual("validation_failed", resp["code"])
+        self.assertEqual("status", resp.get("field"))
+        self.assertEqual(snap, self.repo.get_objective("mara/O1"))
+        self.assertEqual(ev_before, self.evidence())
+        st, resp = req(self.port, "POST", url, body, token=WRITE,
+                       headers=self.headers("mara/O1", "grade"))
+        self.assertEqual(422, st, resp)
+        self.assertEqual("status", resp.get("field"))
+        self.assertEqual(snap, self.repo.get_objective("mara/O1"))
+        # Still-latest: a passing grade that closed its objective
+        # replays the stored grade on a same-key repeat.
+        self.repo.upsert_objective(objective(
+            "mara/O2", waiting_on="none", done_tier="file",
+            done_check="fixture output file exists"))
+        self.repo.upsert_attempt(attempt("mara/O2/A1", run="run-9", state="failed"))
+        url2 = "/v1/leaders/mara/objectives/mara/O2/attempts/mara/O2/A1/grade-interrupted"
+        pass_headers = {"Idempotency-Key": "grade-closed-latest",
+                        "If-Match": str(self.repo.get_objective("mara/O2")["version"])}
+        pass_body = {"probes": [{"file_exists": True}]}
+        st, resp = req(self.port, "POST", url2, pass_body, token=WRITE, headers=pass_headers)
+        self.assertEqual(200, st, resp)
+        self.assertEqual("done", resp["outcome"])
+        st, resp = req(self.port, "POST", url2, pass_body, token=WRITE, headers=pass_headers)
+        self.assertEqual(200, st, resp)
+        self.assertTrue(resp["replayed"])
+        # Once a newer attempt exists, that same-key repeat is the
+        # closed 422, not the cached closing grade.
+        self.repo.upsert_attempt(attempt("mara/O2/A2", run="run-10", state="failed"))
+        snap2 = copy.deepcopy(self.repo.get_objective("mara/O2"))
+        st, resp = req(self.port, "POST", url2, pass_body, token=WRITE, headers=pass_headers)
+        self.assertEqual(422, st, resp)
+        self.assertEqual("status", resp.get("field"))
+        self.assertEqual(snap2, self.repo.get_objective("mara/O2"))
+        # Canceled close from the newer attempt: same-key repeat of
+        # the original open grading is likewise the closed 422.
+        self.repo.upsert_objective(objective(
+            "mara/O3", waiting_on="none", done_tier="file",
+            done_check="fixture output file exists"))
+        self.repo.upsert_attempt(attempt("mara/O3/A1", run="run-11", state="failed"))
+        url3 = "/v1/leaders/mara/objectives/mara/O3/attempts/mara/O3/A1/grade-interrupted"
+        orig3 = {"Idempotency-Key": "grade-closed-canceled",
+                 "If-Match": str(self.repo.get_objective("mara/O3")["version"])}
+        st, resp = req(self.port, "POST", url3, body, token=WRITE, headers=orig3)
+        self.assertEqual(200, st, resp)
+        self.assertEqual("review", resp["outcome"])
+        self.repo.upsert_attempt(attempt("mara/O3/A2", run="run-12", state="failed"))
+        self.store_result(agent_result(run="run-12", ledger="mara/O3"))
+        st, resp = self.post_obj("record", {"source": "run-12", "status": "canceled"},
+                                 oid="mara/O3")
+        self.assertEqual(200, st, resp)
+        self.assertEqual("canceled", resp["status"])
+        snap3 = copy.deepcopy(self.repo.get_objective("mara/O3"))
+        st, resp = req(self.port, "POST", url3, body, token=WRITE, headers=orig3)
+        self.assertEqual(422, st, resp)
+        self.assertEqual("status", resp.get("field"))
+        self.assertEqual(snap3, self.repo.get_objective("mara/O3"))
+
     def test_outcome_to_status_mapping(self):
         cases = [("done", "done"), ("partial", "review"), ("blocked", "review"),
                  ("failed", "review")]

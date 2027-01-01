@@ -247,7 +247,6 @@ As of runtime 0.3.1. Each row leaves this table in the pull request that closes 
 
 | Design | Today |
 | --- | --- |
-| Done stays done | A run end that arrives after a close has moved closed objectives back to review |
 | One finished-but-open list | The work view lists due checks, blocked rows, candidates, status reviews and quest-close rows separately. The ones the new list covers go after the proof of concept |
 
 **To add**

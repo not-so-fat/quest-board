@@ -1027,10 +1027,11 @@ export function createSettleHandlers(repo, clock) {
   // other grade lands in review with an explicit review reason.
   // The grade is durable exactly once per attempt: replaying
   // returns the stored grade (replayed) with no new evidence, no
-  // new attempt and no further status change. The latest-attempt
-  // check runs first, so a superseded attempt is refused 409
-  // not_latest_attempt — never a replay of its stored grade — and
-  // mutates nothing.
+  // new attempt and no further status change. On an open objective
+  // the latest-attempt check runs first, so a superseded attempt is
+  // refused 409 not_latest_attempt — never a replay of its stored
+  // grade — and mutates nothing; on a done/canceled objective the
+  // closed 422 (field status) precedes it (NOT-1930).
   function gradeInterruptedAttempt(ctx) {
     return repo.atomic(() => {
       const obj = objectiveOr404(repo, ctx.params.id);
@@ -1045,13 +1046,32 @@ export function createSettleHandlers(repo, clock) {
         throw err(404, 'not_found', `attempt ${pyFmt(aid)} not found`, 'aid');
       }
       const attempts = repo.listAttempts(obj.id);
-      if (!attempts.length || attempts[attempts.length - 1].id !== aid) {
+      const isLatest = attempts.length > 0 && attempts[attempts.length - 1].id === aid;
+      const priorGrades = obj.extra?.interrupted_grades ?? {};
+      const priorGrade = Object.hasOwn(priorGrades, aid) ? priorGrades[aid] : null;
+      // A stored grade for the still-latest attempt replays first
+      // (NOT-1678) — including when that grade itself closed the
+      // objective done. Otherwise (NOT-1930) the closed guard
+      // precedes the latest-attempt and attempt-state checks:
+      // grading any other attempt of a done/canceled objective is
+      // the closed 422 (field status), never a 409
+      // not_latest_attempt for a superseded attempt, and mutates
+      // nothing. On an open objective the latest check still runs
+      // before any superseded replay (NOT-1678).
+      if (isLatest && priorGrade !== null) {
+        const out = structuredClone(priorGrade);
+        out.replayed = true;
+        return [200, out, {}];
+      }
+      if (['done', 'canceled'].includes(obj.status)) {
+        throw err(422, 'validation_failed', `objective is ${pyFmt(obj.status)}`, 'status');
+      }
+      if (!isLatest) {
         throw err(409, 'not_latest_attempt',
           `attempt ${aid} is not the latest attempt of ${obj.id}`, 'aid');
       }
-      const priorGrades = obj.extra?.interrupted_grades ?? {};
-      if (Object.hasOwn(priorGrades, aid)) {
-        const out = structuredClone(priorGrades[aid]);
+      if (priorGrade !== null) {
+        const out = structuredClone(priorGrade);
         out.replayed = true;
         return [200, out, {}];
       }
@@ -1060,9 +1080,6 @@ export function createSettleHandlers(repo, clock) {
         throw err(422, 'validation_failed',
           `attempt ${aid} is ${pyFmt(state)}; interrupted grading needs `
           + 'an accepted, uncertain, failed or complete attempt', 'state');
-      }
-      if (['done', 'canceled'].includes(obj.status)) {
-        throw err(422, 'validation_failed', `objective is ${pyFmt(obj.status)}`, 'status');
       }
       const body = ctx.body ?? {};
       const probes = body.probes ?? [];
@@ -1145,6 +1162,38 @@ export function createSettleHandlers(repo, clock) {
 
       const dealerId = dealerIssueId(obj);
       const dealerLinked = dealerId !== null;
+
+      // NOT-1930 (quest-model rule 6, "Done stays done"): settlement
+      // never moves a closed objective. A late or lost run end, a
+      // repeated record, an older-run replay after a newer attempt
+      // exists, or a newer attempt's failed outcome arriving after a
+      // done/canceled close returns the objective unchanged — no
+      // status, waiting, evidence, event, version or close-metadata
+      // (extra.last_record) write — mirroring the runEnd closed guard
+      // above. This check precedes the not_latest_run refusal below:
+      // on a closed objective an older source is a no-op, not a 409.
+      // Only an explicit authorized reopen (updateObjective status
+      // patch) restores closed work to settlement. The response
+      // echoes the closing record: recorded_source, leftovers and
+      // scratch_flagged come from extra.last_record, and no new
+      // objective.recorded event is written.
+      if (['done', 'canceled'].includes(obj.status)) {
+        const closedLast = isPlainRecord(obj.extra?.last_record) ? obj.extra.last_record : {};
+        const out = clean(obj);
+        out.recorded_source = closedLast.source ?? null;
+        out.children = [];
+        out.created_children = [];
+        out.leftovers = structuredClone(closedLast.leftovers ?? []);
+        out.scratch_flagged = [...(closedLast.scratch_flagged ?? [])];
+        // Echo the closing queue without reapplying its child bindings.
+        const queue = obj.extra?.dealer_queue;
+        if (isPlainRecord(queue) && queue.source === out.recorded_source
+            && Array.isArray(queue.outstanding)) {
+          out.dealer_queue = structuredClone(queue);
+          out.dealer_outstanding = [...queue.outstanding];
+        }
+        return [200, out, {}];
+      }
 
       const attempts = repo.listAttempts(obj.id);
       const linkedRuns = attempts.map((a) => a.run).filter(Boolean);

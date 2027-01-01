@@ -860,10 +860,12 @@ class ServiceHandlers:
         explicit review reason. The grade is durable exactly once
         per attempt: replaying returns the stored grade
         (``replayed``) with no new evidence, no new attempt and no
-        further status change. The latest-attempt check runs first,
-        so a superseded attempt is refused 409
-        ``not_latest_attempt`` — never a replay of its stored
-        grade — and mutates nothing."""
+        further status change. On an open objective the
+        latest-attempt check runs first, so a superseded attempt is
+        refused 409 ``not_latest_attempt`` — never a replay of its
+        stored grade — and mutates nothing; on a done/canceled
+        objective the closed 422 (field status) precedes it
+        (NOT-1930)."""
         repo, clock = self.repo, self.clock
         with repo.atomic():
             obj = _objective_or_404(repo, ctx["params"]["id"])
@@ -878,12 +880,29 @@ class ServiceHandlers:
                 raise ApiError(404, "not_found", f"attempt {aid} not found", "aid")
 
             attempts = _attempts_for(repo, obj["id"])
-            if not attempts or attempts[-1].get("id") != aid:
+            is_latest = bool(attempts) and attempts[-1].get("id") == aid
+            prior = (_extra(obj).get("interrupted_grades") or {}).get(aid)
+            # A stored grade for the still-latest attempt replays
+            # first (NOT-1678) — including when that grade itself
+            # closed the objective done. Otherwise (NOT-1930) the
+            # closed guard precedes the latest-attempt and
+            # attempt-state checks: grading any other attempt of a
+            # done/canceled objective is the closed 422 (field
+            # status), never a 409 not_latest_attempt for a
+            # superseded attempt, and mutates nothing. On an open
+            # objective the latest check still runs before any
+            # superseded replay (NOT-1678).
+            if is_latest and prior is not None:
+                out = copy.deepcopy(prior)
+                out["replayed"] = True
+                return 200, out, {}
+            if obj.get("status") in ("done", "canceled"):
+                raise ApiError(422, "validation_failed",
+                               f"objective is {obj.get('status')}", "status")
+            if not is_latest:
                 raise ApiError(409, "not_latest_attempt",
                                f"attempt {aid} is not the latest attempt of {obj['id']}",
                                "aid")
-
-            prior = (_extra(obj).get("interrupted_grades") or {}).get(aid)
             if prior is not None:
                 out = copy.deepcopy(prior)
                 out["replayed"] = True
@@ -895,9 +914,6 @@ class ServiceHandlers:
                                f"attempt {aid} is {state}; interrupted grading needs "
                                f"an accepted, uncertain, failed or complete attempt",
                                "state")
-            if obj.get("status") in ("done", "canceled"):
-                raise ApiError(422, "validation_failed",
-                               f"objective is {obj.get('status')}", "status")
 
             body = ctx["body"] or {}
             probes = body.get("probes") or []
@@ -968,6 +984,33 @@ class ServiceHandlers:
 
             dealer_id = dealer_issue_id(obj)
             dealer_linked = dealer_id is not None
+
+            # NOT-1930 (quest-model rule 6, "Done stays done"): settlement
+            # never moves a closed objective. A late or lost run end, a
+            # repeated record, an older-run replay after a newer attempt
+            # exists, or a newer attempt's failed outcome arriving after
+            # a done/canceled close returns the objective unchanged —
+            # no status, waiting, evidence, event, version or
+            # close-metadata (extra.last_record) write — mirroring the
+            # runEnd closed guard above. This check precedes the
+            # not_latest_run refusal below: on a closed objective an
+            # older source is a no-op, not a 409. Only an explicit
+            # authorized reopen (updateObjective status patch) restores
+            # closed work to settlement. The response echoes the
+            # closing record: recorded_source, leftovers and
+            # scratch_flagged come from extra.last_record, and no new
+            # objective.recorded event is written.
+            if obj.get("status") in ("done", "canceled"):
+                closed_last = _extra(obj).get("last_record") or {}
+                if not isinstance(closed_last, dict):
+                    closed_last = {}
+                out = clean(obj)
+                out["recorded_source"] = closed_last.get("source")
+                out["children"] = []
+                out["created_children"] = []
+                out["leftovers"] = copy.deepcopy(closed_last.get("leftovers") or [])
+                out["scratch_flagged"] = list(closed_last.get("scratch_flagged") or [])
+                return 200, out, {}
 
             attempts = _attempts_for(repo, obj["id"])
             linked_runs = [a.get("run") for a in attempts if a.get("run")]
