@@ -224,8 +224,15 @@ class ServiceHandlers(FakeHandlers):
         if not _readable(body.get("title")) and not _readable(body.get("label")):
             raise _err(422, "title_required", "a readable label or title is required", "title")
         with self.repo.atomic():
-            if form in ("request", "routine"):
-                return self._create_request_routine(ctx, leader, body, token, form)
+            if form == "request":
+                # NOT-1928: retired creation path (the HTTP boundary
+                # refuses first; direct handler callers get the same
+                # explicit answer). Nothing is stored.
+                raise _err(422, "unsupported_form",
+                           "form=request is unsupported and retired: nothing was stored; "
+                           "deliver cross-leader messages through the host wake/inbox instead", "form")
+            if form == "routine":
+                return self._create_routine(ctx, leader, body, token, form)
             if form == "child":
                 return self._create_child(ctx, leader, body, token)
             if form == "leftover":
@@ -257,13 +264,13 @@ class ServiceHandlers(FakeHandlers):
         raw = str(raw).strip()
         return raw if "/" in raw else f"{leader}/{raw}"
 
-    def _create_request_routine(self, ctx, leader, body, token, form):
+    def _create_routine(self, ctx, leader, body, token, form):
         # Shared with the scheduled-routine firing path (routines.py):
         # one creation route for form=routine objectives.
         from .routines import insert_routine_objective
         given_id = body.get("id")
         if not _readable(given_id):
-            raise _err(422, "validation_failed", "request/routine creation needs the given id", "id")
+            raise _err(422, "validation_failed", "routine creation needs the given id", "id")
         quest = body.get("quest") or "misc"
         canonical_body = dict(body, quest=quest, form=form)
         existing = self.repo.get_objective(given_id)

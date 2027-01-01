@@ -253,10 +253,22 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
     }
     if (route.opid === 'createObjective') {
       const scopes = token.scopes ?? [];
+      const form = body?.form;
+      // NOT-1928 (quest design step 9): form=request is retired as a
+      // creation path. A cross-leader message is not an objective; it
+      // travels through the host's wake delivery and inbox. Refuse
+      // explicitly here — before idempotency replay, so a replayed
+      // submission (even under a pre-retirement key) never returns a
+      // stored success — and store nothing: no objective, no event,
+      // no misc entry. Pre-existing form=request rows stay readable;
+      // nothing is migrated.
+      if (form === 'request') {
+        throw new ApiError(422, 'unsupported_form',
+          'form=request is unsupported and retired: nothing was stored; deliver cross-leader messages through the host wake/inbox instead', 'form');
+      }
       if (!scopes.includes('admin') && !scopes.includes(`write:${leader}`)) {
-        const form = body?.form;
-        if (scopes.includes(`request:${leader}`) && form !== 'request') {
-          throw new ApiError(403, 'forbidden', 'request tokens may only create form=request', 'form');
+        if (scopes.includes(`request:${leader}`)) {
+          throw new ApiError(403, 'forbidden', 'request tokens may not create objectives', 'form');
         }
         if (scopes.includes(`routine:${leader}`) && form !== 'routine') {
           throw new ApiError(403, 'forbidden', 'routine tokens may only create form=routine', 'form');
@@ -280,7 +292,7 @@ export function createServiceServer({ repo, clock, registry, doc, mode = 'fake' 
       const leaderWrite = scopes.includes('admin')
         || (leader && scopes.includes(`write:${leader}`));
       const leaderScopedCreate = route.opid === 'createObjective' && leader
-        && (scopes.includes(`request:${leader}`) || scopes.includes(`routine:${leader}`));
+        && scopes.includes(`routine:${leader}`);
       if ((leaderWrite || leaderScopedCreate)
         && body && typeof body === 'object' && 'session' in body && body.session != null
         && !isValidSessionLabel(body.session)) {

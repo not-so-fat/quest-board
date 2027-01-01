@@ -300,12 +300,20 @@ class TestHttpLayer(ServerCase):
         st, body, _ = req(self.port, "POST", "/v1/leaders/mara/objectives",
                           {"form": "new", "title": "x"}, token=REQUEST, headers=write_headers("req-1"))
         self.assertEqual(403, st, body)
+        self.assertEqual("request tokens may not create objectives", body.get("message"))
+        # NOT-1928: form=request is retired for every caller.
         st, body, _ = req(self.port, "POST", "/v1/leaders/mara/objectives",
                           {"form": "request", "title": "Please do x"}, token=REQUEST, headers=write_headers("req-2"))
-        self.assertEqual(201, st, body)
+        self.assertEqual(422, st, body)
+        self.assertEqual("unsupported_form", body.get("code"))
+        self.assertEqual("form", body.get("field"))
+        st, body, _ = req(self.port, "POST", "/v1/leaders/mara/objectives",
+                          {"form": "request", "title": "Please do x"}, token=REQUEST, headers=write_headers("req-2"))
+        self.assertEqual(422, st, body)
+        self.assertEqual("unsupported_form", body.get("code"))
         st, _, _ = req(self.port, "POST", "/v1/leaders/mara/objectives",
                        {"form": "request", "title": "x"}, token=ROUTINE, headers=write_headers("rou-1"))
-        self.assertEqual(403, st)
+        self.assertEqual(422, st)
         st, body, _ = req(self.port, "POST", "/v1/leaders/mara/objectives",
                           {"form": "routine", "title": "Nightly fixture"}, token=ROUTINE, headers=write_headers("rou-2"))
         self.assertEqual(201, st, body)

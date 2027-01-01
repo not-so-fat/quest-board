@@ -4320,7 +4320,8 @@
           "request:<leader>",
           "routine:<leader>"
         ],
-        "summary": "Create an objective (form new|child|leftover|request|routine)",
+        "summary": "Create an objective (form new|child|leftover|routine)",
+        "description": "form=request is retired (NOT-1928): submissions in that form are refused 422 unsupported_form and store nothing (no objective, event or misc entry), for request-scoped and ordinary credentials alike, including idempotent replays. The enum value is kept so old callers receive that explicit refusal instead of a schema error, and so pre-existing form=request objectives remain readable without migration. Request-scoped tokens create no objectives. Cross-leader messages travel through the host wake/inbox delivery, not this endpoint.",
         "security": [
           {
             "bearerAuth": []

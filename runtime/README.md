@@ -183,9 +183,12 @@ runtime/
   created/updated events, merged-tier check). Serve mode implements
   the `ServiceHandlers` objective lifecycle in `lifecycle.mjs`
   (NOT-1653): `createObjective` in all forms (`new`, `child`,
-  `leftover`, `request`, `routine` — duplicate request/routine ids
+  `leftover`, `routine` — duplicate routine ids
   hash-replay to the existing objective, re-exported as
-  `insertRoutineObjective` for the routine port), `updateObjective`
+  `insertRoutineObjective` for the routine port; `form=request` is
+  retired (NOT-1928): every caller gets `422 unsupported_form`,
+  nothing is stored, and request-scoped tokens create nothing.
+  Pre-existing `form=request` objectives stay readable), `updateObjective`
   (merged-record revalidation, immutable-field and direct-close
   refusals, advisories), `addEvidence`, `answerObjective` (an answer
   clears the ask), `askObjective`, `reportObjective`,
