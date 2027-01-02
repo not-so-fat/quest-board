@@ -1032,7 +1032,7 @@ process.stdout.write(JSON.stringify({ ok: true, moved: envelope.payload?.quest_i
 // before the handler) is the whole dispatch permission; `lead` only
 // routes /work and wakes. On main this returns 409 other_session
 // (the caller's own session named twice); the Quest lead stays put.
-test('NOT-1984 any chat of the leader dispatches in a lead-less and a live-led Quest; another leader stays refused', async () => {
+test('NOT-1984 any chat of the leader dispatches in a lead-less and a live-led Quest', async () => {
   const h = await setup();
   try {
     mainLive(h);
@@ -1102,8 +1102,21 @@ test('NOT-1984 any chat of the leader dispatches in a lead-less and a live-led Q
     const cClaim = await claim('personal/O-1984-c-claim', CHAT_B);
     assert.equal(cClaim.status, 200, JSON.stringify(cClaim.body));
     assert.equal(h.repo.getQuest('personal/G1/Q1').lead, CHAT_C, 'dispatch never rewrites the Quest lead');
+  } finally { await h.svc.close(); }
+});
 
-    // --- another leader's Objective stays refused on either path ---
+// NOT-1984, preservation: an Objective of another leader stays
+// refused through either leader's path, with status and code, and
+// nothing is stored. This behaviour is unchanged by the dispatch
+// fix (it passed on main too), so it lives in its own test: in the
+// combined scenario above, main stops at the first dispatch
+// assertion and never reaches these checks, which would hide
+// whether the foreign-leader refusal itself regressed.
+test('NOT-1984 another leader Objective stays refused on either leader path (status, code, nothing stored)', async () => {
+  const h = await setup();
+  try {
+    mainLive(h);
+    h.signal('session', CHAT_B, { state: 'live' });
     h.repo.upsertObjective(fullObjective('jin/O-1984-foreign', {
       leader: 'jin', goal_id: null, quest: 'misc', no_goal_reason: 'misc fixture',
       session: CHAT_A, raised_in: CHAT_A, title: 'foreignobjectiveone', keys: ['k-1984-foreign'],
@@ -1116,12 +1129,18 @@ test('NOT-1984 any chat of the leader dispatches in a lead-less and a live-led Q
       );
       assert.equal(ownPath.status, 404, JSON.stringify(ownPath.body));
       assert.equal(ownPath.body.code, 'not_found');
-      // Through the other leader's path with only this leader's credential.
+      // Through the other leader's path with only this leader's
+      // credential: the token is bound to a different leader.
       const foreignPath = await h.call(
         'POST', `/v1/leaders/jin/objectives/jin/O-1984-foreign/${verb}`, { session: CHAT_B },
         { token: SHARED, version: 1 },
       );
-      assert.ok([403, 404].includes(foreignPath.status), JSON.stringify(foreignPath.body));
+      assert.equal(foreignPath.status, 403, JSON.stringify(foreignPath.body));
+      assert.equal(foreignPath.body.code, 'forbidden');
+      assert.ok(
+        foreignPath.body.message.includes('different leader'),
+        foreignPath.body.message,
+      );
     }
     assert.equal(h.repo.listAttempts('jin/O-1984-foreign').length, 0, 'no attempt stored for another leader');
     assert.equal(
