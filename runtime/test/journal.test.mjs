@@ -674,3 +674,35 @@ test('journal summary: all four quest fields null render explicit fallbacks, no 
   assert.ok(js.includes('Why: not recorded') && js.includes('No date') && js.includes('Done when: not recorded'));
   assert.ok(!js.includes("'<p>'+esc(q.summary)+'</p>'"), 'the old single summary paragraph is gone');
 });
+
+test('journal screenshots: fixture quest and CI capture step for Completed (7) (NOT-1963 ci)', async () => {
+  const shots = await import('../scripts/journal-screenshots.mjs');
+  assert.equal(shots.EXPECTED_COMPLETED, 'Completed (7)');
+  assert.deepEqual(shots.VIEWPORTS, [{ width: 1440, height: 900 }, { width: 390, height: 844 }]);
+  const records = shots.journalFixtureRecords();
+  const quest = records.quests[0];
+  assert.ok(quest.why.length > 80 && quest.done_when.length > 80, 'long why and done_when text in the fixture');
+  assert.equal(quest.by, '2027-01-31');
+  const byStatus = (s) => records.objectives.filter((o) => o.status === s).length;
+  assert.equal(byStatus('done'), 7, 'fixture has more than five done objectives');
+  assert.equal(byStatus('canceled'), 2);
+  assert.equal(byStatus('active'), 2);
+  const model = journalModel({
+    schema: 'quest-board-snapshot/1', leader: shots.LEADER,
+    goals: [{
+      id: records.goals[0].id, title: records.goals[0].title, banner: records.goals[0].banner,
+      state: 'active', quests: records.quests,
+      objectives: records.objectives.map((o, i) => ({ ...o, revision: 100 + i })),
+    }],
+  });
+  assert.equal(model.quests[0].completed_count, 7);
+  assert.equal(model.quests[0].completed_tasks.length, 7);
+  const workflow = readFileSync(path.join(RUNTIME_ROOT, '..', '.github', 'workflows', 'quest-runtime.yml'), 'utf8');
+  const start = workflow.indexOf('- name: Capture journal screenshots');
+  assert.ok(start >= 0, 'quest-runtime workflow captures journal screenshots');
+  const step = workflow.slice(start, workflow.indexOf('- name:', start + 10));
+  assert.ok(step.includes('journal-screenshots.mjs'), 'journal capture step runs the journal screenshot script');
+  assert.ok(workflow.includes('journal-screenshots/*.png'), 'journal screenshots upload as an artifact');
+  const script = readFileSync(path.join(RUNTIME_ROOT, 'scripts', 'journal-screenshots.mjs'), 'utf8');
+  assert.ok(script.includes('EXPECTED_COMPLETED') && script.includes('never showed'), 'capture fails naming the expected Completed text');
+});
