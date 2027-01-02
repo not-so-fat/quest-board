@@ -557,3 +557,120 @@ process.stdout.write(JSON.stringify({ ok: true, ...envelope }));
     await close(upstream);
   }
 });
+
+// NOT-1963: a fixture with 7 done and 2 canceled objectives on Qnew,
+// 3 done on Qold, and none on Qdone. Qnew also carries why/by/done_when.
+function completedBoard() {
+  const board = journalBoard();
+  const goal = board.goals[0];
+  const qnew = goal.quests.find((q) => q.id.endsWith('/Qnew'));
+  Object.assign(qnew, {
+    why: 'The owner needs a bench robot to test fixtures on',
+    by: '2027-01-31',
+    done_when: 'The bench robot passes its jig check',
+  });
+  goal.objectives.push(
+    { id: `${LEADER}/X1`, title: 'Canceled finished one', status: 'canceled', waiting_on: 'none', quest: `${LEADER}/G1/Qnew`, ask: null, revision: 200 },
+    { id: `${LEADER}/X2`, title: 'Canceled finished two', status: 'canceled', waiting_on: 'none', quest: `${LEADER}/G1/Qnew`, ask: null, revision: 201 },
+    ...Array.from({ length: 3 }, (_, i) => ({
+      id: `${LEADER}/E${i}`, title: `Older done objective ${i}`, status: 'done', waiting_on: 'none',
+      quest: `${LEADER}/G1/Qold`, ask: null, revision: 300 + i,
+    })),
+  );
+  return board;
+}
+
+test('journal model: real finished count and full newest-first completed list beside capped tasks (NOT-1963)', () => {
+  const model = journalModel(completedBoard());
+  const byTitle = Object.fromEntries(model.quests.map((q) => [q.title, q]));
+  const qnew = byTitle['Latest quest work'];
+  assert.equal(qnew.completed_count, 7, 'Completed (7): every done objective of the quest');
+  assert.equal(qnew.completed_tasks.length, 7, 'the full finished list reaches the page model');
+  assert.deepEqual(
+    qnew.completed_tasks.map((t) => t.label),
+    Array.from({ length: 7 }, (_, i) => `Done objective ${6 - i}`),
+    'finished objectives newest first',
+  );
+  assert.ok(qnew.completed_tasks.every((t) => t.done), 'completed list holds only done rows');
+  assert.ok(!qnew.completed_tasks.some((t) => t.label.startsWith('Canceled finished')), 'canceled objectives never appear');
+  assert.ok(!qnew.tasks.some((t) => t.label.startsWith('Canceled finished')), 'canceled objectives never appear in tasks');
+  assert.equal(qnew.tasks.filter((t) => t.done).length, DONE_SHOWN, 'existing capped tasks output is unchanged for Tack views');
+  assert.equal(byTitle['Older quest work'].completed_count, 3, 'Completed (3) for a quest with three done');
+  assert.equal(byTitle['Older quest work'].completed_tasks.length, 3);
+  assert.equal(byTitle['Finished quest work'].completed_count, 0, 'no Completed line when nothing is finished');
+  assert.deepEqual(byTitle['Finished quest work'].completed_tasks, []);
+  assert.equal(model.misc.completed_count, 0, 'Miscellaneous has no count');
+  assert.deepEqual(model.misc.completed_tasks, [], 'Miscellaneous has no completed disclosure list');
+
+  // The full list reaches the rendered page data, and the page script
+  // renders it as a closed disclosure labelled Completed (N) in place.
+  const data = dataOf(renderPage(completedBoard()));
+  const pageQnew = data.quests.find((q) => q.title === 'Latest quest work');
+  assert.equal(pageQnew.completed_count, 7);
+  assert.equal(pageQnew.completed_tasks.length, 7);
+  const js = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.js'), 'utf8');
+  assert.ok(js.includes("class='completed-objectives'") || js.includes('completed-objectives'), 'board.js renders the completed disclosure');
+  assert.ok(js.includes("'Completed ('"), 'board.js labels the disclosure Completed (N)');
+  assert.ok(!/completed-objectives[^>]*\bopen\b/.test(js), 'the completed disclosure is closed at first');
+  assert.ok(js.includes("querySelector('.frame>nav details')") || js.includes('document.querySelector(\'.frame>nav details\')') || js.includes("'.frame>nav details'"), 'the left completed-quests lookup stays scoped to the quest list, not the new disclosure');
+  const css = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.css'), 'utf8');
+  assert.ok(css.includes('.completed-objectives'), 'board.css styles the completed disclosure');
+  assert.ok(css.includes('.quest-line'), 'board.css styles the one-line quest summary lines');
+});
+
+test('journal model: why/by/done_when carried per quest, misc excluded (NOT-1963)', () => {
+  const model = journalModel(completedBoard());
+  const qnew = model.quests.find((q) => q.title === 'Latest quest work');
+  assert.equal(qnew.why, 'The owner needs a bench robot to test fixtures on');
+  assert.equal(qnew.by, '2027-01-31');
+  assert.equal(qnew.done_when, 'The bench robot passes its jig check');
+  const qold = model.quests.find((q) => q.title === 'Older quest work');
+  assert.equal(qold.why, '', 'why empty falls back in the page script');
+  assert.equal(qold.summary, 'I started this first.');
+  assert.equal(model.misc.why, '');
+  assert.equal(model.misc.by, '');
+  assert.equal(model.misc.done_when, '');
+});
+
+test('journal summary display rules in the page script: fallbacks, full text, escaping (NOT-1963)', () => {
+  const js = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.js'), 'utf8');
+  // Why: why, else summary without the prefix, else explicit not recorded.
+  assert.ok(js.includes("q.why||q.summary||'not recorded'"), 'why falls back why -> summary -> not recorded');
+  assert.ok(js.includes("'Why: "), 'why line carries the Why: prefix when why is recorded');
+  assert.ok(js.includes('Why: not recorded'), 'both empty shows Why: not recorded');
+  // Date first on its line, then done-when, each with its explicit fallback.
+  assert.ok(js.includes("'By '"), 'date line starts with By <date>');
+  assert.ok(js.includes("'No date'"), 'missing by shows No date');
+  assert.ok(js.includes("'Done when: not recorded'"), 'missing done_when shows Done when: not recorded');
+  assert.ok(js.includes("'misc'"), 'Miscellaneous keeps its current text with no summary lines');
+  // A cut line shows its full text on click/keyboard activation and in title.
+  assert.ok(js.includes('quest-line'), 'summary lines are activatable quest-line elements');
+  assert.ok(js.includes('.title='), 'summary lines carry their full text in title');
+  assert.ok(js.includes('expanded'), 'activating a summary line expands it in place');
+  // Values are escaped before innerHTML or assigned as textContent.
+  assert.ok(js.includes('esc(') && js.includes('textContent'), 'quest summary values are escaped or set as text');
+
+  // Escaping on the real render path: a why holding < and & stays data.
+  const board = completedBoard();
+  board.goals[0].quests.find((q) => q.id.endsWith('/Qnew')).why = 'Mix <b>half</b> & match';
+  const page = renderPage(board);
+  assert.ok(!page.includes('<b>half</b>'), 'why markup never reaches the page as HTML');
+  const data = dataOf(page);
+  assert.equal(
+    data.quests.find((q) => q.title === 'Latest quest work').why,
+    'Mix <b>half</b> & match',
+    'the raw why reaches the page data for escaped rendering',
+  );
+});
+
+test('journal summary: all four quest fields null render explicit fallbacks, no blank paragraph (NOT-1963)', () => {
+  const board = completedBoard();
+  const qnew = board.goals[0].quests.find((q) => q.id.endsWith('/Qnew'));
+  Object.assign(qnew, { why: null, summary: null, by: null, done_when: null });
+  const model = journalModel(board);
+  const quest = model.quests.find((q) => q.title === 'Latest quest work');
+  assert.deepEqual([quest.why, quest.summary, quest.by, quest.done_when], ['', '', '', '']);
+  const js = readFileSync(path.join(RUNTIME_ROOT, 'assets', 'board.js'), 'utf8');
+  assert.ok(js.includes('Why: not recorded') && js.includes('No date') && js.includes('Done when: not recorded'));
+  assert.ok(!js.includes("'<p>'+esc(q.summary)+'</p>'"), 'the old single summary paragraph is gone');
+});
