@@ -393,8 +393,28 @@ banners with colour squares, `! NEEDS YOU (n)` cycling to the next
 written ask, the active quests (marks: `!` waits on the owner with an
 ask, filled ◁ a run is underway, hollow ◁ an agent picks it up next,
 none waiting), MISCELLANEOUS, a collapsed COMPLETED, and the selected
-quest's goal, title, summary and objective rows (mark, label, who
-acts; done objectives dimmed with ◆, the latest five per quest).
+quest's goal, title, two short summary lines and objective rows (mark, label, who
+acts; done objectives dimmed with ◆ in the finished list). The summary
+lines come from snapshot fields the response already carries: `Why:`
+plus the quest's `why` (else its older `summary` with no prefix, else
+`Why: not recorded`), then `By <by>` (else `No date`) with
+`Done when: <done_when>` (else `Done when: not recorded`) — the date
+leads its line so it is never cut. Each line is one visual line on
+desktop and at most two at 760px and narrower; a cut line shows its
+full text on click or keyboard activation and in its `title`.
+Miscellaneous keeps its current text and carries no count, date or
+finish line. Under the open objectives a quest with finished work
+shows a closed `Completed (N)` disclosure, where N is every
+objective of that quest with status `done` in the snapshot (canceled
+excluded, so the count is real, not the old five-row cap): one click
+or key press opens all N finished objectives newest first in place,
+in the same dimmed row style, with no `--tack` needed and no page
+change. The capped `tasks` list the Tack views read is unchanged;
+the journal's full finished list rides beside it as
+`completed_tasks` with its `completed_count`. Screenshot evidence
+for this surface is captured in CI by
+`scripts/journal-screenshots.mjs` (1440x900 and 390x844, disclosure
+closed and open).
 Quest rows also carry the owner chat the Quest's wakes go to
 (NOT-1924): `[marker] Quest title · chat A (unknown) [goal swatch]`
 -- a running owner is named plainly, an ended or unknown owner is
