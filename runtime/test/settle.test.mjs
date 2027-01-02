@@ -2568,20 +2568,22 @@ test('23 NOT-1919 Quest lead routes promoted follow-ups; versioned change moves 
     }
 
     // Dispatch is not gated by the Quest-lead route (NOT-1984): B's
-    // admission succeeds and leaves the lead at C; C's claim then
-    // meets B's unresolved attempt, named in the refusal.
+    // manual claim succeeds and leaves the lead at C; C's automatic
+    // admission then meets B's unresolved attempt, named in the
+    // refusal. (The promoted follow-up carries no action_class, so
+    // the manual claim is the dispatch path exercised here.)
     const otherLaunch = await h.svc.request('POST',
-      `/v1/leaders/mara/objectives/${kid.id}/attempts`, {
+      `/v1/leaders/mara/objectives/${kid.id}/claim`, {
         body: { session: B }, token: WRITE,
         headers: {
           'Idempotency-Key': h.key('att1919'),
           'If-Match': String(h.repo.getObjective(kid.id).version),
         },
       });
-    assert.equal(otherLaunch.status, 201, JSON.stringify(otherLaunch.body));
+    assert.equal(otherLaunch.status, 200, JSON.stringify(otherLaunch.body));
     assert.equal(h.repo.getQuest('mara/G1/Q1').lead, C, 'non-routed dispatch leaves the Quest lead unchanged');
     const claimed = await h.svc.request('POST',
-      `/v1/leaders/mara/objectives/${kid.id}/claim`, {
+      `/v1/leaders/mara/objectives/${kid.id}/attempts`, {
         body: { session: C }, token: WRITE,
         headers: {
           'Idempotency-Key': h.key('claim1919'),
@@ -2590,7 +2592,7 @@ test('23 NOT-1919 Quest lead routes promoted follow-ups; versioned change moves 
       });
     assert.equal(claimed.status, 409, JSON.stringify(claimed.body));
     assert.equal(claimed.body.code, 'attempt_unresolved');
-    assert.ok(claimed.body.message.includes(otherLaunch.body.id), claimed.body.message);
+    assert.ok(claimed.body.message.includes(otherLaunch.body.attempt_id), claimed.body.message);
 
     // B can still act: settlement recording is not gated by ownership.
     const bRec = await h.postObj('record', { source: 'run-1919d', session: B }, { oid: doneId });
