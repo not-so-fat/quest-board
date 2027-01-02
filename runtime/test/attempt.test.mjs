@@ -128,30 +128,47 @@ test('1 automatic admission claims all keys with attempt id as idempotency key',
   } finally { await h.svc.close(); }
 });
 
-test('2 foreign session refused for admission and manual claim without override', async () => {
+test('2 any chat of the leader may dispatch: foreign-session admission and claim succeed, a second launch is refused by the unresolved attempt, title overlap still refused by name', async () => {
   const h = await setup();
   try {
+    // NOT-1984: the leader write credential is the whole dispatch
+    // permission. Main's token may prepare (automatic admission) and
+    // claim (manual) an Objective whose session is the side chat.
     h.addObj('mara/O1', { session: SIDE, raised_in: SIDE, keys: ['k1'] });
     const att = await h.createAttempt('mara/O1');
-    assert.equal(att.status, 409);
-    assert.equal(att.body.code, 'other_session');
-    const cl = await h.claim('mara/O1');
-    assert.equal(cl.status, 409);
-    assert.equal(cl.body.code, 'other_session');
-    assert.equal(h.repo.listAttempts('mara/O1').length, 0);
-    const ok = await h.claim('mara/O1', { body: { session_override: 'side session handed over' } });
+    assert.equal(att.status, 201, JSON.stringify(att.body));
+    // A second launch from any chat is refused by the unresolved
+    // attempt itself, naming that attempt — never by session.
+    const secondAtt = await h.createAttempt('mara/O1', { token: 't-side-write' });
+    assert.equal(secondAtt.status, 409, JSON.stringify(secondAtt.body));
+    assert.equal(secondAtt.body.code, 'attempt_unresolved');
+    assert.ok(secondAtt.body.message.includes(att.body.id), secondAtt.body.message);
+    assert.ok(!secondAtt.body.message.includes('belongs to session'), secondAtt.body.message);
+    const secondClaim = await h.claim('mara/O1', { token: 't-side-write' });
+    assert.equal(secondClaim.status, 409, JSON.stringify(secondClaim.body));
+    assert.equal(secondClaim.body.code, 'attempt_unresolved');
+    assert.ok(secondClaim.body.message.includes(att.body.id), secondClaim.body.message);
+    // The manual claim path likewise admits a foreign session, and
+    // an explicit session_override is still recorded when given.
+    h.addObj('mara/O1-claim', {
+      session: SIDE, raised_in: SIDE, keys: ['k1-claim'], title: 'Claimable side work',
+    });
+    const ok = await h.claim('mara/O1-claim', { body: { session_override: 'side session handed over' } });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     assert.equal(
       h.repo.getAttempt(ok.body.attempt_id).extra.session_override,
       'side session handed over',
     );
-    // Title overlap with another live session is also a foreign-session refusal.
+    // Title overlap with another live session keeps its refusal,
+    // naming the overlapping Objective and its session.
     h.signal('session', SIDE, { state: 'live' });
     h.addObj('mara/O2', { session: SIDE, raised_in: SIDE, title: 'Fix the paint colour picker' });
     h.addObj('mara/O3', { session: MAIN, keys: ['k9'], title: 'Fix the paint colour picker now' });
     const overlap = await h.claim('mara/O3');
     assert.equal(overlap.status, 409);
     assert.equal(overlap.body.code, 'other_session');
+    assert.ok(overlap.body.message.includes('mara/O2'), overlap.body.message);
+    assert.ok(overlap.body.message.includes(SIDE), overlap.body.message);
     const coordinated = await h.claim('mara/O3', { body: { session_override: 'coordinated with side' } });
     assert.equal(coordinated.status, 200, JSON.stringify(coordinated.body));
   } finally { await h.svc.close(); }

@@ -620,7 +620,12 @@ stays queued to that lead. Empty or lead-less Quest leads and `misc`
 keep the previous fallbacks — a live Objective lead, then main for a
 present-but-empty/dead owner. Changing the Quest lead (conditional
 `If-Match` write on the Quest) moves the next route without rewriting
-Objectives; ownership only selects delivery and display. Tests
+Objectives; ownership only selects delivery and display. Dispatch is
+not gated by that route (NOT-1984): any chat of the leader may claim
+or prepare (`/attempts`) any Objective of that leader under its write
+credential — `lead`, the Objective's `session` and main status never
+refuse a dispatch (unresolved attempts, key claims and in-flight runs
+still prevent a second launch). Tests
 `quest_lead_overrides_objective_lead` and
 `ended_quest_lead_falls_to_main_despite_live_objective_lead` cover the
 two overrides, and work test 22 / settle test 23 (NOT-1919) cover

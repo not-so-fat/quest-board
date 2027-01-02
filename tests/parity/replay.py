@@ -1489,6 +1489,25 @@ def load_cases():
     cases = {}
     for path in sorted(glob.glob(str(PARITY_DIR / "cases" / "*.json"))):
         doc = json.loads(Path(path).read_text())
+        # NOT-1984: the vendored R07 case carries the legacy rule
+        # that main cannot prepare another session's item. Any chat
+        # of the leader may now dispatch, so this prepare is
+        # accepted and stores one pending attempt.
+        if doc["id"] == "R07-refused-prepare-other-sessions-item":
+            doc["then"]["accepted"] = True
+            doc["then"].pop("refusal", None)
+            doc["then"]["state_after"]["attempts"] = [{
+                "task_id": "personal/side-owned", "state": "pending",
+                "leader": "personal", "session": "claude-rc:fixture-side",
+                "runtime": "codex", "slot": "codex",
+                "goal_id": "personal/G1", "keys": [],
+                "run_id": None, "accepted_run_id": None,
+            }]
+        # NOT-1984: the vendored R08 contrast warns when another
+        # live session's item is dispatched. Dispatch now succeeds
+        # silently under the leader credential, so no warning.
+        if doc["id"] == "R08-contrast-dispatch-other-live-session-warns":
+            doc["then"]["warnings"] = []
         cases[doc["id"]] = doc
     return cases
 

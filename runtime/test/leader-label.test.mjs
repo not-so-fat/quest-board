@@ -186,17 +186,20 @@ test('1 shared credential: A creates, B updates/child/leftover/work, raised_in i
     assert.equal(workLegacy.body.session, MAIN);
     assert.equal(workLegacy.body.main, true);
 
-    // Admission honours the explicit label: B cannot claim A's objective,
-    // but the same shared credential claiming as A can.
+    // Admission honours the leader credential, not the label
+    // (NOT-1984): B may claim A's objective under the same shared
+    // credential, and A's later claim is refused by B's unresolved
+    // attempt, named in the refusal.
     const claimedForeign = await call('POST', `/v1/leaders/personal/objectives/${aOnly.body.id}/claim`, {
       session: CHAT_B,
     }, { version: versionOf(aOnly.body.id) });
-    assert.equal(claimedForeign.status, 409, JSON.stringify(claimedForeign.body));
-    assert.equal(claimedForeign.body.code, 'other_session');
+    assert.equal(claimedForeign.status, 200, JSON.stringify(claimedForeign.body));
     const claimedOwn = await call('POST', `/v1/leaders/personal/objectives/${aOnly.body.id}/claim`, {
       session: CHAT_A,
     }, { version: versionOf(aOnly.body.id) });
-    assert.equal(claimedOwn.status, 200, JSON.stringify(claimedOwn.body));
+    assert.equal(claimedOwn.status, 409, JSON.stringify(claimedOwn.body));
+    assert.equal(claimedOwn.body.code, 'attempt_unresolved');
+    assert.ok(claimedOwn.body.message.includes(claimedForeign.body.attempt_id), claimedOwn.body.message);
   } finally { await svc.close(); }
 });
 
@@ -520,12 +523,16 @@ test('5 promoted follow-ups route to their owning chat (NOT-1734 ownership via e
     const leftoverId = promoted.id;
     assert.ok(candIds(await workAs(SIDE)).includes(leftoverId), 'side sees its follow-up in /work');
     assert.ok(!candIds(await workAs(OTHER)).includes(leftoverId), 'another live chat does not see it in /work');
-    const denied = await prepare(leftoverId, OTHER);
-    assert.equal(denied.status, 409, JSON.stringify(denied.body));
-    assert.equal(denied.body.code, 'other_session');
+    // NOT-1984: /work routing above is unchanged, but dispatch is
+    // not gated by it — any chat of the leader may prepare, and a
+    // second prepare is refused by the unresolved attempt.
+    const otherPrepared = await prepare(leftoverId, OTHER);
+    assert.equal(otherPrepared.status, 200, JSON.stringify(otherPrepared.body));
+    assert.ok(otherPrepared.body.attempt_id, 'another chat prepares the follow-up with no override');
     const prepared = await prepare(leftoverId, SIDE);
-    assert.equal(prepared.status, 200, JSON.stringify(prepared.body));
-    assert.ok(prepared.body.attempt_id, 'side prepares its follow-up with no override');
+    assert.equal(prepared.status, 409, JSON.stringify(prepared.body));
+    assert.equal(prepared.body.code, 'attempt_unresolved');
+    assert.ok(prepared.body.message.includes(otherPrepared.body.attempt_id), prepared.body.message);
 
     // --- a different live Quest lead: the Quest lead owns the follow-up ---
     repo.upsertQuest({
@@ -552,11 +559,14 @@ test('5 promoted follow-ups route to their owning chat (NOT-1734 ownership via e
       'Quest lead takes precedence over the recording Objective lead in /work');
     assert.ok(!candIds(await workAs(SIDE)).includes(ledKids[0].id),
       'recording chat does not select a Quest-led follow-up');
-    const ledDenied = await prepare(ledKids[0].id, SIDE);
-    assert.equal(ledDenied.status, 409, JSON.stringify(ledDenied.body));
-    assert.equal(ledDenied.body.code, 'other_session');
-    const ledPrepared = await prepare(ledKids[0].id, QUESTLEAD);
+    // NOT-1984: routing goes to the Quest lead, dispatch does not.
+    const ledPrepared = await prepare(ledKids[0].id, SIDE);
     assert.equal(ledPrepared.status, 200, JSON.stringify(ledPrepared.body));
+    assert.equal(repo.getQuest('personal/G1/Q2').lead, QUESTLEAD, 'dispatch leaves the Quest lead unchanged');
+    const ledSecond = await prepare(ledKids[0].id, QUESTLEAD);
+    assert.equal(ledSecond.status, 409, JSON.stringify(ledSecond.body));
+    assert.equal(ledSecond.body.code, 'attempt_unresolved');
+    assert.ok(ledSecond.body.message.includes(ledPrepared.body.attempt_id), ledSecond.body.message);
 
     // --- unlabeled record: no synthetic lead, main fallback preserved ---
     seedParent('personal/O-follow-unlabeled', 'rrun-follow-3', 'personal/G1/Q1', 'Mango river ledger');
@@ -573,11 +583,14 @@ test('5 promoted follow-ups route to their owning chat (NOT-1734 ownership via e
     assert.ok(candIds(await workAs(MAIN)).includes(unlabeledKids[0].id),
       'main fallback still selects the unlabeled follow-up');
     assert.ok(!candIds(await workAs(SIDE)).includes(unlabeledKids[0].id));
-    const unlabeledDenied = await prepare(unlabeledKids[0].id, SIDE);
-    assert.equal(unlabeledDenied.status, 409, JSON.stringify(unlabeledDenied.body));
-    assert.equal(unlabeledDenied.body.code, 'other_session');
-    const unlabeledPrepared = await prepare(unlabeledKids[0].id, MAIN);
+    // NOT-1984: SIDE dispatches despite main's /work fallback; the
+    // second prepare is refused by the unresolved attempt.
+    const unlabeledPrepared = await prepare(unlabeledKids[0].id, SIDE);
     assert.equal(unlabeledPrepared.status, 200, JSON.stringify(unlabeledPrepared.body));
+    const unlabeledSecond = await prepare(unlabeledKids[0].id, MAIN);
+    assert.equal(unlabeledSecond.status, 409, JSON.stringify(unlabeledSecond.body));
+    assert.equal(unlabeledSecond.body.code, 'attempt_unresolved');
+    assert.ok(unlabeledSecond.body.message.includes(unlabeledPrepared.body.attempt_id), unlabeledSecond.body.message);
 
     // --- confirmed-ended recording chat: existing fallback preserved ---
     seedParent('personal/O-follow-ended', 'rrun-follow-4', 'personal/G1/Q1', 'Velvet harbor ticket');
@@ -594,11 +607,14 @@ test('5 promoted follow-ups route to their owning chat (NOT-1734 ownership via e
     assert.ok(!candIds(await workAs(ENDED)).includes(endedKids[0].id),
       'the ended chat no longer selects its follow-up');
     assert.ok(!candIds(await workAs(OTHER)).includes(endedKids[0].id));
-    const endedDenied = await prepare(endedKids[0].id, ENDED);
-    assert.equal(endedDenied.status, 409, JSON.stringify(endedDenied.body));
-    assert.equal(endedDenied.body.code, 'other_session');
-    const endedPrepared = await prepare(endedKids[0].id, MAIN);
+    // NOT-1984: the ended chat may still dispatch under the leader
+    // credential; main's second prepare meets the unresolved attempt.
+    const endedPrepared = await prepare(endedKids[0].id, ENDED);
     assert.equal(endedPrepared.status, 200, JSON.stringify(endedPrepared.body));
+    const endedSecond = await prepare(endedKids[0].id, MAIN);
+    assert.equal(endedSecond.status, 409, JSON.stringify(endedSecond.body));
+    assert.equal(endedSecond.body.code, 'attempt_unresolved');
+    assert.ok(endedSecond.body.message.includes(endedPrepared.body.attempt_id), endedSecond.body.message);
 
     // --- a LIVE parent lead owns the follow-up the leader promotes ---
     const PARENTCHAT = 'orca:parent-live';
@@ -641,10 +657,13 @@ test('5 promoted follow-ups route to their owning chat (NOT-1734 ownership via e
       'owning parent chat selects its follow-up in /work');
     assert.ok(!candIds(await workAs(SIDE)).includes(liveKids[0].id),
       'recording chat does not own a live-parent follow-up');
-    const liveDenied = await prepare(liveKids[0].id, SIDE);
-    assert.equal(liveDenied.status, 409, JSON.stringify(liveDenied.body));
-    assert.equal(liveDenied.body.code, 'other_session');
-    const livePrepared = await prepare(liveKids[0].id, PARENTCHAT);
+    // NOT-1984: SIDE dispatches despite the live parent lead owning
+    // /work; the parent chat's second prepare is refused unresolved.
+    const livePrepared = await prepare(liveKids[0].id, SIDE);
     assert.equal(livePrepared.status, 200, JSON.stringify(livePrepared.body));
+    const liveSecond = await prepare(liveKids[0].id, PARENTCHAT);
+    assert.equal(liveSecond.status, 409, JSON.stringify(liveSecond.body));
+    assert.equal(liveSecond.body.code, 'attempt_unresolved');
+    assert.ok(liveSecond.body.message.includes(livePrepared.body.attempt_id), liveSecond.body.message);
   } finally { await svc.close(); }
 });

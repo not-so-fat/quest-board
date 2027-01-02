@@ -1330,6 +1330,25 @@ export function loadCases(parityDir = PARITY_DIR) {
     if (parityDir === PARITY_DIR && doc.id === 'R04-refused-new-without-caller') {
       doc.then = JSON.parse(readFileSync(new URL('../test/R04-unlabeled-new.then.json', import.meta.url), 'utf8'));
     }
+    // NOT-1984: the vendored R07 case carries the legacy rule that
+    // main cannot prepare another session's item. Any chat of the
+    // leader may now dispatch, so this prepare is accepted and
+    // stores one pending attempt.
+    if (parityDir === PARITY_DIR && doc.id === 'R07-refused-prepare-other-sessions-item') {
+      doc.then.accepted = true;
+      delete doc.then.refusal;
+      doc.then.state_after.attempts = [{
+        task_id: 'personal/side-owned', state: 'pending', leader: 'personal',
+        session: 'claude-rc:fixture-side', runtime: 'codex', slot: 'codex',
+        goal_id: 'personal/G1', keys: [], run_id: null, accepted_run_id: null,
+      }];
+    }
+    // NOT-1984: the vendored R08 contrast warns when another live
+    // session's item is dispatched. Dispatch now succeeds silently
+    // under the leader credential, so no warning is expected.
+    if (parityDir === PARITY_DIR && doc.id === 'R08-contrast-dispatch-other-live-session-warns') {
+      doc.then.warnings = [];
+    }
     cases[doc.id] = doc;
   }
   return cases;

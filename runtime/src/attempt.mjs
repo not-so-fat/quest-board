@@ -668,23 +668,12 @@ export function questRouteFor(ctx, obj, caller) {
   });
 }
 
-export function scopeOk(ctx, obj, caller) {
-  const route = questRouteFor(ctx, obj, caller);
-  if (route.present) return route.visible;
-  if (caller.adminNoSession) return true;
-  const session = caller.session;
-  if (session == null) return false;
-  const target = obj.session;
-  if (caller.explicitMode) {
-    // Labelled caller: its own chat plus the unlabeled shared pool;
-    // main is never inferred for blank rows or other chats.
-    if (!target) return true;
-    return target === session;
-  }
-  if (target && target === session) return true;
-  if (!target) return caller.isMain;
-  return Boolean(caller.isMain && sessionConfirmedGone(ctx, target));
-}
+// NOT-1984: dispatch (claim / automatic admission) is gated only by
+// the leader write credential, already checked before these handlers.
+// `lead`, the Objective's session and main status only route /work
+// and wakes (questRouteFor) — they never refuse a dispatch. Double
+// launch stays prevented by unresolved attempts, key claims and the
+// in-flight run check below.
 
 function otherSessionOverlap(ctx, obj, callerSession) {
   const myTitle = obj.title ?? '';
@@ -987,8 +976,6 @@ function attemptOr404(repo, ctx) {
   return attempt;
 }
 
-const pySession = (v) => (v == null ? 'None' : v);
-
 // ---------- handlers (serve mode) ----------
 
 export function createAttemptHandlers(repo, clock) {
@@ -1006,14 +993,6 @@ export function createAttemptHandlers(repo, clock) {
     const sessionOverride = body.session_override || body.sessionOverride || null;
     const overrideReason = body.override_reason || body.overrideReason || null;
 
-    if (!scopeOk(ectx, obj, caller) && !sessionOverride) {
-      const target = obj.session || 'blank session';
-      throw new ApiError(
-        409, 'other_session',
-        `objective ${oid} belongs to session ${target}; caller session is ${pySession(caller.session)}`,
-        'session',
-      );
-    }
     const overlap = caller.session ? otherSessionOverlap(ectx, obj, caller.session) : null;
     if (overlap && !sessionOverride) {
       throw new ApiError(
@@ -1090,14 +1069,6 @@ export function createAttemptHandlers(repo, clock) {
       throw new ApiError(409, 'auto_start_stopped', `auto-start is stopped for leader ${leader}`, 'enabled');
     }
     preflightCommon(ectx, obj);
-
-    if (!scopeOk(ectx, obj, caller)) {
-      throw new ApiError(
-        409, 'other_session',
-        `objective ${oid} belongs to session ${pySession(obj.session)}; caller session is ${pySession(caller.session)}`,
-        'session',
-      );
-    }
 
     assertNoUnresolvedAttempts(repo, clock, oid);
 

@@ -1055,18 +1055,12 @@ class ServeHandlers:
         # named session's signal says confirmed gone; unknown never releases
         return bool(caller["is_main"] and ectx.session_confirmed_gone(target))
 
-    def _scope_ok(self, ctx, obj, caller):
-        if caller["admin_no_session"]:
-            return True
-        session = caller["session"]
-        if session is None:
-            return False
-        target = obj.get("session")
-        if target and target == session:
-            return True
-        if not target:
-            return caller["is_main"]
-        return bool(caller["is_main"] and ctx.session_confirmed_gone(target))
+    # NOT-1984: dispatch (claim / automatic admission) is gated only
+    # by the leader write credential, already checked before these
+    # handlers. `lead`, the Objective's session and main status only
+    # route /work and wakes — they never refuse a dispatch. Double
+    # launch stays prevented by unresolved attempts, key claims and
+    # the in-flight run check.
 
     def _is_uptime(self, obj):
         for k in obj.get("keys") or []:
@@ -1833,13 +1827,6 @@ class ServeHandlers:
             session_override = body.get("session_override") or body.get("sessionOverride")
             override_reason = body.get("override_reason") or body.get("overrideReason")
 
-            if not self._scope_ok(ectx, obj, caller):
-                if not session_override:
-                    target = obj.get("session") or "blank session"
-                    raise ApiError(
-                        409, "other_session",
-                        f"objective {oid} belongs to session {target}; "
-                        f"caller session is {caller['session']}", "session")
             overlap = self._other_session_overlap(
                 ectx, obj, caller["session"]) if caller["session"] else None
             if overlap is not None and not session_override:
@@ -1915,12 +1902,6 @@ class ServeHandlers:
                                f"auto-start is stopped for leader {leader}",
                                "enabled")
             self._preflight_common(ectx, obj)
-
-            if not self._scope_ok(ectx, obj, caller):
-                raise ApiError(
-                    409, "other_session",
-                    f"objective {oid} belongs to session {obj.get('session')}; "
-                    f"caller session is {caller['session']}", "session")
 
             unresolved = ectx.unresolved_attempts(oid)
             if unresolved:

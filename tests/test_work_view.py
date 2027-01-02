@@ -1286,17 +1286,25 @@ class TestClaims(ServeCase):
             "override_reason": "try anyway", "session_override": "try anyway"})
         self.assertEqual((422, "closed_quest"), (st, body.get("code")), body)
 
-    def test_claim_dependency_and_session_refusals(self):
+    def test_claim_dependency_refusal_and_other_session_claim(self):
         self.signal("session", SIDE, {"state": "live"})
         self.add_obj("mara/O0", status="active")
         self.add_obj("mara/O1", depends_on=["mara/O0"], keys=["k1"])
         st, body = self.claim("mara/O1")
         self.assertEqual((422, "blocked_dependency"), (st, body.get("code")), body)
-        # naming another live session: refused without override, stored with
+        # NOT-1984: naming another live session no longer refuses the
+        # claim — the leader credential is the whole dispatch
+        # permission; an explicit override is still recorded.
         self.add_obj("mara/O2", session=SIDE, keys=["k2"])
         st, body = self.claim("mara/O2")
-        self.assertEqual((409, "other_session"), (st, body.get("code")), body)
-        st, body = self.claim("mara/O2", body={"session_override": "side session handed over"})
+        self.assertEqual(200, st, body)
+        first_attempt = body["attempt_id"]
+        # A second claim meets the unresolved attempt, named.
+        st, body = self.claim("mara/O2")
+        self.assertEqual((409, "attempt_unresolved"), (st, body.get("code")), body)
+        self.assertIn(first_attempt, body.get("message", ""))
+        self.add_obj("mara/O2b", session=SIDE, keys=["k2b"])
+        st, body = self.claim("mara/O2b", body={"session_override": "side session handed over"})
         self.assertEqual(200, st, body)
         att = self.repo.get_attempt(body["attempt_id"])
         self.assertEqual("side session handed over", att["extra"]["session_override"])
@@ -1427,10 +1435,17 @@ class TestAttempts(ServeCase):
         st, body = self.create_attempt("mara/O1")
         self.assertEqual(201, st, body)
 
-    def test_attempt_refused_other_session_and_second_unresolved(self):
+    def test_attempt_other_session_admitted_and_second_unresolved(self):
+        # NOT-1984: another session's Objective admits under this
+        # leader's credential; the second admission is refused by
+        # the unresolved attempt, named in the refusal.
         self.add_obj("mara/O1", session=SIDE, keys=["k1"])
         st, body = self.create_attempt("mara/O1")
-        self.assertEqual((409, "other_session"), (st, body.get("code")), body)
+        self.assertEqual(201, st, body)
+        first_attempt = body["id"]
+        st, body = self.create_attempt("mara/O1")
+        self.assertEqual((409, "attempt_unresolved"), (st, body.get("code")), body)
+        self.assertIn(first_attempt, body.get("message", ""))
         self.eligible("mara/O2", keys=["k2"])
         st, body = self.create_attempt("mara/O2")
         self.assertEqual(201, st, body)

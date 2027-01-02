@@ -1570,9 +1570,11 @@ test('22 NOT-1919 nonempty Quest lead routes every Objective first; versioned ch
     } finally { await c.svc.close(); }
   }
 
-  // Quest lead A with live Objective lead B: A gets the work, the
-  // attempt gate agrees, and a versioned change to C (stale refused)
-  // moves the next route to C without rewriting the Objective.
+  // Quest lead A with live Objective lead B: A gets the work.
+  // Dispatch is not gated by that route (NOT-1984): B's admission
+  // succeeds and leaves the Quest lead at A; a versioned change to C
+  // (stale refused) moves the next route to C without rewriting the
+  // Objective.
   {
     const { c, sees } = await routingCase({
       questOver: { lead: A },
@@ -1583,15 +1585,6 @@ test('22 NOT-1919 nonempty Quest lead routes every Objective first; versioned ch
       assert.equal(await sees(A), true, 'Quest lead A selects work over live Objective lead B');
       assert.equal(await sees(B), false, 'Objective lead B does not select work under Quest lead A');
       assert.equal(await sees(MAIN), false, 'main gets no duplicate while Quest lead is live');
-      const denied = await c.svc.request('POST', `/v1/leaders/mara/objectives/${oid}/attempts`, {
-        body: { session: B }, token: MAIN_WRITE,
-        headers: {
-          'Idempotency-Key': 'not1919-denied',
-          'If-Match': String(c.repo.getObjective(oid).version),
-        },
-      });
-      assert.equal(denied.status, 409, JSON.stringify(denied.body));
-      assert.equal(denied.body.code, 'other_session');
       const setLead = (lead, version) => c.svc.request('POST',
         `/v1/leaders/mara/quests/${qid}/update`, {
           body: { lead, session: C }, token: MAIN_WRITE,
@@ -1609,6 +1602,18 @@ test('22 NOT-1919 nonempty Quest lead routes every Objective first; versioned ch
       assert.equal(await sees(A), false, 'previous Quest lead no longer selects work');
       assert.equal(await sees(B), false, 'Objective lead B still does not select work');
       assert.equal(await sees(MAIN), false, 'main still gets no duplicate under live Quest lead C');
+      // NOT-1984, after the routing checks above (a created attempt
+      // would block the Objective): B may dispatch despite the route
+      // to C, and the Quest lead is unchanged.
+      const otherLaunch = await c.svc.request('POST', `/v1/leaders/mara/objectives/${oid}/attempts`, {
+        body: { session: B }, token: MAIN_WRITE,
+        headers: {
+          'Idempotency-Key': 'not1919-denied',
+          'If-Match': String(c.repo.getObjective(oid).version),
+        },
+      });
+      assert.equal(otherLaunch.status, 201, JSON.stringify(otherLaunch.body));
+      assert.equal(c.repo.getQuest(qid).lead, C, 'non-routed dispatch leaves the Quest lead unchanged');
     } finally { await c.svc.close(); }
   }
 
