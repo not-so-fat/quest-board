@@ -181,6 +181,23 @@ jobs:
           name: tack-knowledge-screenshots
           path: knowledge-screenshots/*.png
           if-no-files-found: warn
+      # NOT-1963 (journal finished count): the same real serve
+      # counterpart seeds an invented fixture quest (long why and
+      # done_when, a by date, 2 open, 7 done and 2 canceled
+      # objectives) behind the plain journal board (no --tack).
+      # Captures at 1440x900 and 390x844 with Completed (7) closed
+      # and open; the script fails naming the page if the expected
+      # Completed (7) text or the two summary lines never appear.
+      - name: Capture journal screenshots (1440x900, 390x844, Completed closed and open)
+        run: |
+          node runtime/scripts/journal-screenshots.mjs --out-dir journal-screenshots
+      - name: Upload journal screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: journal-screenshots
+          path: journal-screenshots/*.png
+          if-no-files-found: warn
 
   screenshots-unreachable-mock:
     # Negative evidence for NOT-1812, in the same run as the paired

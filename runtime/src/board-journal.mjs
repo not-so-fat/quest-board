@@ -3,8 +3,11 @@
 // runtime/assets/board.js renders it):
 //
 //   { goals:  { <goal id>: [banner, colour, title] },
-//     quests: [ { id, title, summary, goal, done, lead, lead_state, tasks: [task] } ],
-//     misc:   { id, title, summary, lead, lead_state, tasks: [task] },
+//     quests: [ { id, title, summary, why, by, done_when, goal, done,
+//                 lead, lead_state, tasks: [task],
+//                 completed_count, completed_tasks: [task] } ],
+//     misc:   { id, title, summary, lead, lead_state, tasks: [task],
+//               completed_count: 0, completed_tasks: [] },
 //     owner }
 //   task = { id, label, ask, live, planned, done, worker }
 //
@@ -21,7 +24,9 @@
 // mockup: ask (!) = waiting on the owner with a written ask; live
 // (filled) = a run is underway; planned (hollow) = an agent picks
 // it up next; otherwise no mark. Done objectives show dimmed, the
-// most recent DONE_SHOWN per quest; canceled ones never show.
+// most recent DONE_SHOWN per quest in the capped `tasks` (Tack
+// views); NOT-1963 adds the full finished list beside it for the
+// journal's Completed (N) disclosure. Canceled ones never show.
 //
 // NOT-1768: the ask mark is the shared owner-request predicate
 // (open, waiting_on owner, concrete ask, not superseded). Board
@@ -162,6 +167,18 @@ function completeTasks(objectives) {
   return tasks.map(({ rev: _r, ...t }) => t);
 }
 
+// NOT-1963: the journal's real finished list beside the capped
+// `tasks` above (which Tack views keep using unchanged). Every
+// objective of the quest with status done, newest first, canceled
+// excluded; its length is the Completed (N) count. The journal page
+// renders this behind a closed disclosure instead of the loose
+// finished rows the capped list used to show.
+function completedTasksOf(objectives) {
+  const done = (objectives || []).filter((o) => o && o.status === 'done');
+  const tasks = sortTasks(done.map((o) => task(o)));
+  return tasks.map(({ rev: _r, ...t }) => t);
+}
+
 export function journalModel(snapshot, { complete = false } = {}) {
   // Keep owner metadata separate from the second-person ask label.
   const named = str(snapshot && snapshot.owner && snapshot.owner.name);
@@ -223,10 +240,18 @@ export function journalModel(snapshot, { complete = false } = {}) {
         id: String(q.id),
         title: readable(q.title),
         summary: str(q.summary),
+        // NOT-1963: the two short summary lines under the title. The
+        // snapshot already carries why/by/done_when (all nullable);
+        // the page resolves fallbacks (summary, not recorded).
+        why: str(q.why),
+        by: str(q.by),
+        done_when: str(q.done_when),
         goal: goal.id,
         done: state === 'done' || q.group === 'done',
         ...questOwner(q, sessionStates),
         tasks: complete ? completeTasks(mine) : visibleTasks(mine),
+        completed_count: mine.filter((o) => o && o.status === 'done').length,
+        completed_tasks: completedTasksOf(mine),
         updated: str(q.updated) || str(q.done),
       });
     }
@@ -263,11 +288,16 @@ export function journalModel(snapshot, { complete = false } = {}) {
       id: 'misc',
       title: 'Miscellaneous',
       summary: MISC_SUMMARY,
+      why: '',
+      by: '',
+      done_when: '',
       goal: '',
       done: false,
       lead: null,
       lead_state: 'unowned',
       tasks: visibleTasks(miscObjectives, { openOnly: true }),
+      completed_count: 0,
+      completed_tasks: [],
     },
   };
 }

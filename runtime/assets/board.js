@@ -8,7 +8,10 @@
 // POST /actions/answer envelope. Quest rows carry the owner chat
 // suffix (NOT-1924) and the selected detail an owner line with an
 // optional Move to a new chat action behind the server's
-// move_to_new_chat support flag.
+// move_to_new_chat support flag. NOT-1963: the selected detail
+// also carries two short summary lines (why; by + done-when) from
+// fields the snapshot already carries, and the full finished list
+// behind a closed Completed (N) disclosure under the open rows.
 (function () {
 const $=s=>document.querySelector(s),model=JSON.parse($('#data').textContent),{goals,quests,misc}=model
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
@@ -95,46 +98,95 @@ function answerBox(q,t,row){
  }
  row.after(form);return form
 }
+// NOT-1963 summary lines: one visual line on desktop, at most two
+// at 760px and narrower (board.css). Each line is a button, so a
+// click or keyboard activation expands a cut line in place; the
+// full text also rides its title. Values are set as textContent.
+// Why uses why, else the older summary with no prefix, else
+// "Why: not recorded". The date leads its line in a no-cut span.
+function questLine(fullText){
+ const b=document.createElement('button');b.type='button';b.className='quest-line';b.title=fullText;b.textContent=fullText
+ b.onclick=()=>b.classList.toggle('expanded')
+ return b
+}
+function questSummary(q){
+ if(q.id==='misc'){const p=document.createElement('p');p.textContent=q.summary||'';return p}
+ const wrap=document.createElement('div');wrap.className='quest-summary'
+ const whyFallback=!q.why&&!q.summary
+ const whyBody=q.why||q.summary||'not recorded'
+ const whyText=whyFallback?'Why: not recorded':(q.why?'Why: '+q.why:whyBody)
+ const whyLine=questLine(whyText)
+ const whySpan=document.createElement('span');whySpan.className='quest-why-text';whySpan.textContent=whyText
+ whyLine.replaceChildren(whySpan)
+ wrap.append(whyLine)
+ const byText=q.by?'By '+q.by:'No date'
+ const doneText=q.done_when?'Done when: '+q.done_when:'Done when: not recorded'
+ const finish=questLine(byText+' · '+doneText)
+ const bySpan=document.createElement('span');bySpan.className='quest-by';bySpan.textContent=byText
+ const doneSpan=document.createElement('span');doneSpan.className='quest-done-when';doneSpan.textContent=' · '+doneText
+ finish.replaceChildren(bySpan,doneSpan)
+ wrap.append(finish)
+ return wrap
+}
+// The left list's completed-quests disclosure, scoped so the
+// selected quest's own Completed disclosure never takes its place.
+const leftCompleted=()=>document.querySelector('.frame>nav details')
+function taskRow(q,t,focus){
+ let row=document.createElement('div')
+ row.className='task'+(t.done?' done':'')+(focus===t?' focus':'')
+ row.innerHTML=t.ask?bang:t.live?mark(true):t.planned?mark(false):t.done?'<i></i>':'<span></span>'
+ if(t.ask){
+  const a=document.createElement('button'),short=shortAsk(t)
+  let form=null
+  a.className='ask';a.title=t.label+' — '+t.ask;a.textContent=short
+  a.setAttribute('aria-expanded','false')
+  a.onclick=()=>{let expand=a.getAttribute('aria-expanded')==='false';a.setAttribute('aria-expanded',expand);
+   if(expand){
+    const label=document.createElement('span')
+    label.textContent=t.label
+    a.replaceChildren(label,' — '+t.ask)
+    form=answerBox(q,t,row)
+   }else{a.textContent=short;form?.remove();form=null}
+  }
+  row.append(a)
+ }else{const label=document.createElement('span');label.className='label';label.title=t.label;label.textContent=t.label;row.append(label)}
+ const worker=document.createElement('span')
+ worker.className='worker';worker.textContent=t.worker;row.append(worker)
+ return row
+}
 function show(q,focus){
  current=q
  if(!focus)target=-1
- if(q.done)$('details').open=true
+ if(q.done&&leftCompleted())leftCompleted().open=true
  for(const a of all)a.button.setAttribute('aria-current',a===q&&(!mobile.matches||document.body.classList.contains('open'))?'true':'false')
  document.body.classList.add('open')
  history.replaceState(null,'','#'+encodeURIComponent(q.id))
  syncJournalBackLink(q)
- page.innerHTML='<div class=goal>'+esc(goals[q.goal]?.[0]?.replace(' (placeholder)','')||'')+'</div><h1>'+knot+esc(q.title)+knot+'</h1><p>'+esc(q.summary)+'</p><h2>'+knot+'Objectives'+knot+'</h2>'
- page.querySelector('p')?.after(questOwnerLine(q))
- for(const t of q.tasks){
-  let row=document.createElement('div')
-  row.className='task'+(t.done?' done':'')+(focus===t?' focus':'')
-  row.innerHTML=t.ask?bang:t.live?mark(true):t.planned?mark(false):t.done?'<i></i>':'<span></span>'
-  if(t.ask){
-   const a=document.createElement('button'),short=shortAsk(t)
-   let form=null
-   a.className='ask';a.title=t.label+' — '+t.ask;a.textContent=short
-   a.setAttribute('aria-expanded','false')
-   a.onclick=()=>{let expand=a.getAttribute('aria-expanded')==='false';a.setAttribute('aria-expanded',expand);
-    if(expand){
-     const label=document.createElement('span')
-     label.textContent=t.label
-     a.replaceChildren(label,' — '+t.ask)
-     form=answerBox(q,t,row)
-    }else{a.textContent=short;form?.remove();form=null}
-   }
-   row.append(a)
-  }else{const label=document.createElement('span');label.className='label';label.title=t.label;label.textContent=t.label;row.append(label)}
-  const worker=document.createElement('span')
-  worker.className='worker';worker.textContent=t.worker;row.append(worker)
-  page.append(row)
+ page.innerHTML='<div class=goal>'+esc(goals[q.goal]?.[0]?.replace(' (placeholder)','')||'')+'</div><h1>'+knot+esc(q.title)+knot+'</h1><h2>'+knot+'Objectives'+knot+'</h2>'
+ const summaryEl=questSummary(q)
+ page.querySelector('h1').after(summaryEl)
+ summaryEl.after(questOwnerLine(q))
+ for(const t of q.tasks.filter((t)=>!t.done))page.append(taskRow(q,t,focus))
+ // NOT-1963: the real finished count as a closed disclosure under
+ // the open rows, replacing the loose finished rows. Closed at
+ // first; one click (or Enter/Space on its summary) opens every
+ // finished objective in place, newest first, dimmed as before.
+ const completed=q.completed_tasks||q.tasks.filter((t)=>t.done)
+ const completedCount=q.completed_count!=null?q.completed_count:completed.length
+ if(completed.length){
+  const det=document.createElement('details');det.className='completed-objectives'
+  const sum=document.createElement('summary');sum.textContent='Completed ('+completedCount+')';det.append(sum)
+  const list=document.createElement('div');list.className='completed-list';det.append(list)
+  for(const t of completed)list.append(taskRow(q,t))
+  page.append(det)
  }
  page.querySelector('.goal').style.color=goals[q.goal]?.[1]||''
  page.scrollTop=0
- if(focus)page.querySelector('.focus').scrollIntoView({block:'nearest'})
+ if(focus)page.querySelector('.focus')?.scrollIntoView({block:'nearest'})
  if(mobile.matches)scrollTo(0,0)
 }
 $('#needs').onclick=()=>{target=(target+1)%waiting.length;show(...waiting[target])}
-function move(n){let options=$('details').open?all:[...active,misc];show(options[(options.indexOf(current)+n+options.length)%options.length])}
+function move(n){let options=leftCompleted()?.open?all:[...active,misc];show(options[(options.indexOf(current)+n+options.length)%options.length])}
 $('#prev').onclick=()=>move(-1);$('#next').onclick=()=>move(1)
 $('#back').onclick=()=>{document.body.classList.remove('open');current.button.setAttribute('aria-current','true');current.button.focus({preventScroll:true})}
 onkeydown=e=>{if(e.target.closest?.('input'))return;if(e.key==='Escape'&&mobile.matches)$('#back').click();if(e.key==='ArrowLeft')move(-1);if(e.key==='ArrowRight')move(1)}
