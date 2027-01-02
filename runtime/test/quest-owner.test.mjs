@@ -213,14 +213,20 @@ test('switch live leads mid-run: /work selects only the current lead, holds unch
     assert.ok(!h.candIds(wM).includes('personal/O-run'), 'main gets no duplicate work after the switch');
     assert.ok(!wM.blocked.some((b) => b.objective_id === 'personal/O-run'));
 
-    // Neither the new lead nor main can launch a second attempt.
+    // Neither the new lead nor main can launch a second attempt: the
+    // unresolved accepted attempt refuses both, by name (NOT-1984:
+    // dispatch is not gated by lead/session).
     const secondB = await h.call('POST', '/v1/leaders/personal/objectives/personal/O-run/attempts',
       { session: CHAT_B }, { version: h.repo.getObjective('personal/O-run').version });
     assert.equal(secondB.status, 409, JSON.stringify(secondB.body));
+    assert.equal(secondB.body.code, 'attempt_unresolved');
+    assert.ok(secondB.body.message.includes(aid), secondB.body.message);
     const secondM = await h.call('POST', '/v1/leaders/personal/objectives/personal/O-run/attempts',
       { session: MAIN }, { version: h.repo.getObjective('personal/O-run').version });
     assert.equal(secondM.status, 409, JSON.stringify(secondM.body));
-    assert.equal(secondM.body.code, 'other_session');
+    assert.equal(secondM.body.code, 'attempt_unresolved');
+    assert.ok(secondM.body.message.includes(aid), secondM.body.message);
+    assert.ok(!secondM.body.message.includes('belongs to session'), secondM.body.message);
     assert.equal(h.repo.listAttempts('personal/O-run').length, 1, 'exactly one launch');
 
     // Holds remain unchanged under the new lead.
@@ -495,15 +501,21 @@ for (const [name, ended] of [
       // same Quest route in both cases.
       if (ended) h.signal('session', CHAT_A, { state: 'ended' });
       const target = ended ? MAIN : CHAT_A;
+      // /work routing is unchanged: only the routed chat sees the
+      // Objective as a candidate.
       for (const session of [CHAT_A, CHAT_B, MAIN]) {
         const ids = h.candIds(await h.workAs(session));
         assert.equal(ids.includes(id), session === target);
         assert.equal(ids.includes(sibling), session === target);
-        if (session !== target) {
-          const denied = await h.call('POST', path + '/attempts', { session }, { version: 2 });
-          assert.equal(denied.status, 409, JSON.stringify(denied.body));
-        }
       }
+      // NOT-1984: dispatch is not gated by the route. On the sibling
+      // Objective a non-routed chat's automatic admission succeeds
+      // and the Quest lead is untouched.
+      const otherChat = target === MAIN ? CHAT_B : MAIN;
+      const otherLaunch = await h.call('POST', '/v1/leaders/personal/objectives/' + sibling + '/attempts',
+        { session: otherChat }, { version: h.repo.getObjective(sibling).version });
+      assert.equal(otherLaunch.status, 201, JSON.stringify(otherLaunch.body));
+      assert.equal(h.repo.getQuest('personal/G1/Q1').lead, CHAT_A);
       const launched = await h.call('POST', path + '/attempts', { session: target }, { version: 2 });
       assert.equal(launched.status, 201, JSON.stringify(launched.body));
       // A live Quest-lead launch logs no takeover; the ended-lead main
@@ -1013,4 +1025,108 @@ process.stdout.write(JSON.stringify({ ok: true, moved: envelope.payload?.quest_i
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// NOT-1984: any chat of a leader can dispatch any Objective of that
+// leader, whatever the lead. The leader write credential (checked
+// before the handler) is the whole dispatch permission; `lead` only
+// routes /work and wakes. On main this returns 409 other_session
+// (the caller's own session named twice); the Quest lead stays put.
+test('NOT-1984 any chat of the leader dispatches in a lead-less and a live-led Quest; another leader stays refused', async () => {
+  const h = await setup();
+  try {
+    mainLive(h);
+    for (const s of [CHAT_A, CHAT_B, CHAT_C]) h.signal('session', s, { state: 'live' });
+    const add = (oid, title, over = {}) => h.repo.upsertObjective(fullObjective(oid, {
+      session: CHAT_A, raised_in: CHAT_A, title, ...over,
+    }));
+    const attempt = (oid, session, token = SHARED) => h.call(
+      'POST', `/v1/leaders/personal/objectives/${oid}/attempts`, { session },
+      { token, version: h.repo.getObjective(oid)?.version ?? 1 },
+    );
+    const claim = (oid, session, token = SHARED) => h.call(
+      'POST', `/v1/leaders/personal/objectives/${oid}/claim`, { session },
+      { token, version: h.repo.getObjective(oid)?.version ?? 1 },
+    );
+
+    // --- Quest with no lead: side chat A dispatches its own work ---
+    h.addQuest(null);
+    add('personal/O-1984-a-attempt', 'orchidquokkaone');
+    add('personal/O-1984-a-claim', 'basilbadgerone');
+    const ownAttempt = await attempt('personal/O-1984-a-attempt', CHAT_A);
+    assert.equal(ownAttempt.status, 201, JSON.stringify(ownAttempt.body));
+    const ownClaim = await claim('personal/O-1984-a-claim', CHAT_A);
+    assert.equal(ownClaim.status, 200, JSON.stringify(ownClaim.body));
+
+    // --- same Quest, no lead: another live chat B dispatches A's ---
+    add('personal/O-1984-b-attempt', 'cedarheronne');
+    add('personal/O-1984-b-claim', 'deltadungbeetle');
+    const bAttempt = await attempt('personal/O-1984-b-attempt', CHAT_B);
+    assert.equal(bAttempt.status, 201, JSON.stringify(bAttempt.body));
+    const bClaim = await claim('personal/O-1984-b-claim', CHAT_B);
+    assert.equal(bClaim.status, 200, JSON.stringify(bClaim.body));
+
+    // A second launch from any chat is refused by the unresolved
+    // attempt, naming it — never by session, and never naming the
+    // caller's own session as the owner that refused it.
+    for (const [oid, session, aid] of [
+      ['personal/O-1984-b-attempt', CHAT_A, bAttempt.body.id],
+      ['personal/O-1984-b-claim', CHAT_A, bClaim.body.attempt_id],
+    ]) {
+      for (const retry of [attempt, claim]) {
+        const refused = await retry(oid, session);
+        assert.equal(refused.status, 409, JSON.stringify(refused.body));
+        assert.equal(refused.body.code, 'attempt_unresolved');
+        assert.ok(refused.body.message.includes(aid), refused.body.message);
+        assert.ok(!refused.body.message.includes('belongs to session'), refused.body.message);
+      }
+    }
+
+    // Title overlap keeps its refusal, naming the overlapping
+    // Objective and its (other) session.
+    add('personal/O-1984-overlap-a', 'Fix the paint colour picker');
+    add('personal/O-1984-overlap-b', 'Fix the paint colour picker now', { keys: ['k-1984-overlap'] });
+    const overlap = await claim('personal/O-1984-overlap-b', CHAT_B);
+    assert.equal(overlap.status, 409, JSON.stringify(overlap.body));
+    assert.equal(overlap.body.code, 'other_session');
+    assert.ok(overlap.body.message.includes('personal/O-1984-overlap-a'), overlap.body.message);
+    assert.ok(overlap.body.message.includes(CHAT_A), overlap.body.message);
+
+    // --- Quest whose lead is live chat C: B still dispatches ---
+    const quest = h.repo.getQuest('personal/G1/Q1');
+    h.repo.upsertQuest({ ...quest, lead: CHAT_C, version: quest.version + 1 });
+    add('personal/O-1984-c-attempt', 'embernewtone');
+    add('personal/O-1984-c-claim', 'flintfoxglove');
+    const cAttempt = await attempt('personal/O-1984-c-attempt', CHAT_B);
+    assert.equal(cAttempt.status, 201, JSON.stringify(cAttempt.body));
+    const cClaim = await claim('personal/O-1984-c-claim', CHAT_B);
+    assert.equal(cClaim.status, 200, JSON.stringify(cClaim.body));
+    assert.equal(h.repo.getQuest('personal/G1/Q1').lead, CHAT_C, 'dispatch never rewrites the Quest lead');
+
+    // --- another leader's Objective stays refused on either path ---
+    h.repo.upsertObjective(fullObjective('jin/O-1984-foreign', {
+      leader: 'jin', goal_id: null, quest: 'misc', no_goal_reason: 'misc fixture',
+      session: CHAT_A, raised_in: CHAT_A, title: 'foreignobjectiveone', keys: ['k-1984-foreign'],
+    }));
+    for (const verb of ['attempts', 'claim']) {
+      // Through this leader's path: the Objective is not this leader's.
+      const ownPath = await h.call(
+        'POST', `/v1/leaders/personal/objectives/jin/O-1984-foreign/${verb}`, { session: CHAT_B },
+        { version: 1 },
+      );
+      assert.equal(ownPath.status, 404, JSON.stringify(ownPath.body));
+      assert.equal(ownPath.body.code, 'not_found');
+      // Through the other leader's path with only this leader's credential.
+      const foreignPath = await h.call(
+        'POST', `/v1/leaders/jin/objectives/jin/O-1984-foreign/${verb}`, { session: CHAT_B },
+        { token: SHARED, version: 1 },
+      );
+      assert.ok([403, 404].includes(foreignPath.status), JSON.stringify(foreignPath.body));
+    }
+    assert.equal(h.repo.listAttempts('jin/O-1984-foreign').length, 0, 'no attempt stored for another leader');
+    assert.equal(
+      h.repo.listClaims().filter((c) => c.objective_id === 'jin/O-1984-foreign').length, 0,
+      'no claim stored for another leader',
+    );
+  } finally { await h.svc.close(); }
 });
